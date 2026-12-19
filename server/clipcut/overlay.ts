@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { snapWaktuAtas } from "./config.ts";
+import { detectOverlayTruncation } from "../../shared/clipcutBlueprintSync.ts";
 import type { RenderedCtaAssets } from "./cta_renderer.ts";
 import type {
   CtaJenis,
@@ -962,6 +963,28 @@ export function hitungRencanaOverlay(
     subtitle_highlight_bukti: cfg.subtitle_highlight_bukti !== false,
     efek_layout_bukti: cfg.efek_layout_bukti || "normal",
     efek_spotlight_bukti: Boolean(cfg.efek_spotlight_bukti),
+    ...(() => {
+      const truncWarnings: string[] = [];
+      const rawHookCandidate =
+        (typeof infoProyek?.hook_text === "string" && infoProyek.hook_text.trim()) ||
+        (typeof infoProyek?.gagaswara_blueprint?.hook_overlay === "string" &&
+          infoProyek.gagaswara_blueprint.hook_overlay.trim()) ||
+        "";
+      if (rawHookCandidate) {
+        const hCheck = detectOverlayTruncation(rawHookCandidate, cfg.hook_text_kata_maks || 7);
+        if (hCheck.truncated && hCheck.warning) truncWarnings.push(hCheck.warning);
+      }
+      const rawCtaCandidate =
+        (typeof infoProyek?.cta_text === "string" && infoProyek.cta_text.trim()) ||
+        (typeof infoProyek?.gagaswara_blueprint?.cta_text === "string" &&
+          infoProyek.gagaswara_blueprint.cta_text.trim()) ||
+        "";
+      if (rawCtaCandidate) {
+        const cCheck = detectOverlayTruncation(rawCtaCandidate, 8);
+        if (cCheck.truncated && cCheck.warning) truncWarnings.push(cCheck.warning);
+      }
+      return truncWarnings.length > 0 ? { overlay_truncation_warnings: truncWarnings } : {};
+    })(),
   };
 }
 

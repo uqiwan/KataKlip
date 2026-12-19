@@ -7,6 +7,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_AUDIO_PREFERENCES,
+  DEFAULT_DISCIPLINE_PREFERENCES,
+  FOCUS_MICRO_ACTIONS,
   STRICT_TIME_BLOCKS,
   addMinutesToTimeStr,
   buildViewsLineSeries,
@@ -19,7 +21,9 @@ import {
   formatCompactMetricNumber,
   formatDurationId,
   formatTimeBlock,
+  generateMorningBlueprintBlocks,
   getLocalDateKey,
+  getMicroActionForCategory,
   getScheduleDateStrip,
   parseTimeBlock,
   sanitizeFirestoreDocId,
@@ -354,4 +358,34 @@ test('DEFAULT_AUDIO_PREFERENCES enables clock tick and process completion audio 
   assert.equal(DEFAULT_AUDIO_PREFERENCES.tickEnabled, true);
   assert.equal(DEFAULT_AUDIO_PREFERENCES.processCompletionToneEnabled, true);
   assert.equal(DEFAULT_AUDIO_PREFERENCES.completionToneEnabled, true);
+});
+
+test('generateMorningBlueprintBlocks creates 4 ordered non-overlapping morning affiliate blocks with breaks', () => {
+  const standar = generateMorningBlueprintBlocks('08:00', 'standar');
+  assert.equal(standar.length, 4);
+  assert.deepEqual(
+    standar.map((b) => b.task_category),
+    ['riset', 'produksi_batch', 'rekam_teleprompter', 'edit_publish']
+  );
+  assert.equal(standar[0].time_block, '08:00 - 08:25');
+  assert.equal(standar[1].time_block, '08:30 - 09:00');
+  assert.equal(standar[2].time_block, '09:10 - 09:50');
+  assert.equal(standar[3].time_block, '10:00 - 10:45');
+
+  const ringan = generateMorningBlueprintBlocks('07:30', 'ringan');
+  assert.equal(ringan[0].time_block, '07:30 - 07:45');
+  assert.equal(ringan[0].focus_duration_minutes, 15);
+
+  const intensif = generateMorningBlueprintBlocks('09:00', 'intensif');
+  assert.ok(intensif[3].focus_duration_minutes > standar[3].focus_duration_minutes);
+});
+
+test('FOCUS_MICRO_ACTIONS and DEFAULT_DISCIPLINE_PREFERENCES provide actionable 5-min steps and safe defaults', () => {
+  assert.equal(DEFAULT_DISCIPLINE_PREFERENCES.autoDndEnabled, true);
+  assert.equal(DEFAULT_DISCIPLINE_PREFERENCES.autoFloatingWindowEnabled, true);
+  assert.equal(DEFAULT_DISCIPLINE_PREFERENCES.autoTunnelModeEnabled, true);
+  assert.equal(getMicroActionForCategory('rekam_teleprompter').shortcutTarget, 'teleprompter');
+  assert.equal(getMicroActionForCategory('edit_publish').shortcutTarget, 'clipcut');
+  assert.equal(getMicroActionForCategory(undefined).shortcutTarget, 'studio');
+  assert.ok(FOCUS_MICRO_ACTIONS.riset.fiveMinStep.length > 10);
 });

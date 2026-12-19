@@ -790,6 +790,18 @@ export function susunRencana(params: {
       ...(p.gap_hint ? { gap_hint: p.gap_hint } : {}),
       ...(s.visual_hold_group_id ? { visual_hold_group_id: String(s.visual_hold_group_id) } : {}),
       ...(s.hold_with_prev ? { hold_with_prev: true } : {}),
+      ...(typeof p.has_product_visible === "boolean"
+        ? { has_product_visible: p.has_product_visible }
+        : {}),
+      ...(p.unusable_fallback ? { unusable_fallback: true } : {}),
+      ...(typeof s.stt_confidence_high === "boolean"
+        ? { stt_confidence_high: s.stt_confidence_high }
+        : {}),
+      ...(s.required_shot_type ? { required_shot_type: s.required_shot_type } : {}),
+      ...(s.required_unboxing_stage ? { required_unboxing_stage: s.required_unboxing_stage } : {}),
+      ...(typeof s.must_show_product === "boolean" ? { must_show_product: s.must_show_product } : {}),
+      ...(typeof s.target_duration_sec === "number" ? { target_duration_sec: s.target_duration_sec } : {}),
+      ...(s.audio_note ? { audio_note: String(s.audio_note) } : {}),
       ...(typeof s.sentence_complete === "boolean"
         ? { sentence_complete: s.sentence_complete }
         : { sentence_complete: true }),

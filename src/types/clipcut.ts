@@ -610,6 +610,12 @@ export interface SlotRencana {
   anchor_status?: 'valid' | 'perlu_perbaikan' | 'fleksibel';
   unmatched_visual_gap?: boolean;
   gap_hint?: string | null;
+  stt_confidence_high?: boolean;
+  required_shot_type?: 'wide' | 'medium' | 'close-up' | 'action';
+  required_unboxing_stage?: 'none' | 'sealed_package' | 'opening_process' | 'product_reveal';
+  must_show_product?: boolean;
+  target_duration_sec?: number | null;
+  audio_note?: string | null;
 }
 
 export interface OverlayInfo {
@@ -673,6 +679,7 @@ export interface OverlayInfo {
   efek_spotlight_bukti?: boolean;
   auto_trim_edge_blur?: boolean;
   narrative_genre?: NarrativeGenre;
+  overlay_truncation_warnings?: string[];
 }
 
 export interface Rencana {
@@ -957,6 +964,14 @@ export interface GagaswaraBlueprintSegment {
   visual_direction: string;
   overlay_text?: string;
   audio_note?: string;
+  pillar?: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup';
+  required_shot_type?: 'wide' | 'medium' | 'close-up' | 'action';
+  required_unboxing_stage?: 'none' | 'sealed_package' | 'opening_process' | 'product_reveal';
+  must_show_product?: boolean;
+  target_emotion?: string;
+  target_energy?: 'low' | 'medium' | 'high';
+  target_duration_sec?: number | null;
+  target_duration_ratio?: number | null;
 }
 
 export interface GagaswaraScriptBlueprint {
@@ -976,6 +991,19 @@ export interface GagaswaraScriptBlueprint {
   hashtags?: string[];
   angle?: string;
   comment_starters?: string[];
+  hook_type?: string;
+  persona?: string;
+  differentiator?: string;
+  triggers?: string[];
+  target_duration_sec?: number;
+  estimated_duration_sec?: number;
+  srt_method?: 'gemini_audio_align' | 'ffmpeg_silence_align' | 'client_fallback' | 'unknown';
+  vo_settings_snapshot?: {
+    wpm_preset?: string;
+    speed_multiplier?: number;
+    voice_name?: string;
+    tone?: string;
+  };
   segments: GagaswaraBlueprintSegment[];
   cue_segment_map?: number[];
 }
@@ -1000,6 +1028,7 @@ export interface GagaswaraToClipCutPayload {
   script_title: string;
   script_text: string;
   srt_text?: string;
+  srt_method?: 'gemini_audio_align' | 'ffmpeg_silence_align' | 'client_fallback' | 'unknown';
   audio_base64?: string;
   audio_ext?: 'wav' | 'mp3' | 'm4a';
   hook_overlay?: string;
@@ -1043,6 +1072,7 @@ export interface GagaswaraBatchImportItemPayload {
   script_title: string;
   script_text: string;
   srt_text?: string;
+  srt_method?: 'gemini_audio_align' | 'ffmpeg_silence_align' | 'client_fallback' | 'unknown';
   audio_base64?: string;
   audio_ext?: 'wav' | 'mp3' | 'm4a';
   hook_overlay?: string;

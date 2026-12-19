@@ -25,9 +25,11 @@ import {
   Wand2,
 } from 'lucide-react';
 import { formatConsistentScriptTitle } from '../../../shared/scriptNaming';
+import { evaluatePanduanVisualPreflight } from '../../../shared/clipcutBlueprintSync';
 import { clipcutApi } from '../../services/clipcutApi';
 import { isLocalClipcutMode } from '../../services/clipcutLocalMode';
 import { extractFilesFromDataTransfer } from '../../utils/dropFilesHelper';
+import { BlueprintSyncPanel } from './BlueprintSyncPanel';
 import type {
   AutoPairPlanItem,
   CampaignDetailResponse,
@@ -1632,6 +1634,24 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                       mediaRole: 'detail',
                     })}
                   </div>
+
+                  {availableFootage.length > 0 && (
+                    <BlueprintSyncPanel
+                      title="Cek Kesiapan 4 Bagian Panduan Visual"
+                      compact
+                      defaultExpanded={false}
+                      preflight={evaluatePanduanVisualPreflight({
+                        clips: availableFootage.map((e) => ({
+                          file: e.filename,
+                          role: e.media_role || (e.bucket === 'detail' ? 'detail' : e.bucket === 'demo' ? 'demo' : 'umum'),
+                          usable: e.usable !== false,
+                          shot_type: e.bucket === 'detail' ? 'close-up' : null,
+                          motion_score: e.motion_score ?? null,
+                          macro_detail_quality: e.macro_detail_quality ?? null,
+                        })),
+                      })}
+                    />
+                  )}
 
                   <div className="flex items-center justify-center">
                     <button

@@ -17,12 +17,15 @@ import {
   Minimize2,
   Minus,
   Pause,
+  PictureInPicture2,
   Play,
   Plus,
   RotateCcw,
   Square,
+  Target,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import type {
   FocusAudioPreferences,
@@ -117,14 +120,25 @@ export const FocusVaultTab: React.FC<FocusVaultTabProps> = ({
     distractionCount,
     dndConfirmed,
     setDndConfirmed,
+    dndStatus,
+    overlayGranted,
+    disciplinePrefs,
+    updateDisciplinePrefs,
+    isFloatingSupported,
+    isWebPipOpen,
     isAppFullscreen,
     startSession,
+    startMicroSession,
     startRestSession,
     resetSession,
     toggleBreak,
     completeSession,
     interruptSession,
     toggleAppFullscreen,
+    openTunnelMode,
+    requestDndPermission,
+    requestOverlayPermissionAction,
+    toggleWebFloatingWindow,
   } = session;
 
   const isRunning = phase === 'running';
@@ -292,6 +306,19 @@ export const FocusVaultTab: React.FC<FocusVaultTabProps> = ({
           </div>
         </div>
 
+        {/* Quick 5-Min Anti-Procrastination Micro-Start */}
+        {!isSessionActive && !isResting && (
+          <button
+            type="button"
+            data-testid="focusvault-micro-start-btn"
+            onClick={() => void startMicroSession()}
+            className="w-full h-10 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/45 dark:hover:bg-amber-900/50 border border-amber-200/90 dark:border-amber-800/70 text-amber-800 dark:text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+          >
+            <Zap className="w-4 h-4 shrink-0" />
+            <span>Malas Mulai? Coba Tugas Kecil 5 Menit</span>
+          </button>
+        )}
+
         {/* Duration Presets + Custom Duration Stepper + Schedule Sync */}
         <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-zinc-800/80">
           <div className="flex items-center justify-between gap-2">
@@ -434,12 +461,53 @@ export const FocusVaultTab: React.FC<FocusVaultTabProps> = ({
             />
           </div>
 
-          {/* Pengingat Mode Hening (DND) - clarified manual checklist */}
-          <div className="py-2.5 last:pb-0 flex items-center justify-between gap-3">
+          {/* Mode Satu Tugas Otomatis */}
+          <div className="py-2.5 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div
                 className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                  dndConfirmed
+                  disciplinePrefs.autoTunnelModeEnabled
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
+                }`}
+              >
+                <Target className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-bold text-[#0F1E45] dark:text-white leading-tight">
+                  Mode Satu Tugas Saja
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-snug">
+                  Sembunyikan tugas lain & menu saat timer berjalan
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={openTunnelMode}
+                className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-blue-50 text-[11px] font-bold text-[#1677FF] dark:text-sky-400 cursor-pointer"
+              >
+                Buka
+              </button>
+              <ToggleSwitch
+                checked={disciplinePrefs.autoTunnelModeEnabled}
+                onChange={() =>
+                  updateDisciplinePrefs({
+                    autoTunnelModeEnabled: !disciplinePrefs.autoTunnelModeEnabled,
+                  })
+                }
+                ariaLabel="Aktifkan Mode Satu Tugas otomatis saat mulai fokus"
+              />
+            </div>
+          </div>
+
+          {/* Mode Jangan Ganggu (DND) — Otomatis di APK Android, Pengingat di Browser */}
+          <div className="py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  (dndStatus.supported ? disciplinePrefs.autoDndEnabled && dndStatus.permissionGranted : dndConfirmed)
                     ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
                     : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
                 }`}
@@ -448,18 +516,98 @@ export const FocusVaultTab: React.FC<FocusVaultTabProps> = ({
               </div>
               <div className="min-w-0">
                 <p className="text-xs sm:text-sm font-bold text-[#0F1E45] dark:text-white leading-tight">
-                  Pengingat Mode Hening (DND)
+                  Mode Jangan Ganggu (DND)
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-snug">
-                  Tandai sebagai pengingat bahwa notifikasi HP sudah Anda senyapkan secara manual
+                  {dndStatus.supported
+                    ? dndStatus.permissionGranted
+                      ? 'Aktif otomatis (Priority Only) saat fokus dimulai, pulih saat selesai'
+                      : 'Berikan izin Akses Jangan Ganggu Android agar notifikasi sosmed hening otomatis'
+                    : 'Pengingat bahwa notifikasi HP sudah disenyapkan manual saat di browser'}
                 </p>
               </div>
             </div>
-            <ToggleSwitch
-              checked={dndConfirmed}
-              onChange={() => setDndConfirmed(!dndConfirmed)}
-              ariaLabel="Konfirmasi pengingat mode hening perangkat"
-            />
+            <div className="flex items-center gap-2 shrink-0">
+              {dndStatus.supported && !dndStatus.permissionGranted && (
+                <button
+                  type="button"
+                  onClick={requestDndPermission}
+                  className="h-8 px-2.5 rounded-lg bg-[#1677FF] hover:bg-[#1262D6] text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Izinkan
+                </button>
+              )}
+              <ToggleSwitch
+                checked={dndStatus.supported ? disciplinePrefs.autoDndEnabled : dndConfirmed}
+                onChange={() => {
+                  if (dndStatus.supported) {
+                    updateDisciplinePrefs({ autoDndEnabled: !disciplinePrefs.autoDndEnabled });
+                  } else {
+                    setDndConfirmed(!dndConfirmed);
+                  }
+                }}
+                ariaLabel="Aktifkan Mode Jangan Ganggu saat fokus"
+              />
+            </div>
+          </div>
+
+          {/* Jendela Fokus Melayang (Android Native Floating Pill / Web Document PiP) */}
+          <div className="py-2.5 last:pb-0 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  disciplinePrefs.autoFloatingWindowEnabled || isWebPipOpen
+                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
+                }`}
+              >
+                <PictureInPicture2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-bold text-[#0F1E45] dark:text-white leading-tight">
+                  Kontrol Fokus Melayang
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-snug">
+                  {dndStatus.supported
+                    ? overlayGranted
+                      ? 'Muncul sebagai kapsul timer di atas TikTok, Kamera, atau CapCut'
+                      : 'Berikan izin tampil di atas aplikasi lain agar timer tetap terlihat'
+                    : isFloatingSupported
+                    ? 'Buka jendela mini melayang di atas aplikasi lain (Chrome/Edge)'
+                    : 'Tersedia penuh di APK Android KataKlip & Chrome/Edge desktop'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {dndStatus.supported && !overlayGranted ? (
+                <button
+                  type="button"
+                  onClick={requestOverlayPermissionAction}
+                  className="h-8 px-2.5 rounded-lg bg-[#1677FF] hover:bg-[#1262D6] text-white text-[11px] font-bold cursor-pointer"
+                >
+                  Izinkan
+                </button>
+              ) : (
+                isFloatingSupported && (
+                  <button
+                    type="button"
+                    onClick={() => void toggleWebFloatingWindow()}
+                    className="h-8 px-2.5 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-blue-50 text-[11px] font-bold text-[#1677FF] dark:text-sky-400 cursor-pointer"
+                  >
+                    {isWebPipOpen ? 'Tutup' : 'Buka'}
+                  </button>
+                )
+              )}
+              <ToggleSwitch
+                checked={disciplinePrefs.autoFloatingWindowEnabled}
+                onChange={() =>
+                  updateDisciplinePrefs({
+                    autoFloatingWindowEnabled: !disciplinePrefs.autoFloatingWindowEnabled,
+                  })
+                }
+                ariaLabel="Aktifkan kontrol fokus melayang otomatis"
+              />
+            </div>
           </div>
         </div>
 

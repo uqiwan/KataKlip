@@ -943,16 +943,22 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       for (const u of batch) {
         const span = u.b - u.a;
         const times =
-          span >= 1.1
+          span >= 1.0
             ? [
-                Math.min(u.b - 0.1, u.a + span * 0.22),
-                Math.min(u.b - 0.1, u.a + span * 0.78),
+                Math.min(u.b - 0.08, u.a + span * 0.12),
+                Math.min(u.b - 0.08, u.a + span * 0.5),
+                Math.min(u.b - 0.08, u.a + span * 0.88),
               ]
-            : [
-                u.peak_sharpness_offset != null
-                  ? Math.min(u.b - 0.15, Math.max(u.a + 0.15, u.peak_sharpness_offset + 0.25))
-                  : (u.a + u.b) / 2,
-              ];
+            : span >= 0.6
+              ? [
+                  Math.min(u.b - 0.08, u.a + span * 0.22),
+                  Math.min(u.b - 0.08, u.a + span * 0.78),
+                ]
+              : [
+                  u.peak_sharpness_offset != null
+                    ? Math.min(u.b - 0.15, Math.max(u.a + 0.15, u.peak_sharpness_offset + 0.25))
+                    : (u.a + u.b) / 2,
+                ];
 
         const unitImages: string[] = [];
         for (let fi = 0; fi < times.length; fi++) {
@@ -1886,17 +1892,21 @@ export async function rerankStoryboardWithGemini(params: {
   try {
     const ai = getGeminiClient();
     const stripNote = contactStripBase64
-      ? `\nGambar contact strip terlampir menampilkan frame aktual kandidat urutan #1 (kiri-ke-kanan, atas-ke-bawah): ${tileMappingText || "sesuai slot_idx 0..N"}.\n` +
-        `PERIKSA GAMBAR NYATA DI CONTACT STRIP: Jika frame kandidat teratas terlihat kosong (tembok/meja/lantai), blur, tidak ada produk/aktivitas, atau objek/aksi di gambar TIDAK MEMBUKTIKAN klaim narasi slot tersebut, BERI penalti delta negatif (-0.20) pada kandidat teratas dan beri delta positif (+0.22..+0.28) pada kandidat lain yang deskripsinya lebih membuktikan narasi!\n`
+      ? `\nGambar contact strip terlampir menampilkan 3 frame per kandidat urutan #1 (strip horizontal: AWAL - TENGAH - AKHIR tiap kotak): ${tileMappingText || "sesuai slot_idx 0..N"}.\n` +
+        `PERIKSA KETIGA FRAME (AWAL, TENGAH, AKHIR) DI CONTACT STRIP: Jika SALAH SATU frame kandidat teratas terlihat kosong (tembok/meja/lantai), blur/gelap, transisi kosong tanpa produk/model, atau objek/aksi di gambar TIDAK MEMBUKTIKAN klaim narasi slot tersebut, BERI penalti delta negatif (-0.30..-0.42) pada kandidat teratas dan beri delta positif (+0.28..+0.42) pada kandidat lain yang deskripsinya lebih membuktikan narasi & menampilkan produk jelas sepanjang klip!\n`
       : "";
     const prompt =
-      `Kamu adalah Kepala Sutradara & Video Director editing profesional untuk produk "${productName || "produk"}".\n` +
+      `Kamu adalah Kepala Sutradara & Video Director editing iklan profesional untuk produk "${productName || "produk"}".\n` +
       `Berikut urutan slot cerita video (dari Hook sampai CTA) beserta top kandidat klip visual per slot:\n` +
       `${JSON.stringify(compactPayload)}\n${stripNote}\n` +
       `Evaluasi kesesuaian visual-dengan-narasi sebagai PENGAMBIL KEPUTUSAN UTAMA:\n` +
-      `- Terapkan standar ketat Four Critical Visual Anchors: (1) HOOK: wajib scroll-stopper/aksi menarik perhatian, (2) SOLUSI_PRODUK: wajib produk dalam kemasan/unboxing/merek terlihat jelas, (3) DETAIL_PRODUK: wajib close-up bagian penting/tekstur/jahitan/fitur (boleh detail/demo jika mendukung), (4) CTA: wajib produk kondisi terbaik/dipakai/siap dikemas/pilihan warna & ukuran. Slot PENDUKUNG boleh lebih fleksibel.\n` +
-      `- Berikan delta (-0.45 sampai +0.55): beri +0.35..+0.55 pada kandidat yang paling tepat membuktikan narasi & anchor tersebut, dan -0.35..-0.45 pada kandidat yang meleset, pasif, atau meninggalkan frame.\n` +
-      `- Prioritaskan urutan cerita yang mengalir alami dan nol adegan transisi kosong.`;
+      `- WAJIB patuhi urutan kronologis 4 Bagian Panduan Visual:\n` +
+      `  (1) HOOK: visual paling menarik/dinamis untuk menghentikan scroll (scroll-stopper).\n` +
+      `  (2) SOLUSI_PRODUK (Informasi produk sebagai solusi): momen pertama produk mau dibuka/unboxing — masih terbungkus kemasan, ada label atau identitas merek yang jelas.\n` +
+      `  (3) DETAIL_PRODUK (Detail fitur & manfaat): shot jarak dekat/close-up bagian detail, tekstur, bahan, jahitan, fungsi, dan manfaat nyata.\n` +
+      `  (4) CTA (Call to Action): produk atau model dalam keadaan terbaik — sedang dipakai dengan nyaman, siap dikemas, atau menampilkan banyak pilihan warna/ukuran/varian.\n` +
+      `- Berikan delta (-0.42 sampai +0.42): beri +0.28..+0.42 pada kandidat yang paling tepat membuktikan narasi & tahap Panduan Visual tersebut, dan -0.30..-0.42 pada kandidat yang meleset, tidak menampilkan produk, pasif, transisi kosong, atau melompat mundur secara kronologis.\n` +
+      `- Prioritaskan urutan cerita kronologis yang mengalir alami dan nol adegan kosong/tanpa produk (kepatuhan video affiliate).`;
 
     const contents = contactStripBase64
       ? {
@@ -1940,7 +1950,7 @@ export async function rerankStoryboardWithGemini(params: {
         const uId = Number(row?.unit);
         const rawDelta = Number(row?.delta);
         if (!Number.isFinite(sIdx) || !Number.isFinite(uId) || !Number.isFinite(rawDelta)) continue;
-        const delta = Number(Math.max(-0.22, Math.min(0.28, rawDelta)).toFixed(4));
+        const delta = Number(Math.max(-0.42, Math.min(0.42, rawDelta)).toFixed(4));
         bonuses.set(`${sIdx}:${uId}`, delta);
         normalizedRows.push({ slot_idx: sIdx, unit: uId, delta });
       }
@@ -2206,16 +2216,16 @@ export async function critiqueStoryboardWithGemini(params: {
   try {
     const ai = getGeminiClient();
     const stripNote = contactStripBase64
-      ? `\nGambar contact strip terlampir memperlihatkan frame aktual tiap slot yang saat ini terpilih (${tileMappingText || "kiri-ke-kanan, atas-ke-bawah sesuai slot_idx"}).\n` +
-        `WAJIB INSPEKSI GAMBAR AKTUAL: Periksa apakah objek & aksi pada frame benar-benar sesuai dengan "narasi" yang diucapkan. Jika gambar terlihat kosong (ruangan/meja/tembok kosong), blur/gelap, atau objeknya melenceng dari klaim narasi sedangkan ada "alternatif" yang lebih akurat membuktikan narasi, WAJIB ganti slot tersebut!\n`
+      ? `\nGambar contact strip terlampir memperlihatkan 3 frame aktual tiap slot yang saat ini terpilih (AWAL - TENGAH - AKHIR dalam satu strip horizontal per kotak: ${tileMappingText || "kiri-ke-kanan, atas-ke-bawah sesuai slot_idx"}).\n` +
+        `WAJIB INSPEKSI KETIGA FRAME (AWAL, TENGAH, AKHIR): Periksa apakah di awal, tengah, atau akhir slot muncul ruangan/meja/lantai kosong, transisi tanpa produk, blur/gelap, atau objek yang melenceng dari klaim "narasi" yang diucapkan. Jika melenceng atau melanggar kepatuhan affiliate (produk tidak tampak) sedangkan ada "alternatif" yang lebih akurat, WAJIB ganti slot tersebut!\n`
       : "";
     const prompt =
       `Kamu adalah Kepala Sutradara / Senior Film Editor yang melakukan QA Visual-Audio terakhir sebelum video dirender (genre: ${genre}, produk/topik: "${productName || "-"}").\n` +
       `Berikut susunan timeline saat ini beserta kandidat alternatif yang tersedia per slot:\n` +
       `${JSON.stringify(timelineSummary)}\n${stripNote}\n` +
-      `Audit keselarasan frame visual dengan makna narasi, emosi audio-visual, dan variasi visual antar-slot:\n` +
+      `Audit keselarasan frame visual dengan makna narasi, urutan kronologis 4 Bagian Panduan Visual (1. Hook scroll-stopper -> 2. Produk sebagai solusi/unboxing/label merek -> 3. Detail produk/close-up fitur & manfaat -> 4. CTA terbaik/dipakai/pilihan warna & ukuran), dan variasi visual antar-slot:\n` +
       `1. Beri skor 0-100 untuk narrative_coherence_score, emotional_arc_score, dan audio_visual_sync_score.\n` +
-      `2. Jika ada slot yang frame visualnya kosong, bertabrakan dengan makna/objek narasi, atau terasa monoton dibanding alternatif yang lebih cocok, tambahkan item ke "adjustments" dengan memilih "suggested_alt_video_id" & "suggested_alt_start" PERSIS dari daftar "alternatif" slot tersebut, atau sarankan "suggested_transition" (hard_cut|j_cut|l_cut|beat_drop).`;
+      `2. Jika ada slot yang di awal/tengah/akhir frame visualnya kosong, tidak menampakkan produk, melompat mundur secara kronologis, bertabrakan dengan makna/objek narasi, atau terasa monoton dibanding alternatif yang lebih cocok, tambahkan item ke "adjustments" dengan memilih "suggested_alt_video_id" & "suggested_alt_start" PERSIS dari daftar "alternatif" slot tersebut, atau sarankan "suggested_transition" (hard_cut|j_cut|l_cut|beat_drop).`;
 
     const contents = contactStripBase64
       ? {

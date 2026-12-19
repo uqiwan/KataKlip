@@ -107,6 +107,14 @@ export interface GagaswaraBlueprintSegment {
   visual_direction: string;
   overlay_text?: string;
   audio_note?: string;
+  pillar?: "hook" | "solusi_produk" | "penjelasan_produk" | "penutup";
+  required_shot_type?: "wide" | "medium" | "close-up" | "action";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  must_show_product?: boolean;
+  target_emotion?: string;
+  target_energy?: "low" | "medium" | "high";
+  target_duration_sec?: number | null;
+  target_duration_ratio?: number | null;
 }
 
 export interface GagaswaraScriptBlueprint {
@@ -126,6 +134,19 @@ export interface GagaswaraScriptBlueprint {
   hashtags?: string[];
   angle?: string;
   comment_starters?: string[];
+  hook_type?: string;
+  persona?: string;
+  differentiator?: string;
+  triggers?: string[];
+  target_duration_sec?: number;
+  estimated_duration_sec?: number;
+  srt_method?: "gemini_audio_align" | "ffmpeg_silence_align" | "client_fallback" | "unknown";
+  vo_settings_snapshot?: {
+    wpm_preset?: string;
+    speed_multiplier?: number;
+    voice_name?: string;
+    tone?: string;
+  };
   segments: GagaswaraBlueprintSegment[];
   cue_segment_map?: number[];
 }
@@ -495,6 +516,7 @@ export interface KandidatAlternatif {
   visual_hold_group_id?: string | null;
   hold_with_prev?: boolean;
   sentence_complete?: boolean;
+  has_product_visible?: boolean | null;
 }
 
 export interface SlotOverlay {
@@ -597,6 +619,14 @@ export interface SlotRencana {
   color_continuity_luma_delta?: number;
   color_continuity_warmth_delta?: number;
   speed_ramp_aktif?: boolean;
+  has_product_visible?: boolean | null;
+  unusable_fallback?: boolean;
+  stt_confidence_high?: boolean;
+  required_shot_type?: "wide" | "medium" | "close-up" | "action";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  must_show_product?: boolean;
+  target_duration_sec?: number | null;
+  audio_note?: string | null;
 }
 
 export interface OverlayInfo {
@@ -667,6 +697,7 @@ export interface OverlayInfo {
   narrative_genre?: NarrativeGenre;
   bgm_structure?: BgmStructureSummary | null;
   story_risers?: number[];
+  overlay_truncation_warnings?: string[];
 }
 
 export interface Rencana {
@@ -786,6 +817,10 @@ export interface ValidasiResult {
     demo_terpakai: number;
     detail_terpakai: number;
     kalimat_terjaga: boolean;
+    no_product_slots?: number[];
+    unusable_fallback_slots?: number[];
+    mid_word_cut_slots?: number[];
+    edge_defect_slots?: number[];
     repaired_slots?: number[];
     catatan: string[];
   };

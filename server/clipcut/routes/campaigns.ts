@@ -1948,6 +1948,14 @@ export function createCampaignsRouter(): Router {
     visual_direction: z.string().max(4000).default(""),
     overlay_text: z.string().max(500).optional(),
     audio_note: z.string().max(2000).optional(),
+    pillar: z.enum(["hook", "solusi_produk", "penjelasan_produk", "penutup"]).optional(),
+    required_shot_type: z.enum(["wide", "medium", "close-up", "action"]).optional(),
+    required_unboxing_stage: z.enum(["none", "sealed_package", "opening_process", "product_reveal"]).optional(),
+    must_show_product: z.boolean().optional(),
+    target_emotion: z.string().trim().max(60).optional(),
+    target_energy: z.enum(["low", "medium", "high"]).optional(),
+    target_duration_sec: z.coerce.number().min(0).max(600).nullable().optional(),
+    target_duration_ratio: z.coerce.number().min(0).max(1).nullable().optional(),
   });
 
   const gagaswaraBlueprintSchema = z.object({
@@ -1967,6 +1975,21 @@ export function createCampaignsRouter(): Router {
     hashtags: z.array(z.string().trim().max(80)).max(20).optional(),
     angle: z.string().trim().max(240).optional(),
     comment_starters: z.array(z.string().trim().max(500)).max(6).optional(),
+    hook_type: z.string().trim().max(120).optional(),
+    persona: z.string().trim().max(160).optional(),
+    differentiator: z.string().trim().max(240).optional(),
+    triggers: z.array(z.string().trim().max(80)).max(10).optional(),
+    target_duration_sec: z.coerce.number().min(1).max(600).optional(),
+    estimated_duration_sec: z.coerce.number().min(1).max(600).optional(),
+    srt_method: z.enum(["gemini_audio_align", "ffmpeg_silence_align", "client_fallback", "unknown"]).optional(),
+    vo_settings_snapshot: z
+      .object({
+        wpm_preset: z.string().max(40).optional(),
+        speed_multiplier: z.coerce.number().min(0.5).max(2).optional(),
+        voice_name: z.string().max(80).optional(),
+        tone: z.string().max(80).optional(),
+      })
+      .optional(),
     segments: z.array(gagaswaraBlueprintSegmentSchema).max(30),
     cue_segment_map: z.array(z.coerce.number().int().min(0)).max(1000).optional(),
   });
@@ -1994,6 +2017,7 @@ export function createCampaignsRouter(): Router {
     script_title: z.string().trim().min(1).max(160),
     script_text: z.string().trim().min(1).max(80000),
     srt_text: z.string().trim().max(120000).optional(),
+    srt_method: z.enum(["gemini_audio_align", "ffmpeg_silence_align", "client_fallback", "unknown"]).optional(),
     audio_base64: z.string().optional(),
     audio_ext: z.enum(["wav", "mp3", "m4a"]).optional(),
     hook_overlay: z.string().trim().max(300).optional(),
@@ -2214,6 +2238,7 @@ export function createCampaignsRouter(): Router {
           script_title: z.string().trim().min(1).max(160),
           script_text: z.string().trim().min(1).max(80000),
           srt_text: z.string().trim().max(120000).optional(),
+          srt_method: z.enum(["gemini_audio_align", "ffmpeg_silence_align", "client_fallback", "unknown"]).optional(),
           audio_base64: z.string().optional(),
           audio_ext: z.enum(["wav", "mp3", "m4a"]).optional(),
           hook_overlay: z.string().trim().max(300).optional(),

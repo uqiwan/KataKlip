@@ -330,6 +330,7 @@ export async function collectCachedVoiceOversForScripts(params: {
     let audioExt: 'wav' | 'mp3' | 'm4a' | undefined;
     let srtText: string | undefined;
     let cueSegmentMap: number[] | undefined;
+    let srtMethod: CachedSrtMethod | undefined;
 
     if (shouldUseCachedVoiceOver(cached, spokenText, settingsSignature) && cached) {
       cachedCount++;
@@ -344,6 +345,7 @@ export async function collectCachedVoiceOversForScripts(params: {
       ) {
         cachedSrtCount++;
         srtText = cached.srtText;
+        srtMethod = cached.srtMethod || 'ffmpeg_silence_align';
         cueSegmentMap =
           Array.isArray(cached.cueSegmentMap) && cached.cueSegmentMap.length > 0
             ? cached.cueSegmentMap
@@ -352,6 +354,7 @@ export async function collectCachedVoiceOversForScripts(params: {
         const dur = await estimateWavBlobDurationSeconds(cached.audioBlob);
         const fallback = buildFallbackSrtWithSegmentMapFromScript(spokenText, dur, segments, 7);
         srtText = fallback.srtText || undefined;
+        srtMethod = 'client_fallback';
         cueSegmentMap = fallback.cueSegmentMap.length ? fallback.cueSegmentMap : undefined;
       }
     }
@@ -366,6 +369,7 @@ export async function collectCachedVoiceOversForScripts(params: {
       hookOverlay,
       ctaText,
       cueSegmentMap,
+      srtMethod,
     });
 
     items.push({
@@ -377,6 +381,7 @@ export async function collectCachedVoiceOversForScripts(params: {
       }),
       script_text: spokenText,
       ...(srtText ? { srt_text: srtText } : {}),
+      ...(srtMethod ? { srt_method: srtMethod } : {}),
       ...(audioBase64 ? { audio_base64: audioBase64, audio_ext: audioExt } : {}),
       hook_overlay: hookOverlay,
       cta_text: ctaText,
@@ -969,6 +974,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
         }
 
         let srtText = '';
+        let srtMethod: CachedSrtMethod = 'ffmpeg_silence_align';
         let cueSegmentMap: number[] = [];
         let audioBase64 = '';
         let audioExt: 'wav' | 'mp3' | 'm4a' = 'wav';
@@ -983,6 +989,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
               ? {
                   srtText: cached.srtText,
                   cueSegmentMap: Array.isArray(cached.cueSegmentMap) ? cached.cueSegmentMap : [],
+                  method: (cached.srtMethod || 'ffmpeg_silence_align') as CachedSrtMethod,
                 }
               : await generateSrtForSingleScript({
                   audioBlob,
@@ -996,6 +1003,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
                   signal: params.signal,
                 });
           srtText = srtRes.srtText;
+          srtMethod = srtRes.method;
           cueSegmentMap = srtRes.cueSegmentMap;
         } finally {
           if (srtTicker) clearInterval(srtTicker);
@@ -1011,6 +1019,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
           hookOverlay,
           ctaText,
           cueSegmentMap: cueSegmentMap.length > 0 ? cueSegmentMap : undefined,
+          srtMethod,
         });
 
         preparedItems[i] = {
@@ -1022,6 +1031,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
           }),
           script_text: spokenText,
           srt_text: srtText,
+          srt_method: srtMethod,
           audio_base64: audioBase64,
           audio_ext: audioExt,
           hook_overlay: hookOverlay,

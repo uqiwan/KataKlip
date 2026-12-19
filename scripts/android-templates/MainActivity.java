@@ -3,7 +3,9 @@ package com.manuskrip.affiliatescript;
 import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.NotificationManager;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Intent;
@@ -122,6 +124,9 @@ public class MainActivity extends BridgeActivity {
     private final Map<String, String> analysisStatusJson = new ConcurrentHashMap<>();
     private final ExecutorService videoRenderExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService downloadExecutor = Executors.newFixedThreadPool(2);
+    private static java.lang.ref.WeakReference<MainActivity> activeInstanceRef = null;
+    private volatile boolean focusDndActivatedByApp = false;
+    private volatile int savedInterruptionFilter = -1;
 
     private static final class PendingChunkedFile {
         final File tempFile;
@@ -159,6 +164,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        activeInstanceRef = new java.lang.ref.WeakReference<>(this);
         setupWebViewAudioPermissions();
         setupWebBridge();
         setupHardwareBackNavigation();
@@ -177,6 +183,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        activeInstanceRef = new java.lang.ref.WeakReference<>(this);
         setupWebBridge();
         handlePrompterIntent(getIntent());
         try {
@@ -223,7 +230,40 @@ public class MainActivity extends BridgeActivity {
         try {
             downloadExecutor.shutdownNow();
         } catch (Exception ignored) {}
+        restoreFocusDndIfNeeded();
         super.onDestroy();
+    }
+
+    public static void dispatchFocusActionToWeb(String action) {
+        if (action == null || action.trim().isEmpty()) return;
+        String safeAction = action.replaceAll("[^a-z_]", "");
+        MainActivity inst = activeInstanceRef != null ? activeInstanceRef.get() : null;
+        if (inst == null) return;
+        inst.runOnUiThread(() -> {
+            try {
+                if (inst.bridge != null && inst.bridge.getWebView() != null) {
+                    inst.bridge.getWebView().evaluateJavascript(
+                        "if (typeof window.__focusflowOnNativeAction === 'function') { window.__focusflowOnNativeAction('" + safeAction + "'); }",
+                        null
+                    );
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void restoreFocusDndIfNeeded() {
+        if (!focusDndActivatedByApp) return;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && nm.isNotificationPolicyAccessGranted()) {
+                int targetFilter = savedInterruptionFilter >= 0
+                    ? savedInterruptionFilter
+                    : NotificationManager.INTERRUPTION_FILTER_ALL;
+                nm.setInterruptionFilter(targetFilter);
+            }
+        } catch (Exception ignored) {}
+        focusDndActivatedByApp = false;
+        savedInterruptionFilter = -1;
     }
 
     private void cleanupStaleRenderCacheFiles() {
@@ -567,7 +607,8 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void handlePrompterIntent(Intent intent) {
-        if (intent != null && intent.getBooleanExtra("open_full_prompter", false)) {
+        if (intent == null) return;
+        if (intent.getBooleanExtra("open_full_prompter", false)) {
             intent.removeExtra("open_full_prompter");
             try {
                 if (this.bridge != null && this.bridge.getWebView() != null) {
@@ -579,6 +620,11 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception e) {
                 e.printStackTrace();
             }
+        }
+        String focusAction = intent.getStringExtra("focus_action");
+        if (focusAction != null && !focusAction.trim().isEmpty()) {
+            intent.removeExtra("focus_action");
+            dispatchFocusActionToWeb(focusAction);
         }
     }
 
@@ -1663,6 +1709,98 @@ public class MainActivity extends BridgeActivity {
         public void stopFloatingService() {
             Intent intent = new Intent(MainActivity.this, FloatingPrompterService.class);
             stopService(intent);
+        }
+
+        @JavascriptInterface
+        public boolean isDndPermissionGranted() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    return nm != null && nm.isNotificationPolicyAccessGranted();
+                }
+                return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isFocusDndActive() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm == null) return false;
+                    int filter = nm.getCurrentInterruptionFilter();
+                    return filter != NotificationManager.INTERRUPTION_FILTER_ALL;
+                }
+                return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void openDndPermissionSettings() {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    Intent intent = new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+
+        @JavascriptInterface
+        public boolean setFocusDndActive(boolean active) {
+            try {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false;
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm == null || !nm.isNotificationPolicyAccessGranted()) return false;
+
+                if (active) {
+                    if (!focusDndActivatedByApp) {
+                        savedInterruptionFilter = nm.getCurrentInterruptionFilter();
+                    }
+                    // Priority only keeps alarms & priority calls safe while muting social media notifications
+                    nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY);
+                    focusDndActivatedByApp = true;
+                    return true;
+                } else {
+                    restoreFocusDndIfNeeded();
+                    return true;
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void startFloatingFocusService(String payloadJson) {
+            try {
+                Intent intent = new Intent(MainActivity.this, FloatingFocusService.class);
+                intent.setAction(FloatingFocusService.ACTION_UPDATE);
+                intent.putExtra(FloatingFocusService.EXTRA_PAYLOAD, payloadJson);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+
+        @JavascriptInterface
+        public void stopFloatingFocusService() {
+            try {
+                Intent intent = new Intent(MainActivity.this, FloatingFocusService.class);
+                stopService(intent);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
         }
 
         @JavascriptInterface

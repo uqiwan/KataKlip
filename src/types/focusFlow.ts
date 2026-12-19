@@ -106,3 +106,23 @@ export interface FocusAudioPreferences {
   completionToneEnabled: boolean;
   processCompletionToneEnabled: boolean;
 }
+
+export type FocusMorningIntensity = 'ringan' | 'standar' | 'intensif';
+
+export interface FocusDisciplinePreferences {
+  autoDndEnabled: boolean;
+  autoFloatingWindowEnabled: boolean;
+  autoTunnelModeEnabled: boolean;
+  defaultMorningStartTime: string; // HH:MM
+  defaultMorningIntensity: FocusMorningIntensity;
+}
+
+export interface FocusMorningBlueprintBlock {
+  task_category: FocusTaskCategory;
+  product_title: string;
+  time_block: string;
+  focus_duration_minutes: number;
+  break_after_minutes: number;
+  micro_hint: string;
+}
+

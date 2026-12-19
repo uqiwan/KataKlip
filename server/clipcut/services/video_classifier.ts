@@ -261,51 +261,40 @@ export async function generateVideoContactSheet(
   fs.mkdirSync(path.dirname(outThumbPath), { recursive: true });
   const dur = durasi && durasi > 0 ? durasi : 3;
 
-  // 4-frame horizontal sequence (12%, 37%, 63%, 88%) so motion & body scale across frames are clear
+  // Multi-frame horizontal sequence avoiding raw clip head/tail transition edges
   if (dur >= 1.2) {
-    const t1 = (dur * 0.12).toFixed(2);
-    const t2 = (dur * 0.37).toFixed(2);
-    const t3 = (dur * 0.63).toFixed(2);
-    const t4 = (dur * 0.88).toFixed(2);
+    const fracs =
+      dur >= 6.0
+        ? [0.08, 0.25, 0.42, 0.58, 0.75, 0.92]
+        : [0.1, 0.36, 0.64, 0.9];
+    const times = fracs.map((f) => Math.max(0, Math.min(dur - 0.05, dur * f)).toFixed(2));
+    const args: string[] = ["-y"];
+    const filterParts: string[] = [];
+    const stackInputs: string[] = [];
+    const tileW = fracs.length === 6 ? 240 : 320;
+    times.forEach((t, i) => {
+      args.push("-ss", t, "-i", videoPath);
+      filterParts.push(`[${i}:v]scale=${tileW}:-2[f${i}]`);
+      stackInputs.push(`[f${i}]`);
+    });
+    args.push(
+      "-filter_complex",
+      `${filterParts.join(";")};${stackInputs.join("")}hstack=inputs=${times.length}[out]`,
+      "-map",
+      "[out]",
+      "-frames:v",
+      "1",
+      "-q:v",
+      "4",
+      outThumbPath
+    );
     try {
-      await jalankanPerintah(
-        "ffmpeg",
-        [
-          "-y",
-          "-ss",
-          t1,
-          "-i",
-          videoPath,
-          "-ss",
-          t2,
-          "-i",
-          videoPath,
-          "-ss",
-          t3,
-          "-i",
-          videoPath,
-          "-ss",
-          t4,
-          "-i",
-          videoPath,
-          "-filter_complex",
-          "[0:v]scale=320:-2[a];[1:v]scale=320:-2[b];[2:v]scale=320:-2[c];[3:v]scale=320:-2[d];[a][b][c][d]hstack=inputs=4[out]",
-          "-map",
-          "[out]",
-          "-frames:v",
-          "1",
-          "-q:v",
-          "4",
-          outThumbPath,
-        ],
-        undefined,
-        { timeoutMs: 20000 }
-      );
+      await jalankanPerintah("ffmpeg", args, undefined, { timeoutMs: 22000 });
       if (fs.existsSync(outThumbPath) && fs.statSync(outThumbPath).size > 500) {
         return true;
       }
     } catch {
-      // Fall back to 3-frame or single-frame below
+      // Fall back to single-frame below
     }
   }
 
@@ -348,7 +337,7 @@ function isHumanSkinRgb(r: number, g: number, b: number): boolean {
 }
 
 /**
- * Spatial 64x64 grid motion + upper-body silhouette/skin analysis via a single FFmpeg pass.
+ * Spatial 128x128 grid motion + upper-body silhouette/skin analysis via a single FFmpeg pass.
  * Separates stationary-tripod background edges from centered vertical subject motion
  * (e.g., person holding/shaking pants) and tight macro close-ups.
  */
@@ -365,20 +354,40 @@ export async function analyzeVideoVisualSignals(videoPath: string): Promise<Vide
         videoPath,
         "-an",
         "-vf",
-        "fps=2,scale=64:64:flags=area,format=rgb24",
+        "fps=3,scale=128:128:flags=area,format=rgb24",
         "-f",
         "rawvideo",
         "-",
       ],
-      14000
+      18000
     );
-    const W = 64;
-    const H = 64;
+    const W = 128;
+    const H = 128;
     const frameSize = W * H * 3;
     const frames = Math.floor(buf.length / frameSize);
     if (frames < 2) {
       return null;
     }
+
+    const uY0 = Math.round(H * 0.0625);
+    const uY1 = Math.round(H * 0.422);
+    const uX0 = Math.round(W * 0.219);
+    const uX1 = Math.round(W * 0.781);
+    const eXLeft = Math.round(W * 0.125);
+    const eXRight = Math.round(W * 0.875);
+    const eYTop = Math.round(H * 0.078);
+    const cX0 = Math.round(W * 0.219);
+    const cX1 = Math.round(W * 0.781);
+    const cY0 = Math.round(H * 0.125);
+    const cY1 = Math.round(H * 0.9375);
+    const upY0 = Math.round(H * 0.0625);
+    const upY1 = Math.round(H * 0.406);
+    const upX0 = Math.round(W * 0.1875);
+    const upX1 = Math.round(W * 0.8125);
+    const lowY0 = Math.round(H * 0.4375);
+    const lowY1 = Math.round(H * 0.9688);
+    const lowX0 = Math.round(W * 0.156);
+    const lowX1 = Math.round(W * 0.844);
 
     let upperSkinSum = 0;
     let globalDiffSum = 0;
@@ -392,8 +401,8 @@ export async function analyzeVideoVisualSignals(videoPath: string): Promise<Vide
       const base = t * frameSize;
       let uSkin = 0;
       let uCount = 0;
-      for (let y = 4; y < 27; y++) {
-        for (let x = 14; x < 50; x++) {
+      for (let y = uY0; y < uY1; y++) {
+        for (let x = uX0; x < uX1; x++) {
           const i = base + (y * W + x) * 3;
           if (isHumanSkinRgb(buf[i], buf[i + 1], buf[i + 2])) {
             uSkin += 1;
@@ -426,18 +435,18 @@ export async function analyzeVideoVisualSignals(videoPath: string): Promise<Vide
             (3 * 255);
           gSum += d;
           rSum += d;
-          if (x < 8 || x >= 56 || y < 5) {
+          if (x < eXLeft || x >= eXRight || y < eYTop) {
             eSum += d;
             eCnt += 1;
-          } else if (x >= 14 && x < 50 && y >= 8 && y < 60) {
+          } else if (x >= cX0 && x < cX1 && y >= cY0 && y < cY1) {
             cSum += d;
             cCnt += 1;
           }
-          if (y >= 4 && y < 26 && x >= 12 && x < 52) {
+          if (y >= upY0 && y < upY1 && x >= upX0 && x < upX1) {
             upSum += d;
             upCnt += 1;
           }
-          if (y >= 28 && y < 62 && x >= 10 && x < 54) {
+          if (y >= lowY0 && y < lowY1 && x >= lowX0 && x < lowX1) {
             lowSum += d;
             lowCnt += 1;
           }

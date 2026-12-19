@@ -8,6 +8,14 @@ import {
   assignCameraMotionToSlots,
   computeSlotColorContinuityAdjustments,
 } from '../../shared/clipcutCameraMotion';
+import {
+  detectOverlayTruncation,
+  evaluateDurationAlignment,
+  evaluatePanduanVisualPreflight,
+  extractAudioVibeFromNotes,
+  type BlueprintSyncAudit,
+  type PreflightMediaClip,
+} from '../../shared/clipcutBlueprintSync';
 import type {
   AffiliateStoryPillar,
   AlignSrtCue,
@@ -927,6 +935,8 @@ function buildExpandedLocalUnits(params: {
           visible_text_ocr: entry.visible_text_ocr,
           visual_summary: entry.visual_summary,
           unusable_reason: entry.unusable_reason,
+          require_product_visible: true,
+          affiliate_mode: true,
         })
       : { usable: true, reason: null, emptyType: 'none' as const };
 
@@ -938,6 +948,8 @@ function buildExpandedLocalUnits(params: {
           ...ev,
           bucket: entry?.bucket,
           manual_usable_override: entry?.manual_usable_override,
+          require_product_visible: true,
+          affiliate_mode: true,
         }).usable
       );
     const badEvents = rawEvents.filter(
@@ -946,6 +958,8 @@ function buildExpandedLocalUnits(params: {
           ...ev,
           bucket: entry?.bucket,
           manual_usable_override: entry?.manual_usable_override,
+          require_product_visible: true,
+          affiliate_mode: true,
         }).usable
     );
     const clipLevelUnusable =
@@ -1173,6 +1187,7 @@ export function buildLocalRencanaForVideo(params: {
   }
   const durAudio = Math.max(3, Number(params.voDuration || voEntry?.durasi || 15));
   const rawCues = parseSrtCues(srtText);
+  const audioConfidenceHigh = blueprint?.srt_method !== 'client_fallback';
   const cues =
     rawCues.length > 0
       ? realignCuesToSpeechIntervals(rawCues, audioAnalysis, durAudio)
@@ -1234,18 +1249,37 @@ export function buildLocalRencanaForVideo(params: {
       const cue = cues[i];
       const segIdx =
         segs.length > 0
-          ? cueSegMap[i] ??
-            Math.min(
-              segs.length - 1,
-              Math.floor((i / cues.length) * segs.length)
-            )
+          ? cueSegMap.length === cues.length && cueSegMap[i] != null
+            ? Math.max(0, Math.min(segs.length - 1, Number(cueSegMap[i])))
+            : cueSegMap.length > 0
+              ? Math.max(
+                  0,
+                  Math.min(
+                    segs.length - 1,
+                    Number(
+                      cueSegMap[
+                        Math.min(
+                          cueSegMap.length - 1,
+                          Math.round((i * (cueSegMap.length - 1)) / Math.max(1, cues.length - 1))
+                        )
+                      ]
+                    ) || 0
+                  )
+                )
+              : Math.min(
+                  segs.length - 1,
+                  Math.floor((i / cues.length) * segs.length)
+                )
           : -1;
       const seg = segIdx >= 0 ? segs[segIdx] : undefined;
       const cueRole = inferRoleFromIndex(i, cues.length, seg?.segment_name, cue.text);
       const cueMood = inferLocalSlotMood(cue.text, cueRole, i);
+      const bpEnergyVal =
+        seg?.target_energy === 'high' ? 8.5 : seg?.target_energy === 'low' ? 3.5 : seg?.target_energy === 'medium' ? 6 : null;
       const cueWordCount = cue.text.trim().split(/\s+/).filter(Boolean).length;
       const cueProsody = computeLocalWindowProsody(audioAnalysis, cue.start, cue.end, { wordCount: cueWordCount });
-      const cueEnergy = cueProsody ? Math.round((cueMood.energy_score + cueProsody.energyScore) * 0.5) : cueMood.energy_score;
+      const baseMoodEnergy = bpEnergyVal != null ? (cueMood.energy_score + bpEnergyVal) * 0.5 : cueMood.energy_score;
+      const cueEnergy = cueProsody ? Math.round((baseMoodEnergy + cueProsody.energyScore) * 0.5) : Math.round(baseMoodEnergy);
       const cuePauseAfter = Boolean(cueProsody?.dramaticPauseAfter);
 
       const current = groups[groups.length - 1];
@@ -1603,17 +1637,18 @@ export function buildLocalRencanaForVideo(params: {
         productName: campaign.nama_produk || campaign.title,
         indexRatio: i / Math.max(1, groups.length - 1),
       });
-      const slotPillar: AffiliateStoryPillar = pillarInfo.pillar;
+      const slotPillar: AffiliateStoryPillar = seg?.pillar || pillarInfo.pillar;
       const narrativeClass = classifyNarrativeRoleDetailed(
         joinedText,
         seg?.segment_name || role,
         seg?.visual_direction || ''
       );
       const preferDetail =
-        slotPillar === 'penjelasan_produk'
+        seg?.required_shot_type === 'close-up' ||
+        (slotPillar === 'penjelasan_produk'
           ? pillarInfo.prefersMode === 'detail'
           : narrativeClass.preferredMode === 'detail' ||
-            (narrativeClass.preferredMode === 'hybrid' && (isHookBeat || role === 'bukti' || role === 'cta' || isSolusiBeat));
+            (narrativeClass.preferredMode === 'hybrid' && (isHookBeat || role === 'bukti' || role === 'cta' || isSolusiBeat)));
       const sbTargetIdx =
         grp.segIdx >= 0 && segs.length > 0
           ? grp.segIdx
@@ -1628,6 +1663,8 @@ export function buildLocalRencanaForVideo(params: {
         }
         if (sbRow.contrast_role) grp.contrastRole = sbRow.contrast_role;
         if (sbRow.transition_hint && i > 0) grp.transitionIn = sbRow.transition_hint;
+      } else if (seg?.target_emotion) {
+        grp.emotionTone = seg.target_emotion as EmotionMood;
       }
       const storyMetaphor = sbRow?.visual_metaphor?.trim() || null;
       const slotTokens = tokenizeLocalText(`${joinedText} ${seg?.visual_direction || ''} ${storyMetaphor || ''}`);
@@ -1652,6 +1689,10 @@ export function buildLocalRencanaForVideo(params: {
         preferDemo: !preferDetail,
         pillar: slotPillar,
         isCorePillar,
+        segmentIndex: grp.segIdx >= 0 ? grp.segIdx : null,
+        allowProductAbsent:
+          seg?.must_show_product === false ||
+          /\b(masalah|problem|pain)\b/i.test(String(role || '')),
       });
 
       const slotCands: BeamSlotCand[] = expandedUnits.map((unit) => {
@@ -1828,6 +1869,25 @@ export function buildLocalRencanaForVideo(params: {
         });
         sc += Math.round(contractEval.score * 125);
 
+        if (seg?.required_shot_type && unit.shotType === seg.required_shot_type) {
+          sc += 28;
+        }
+        if (
+          seg?.required_unboxing_stage &&
+          seg.required_unboxing_stage !== 'none' &&
+          subEv?.unboxing_stage &&
+          subEv.unboxing_stage !== 'none'
+        ) {
+          if (
+            subEv.unboxing_stage === seg.required_unboxing_stage ||
+            subEv.unboxing_stage === 'full_unboxing_sequence'
+          ) {
+            sc += 36;
+          } else {
+            sc += 14;
+          }
+        }
+
         if (slotPillar === 'hook' || isHookBeat) {
           if (unit.isScrollStopper || subEv?.affiliate_pillar === 'hook') sc += 48;
           if (unitFitRoles.has('hook') || unitFitRoles.has('opening') || unitFitRoles.has('before_problem')) sc += 26;
@@ -1903,7 +1963,9 @@ export function buildLocalRencanaForVideo(params: {
           unitMood,
           motionLevel: subEv?.motion_score ?? 0.45,
         });
-        if (contradiction.penaltyNorm > 0) {
+        if (contradiction.hardReject) {
+          sc -= Math.max(85, Math.round(contradiction.penaltyNorm * 165));
+        } else if (contradiction.penaltyNorm > 0) {
           sc -= Math.round(contradiction.penaltyNorm * 145);
         }
 
@@ -1968,6 +2030,14 @@ export function buildLocalRencanaForVideo(params: {
           isUnusable: unit.isUnusable,
           isActionPeak: unit.isActionPeak,
           unitPillar: subEv?.affiliate_pillar || null,
+          unboxingStage: subEv?.unboxing_stage || null,
+          hasProductVisible: subEv?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasVerifiedVision: Boolean((subEv?.event_label || entry?.visual_summary) && (subEv?.has_product_visible ?? entry?.has_product_visible) != null),
+          isScrollStopper: Boolean(subEv?.is_scroll_stopper || entry?.is_scroll_stopper),
+          isUnboxingReveal: Boolean(subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isProductInUse: Boolean(subEv?.is_product_in_use),
+          hasColorVariants: Boolean(subEv?.has_color_variants),
+          isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
           pillarFitScore: pillarAlign.score,
           isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
           isMacroDetail: (subEv?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
@@ -2018,6 +2088,8 @@ export function buildLocalRencanaForVideo(params: {
       hasDetailAndDemo: hasBothDemoAndDetail,
       enforceRoleQuota: hasBothDemoAndDetail && groups.length >= 3,
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
+      strictAffiliateGate: true,
+      enforceChronological: true,
       safetyBufferSec: SAFETY_BUFFER_SEC,
       beamWidth: 10,
       topBranch: 8,
@@ -2148,6 +2220,7 @@ export function buildLocalRencanaForVideo(params: {
 
       const gentleRatio = slotDur / Math.max(0.3, clipSpan);
       const visualLeadSec =
+        audioConfidenceHigh &&
         i > 0 &&
         (moodMeta.transition_in === 'j_cut' ||
           moodMeta.contrast_role === 'climax_payoff' ||
@@ -2279,6 +2352,12 @@ export function buildLocalRencanaForVideo(params: {
         affiliate_pillar: slotPillar,
         anchor_type: picked.anchorType,
         anchor_status: picked.anchorStatus,
+        stt_confidence_high: audioConfidenceHigh,
+        ...(seg?.required_shot_type ? { required_shot_type: seg.required_shot_type } : {}),
+        ...(seg?.required_unboxing_stage ? { required_unboxing_stage: seg.required_unboxing_stage } : {}),
+        ...(typeof seg?.must_show_product === 'boolean' ? { must_show_product: seg.must_show_product } : {}),
+        ...(typeof seg?.target_duration_sec === 'number' ? { target_duration_sec: seg.target_duration_sec } : {}),
+        ...(seg?.audio_note ? { audio_note: seg.audio_note } : {}),
         sentence_complete: !isDanglingTailWord(joinedText.trim().split(/\s+/).pop() || ''),
         ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
         ...(picked.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
@@ -2492,6 +2571,9 @@ export function buildLocalRencanaForVideo(params: {
         isSegmentSwitch: true,
         preferDetail: isSolusiFb || role === 'bukti' || role === 'cta',
         preferDemo: !isSolusiFb && role === 'demo',
+        pillar: isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk',
+        segmentIndex: i,
+        allowProductAbsent: false,
       });
 
       const fbCands: FbBeamCand[] = expandedFbUnits.map((unit) => {
@@ -2625,6 +2707,14 @@ export function buildLocalRencanaForVideo(params: {
           isUnusable: unit.isUnusable,
           isActionPeak: unit.isActionPeak,
           unitPillar: ev?.affiliate_pillar || null,
+          unboxingStage: ev?.unboxing_stage || null,
+          hasProductVisible: ev?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasVerifiedVision: Boolean((ev?.event_label || entry?.visual_summary) && (ev?.has_product_visible ?? entry?.has_product_visible) != null),
+          isScrollStopper: Boolean(ev?.is_scroll_stopper || entry?.is_scroll_stopper),
+          isUnboxingReveal: Boolean(ev?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isProductInUse: Boolean(ev?.is_product_in_use),
+          hasColorVariants: Boolean(ev?.has_color_variants),
+          isPackingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero),
           isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
           isMacroDetail: (ev?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
           isClosingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero || ev?.is_product_in_use || ev?.has_color_variants),
@@ -2662,6 +2752,8 @@ export function buildLocalRencanaForVideo(params: {
       hasDetailAndDemo: fbDualAvailable,
       enforceRoleQuota: fbDualAvailable && safeSegs.length >= 3,
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
+      strictAffiliateGate: true,
+      enforceChronological: true,
       safetyBufferSec: SAFETY_FB,
       beamWidth: 10,
       topBranch: 8,
@@ -3016,8 +3108,8 @@ export function buildLocalRencanaForVideo(params: {
   const isSrcUsableForDual = (v: (typeof videoSumber)[number]) => {
     const e = entryByVideoId.get(v.id);
     if (!e) return true;
-    if (!evaluateVisualMomentUsability(e).usable) return false;
-    if (e.visual_events && e.visual_events.length > 0 && e.visual_events.every((ev) => !evaluateVisualMomentUsability(ev).usable)) {
+    if (!evaluateVisualMomentUsability({ ...e, require_product_visible: true, affiliate_mode: true }).usable) return false;
+    if (e.visual_events && e.visual_events.length > 0 && e.visual_events.every((ev) => !evaluateVisualMomentUsability({ ...ev, require_product_visible: true, affiliate_mode: true }).usable)) {
       return false;
     }
     return true;
@@ -3190,8 +3282,120 @@ export function buildLocalRencanaForVideo(params: {
     s.color_continuity_warmth_delta = contAdj[idx]?.warmthDelta ?? 0;
   });
 
+  const hasBpLocal = Boolean(blueprint && Array.isArray(blueprint.segments) && blueprint.segments.length > 0);
+  const vibeRecLocal = extractAudioVibeFromNotes({
+    audioNotes: blueprint?.segments?.map((sg) => sg.audio_note) || [],
+    hookType: blueprint?.hook_type || null,
+    persona: blueprint?.persona || null,
+    angle: blueprint?.angle || null,
+    gayaEdit: campaign.gaya_edit || null,
+    ritmeEditing: campaign.ritme_editing || null,
+  });
+  const durationAlignmentLocal = evaluateDurationAlignment(
+    blueprint?.target_duration_sec || blueprint?.estimated_duration_sec || null,
+    durAudio
+  );
+  const overlayTruncWarningsLocal: string[] = [];
+  if (blueprint?.hook_overlay) {
+    const hCheck = detectOverlayTruncation(blueprint.hook_overlay, 7);
+    if (hCheck.truncated && hCheck.warning) overlayTruncWarningsLocal.push(hCheck.warning);
+  }
+  if (blueprint?.cta_text) {
+    const cCheck = detectOverlayTruncation(blueprint.cta_text, 8);
+    if (cCheck.truncated && cCheck.warning) overlayTruncWarningsLocal.push(cCheck.warning);
+  }
+  if (hasBpLocal) {
+    for (const seg of blueprint!.segments) {
+      if (seg.overlay_text) {
+        const sCheck = detectOverlayTruncation(seg.overlay_text, 7);
+        if (sCheck.truncated && sCheck.warning && !overlayTruncWarningsLocal.includes(sCheck.warning)) {
+          overlayTruncWarningsLocal.push(sCheck.warning);
+        }
+      }
+    }
+  }
+  if (overlayTruncWarningsLocal.length > 0 && audited.rencana.overlay) {
+    audited.rencana.overlay.overlay_truncation_warnings = overlayTruncWarningsLocal;
+  }
+  const preflightClipsLocal: PreflightMediaClip[] = sourceEntries.map((entry) => {
+    const events = Array.isArray(entry.visual_events) ? entry.visual_events : [];
+    const maxBrand = Math.max(
+      Number(entry.brand_visibility_score ?? 0),
+      ...events.map((ev) => Number(ev?.brand_visibility_score ?? 0))
+    );
+    const maxMacro = Math.max(
+      Number(entry.macro_detail_quality ?? 0),
+      ...events.map((ev) => Number(ev?.macro_detail_quality ?? 0))
+    );
+    const maxMotion = Math.max(
+      Number(entry.motion_score ?? 0),
+      ...events.map((ev) => Number(ev?.motion_score ?? 0))
+    );
+    const unboxingStage =
+      events.find((ev) => ev?.unboxing_stage && ev.unboxing_stage !== 'none')?.unboxing_stage || 'none';
+    return {
+      file: entry.filename,
+      role: entry.media_role || (entry.bucket === 'detail' ? 'detail' : entry.bucket === 'demo' ? 'demo' : 'umum'),
+      usable: entry.usable !== false,
+      has_product_visible:
+        events.length > 0
+          ? events.some((ev) => ev?.has_product_visible !== false)
+          : entry.has_product_visible !== false,
+      shot_type: events.some((ev) => ev?.shot_type === 'close-up')
+        ? 'close-up'
+        : entry.bucket === 'detail'
+          ? 'close-up'
+          : null,
+      visual_summary: `${entry.visual_summary || ''} ${events.map((ev) => ev?.event_label || '').join(' ')}`.trim(),
+      is_scroll_stopper: Boolean(entry.is_scroll_stopper || events.some((ev) => ev?.is_scroll_stopper)),
+      is_packaging_hero: Boolean(entry.is_packaging_hero || events.some((ev) => ev?.is_packaging_hero)),
+      is_unboxing_reveal: Boolean(entry.is_unboxing_reveal || events.some((ev) => ev?.is_unboxing_reveal)),
+      is_packing_hero: Boolean(entry.is_packing_hero || events.some((ev) => ev?.is_packing_hero)),
+      is_product_in_use: Boolean(events.some((ev) => ev?.is_product_in_use)),
+      has_color_variants: Boolean(events.some((ev) => ev?.has_color_variants)),
+      brand_visibility_score: maxBrand,
+      macro_detail_quality: maxMacro,
+      unboxing_stage: unboxingStage,
+      affiliate_pillar: events[0]?.affiliate_pillar || null,
+      motion_score: maxMotion,
+    };
+  });
+  const panduanVisualPreflightLocal = evaluatePanduanVisualPreflight({
+    clips: preflightClipsLocal,
+    blueprintSegments: blueprint?.segments || null,
+  });
+  const syncWarningsLocal: string[] = [];
+  if (!hasBpLocal) {
+    syncWarningsLocal.push(
+      'Blueprint Tahap 4 tidak ditemukan; ClipCut memakai analisis naskah otomatis tanpa panduan visual terstruktur.'
+    );
+  }
+  if (!audioConfidenceHigh) {
+    syncWarningsLocal.push(
+      'Timing suara memakai estimasi lokal browser (client fallback); J/L-cut dinonaktifkan agar potongan tetap aman di jeda suara.'
+    );
+  }
+  if (durationAlignmentLocal.status === 'mismatch' && durationAlignmentLocal.message) {
+    syncWarningsLocal.push(durationAlignmentLocal.message);
+  }
+  for (const w of overlayTruncWarningsLocal) syncWarningsLocal.push(w);
+  const blueprintSyncAuditLocal: BlueprintSyncAudit = {
+    has_blueprint: hasBpLocal,
+    srt_method: blueprint?.srt_method || 'unknown',
+    audio_confidence_high: audioConfidenceHigh,
+    duration_alignment: durationAlignmentLocal,
+    overlay_truncation_warnings: overlayTruncWarningsLocal,
+    segment_count: blueprint?.segments?.length || 0,
+    mapped_slot_count: audited.rencana.slot.filter((s) => s.segmen_indeks != null).length,
+    vibe_recommendation: vibeRecLocal,
+    warnings: syncWarningsLocal,
+  };
+
   audited.rencana.ringkasan = {
     ...(audited.rencana.ringkasan || {}),
+    stt_confidence_high: audioConfidenceHigh,
+    blueprint_sync_audit: blueprintSyncAuditLocal,
+    panduan_visual_preflight: panduanVisualPreflightLocal,
     editing_telemetry: buildEditingTelemetry(
       audited.rencana.slot,
       audited.rencana.video_sumber
@@ -3794,6 +3998,8 @@ export function generateLocalKandidatRanked(
       visible_text_ocr: entry.visible_text_ocr,
       visual_summary: entry.visual_summary,
       unusable_reason: entry.unusable_reason,
+      require_product_visible: true,
+      affiliate_mode: true,
     }).usable;
 
   const hasAnyUsableSource = (rencana.video_sumber || []).some((src) => {
@@ -3837,7 +4043,9 @@ export function generateLocalKandidatRanked(
       const matchedEv = entry?.visual_events?.find(
         (ev) => midFrac >= ev.start_frac - 0.05 && midFrac <= ev.end_frac + 0.05
       );
-      const matchedVerdict = matchedEv ? evaluateVisualMomentUsability(matchedEv) : null;
+      const matchedVerdict = matchedEv
+        ? evaluateVisualMomentUsability({ ...matchedEv, require_product_visible: true, affiliate_mode: true })
+        : null;
       const isBadCand = clipIsUnusable || Boolean(matchedVerdict && !matchedVerdict.usable);
 
       let score = isBadCand ? -500 : 52;

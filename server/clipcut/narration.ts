@@ -20,6 +20,7 @@ import {
   computeDynamicPacingBudget,
   findBestNaturalCutPoint,
   isDanglingTailWord,
+  shouldMergeSameVisualIdea,
   splitIntoVisualIdeaSentences,
 } from "../../src/utils/clipcutProEditorRules.ts";
 import {
@@ -860,6 +861,7 @@ function bangunWordTimingsSilabel(
 export interface TranskripMeta {
   status:
     | "srt_timecode"
+    | "srt_estimasi_lokal"
     | "selaras_skrip_dan_vo"
     | "stt_vo_otomatis"
     | "skrip_berbeda_pakai_vo"
@@ -1238,10 +1240,9 @@ export function gabungkanSlotKontinuitasVisual(
     const prevDur = Number(prev.akhir) - Number(prev.mulai);
     const currDur = Number(curr.akhir) - Number(curr.mulai);
     const combinedDur = Number(curr.akhir) - Number(prev.mulai);
-    const maxAllowed = Math.max(specPrev.maxHold, specCurr.maxHold);
 
     if (specPrev.bucket === "hook" || specCurr.bucket === "hook") {
-      if ((prevDur < 0.75 || currDur < 0.75) && combinedDur <= 2.35) {
+      if ((prevDur < 0.85 || currDur < 0.85) && combinedDur <= 2.6) {
         merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
       } else {
         merged.push({ ...curr });
@@ -1255,35 +1256,45 @@ export function gabungkanSlotKontinuitasVisual(
         (specCurr.bucket === "demo" || specCurr.bucket === "bukti") &&
         prevDur < specPrev.minHold);
 
+    const prevText = String(prev.teks_asli || "").trim();
+    const unfinishedSentence = prevText.length > 0 && !/[.!?]["']?$/.test(prevText);
+    const sameVisualIdea = shouldMergeSameVisualIdea(
+      {
+        teks: prev.teks_asli,
+        pillar: prev.affiliate_pillar,
+        objek_fokus: prev.intent_visual?.objek_fokus,
+        aksi_bukti: prev.intent_visual?.aksi_bukti,
+        label_bukti: prev.label_bukti,
+        kata_visual: prev.kata_visual,
+        shot_grammar: prev.intent_visual?.shot_grammar,
+      },
+      {
+        teks: curr.teks_asli,
+        pillar: curr.affiliate_pillar,
+        objek_fokus: curr.intent_visual?.objek_fokus,
+        aksi_bukti: curr.intent_visual?.aksi_bukti,
+        label_bukti: curr.label_bukti,
+        kata_visual: curr.kata_visual,
+        shot_grammar: curr.intent_visual?.shot_grammar,
+      }
+    );
+
+    // Allow holding a single cohesive visual idea slightly longer so visuals don't jump mid-message
+    const maxAllowed = sameVisualIdea
+      ? Math.max(specPrev.maxHold, specCurr.maxHold, 6.2)
+      : Math.max(specPrev.maxHold, specCurr.maxHold);
+
     if (!compatibleRole || combinedDur > maxAllowed) {
       merged.push({ ...curr });
       continue;
     }
-
-    const prevText = String(prev.teks_asli || "").trim();
-    const unfinishedSentence = prevText.length > 0 && !/[.!?]["']?$/.test(prevText);
-    const prevObjs = new Set<string>([
-      ...(prev.intent_visual?.objek_fokus || []),
-      ...(prev.intent_visual?.aksi_bukti || []),
-      ...(prev.label_bukti || []),
-    ]);
-    const currObjs = [
-      ...(curr.intent_visual?.objek_fokus || []),
-      ...(curr.intent_visual?.aksi_bukti || []),
-      ...(curr.label_bukti || []),
-    ];
-    const sharesTopic =
-      currObjs.some((t) => prevObjs.has(t)) ||
-      (prev.intent_visual?.shot_grammar &&
-        prev.intent_visual.shot_grammar !== "neutral" &&
-        prev.intent_visual.shot_grammar === curr.intent_visual?.shot_grammar);
 
     const shouldMerge =
       (hasExplicitSeg && sameSeg) ||
       prevDur < specPrev.minHold ||
       currDur < 1.15 ||
       unfinishedSentence ||
-      sharesTopic;
+      sameVisualIdea;
 
     if (shouldMerge) {
       merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
@@ -1414,10 +1425,19 @@ export async function analisisNarasi(params: {
         teks_asli: b.text,
       };
     });
+    const isFallbackSrt = blueprint?.srt_method === "client_fallback";
     transkripMeta = {
-      status: "srt_timecode",
-      sumber: hasTrimMap ? "file_srt_selaras_trim" : "file_srt",
-      peringatan: null,
+      status: isFallbackSrt ? "srt_estimasi_lokal" : "srt_timecode",
+      sumber: isFallbackSrt
+        ? hasTrimMap
+          ? "file_srt_estimasi_lokal_trim"
+          : "file_srt_estimasi_lokal"
+        : hasTrimMap
+          ? "file_srt_selaras_trim"
+          : "file_srt",
+      peringatan: isFallbackSrt
+        ? "Timing SRT berasal dari estimasi lokal browser (client fallback), bukan alignment akustik penuh. Pemotongan J/L-cut dinonaktifkan agar potongan tetap aman pada jeda suara."
+        : null,
       kemiripan_skrip: 1,
       teks_transkrip_vo: remapped.map((b) => b.text).join(" "),
     };
@@ -1692,12 +1712,18 @@ export async function analisisNarasi(params: {
     }
   }
 
-  // Beat-aware snapping on intermediate boundaries ONLY when beat falls strictly inside an acoustic breath pause
-  if (cfg.beat_sync_bgm && beatsBgm.length && rawSlots.length > 2) {
+  const hasWordConfidence =
+    transkripMeta.status === "selaras_skrip_dan_vo" ||
+    transkripMeta.status === "stt_vo_otomatis" ||
+    transkripMeta.status === "whisper_lokal" ||
+    transkripMeta.status === "srt_timecode";
+
+  // Beat-aware snapping on intermediate boundaries ONLY when STT confidence is high AND beat falls inside an acoustic breath pause
+  if (cfg.beat_sync_bgm && hasWordConfidence && beatsBgm.length && rawSlots.length > 2) {
     for (let i = 1; i < rawSlots.length - 1; i++) {
       const curEnd = rawSlots[i].akhir;
       const matchingSil = silences.find(
-        (sil) => sil.end - sil.start >= 0.08 && curEnd >= sil.start - 0.14 && curEnd <= sil.end + 0.14
+        (sil) => sil.end - sil.start >= 0.09 && curEnd >= sil.start - 0.14 && curEnd <= sil.end + 0.14
       );
       if (!matchingSil) continue;
       const pauseMin = matchingSil.start + 0.015;
@@ -1706,7 +1732,7 @@ export async function analisisNarasi(params: {
       const minA = Math.max(rawSlots[i].mulai + 0.75, pauseMin);
       const maxB = Math.min(rawSlots[i + 1].akhir - 0.75, pauseMax);
       if (maxB > minA) {
-        const snapped = selaraskanBatasKeBeat(curEnd, beatsBgm, minA, maxB, 0.12);
+        const snapped = selaraskanBatasKeBeat(curEnd, beatsBgm, minA, maxB, 0.1);
         rawSlots[i].akhir = snapped;
         rawSlots[i + 1].mulai = snapped;
       }
@@ -1721,6 +1747,10 @@ export async function analisisNarasi(params: {
     const hasExactMap =
       Array.isArray(blueprint.cue_segment_map) &&
       blueprint.cue_segment_map.length === rawSlots.length;
+    const hasPartialCueMap =
+      Array.isArray(blueprint.cue_segment_map) &&
+      blueprint.cue_segment_map.length > 0 &&
+      blueprint.cue_segment_map.length !== rawSlots.length;
     const hasDirectSegMap = rawSlots.every((r) => typeof r.segmen_indeks === "number");
 
     if (hasExactMap) {
@@ -1753,6 +1783,25 @@ export async function analisisNarasi(params: {
           mappedSegIndices[i] = 0;
           continue;
         }
+        const projectedMapIdx = hasPartialCueMap
+          ? Math.max(
+              0,
+              Math.min(
+                totalSegs - 1,
+                Number(
+                  blueprint.cue_segment_map![
+                    Math.min(
+                      blueprint.cue_segment_map!.length - 1,
+                      Math.round(
+                        (i * (blueprint.cue_segment_map!.length - 1)) /
+                          Math.max(1, rawSlots.length - 1)
+                      )
+                    )
+                  ]
+                ) || 0
+              )
+            )
+          : null;
         const midNorm =
           ((Number(rawSlots[i].mulai) + Number(rawSlots[i].akhir)) / 2) /
           Math.max(durAudio, 1e-6);
@@ -1761,7 +1810,9 @@ export async function analisisNarasi(params: {
           const simNext = kesamaanTeksNarasi(rawSlots[i].teks_asli, segs[cursor + 1].spoken_dialogue || "");
           const passedBoundary = midNorm >= segStartNorm[cursor + 1] - 0.025 && simCur < 0.38;
           const clearlyNext = simNext > simCur + 0.08;
-          if (clearlyNext || passedBoundary) {
+          const mapSuggestsNext =
+            projectedMapIdx != null && projectedMapIdx > cursor && simNext >= simCur - 0.05;
+          if (clearlyNext || passedBoundary || mapSuggestsNext) {
             cursor++;
           } else {
             break;
@@ -1787,7 +1838,14 @@ export async function analisisNarasi(params: {
       i === rawSlots.length - 1
         ? Number(Math.max(a + 1 / cfg.fps, durAudio).toFixed(6))
         : snapWaktu(rawSlots[i].akhir, cfg.fps);
-    if (i === 0 && rawSlots.length > 1 && transkripMeta.status !== "srt_timecode") {
+    // Do not forcibly truncate an unfinished opening hook sentence mid-speech when STT/script boundary exists
+    if (
+      i === 0 &&
+      rawSlots.length > 1 &&
+      !hasWordConfidence &&
+      transkripMeta.status !== "srt_timecode" &&
+      !/[.!?]["']?$/.test(String(rawSlots[i].teks_asli || "").trim())
+    ) {
       b = Math.min(b, snapWaktu(cfg.durasi_hook_maks, cfg.fps));
     }
     if (b <= a) b = snapWaktu(a + 1 / cfg.fps, cfg.fps);
@@ -1853,6 +1911,18 @@ export async function analisisNarasi(params: {
             segmen_indeks: segIdx!,
             arahan_visual: bpSeg.visual_direction || "",
             overlay_segmen: bpSeg.overlay_text || null,
+            ...(bpSeg.pillar ? { affiliate_pillar: bpSeg.pillar } : {}),
+            ...(bpSeg.required_shot_type ? { required_shot_type: bpSeg.required_shot_type } : {}),
+            ...(bpSeg.required_unboxing_stage
+              ? { required_unboxing_stage: bpSeg.required_unboxing_stage }
+              : {}),
+            ...(typeof bpSeg.must_show_product === "boolean"
+              ? { must_show_product: bpSeg.must_show_product }
+              : {}),
+            ...(typeof bpSeg.target_duration_sec === "number"
+              ? { target_duration_sec: bpSeg.target_duration_sec }
+              : {}),
+            ...(bpSeg.audio_note ? { audio_note: bpSeg.audio_note } : {}),
           }
         : {}),
       fase_pacing: fasePacing,
@@ -1860,8 +1930,20 @@ export async function analisisNarasi(params: {
       kata_visual: kataVisual,
       visual_cue: visualCue,
       intent_visual: extractBlueprintIntent(teksAsli, visualCue, fasePacing, labelBukti),
-      ...(rawSlots[i].emotion_tone ? { emotion_tone: rawSlots[i].emotion_tone } : {}),
-      ...(rawSlots[i].energy_score != null ? { energy_score: rawSlots[i].energy_score } : {}),
+      stt_confidence_high: hasWordConfidence,
+      ...(rawSlots[i].emotion_tone
+        ? { emotion_tone: rawSlots[i].emotion_tone }
+        : bpSeg?.target_emotion
+          ? { emotion_tone: bpSeg.target_emotion }
+          : {}),
+      ...(rawSlots[i].energy_score != null
+        ? { energy_score: rawSlots[i].energy_score }
+        : bpSeg?.target_energy
+          ? {
+              energy_score:
+                bpSeg.target_energy === "high" ? 8.5 : bpSeg.target_energy === "low" ? 3.5 : 6,
+            }
+          : {}),
       ...(rawSlots[i].vocal_stress_word ? { vocal_stress_word: rawSlots[i].vocal_stress_word } : {}),
       ...(rawSlots[i].dramatic_pause_after != null
         ? { dramatic_pause_after: rawSlots[i].dramatic_pause_after }
@@ -2108,8 +2190,12 @@ export async function analisisNarasi(params: {
       };
     };
 
-    if (dur0 >= 2.2 && words0.length >= 4) {
-      const minCutDur = 0.95;
+    // Only split Opening Hook into 2 micro-cuts when there are genuinely >=2 visual sub-cues
+    // OR the sentence itself has a clear rhetorical/clause pivot & is long enough (>= 3.0s, >= 7 words).
+    const hasDistinctHookCues = subVisualCues0.length >= 2;
+    const hasHookClausePivot = /[,;:—?!]|\b(tapi|tetapi|padahal|ternyata|karena)\b/i.test(String(s0.teks_asli || ""));
+    if ((hasDistinctHookCues && dur0 >= 2.4 && words0.length >= 4) || (hasHookClausePivot && dur0 >= 3.0 && words0.length >= 7)) {
+      const minCutDur = 1.05;
       if (dur0 - minCutDur >= minCutDur) {
         const naturalHookCut = findBestNaturalCutPoint({
           words: words0,
@@ -2121,10 +2207,11 @@ export async function analisisNarasi(params: {
           minTime: start0 + minCutDur,
           maxTime: akhir0 - minCutDur,
           fps: cfg.fps,
-          beatsBgm: cfg.beat_sync_bgm ? beatsBgm : [],
+          beatsBgm: cfg.beat_sync_bgm && hasWordConfidence ? beatsBgm : [],
         });
         if (
           naturalHookCut &&
+          naturalHookCut.tier <= 3 &&
           naturalHookCut.splitTime - start0 >= minCutDur &&
           akhir0 - naturalHookCut.splitTime >= minCutDur
         ) {
@@ -2150,6 +2237,7 @@ export async function analisisNarasi(params: {
     const a = Number(s.mulai || 0);
     const b = Number(s.akhir || durAudio);
     const durS = Math.max(0.2, b - a);
+    s.stt_confidence_high = hasWordConfidence;
     if (s.vocal_stress_word && Array.isArray(s.kata) && s.kata.length > 0) {
       const targetWord = bersihkanKata(String(s.vocal_stress_word));
       const matched = s.kata.find((kw: WordTiming) => bersihkanKata(kw.kata) === targetWord);
@@ -2167,6 +2255,11 @@ export async function analisisNarasi(params: {
       s.transition_in = "hard_cut";
       s.j_cut_lead_sec = 0;
       s.visual_lead_sec = 0;
+    } else if (!hasWordConfidence) {
+      // Disable J/L-cut decoupling when word timings are heuristic so cuts lock cleanly onto pauses
+      s.j_cut_lead_sec = 0;
+      s.l_cut_tail_sec = 0;
+      s.visual_lead_sec = 0;
     } else if (cfg.j_l_cut_aktif !== false) {
       const tHint: TransitionHint = s.transition_in || "hard_cut";
       const prevSlot = slots[idx - 1];
@@ -2174,12 +2267,12 @@ export async function analisisNarasi(params: {
         Boolean(s.intent_visual?.aksi_bukti?.length) &&
         prevSlot?.peran_alur !== s.peran_alur;
       if (tHint === "j_cut") {
-        s.j_cut_lead_sec = Number(Math.min(0.32, Math.max(0.12, durS * 0.16)).toFixed(3));
-        s.visual_lead_sec = Number(Math.min(0.20, Math.max(0.12, durS * 0.12)).toFixed(3));
+        s.j_cut_lead_sec = Number(Math.min(0.24, Math.max(0.1, durS * 0.14)).toFixed(3));
+        s.visual_lead_sec = Number(Math.min(0.18, Math.max(0.1, durS * 0.1)).toFixed(3));
       } else if (tHint === "l_cut") {
-        s.l_cut_tail_sec = Number(Math.min(0.36, Math.max(0.14, durS * 0.18)).toFixed(3));
+        s.l_cut_tail_sec = Number(Math.min(0.26, Math.max(0.12, durS * 0.15)).toFixed(3));
       } else if (s.contrast_role === "reversal" || s.contrast_role === "climax_payoff" || shiftsIntent) {
-        s.visual_lead_sec = 0.15;
+        s.visual_lead_sec = 0.12;
       }
     }
   });
@@ -2205,9 +2298,9 @@ export function selaraskanBatasVisualAkhir(
 ): Array<Record<string, any>> {
   if (!Array.isArray(slots) || slots.length < 2) return slots;
   const safeFps = Math.max(1, Number(fps || 30));
-  const minSlotDur = 0.65;
-  const normalMaxShift = 0.45;
-  const emergencyPhraseMaxShift = 0.48;
+  const minSlotDur = 0.72;
+  const normalMaxShift = 0.58;
+  const emergencyPhraseMaxShift = 0.72;
 
   for (let i = 0; i < slots.length - 1; i++) {
     const sA = slots[i];

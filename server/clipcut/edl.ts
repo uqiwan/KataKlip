@@ -3754,7 +3754,8 @@ export async function rakitDariRencana(params: {
   );
   const durTotalVideo = Number((targetTotalFrames / cfg.fps).toFixed(6));
 
-  const visualBounds = computeVisualCutBoundaries(slots, durTotalVideo);
+  const allowJlCut = slots.every((s) => s.stt_confidence_high !== false);
+  const visualBounds = computeVisualCutBoundaries(slots, durTotalVideo, { allowJlCut });
   const slotFrameTargets: number[] = [];
   let prevCumFrames = 0;
   for (let i = 0; i < slots.length; i++) {

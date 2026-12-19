@@ -7,7 +7,10 @@ import type {
   CampaignEvaluation,
   FocusAudioPreferences,
   FocusConnectorId,
+  FocusDisciplinePreferences,
   FocusHabitSummary,
+  FocusMorningBlueprintBlock,
+  FocusMorningIntensity,
   FocusPlatformConnector,
   FocusPlatformId,
   FocusScheduleTask,
@@ -22,6 +25,7 @@ export const FOCUS_HABITS_STORAGE_KEY = 'gagaswara_focusflow_habits_v1';
 export const FOCUS_CONNECTORS_STORAGE_KEY = 'gagaswara_focusflow_connectors_v1';
 export const FOCUS_CONNECTOR_TOKENS_KEY = 'gagaswara_focusflow_connector_tokens_v1';
 export const FOCUS_AUDIO_PREFS_KEY = 'gagaswara_focusflow_audio_prefs_v1';
+export const FOCUS_DISCIPLINE_PREFS_KEY = 'kataklip_focusflow_discipline_prefs_v1';
 
 /**
  * Strict 1-hour daily time-blocking slots (07:00 - 23:00).
@@ -73,6 +77,208 @@ export const DEFAULT_AUDIO_PREFERENCES: FocusAudioPreferences = {
   completionToneEnabled: true,
   processCompletionToneEnabled: true,
 };
+
+export const DEFAULT_DISCIPLINE_PREFERENCES: FocusDisciplinePreferences = {
+  autoDndEnabled: true,
+  autoFloatingWindowEnabled: true,
+  autoTunnelModeEnabled: true,
+  defaultMorningStartTime: '08:00',
+  defaultMorningIntensity: 'standar',
+};
+
+export interface FocusMicroActionMeta {
+  shortGoal: string;
+  fiveMinStep: string;
+  shortcutLabel: string;
+  shortcutTarget: 'studio' | 'teleprompter' | 'clipcut';
+}
+
+export const FOCUS_MICRO_ACTIONS: Record<FocusTaskCategory, FocusMicroActionMeta> = {
+  riset: {
+    shortGoal: 'Pilih produk & sudut hook terbaik',
+    fiveMinStep: 'Cari 1 produk potensial & catat 1 ide hook pembuka.',
+    shortcutLabel: 'Buka Studio Ide',
+    shortcutTarget: 'studio',
+  },
+  produksi_batch: {
+    shortGoal: 'Tulis draf skrip siap rekam',
+    fiveMinStep: 'Buka generator skrip & buat 1 draf skrip pertama.',
+    shortcutLabel: 'Buka Generator Skrip',
+    shortcutTarget: 'studio',
+  },
+  rekam_teleprompter: {
+    shortGoal: 'Rekam take video berurutan',
+    fiveMinStep: 'Buka teleprompter & rekam 1 take hook pembuka saja.',
+    shortcutLabel: 'Buka Teleprompter',
+    shortcutTarget: 'teleprompter',
+  },
+  edit_publish: {
+    shortGoal: 'Potong klip, rapikan & unggah',
+    fiveMinStep: 'Pilih 1 klip terbaik & masukkan ke timeline ClipCut.',
+    shortcutLabel: 'Buka ClipCut Editor',
+    shortcutTarget: 'clipcut',
+  },
+};
+
+export function getMicroActionForCategory(
+  category?: FocusTaskCategory
+): FocusMicroActionMeta {
+  if (category && FOCUS_MICRO_ACTIONS[category]) {
+    return FOCUS_MICRO_ACTIONS[category];
+  }
+  return FOCUS_MICRO_ACTIONS.produksi_batch;
+}
+
+export interface MorningBlueprintPreset {
+  id: FocusMorningIntensity;
+  label: string;
+  description: string;
+  totalMinutesLabel: string;
+  durations: {
+    riset: number;
+    produksi_batch: number;
+    rekam_teleprompter: number;
+    edit_publish: number;
+  };
+  breaks: {
+    afterRiset: number;
+    afterProduksi: number;
+    afterRekam: number;
+  };
+}
+
+export const MORNING_BLUEPRINT_PRESETS: Record<
+  FocusMorningIntensity,
+  MorningBlueprintPreset
+> = {
+  ringan: {
+    id: 'ringan',
+    label: 'Ringan (1 video)',
+    description: 'Cocok saat energi rendah atau baru bangun kebiasaan',
+    totalMinutesLabel: '~90 mnt',
+    durations: {
+      riset: 15,
+      produksi_batch: 20,
+      rekam_teleprompter: 20,
+      edit_publish: 25,
+    },
+    breaks: {
+      afterRiset: 5,
+      afterProduksi: 5,
+      afterRekam: 5,
+    },
+  },
+  standar: {
+    id: 'standar',
+    label: 'Standar (2–3 video)',
+    description: 'Ritme pagi seimbang untuk konsisten posting tiap hari',
+    totalMinutesLabel: '~2 jam 40 mnt',
+    durations: {
+      riset: 25,
+      produksi_batch: 30,
+      rekam_teleprompter: 40,
+      edit_publish: 45,
+    },
+    breaks: {
+      afterRiset: 5,
+      afterProduksi: 10,
+      afterRekam: 10,
+    },
+  },
+  intensif: {
+    id: 'intensif',
+    label: 'Intensif (Batch 4–5)',
+    description: 'Fokus penuh untuk menabung stok video affiliate',
+    totalMinutesLabel: '~3 jam 55 mnt',
+    durations: {
+      riset: 30,
+      produksi_batch: 50,
+      rekam_teleprompter: 60,
+      edit_publish: 70,
+    },
+    breaks: {
+      afterRiset: 5,
+      afterProduksi: 10,
+      afterRekam: 10,
+    },
+  },
+};
+
+export function generateMorningBlueprintBlocks(
+  startTime: string,
+  intensity: FocusMorningIntensity
+): FocusMorningBlueprintBlock[] {
+  const preset = MORNING_BLUEPRINT_PRESETS[intensity] || MORNING_BLUEPRINT_PRESETS.standar;
+  const parsedStart = timeStringToMinutes(startTime);
+  let cursor = parsedStart !== null ? parsedStart : 8 * 60;
+
+  const specs: Array<{
+    task_category: FocusTaskCategory;
+    product_title: string;
+    duration: number;
+    breakAfter: number;
+  }> = [
+    {
+      task_category: 'riset',
+      product_title:
+        intensity === 'ringan'
+          ? 'Riset 1 produk & hook pembuka'
+          : intensity === 'intensif'
+          ? 'Riset 4–5 produk trending & hook'
+          : 'Riset 2–3 produk & sudut hook',
+      duration: preset.durations.riset,
+      breakAfter: preset.breaks.afterRiset,
+    },
+    {
+      task_category: 'produksi_batch',
+      product_title:
+        intensity === 'ringan'
+          ? 'Tulis 1 skrip affiliate siap rekam'
+          : intensity === 'intensif'
+          ? 'Batch 4–5 skrip & siapkan VO'
+          : 'Tulis batch skrip & siapkan VO',
+      duration: preset.durations.produksi_batch,
+      breakAfter: preset.breaks.afterProduksi,
+    },
+    {
+      task_category: 'rekam_teleprompter',
+      product_title:
+        intensity === 'ringan'
+          ? 'Rekam 1 video via teleprompter'
+          : intensity === 'intensif'
+          ? 'Rekam marathon 4–5 take video'
+          : 'Rekam video affiliate berurutan',
+      duration: preset.durations.rekam_teleprompter,
+      breakAfter: preset.breaks.afterRekam,
+    },
+    {
+      task_category: 'edit_publish',
+      product_title:
+        intensity === 'ringan'
+          ? 'Edit cepat di ClipCut & publish'
+          : intensity === 'intensif'
+          ? 'Edit batch, QC & jadwalkan unggah'
+          : 'Edit di ClipCut, rapikan & unggah',
+      duration: preset.durations.edit_publish,
+      breakAfter: 0,
+    },
+  ];
+
+  return specs.map((spec) => {
+    const startStr = minutesToTimeString(cursor);
+    const endMinutes = Math.min(23 * 60 + 59, cursor + spec.duration);
+    const endStr = minutesToTimeString(endMinutes);
+    cursor = Math.min(23 * 60 + 59, endMinutes + spec.breakAfter);
+    return {
+      task_category: spec.task_category,
+      product_title: spec.product_title,
+      time_block: formatTimeBlock(startStr, endStr),
+      focus_duration_minutes: Math.max(5, endMinutes - (timeStringToMinutes(startStr) || 0)),
+      break_after_minutes: spec.breakAfter,
+      micro_hint: FOCUS_MICRO_ACTIONS[spec.task_category].fiveMinStep,
+    };
+  });
+}
 
 export function sanitizeFirestoreDocId(raw: string, prefix = 'ff'): string {
   const cleaned = (raw || '')
@@ -559,6 +765,42 @@ export function loadLocalAudioPreferences(): FocusAudioPreferences {
 export function saveLocalAudioPreferences(prefs: FocusAudioPreferences): void {
   try {
     localStorage.setItem(FOCUS_AUDIO_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadLocalDisciplinePreferences(): FocusDisciplinePreferences {
+  try {
+    const raw = localStorage.getItem(FOCUS_DISCIPLINE_PREFS_KEY);
+    if (!raw) return DEFAULT_DISCIPLINE_PREFERENCES;
+    const parsed = JSON.parse(raw);
+    const intensity: FocusMorningIntensity =
+      parsed?.defaultMorningIntensity === 'ringan' ||
+      parsed?.defaultMorningIntensity === 'intensif'
+        ? parsed.defaultMorningIntensity
+        : 'standar';
+    return {
+      autoDndEnabled: parsed?.autoDndEnabled !== false,
+      autoFloatingWindowEnabled: parsed?.autoFloatingWindowEnabled !== false,
+      autoTunnelModeEnabled: parsed?.autoTunnelModeEnabled !== false,
+      defaultMorningStartTime:
+        typeof parsed?.defaultMorningStartTime === 'string' &&
+        /^\d{2}:\d{2}$/.test(parsed.defaultMorningStartTime)
+          ? parsed.defaultMorningStartTime
+          : DEFAULT_DISCIPLINE_PREFERENCES.defaultMorningStartTime,
+      defaultMorningIntensity: intensity,
+    };
+  } catch {
+    return DEFAULT_DISCIPLINE_PREFERENCES;
+  }
+}
+
+export function saveLocalDisciplinePreferences(
+  prefs: FocusDisciplinePreferences
+): void {
+  try {
+    localStorage.setItem(FOCUS_DISCIPLINE_PREFS_KEY, JSON.stringify(prefs));
   } catch {
     // ignore
   }

@@ -19,6 +19,7 @@ import type {
   FocusFlowTabId,
   FocusHabitSummary,
   FocusKanbanStatus,
+  FocusMorningIntensity,
   FocusPlatformConnector,
   FocusScheduleTask,
   FocusTaskCategory,
@@ -74,6 +75,11 @@ interface FocusFlowSuiteProps {
   onSaveConnector: (connector: FocusPlatformConnector, rawToken?: string) => void;
   onApplySyncedAnalytics: (scheduleId: string, analytics: FocusAnalyticsIntegration) => void;
   onShowToast: (text: string, type?: 'success' | 'error' | 'info') => void;
+  onApplyMorningBlueprint?: (
+    dateKey: string,
+    startTime: string,
+    intensity: FocusMorningIntensity
+  ) => void;
 }
 
 const TABS: Array<{
@@ -127,6 +133,7 @@ export const FocusFlowSuite: React.FC<FocusFlowSuiteProps> = ({
   onSaveConnector,
   onApplySyncedAnalytics,
   onShowToast,
+  onApplyMorningBlueprint,
 }) => {
   const activeTabMeta = TABS.find((t) => t.id === activeTab) || TABS[0];
   const [sheetDragY, setSheetDragY] = useState<number>(0);
@@ -361,6 +368,9 @@ export const FocusFlowSuite: React.FC<FocusFlowSuiteProps> = ({
               onMoveKanban={onMoveKanban}
               onDeleteTask={onDeleteTask}
               onLaunchVaultForTask={onLaunchVaultForTask}
+              disciplinePrefs={session.disciplinePrefs}
+              onUpdateDisciplinePrefs={session.updateDisciplinePrefs}
+              onApplyMorningBlueprint={onApplyMorningBlueprint}
             />
           )}
 

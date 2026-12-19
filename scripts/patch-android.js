@@ -85,6 +85,18 @@ if (fs.existsSync(bgServiceTmplPath)) {
   console.log('💾 BackgroundWorkService.java dicadangkan ke template.');
 }
 
+// 4c. Synchronize FloatingFocusService.java
+const focusServiceDestPath = path.join(javaPkgDir, 'FloatingFocusService.java');
+const focusServiceTmplPath = path.join(templatesDir, 'FloatingFocusService.java');
+
+if (fs.existsSync(focusServiceTmplPath)) {
+  fs.copyFileSync(focusServiceTmplPath, focusServiceDestPath);
+  console.log('✅ FloatingFocusService.java disinkronkan dari template.');
+} else if (fs.existsSync(focusServiceDestPath)) {
+  fs.copyFileSync(focusServiceDestPath, focusServiceTmplPath);
+  console.log('💾 FloatingFocusService.java dicadangkan ke template.');
+}
+
 // 5. Patch AndroidManifest.xml
 if (fs.existsSync(manifestPath)) {
   let manifest = fs.readFileSync(manifestPath, 'utf8');
@@ -96,6 +108,7 @@ if (fs.existsSync(manifestPath)) {
     { match: 'android.permission.FOREGROUND_SERVICE_SPECIAL_USE', tag: '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />' },
     { match: 'android.permission.FOREGROUND_SERVICE_DATA_SYNC', tag: '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />' },
     { match: 'android.permission.POST_NOTIFICATIONS', tag: '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />' },
+    { match: 'android.permission.ACCESS_NOTIFICATION_POLICY', tag: '<uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />' },
     { match: 'android.permission.WAKE_LOCK', tag: '<uses-permission android:name="android.permission.WAKE_LOCK" />' },
     { match: 'android.permission.ACCESS_WIFI_STATE', tag: '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />' },
     { match: 'android.permission.RECORD_AUDIO', tag: '<uses-permission android:name="android.permission.RECORD_AUDIO" />' },
@@ -159,6 +172,24 @@ if (fs.existsSync(manifestPath)) {
   if (!manifest.includes('BackgroundWorkService')) {
     manifest = manifest.replace('</application>', `${bgServiceSnippet}\n    </application>`);
     console.log('✅ Layanan BackgroundWorkService diinjeksikan ke AndroidManifest.xml.');
+  }
+
+  // Verify and inject FloatingFocusService (specialUse) for lightweight focus pill overlay
+  const focusServiceSnippet = `        <!-- Layanan Native Kapsul Kontrol Fokus Melayang -->
+        <service
+            android:name=".FloatingFocusService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating focus timer pill over other apps" />
+        </service>`;
+
+  if (!manifest.includes('FloatingFocusService')) {
+    manifest = manifest.replace('</application>', `${focusServiceSnippet}\n    </application>`);
+    console.log('✅ Layanan FloatingFocusService diinjeksikan ke AndroidManifest.xml.');
   }
 
   // Ensure usesCleartextTraffic is true for local communication

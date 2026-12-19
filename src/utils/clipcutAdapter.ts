@@ -16,6 +16,10 @@ import type {
   RitmeEditing,
 } from '../types/clipcut';
 import { formatConsistentScriptTitle } from '../../shared/scriptNaming';
+import {
+  inferStructuredSegmentSpec,
+  type BlueprintSrtMethod,
+} from '../../shared/clipcutBlueprintSync';
 import { getScriptStructureMeta } from './scriptStructures';
 
 export interface MappedClipCutCampaignSettings {
@@ -248,18 +252,42 @@ export function buildGagaswaraBlueprintFromScriptItem(params: {
   hookOverlay?: string;
   ctaText?: string;
   cueSegmentMap?: number[];
+  targetDurationSec?: number;
+  srtMethod?: BlueprintSrtMethod;
+  voSettingsSnapshot?: {
+    wpm_preset?: string;
+    speed_multiplier?: number;
+    voice_name?: string;
+    tone?: string;
+  };
 }): GagaswaraScriptBlueprint {
   const { script } = params;
   const segList = Array.isArray(script.segments) ? script.segments : [];
-  const segments: GagaswaraBlueprintSegment[] = segList.map((s, idx) => ({
-    segment_index: idx,
-    segment_name: String(s.segmentName || `Segmen ${idx + 1}`).trim(),
-    ...(s.timeRange ? { time_range: String(s.timeRange).trim() } : {}),
-    spoken_dialogue: cleanSpokenParagraph(s.spokenDialogue || ''),
-    visual_direction: String(s.visualDirection || '').trim(),
-    ...(s.overlayText?.trim() ? { overlay_text: s.overlayText.trim() } : {}),
-    ...(s.strategyNote?.trim() ? { audio_note: s.strategyNote.trim() } : {}),
-  }));
+  const totalTargetDur =
+    params.targetDurationSec || script.estimatedDurationSeconds || undefined;
+  const segments: GagaswaraBlueprintSegment[] = segList.map((s, idx) => {
+    const spec = inferStructuredSegmentSpec({
+      segmentName: s.segmentName,
+      visualDirection: s.visualDirection,
+      spokenDialogue: s.spokenDialogue,
+      overlayText: s.overlayText,
+      audioNote: s.strategyNote,
+      timeRange: s.timeRange,
+      index: idx,
+      total: segList.length,
+      totalTargetDurationSec: totalTargetDur ?? null,
+    });
+    return {
+      segment_index: idx,
+      segment_name: String(s.segmentName || `Segmen ${idx + 1}`).trim(),
+      ...(s.timeRange ? { time_range: String(s.timeRange).trim() } : {}),
+      spoken_dialogue: cleanSpokenParagraph(s.spokenDialogue || ''),
+      visual_direction: String(s.visualDirection || '').trim(),
+      ...(s.overlayText?.trim() ? { overlay_text: s.overlayText.trim() } : {}),
+      ...(s.strategyNote?.trim() ? { audio_note: s.strategyNote.trim() } : {}),
+      ...spec,
+    };
+  });
 
   const ctaSegment =
     segList.find((s) => String(s.segmentName || '').toUpperCase().includes('CTA')) ||
@@ -310,6 +338,20 @@ export function buildGagaswaraBlueprintFromScriptItem(params: {
     ...(resolvedCaption ? { social_caption: resolvedCaption.slice(0, 4000) } : {}),
     ...(resolvedHashtags?.length ? { hashtags: resolvedHashtags } : {}),
     ...(resolvedAngle ? { angle: resolvedAngle.slice(0, 240) } : {}),
+    ...(script.hookType?.trim() ? { hook_type: script.hookType.trim().slice(0, 120) } : {}),
+    ...(script.persona?.trim() ? { persona: script.persona.trim().slice(0, 160) } : {}),
+    ...(script.differentiator?.trim()
+      ? { differentiator: script.differentiator.trim().slice(0, 240) }
+      : {}),
+    ...(Array.isArray(script.triggers) && script.triggers.length
+      ? { triggers: script.triggers.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) }
+      : {}),
+    ...(params.targetDurationSec ? { target_duration_sec: params.targetDurationSec } : {}),
+    ...(script.estimatedDurationSeconds > 0
+      ? { estimated_duration_sec: script.estimatedDurationSeconds }
+      : {}),
+    ...(params.srtMethod ? { srt_method: params.srtMethod } : {}),
+    ...(params.voSettingsSnapshot ? { vo_settings_snapshot: params.voSettingsSnapshot } : {}),
     segments,
     ...(Array.isArray(params.cueSegmentMap) && params.cueSegmentMap.length > 0
       ? { cue_segment_map: params.cueSegmentMap }
@@ -322,8 +364,10 @@ export function buildGagaswaraBlueprintFromAffiliateScript(params: {
   scriptOrder?: number;
   productBrief: ProductBrief;
   cueSegmentMap?: number[];
+  targetDurationSec?: number;
+  srtMethod?: BlueprintSrtMethod;
 }): GagaswaraScriptBlueprint {
-  const { script, scriptOrder, productBrief, cueSegmentMap } = params;
+  const { script, scriptOrder, productBrief, cueSegmentMap, targetDurationSec, srtMethod } = params;
   return buildGagaswaraBlueprintFromScriptItem({
     script,
     scriptOrder,
@@ -332,6 +376,8 @@ export function buildGagaswaraBlueprintFromAffiliateScript(params: {
     productCategory: productBrief.category || '',
     daftarBukti: normalizeDaftarBuktiFromBrief(productBrief),
     cueSegmentMap,
+    targetDurationSec,
+    srtMethod,
   });
 }
 
@@ -340,8 +386,9 @@ export function buildGagaswaraBlueprintFromCreatorScript(params: {
   scriptOrder?: number;
   project?: CreatorProject | null;
   cueSegmentMap?: number[];
+  srtMethod?: BlueprintSrtMethod;
 }): GagaswaraScriptBlueprint {
-  const { version, scriptOrder, project, cueSegmentMap } = params;
+  const { version, scriptOrder, project, cueSegmentMap, srtMethod } = params;
   const segList = Array.isArray(version.segments) ? version.segments : [];
   const productOrTopic =
     project?.brief?.topicAndCore?.workingTitle ||
@@ -358,16 +405,36 @@ export function buildGagaswaraBlueprintFromCreatorScript(params: {
     project?.scriptSettings?.hookAndRetention?.structure ||
     project?.brief?.topicAndCore?.angle ||
     undefined;
+  const targetDurationSec = Number(
+    project?.scriptSettings?.foundation?.durationPreset ||
+      project?.scriptSettings?.foundation?.customDurationSeconds ||
+      version.estimatedDurationSeconds ||
+      0
+  ) || undefined;
 
-  const segments: GagaswaraBlueprintSegment[] = segList.map((s, idx) => ({
-    segment_index: idx,
-    segment_name: String(s.segmentName || `Segmen ${idx + 1}`).trim(),
-    ...(s.timeRange ? { time_range: String(s.timeRange).trim() } : {}),
-    spoken_dialogue: cleanSpokenParagraph(s.narration || ''),
-    visual_direction: String(s.visualNote || '').trim(),
-    ...(s.overlayText?.trim() ? { overlay_text: s.overlayText.trim() } : {}),
-    ...(s.audioNote?.trim() ? { audio_note: s.audioNote.trim() } : {}),
-  }));
+  const segments: GagaswaraBlueprintSegment[] = segList.map((s, idx) => {
+    const spec = inferStructuredSegmentSpec({
+      segmentName: s.segmentName,
+      visualDirection: s.visualNote,
+      spokenDialogue: s.narration,
+      overlayText: s.overlayText,
+      audioNote: s.audioNote,
+      timeRange: s.timeRange,
+      index: idx,
+      total: segList.length,
+      totalTargetDurationSec: targetDurationSec ?? null,
+    });
+    return {
+      segment_index: idx,
+      segment_name: String(s.segmentName || `Segmen ${idx + 1}`).trim(),
+      ...(s.timeRange ? { time_range: String(s.timeRange).trim() } : {}),
+      spoken_dialogue: cleanSpokenParagraph(s.narration || ''),
+      visual_direction: String(s.visualNote || '').trim(),
+      ...(s.overlayText?.trim() ? { overlay_text: s.overlayText.trim() } : {}),
+      ...(s.audioNote?.trim() ? { audio_note: s.audioNote.trim() } : {}),
+      ...spec,
+    };
+  });
 
   const creatorCaption =
     version.socialCaption?.trim() ||
@@ -389,6 +456,7 @@ export function buildGagaswaraBlueprintFromCreatorScript(params: {
     ])
   ).slice(0, 12);
   const creatorAngle = project?.brief?.topicAndCore?.angle?.trim() || undefined;
+  const creatorPersona = project?.scriptSettings?.voiceAndCharacter?.tones?.join(', ') || undefined;
 
   return {
     version: 1,
@@ -412,6 +480,12 @@ export function buildGagaswaraBlueprintFromCreatorScript(params: {
     ...(creatorCaption ? { social_caption: creatorCaption.slice(0, 4000) } : {}),
     ...(creatorHashtags.length ? { hashtags: creatorHashtags } : {}),
     ...(creatorAngle ? { angle: creatorAngle.slice(0, 240) } : {}),
+    ...(creatorPersona ? { persona: creatorPersona.slice(0, 160) } : {}),
+    ...(targetDurationSec ? { target_duration_sec: targetDurationSec } : {}),
+    ...(version.estimatedDurationSeconds > 0
+      ? { estimated_duration_sec: version.estimatedDurationSeconds }
+      : {}),
+    ...(srtMethod ? { srt_method: srtMethod } : {}),
     segments,
     ...(Array.isArray(cueSegmentMap) && cueSegmentMap.length > 0
       ? { cue_segment_map: cueSegmentMap }
@@ -470,6 +544,7 @@ export function buildClipCutPayloadFromAffiliateScript(params: {
     scriptOrder,
     productBrief,
     cueSegmentMap,
+    targetDurationSec: Number(config?.durationSeconds || script.estimatedDurationSeconds || 0) || undefined,
   });
   const mappedSettings = mapAffiliateConfigToClipCutSettings(config, productBrief);
 

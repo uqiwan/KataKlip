@@ -195,12 +195,14 @@ import {
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import { useFocusSessionController } from './hooks/useFocusSessionController';
+import { FocusTunnelOverlay } from './components/focusflow/FocusTunnelOverlay';
 import type {
   FocusAnalyticsIntegration,
   FocusAudioPreferences,
   FocusFlowTabId,
   FocusHabitSummary,
   FocusKanbanStatus,
+  FocusMorningIntensity,
   FocusPlatformConnector,
   FocusScheduleTask,
   FocusSessionStatus,
@@ -211,6 +213,7 @@ import {
   computeHabitStreak,
   createFocusScheduleId,
   findNextAvailableTimeBlock,
+  generateMorningBlueprintBlocks,
   getLocalDateKey,
   loadLocalAudioPreferences,
   loadLocalConnectorTokens,
@@ -1385,6 +1388,51 @@ export default function App() {
     return nextTask;
   };
 
+  const handleApplyMorningBlueprint = (
+    dateKey: string,
+    startTime: string,
+    intensity: FocusMorningIntensity
+  ) => {
+    const blocks = generateMorningBlueprintBlocks(startTime, intensity);
+    const now = new Date().toISOString();
+    const createdTasks: FocusScheduleTask[] = blocks.map((block) => ({
+      schedule_id: createFocusScheduleId(),
+      ...(authUser ? { userId: authUser.uid } : {}),
+      content_id: sanitizeFirestoreDocId(`morning_${dateKey}_${block.task_category}`, 'morn'),
+      content_mode: 'affiliate',
+      product_title: block.product_title,
+      task_category: block.task_category,
+      scheduled_date: dateKey,
+      time_block: block.time_block,
+      kanban_status: 'todo',
+      focus_session_status: 'idle',
+      habit_streak_count: currentFocusStreak,
+      focus_duration_minutes: block.focus_duration_minutes,
+      analytics_integration: null,
+      createdAt: now,
+      updatedAt: now,
+    }));
+
+    setFocusTasks((prev) => {
+      const updated = [...createdTasks, ...prev];
+      saveLocalFocusTasks(updated);
+      return updated;
+    });
+
+    if (authUser && isCloudSynced) {
+      createdTasks.forEach((task) => {
+        syncFocusFlowToCloud(authUser.uid, (firestoreMod) =>
+          firestoreMod.saveFocusTaskToCloud(authUser.uid, task)
+        );
+      });
+    }
+
+    if (createdTasks[0]) {
+      setActiveVaultTaskId(createdTasks[0].schedule_id);
+    }
+    showToast('4 blok jadwal pagi terstruktur berhasil ditambahkan!', 'success');
+  };
+
   const handleMoveKanban = (scheduleId: string, status: FocusKanbanStatus) => {
     const now = new Date().toISOString();
     let updatedItem: FocusScheduleTask | null = null;
@@ -1851,10 +1899,12 @@ export default function App() {
           Boolean(cachePrecheck?.cachedSrtText) &&
           (!existingAudioBlob ||
             (cachePrecheck?.cachedBlob && existingAudioBlob.size === cachePrecheck.cachedBlob.size));
+        let srtMethod: 'gemini_audio_align' | 'ffmpeg_silence_align' | 'client_fallback' | undefined;
 
         if (audioBase64 && initialPayload.script_text) {
           if (canReuseCachedSrt && cachePrecheck?.cachedSrtText) {
             srtText = cachePrecheck.cachedSrtText;
+            srtMethod = cachePrecheck.cachedSrtMethod || 'ffmpeg_silence_align';
             cueSegmentMap = cachePrecheck.cachedCueSegmentMap?.length
               ? cachePrecheck.cachedCueSegmentMap
               : undefined;
@@ -1890,6 +1940,7 @@ export default function App() {
                 signal: controller.signal,
               });
               srtText = aligned.srtText || undefined;
+              srtMethod = aligned.method;
               cueSegmentMap = aligned.cueSegmentMap.length ? aligned.cueSegmentMap : undefined;
               if (!aligned.usedSrtCache && aligned.srtText) {
                 didWriteNewVoOrSrt = true;
@@ -1920,7 +1971,19 @@ export default function App() {
           detailText: 'Mengirim paket VO + SRT ke Edit Video 9:16...',
         });
 
-        const payload = payloadBuilder(audioBase64, audioExt, srtText, cueSegmentMap);
+        const rawPayload = payloadBuilder(audioBase64, audioExt, srtText, cueSegmentMap);
+        const payload = {
+          ...rawPayload,
+          ...(srtMethod ? { srt_method: srtMethod } : {}),
+          ...(rawPayload.gagaswara_blueprint && srtMethod
+            ? {
+                gagaswara_blueprint: {
+                  ...rawPayload.gagaswara_blueprint,
+                  srt_method: srtMethod,
+                },
+              }
+            : {}),
+        };
         const res = await clipcutApi.importFromGagaswara(payload);
         setVoiceOverModalState((prev) => ({ ...prev, isOpen: false }));
         setIsFocusFlowOpen(false);
@@ -2006,6 +2069,7 @@ export default function App() {
             script,
             scriptOrder: scriptIndex + 1,
             productBrief,
+            config,
             audioBase64,
             audioExt,
             srtText,
@@ -2117,6 +2181,48 @@ export default function App() {
   const handleSendVoiceOverModalToClipCut = React.useCallback(
     (voPayload: { text: string; title?: string; productName?: string; audioBlob?: Blob | null }) => {
       const gagaswaraProjectId = resolveAffiliateGagaswaraProjectId();
+      const matchedIdx = voiceOverModalState.scriptId
+        ? scripts.findIndex((s) => s.id === voiceOverModalState.scriptId)
+        : -1;
+      const matchedScript = matchedIdx >= 0 ? scripts[matchedIdx] : null;
+      if (matchedScript && matchedScript.segments && matchedScript.segments.length > 0 && appMode === 'affiliate') {
+        const mappedSettings = mapAffiliateConfigToClipCutSettings(config, productBrief);
+        const scriptWithVo: ScriptItem = {
+          ...matchedScript,
+          voiceoverOnly: voPayload.text || matchedScript.voiceoverOnly,
+        };
+        void prepareSingleScriptAndDispatchToClipCut({
+          script: scriptWithVo,
+          scriptIndex: matchedIdx,
+          productName: voPayload.productName || productBrief.name || matchedScript.title || 'Produk KataKlip',
+          existingAudioBlob: voPayload.audioBlob,
+          payloadBuilder: (audioBase64, audioExt, srtText, cueSegmentMap) => ({
+            ...buildClipCutPayloadFromAffiliateScript({
+              script: scriptWithVo,
+              scriptOrder: matchedIdx + 1,
+              productBrief,
+              config,
+              audioBase64,
+              audioExt,
+              srtText,
+              cueSegmentMap,
+              gagaswaraProjectId,
+              productId: activeProductIdRef.current || undefined,
+              createVideoUnit: Boolean(audioBase64),
+            }),
+            ...mappedSettings,
+          }),
+          srtSegments: matchedScript.segments.map((s) => ({
+            spokenDialogue: s.spokenDialogue,
+            roleLabel: s.segmentName,
+            visualDirection: s.visualDirection,
+            overlayText: s.overlayText,
+            timeRange: s.timeRange,
+          })),
+        });
+        return;
+      }
+
       const synthScript: ScriptItem = {
         id: `vo_modal_${Date.now()}`,
         title: voPayload.title || 'Voice Over KataKlip',
@@ -2155,10 +2261,12 @@ export default function App() {
     },
     [
       appMode,
+      config,
       prepareSingleScriptAndDispatchToClipCut,
-      productBrief.category,
-      productBrief.name,
+      productBrief,
       resolveAffiliateGagaswaraProjectId,
+      scripts,
+      voiceOverModalState.scriptId,
     ]
   );
 
@@ -5603,10 +5711,46 @@ export default function App() {
               onSaveConnector={handleSaveConnector}
               onApplySyncedAnalytics={handleApplySyncedAnalytics}
               onShowToast={showToast}
+              onApplyMorningBlueprint={handleApplyMorningBlueprint}
             />
           </React.Suspense>
         </ErrorBoundary>
       )}
+
+      {/* Mode Fokus Satu Tugas & Kartu Kembali Fokus (selalu siap walau panel ditutup) */}
+      <FocusTunnelOverlay
+        session={focusSession}
+        tasks={focusTasks}
+        onSelectTaskId={setActiveVaultTaskId}
+        onOpenWorkspaceShortcut={(target) => {
+          setIsFocusFlowOpen(false);
+          if (target === 'teleprompter') {
+            setTeleprompterState((prev) => ({
+              ...prev,
+              isOpen: true,
+              openToken: prev.openToken + 1,
+            }));
+          } else if (target === 'clipcut') {
+            const existingCampaignId = activeClipcutCampaignIds[0];
+            if (existingCampaignId) {
+              openClipcutInGagaswaraTheme({
+                campaignId: existingCampaignId,
+                videoId: null,
+                step: 'editor',
+                fromHome: appMode === null,
+              });
+            } else {
+              handleOpenModeSelector();
+            }
+          } else if (appMode === null) {
+            handleSelectAppMode('affiliate');
+          }
+        }}
+        onOpenScheduleTab={() => {
+          setFocusFlowTab('schedule');
+          setIsFocusFlowOpen(true);
+        }}
+      />
 
       {/* Teleprompter Modal (Digunakan bersama oleh Affiliator & Konten Kreator) */}
       {teleprompterState.isOpen && (

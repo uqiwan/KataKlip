@@ -16,23 +16,28 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Sunrise,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  FocusDisciplinePreferences,
   FocusHabitSummary,
   FocusKanbanStatus,
+  FocusMorningIntensity,
   FocusScheduleTask,
   FocusTaskCategory,
   LinkableScriptOption,
 } from '../../types/focusFlow';
 import {
   FOCUS_CATEGORY_META,
+  MORNING_BLUEPRINT_PRESETS,
   addMinutesToTimeStr,
   computeTimeDurationMinutes,
   formatDurationId,
   formatIndoDateLabel,
   formatTimeBlock,
+  generateMorningBlueprintBlocks,
   getLocalDateKey,
   getScheduleDateStrip,
   parseTimeBlock,
@@ -70,6 +75,13 @@ interface FocusScheduleKanbanTabProps {
   onMoveKanban: (scheduleId: string, status: FocusKanbanStatus) => void;
   onDeleteTask: (scheduleId: string) => void;
   onLaunchVaultForTask: (scheduleId: string) => void;
+  disciplinePrefs?: FocusDisciplinePreferences;
+  onUpdateDisciplinePrefs?: (patch: Partial<FocusDisciplinePreferences>) => void;
+  onApplyMorningBlueprint?: (
+    dateKey: string,
+    startTime: string,
+    intensity: FocusMorningIntensity
+  ) => void;
 }
 
 type StatusFilter = 'all' | FocusKanbanStatus;
@@ -122,6 +134,9 @@ export const FocusScheduleKanbanTab: React.FC<FocusScheduleKanbanTabProps> = ({
   onMoveKanban,
   onDeleteTask,
   onLaunchVaultForTask,
+  disciplinePrefs,
+  onUpdateDisciplinePrefs,
+  onApplyMorningBlueprint,
 }) => {
   const todayKey = useMemo(() => getLocalDateKey(), []);
   const [selectedDate, setSelectedDate] = useState<string>(todayKey);
@@ -138,6 +153,20 @@ export const FocusScheduleKanbanTab: React.FC<FocusScheduleKanbanTabProps> = ({
   const [formDate, setFormDate] = useState<string>(todayKey);
   const [startTime, setStartTime] = useState<string>('09:00');
   const [endTime, setEndTime] = useState<string>('10:00');
+
+  // Morning Blueprint Generator Drawer
+  const [isBlueprintOpen, setIsBlueprintOpen] = useState<boolean>(false);
+  const [blueprintStart, setBlueprintStart] = useState<string>(
+    disciplinePrefs?.defaultMorningStartTime || '08:00'
+  );
+  const [blueprintIntensity, setBlueprintIntensity] = useState<FocusMorningIntensity>(
+    disciplinePrefs?.defaultMorningIntensity || 'standar'
+  );
+
+  const blueprintPreview = useMemo(
+    () => generateMorningBlueprintBlocks(blueprintStart, blueprintIntensity),
+    [blueprintStart, blueprintIntensity]
+  );
 
   useEffect(() => {
     if (!openMenuTaskId) return;
@@ -441,16 +470,174 @@ export const FocusScheduleKanbanTab: React.FC<FocusScheduleKanbanTabProps> = ({
         </div>
       </div>
 
-      {/* 3. Tombol Utama Tambah Jadwal */}
-      <button
-        type="button"
-        data-testid="focusflow-open-add-btn"
-        onClick={openAddForm}
-        className="w-full h-11 sm:h-10 rounded-xl bg-[#1677FF] hover:bg-[#1262D6] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-      >
-        <Plus className="w-4 h-4 shrink-0" />
-        <span>Tambah Jadwal</span>
-      </button>
+      {/* 3. Tombol Utama Tambah Jadwal & Template Jadwal Pagi */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <button
+          type="button"
+          data-testid="focusflow-open-add-btn"
+          onClick={() => {
+            setIsBlueprintOpen(false);
+            openAddForm();
+          }}
+          className="w-full h-11 sm:h-10 rounded-xl bg-[#1677FF] hover:bg-[#1262D6] text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+        >
+          <Plus className="w-4 h-4 shrink-0" />
+          <span>Tambah Jadwal</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="focusflow-morning-blueprint-btn"
+          onClick={() => {
+            setIsFormOpen(false);
+            setIsBlueprintOpen((prev) => !prev);
+          }}
+          className="w-full h-11 sm:h-10 rounded-xl bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-900/50 border border-amber-200/90 dark:border-amber-800/70 text-amber-800 dark:text-amber-300 text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+        >
+          <Sunrise className="w-4 h-4 shrink-0" />
+          <span>Jadwal Pagi Otomatis</span>
+        </button>
+      </div>
+
+      {/* Panel Preview Jadwal Pagi Terstruktur */}
+      {isBlueprintOpen && (
+        <div
+          data-testid="focusflow-morning-blueprint-panel"
+          className="bg-white dark:bg-[#141A29] border border-amber-200 dark:border-amber-800/70 rounded-2xl p-4 space-y-3 shadow-sm animate-in fade-in duration-150"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h4 className="text-sm font-extrabold text-[#0F1E45] dark:text-white inline-flex items-center gap-1.5">
+                <Sunrise className="w-4 h-4 text-amber-500 shrink-0" />
+                <span>Bagi Jadwal Pagi Terstruktur</span>
+              </h4>
+              <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                Otomatis membuat 4 blok affiliate lengkap dengan jeda istirahat singkat.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsBlueprintOpen(false)}
+              aria-label="Tutup panel jadwal pagi"
+              className="w-8 h-8 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="text-xs font-bold text-slate-600 dark:text-zinc-300">
+              Mulai jam:
+            </label>
+            <input
+              type="time"
+              value={blueprintStart}
+              onChange={(e) => setBlueprintStart(e.target.value || '08:00')}
+              className="h-9 px-2.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-xs font-bold tabular-nums text-slate-800 dark:text-white"
+            />
+            {(['07:00', '08:00', '09:00'] as const).map((presetTime) => (
+              <button
+                key={presetTime}
+                type="button"
+                onClick={() => setBlueprintStart(presetTime)}
+                className={`h-8 px-2.5 rounded-lg text-[11px] font-bold tabular-nums cursor-pointer transition-colors ${
+                  blueprintStart === presetTime
+                    ? 'bg-[#0F1E45] dark:bg-sky-500 text-white'
+                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 hover:bg-slate-200'
+                }`}
+              >
+                {presetTime}
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
+            {(['ringan', 'standar', 'intensif'] as const).map((id) => {
+              const preset = MORNING_BLUEPRINT_PRESETS[id];
+              const active = blueprintIntensity === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setBlueprintIntensity(id)}
+                  className={`py-2 px-2 rounded-xl text-left border cursor-pointer transition-all ${
+                    active
+                      ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-400 dark:border-amber-600 text-amber-900 dark:text-amber-200'
+                      : 'bg-slate-50/70 dark:bg-zinc-900/70 border-slate-200/80 dark:border-zinc-800 text-slate-600 dark:text-zinc-400 hover:border-slate-300'
+                  }`}
+                >
+                  <span className="block text-[11px] font-extrabold leading-tight">
+                    {preset.label.split(' ')[0]}
+                  </span>
+                  <span className="block text-[10px] opacity-80 mt-0.5 tabular-nums">
+                    {preset.totalMinutesLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-1.5 bg-slate-50/85 dark:bg-zinc-900/60 rounded-xl p-2.5">
+            {blueprintPreview.map((block, idx) => {
+              const meta = FOCUS_CATEGORY_META[block.task_category];
+              return (
+                <div
+                  key={block.task_category}
+                  className="flex items-start justify-between gap-2 text-xs py-1 border-b last:border-b-0 border-slate-200/60 dark:border-zinc-800/70"
+                >
+                  <div className="min-w-0">
+                    <span className="font-bold text-[#0F1E45] dark:text-white block leading-snug">
+                      {idx + 1}. {block.product_title}
+                    </span>
+                    <span className="text-[10px] text-slate-500 dark:text-zinc-400">
+                      {meta.shortLabel} · {block.focus_duration_minutes} mnt
+                      {block.break_after_minutes > 0
+                        ? ` → jeda ${block.break_after_minutes} mnt`
+                        : ''}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-bold font-mono tabular-nums text-[#1677FF] dark:text-sky-400 shrink-0">
+                    {block.time_block}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            data-testid="focusflow-apply-blueprint-btn"
+            onClick={() => {
+              onUpdateDisciplinePrefs?.({
+                defaultMorningStartTime: blueprintStart,
+                defaultMorningIntensity: blueprintIntensity,
+              });
+              if (onApplyMorningBlueprint) {
+                onApplyMorningBlueprint(selectedDate, blueprintStart, blueprintIntensity);
+              } else {
+                blueprintPreview.forEach((block) => {
+                  onAddTask({
+                    content_id: sanitizeFirestoreDocId(
+                      `morning_${selectedDate}_${block.task_category}`,
+                      'morn'
+                    ),
+                    content_mode: 'affiliate',
+                    product_title: block.product_title,
+                    task_category: block.task_category,
+                    scheduled_date: selectedDate,
+                    time_block: block.time_block,
+                    focus_duration_minutes: block.focus_duration_minutes,
+                  });
+                });
+              }
+              setIsBlueprintOpen(false);
+            }}
+            className="w-full h-10 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold cursor-pointer shadow-xs transition-colors"
+          >
+            Terapkan 4 Blok ke {selectedDate === todayKey ? 'Hari Ini' : formatIndoDateLabel(selectedDate)}
+          </button>
+        </div>
+      )}
 
       {/* Form Tambah / Edit Jadwal */}
       {isFormOpen && (

@@ -61,12 +61,17 @@ export interface MomentUsabilityInput {
   visual_summary?: string | null;
   unusable_reason?: string | null;
   activity_phase?: ActivityTemporalPhase | string | null;
+  /** Affiliate compliance mode: strictly rejects confirmed has_product_visible === false */
+  require_product_visible?: boolean | null;
+  affiliate_mode?: boolean | null;
 }
 
 export interface MomentUsabilityVerdict {
   usable: boolean;
   reason: string | null;
   emptyType: EmptyMomentType;
+  /** True when AI Vision has not yet confirmed product visibility (e.g. offline mode) */
+  productUnverified?: boolean;
 }
 
 const EMPTY_SCENE_TEXT_RE =
@@ -134,13 +139,22 @@ export function evaluateVisualMomentUsability(input: MomentUsabilityInput): Mome
     Number(input.brand_visibility_score || 0) >= 0.45 ||
     (Array.isArray(input.visible_text_ocr) && input.visible_text_ocr.length > 0);
   const hasCrispMacroDetail =
-    (typeof input.macro_detail_quality === 'number' && input.macro_detail_quality >= 0.35) ||
-    (typeof input.sharpness_center === 'number' && input.sharpness_center >= 0.22) ||
-    (typeof input.edge_density === 'number' && input.edge_density >= 0.08) ||
+    (typeof input.macro_detail_quality === 'number' &&
+      input.macro_detail_quality >= 0.45 &&
+      input.has_product_visible !== false) ||
+    (input.has_product_visible === true &&
+      ((typeof input.sharpness_center === 'number' && input.sharpness_center >= 0.28) ||
+        (typeof input.sharpness_score === 'number' && input.sharpness_score >= 0.34))) ||
     (input.bucket === 'detail' &&
+      input.has_product_visible !== false &&
       typeof input.sharpness_score === 'number' &&
-      input.sharpness_score >= 0.16) ||
-    (typeof input.sharpness_score === 'number' && input.sharpness_score >= 0.34);
+      input.sharpness_score >= 0.28 &&
+      typeof input.edge_density === 'number' &&
+      input.edge_density >= 0.11);
+
+  const strictAffiliateProduct =
+    Boolean(input.require_product_visible) || Boolean(input.affiliate_mode);
+  const productUnverified = input.has_product_visible == null && !hasBrandEvidence;
 
   if (input.usable === false) {
     return {
@@ -185,6 +199,21 @@ export function evaluateVisualMomentUsability(input: MomentUsabilityInput): Mome
     (input.avg_luma < 0.075 || input.avg_luma > 0.96)
   ) {
     return { usable: false, reason: 'Pencahayaan gelap total atau putih berlebih', emptyType: 'blur_black_blocked' };
+  }
+
+  // Affiliate compliance hard gate: confirmed no-product frames are rejected even if someone moves/walks
+  if (strictAffiliateProduct && input.has_product_visible === false && !hasBrandEvidence) {
+    const isTrans = /transisi|panning|whip|bergeser|ganti\s*posisi|ganti\s*angle|tangan\s*lewat|jeda\s*kosong/i.test(
+      textBlob
+    );
+    const isCamWalk = /kamera|rekam|tripod|frame/i.test(textBlob);
+    return {
+      usable: false,
+      reason: isTrans
+        ? 'Transisi kosong tanpa produk terlihat (berisiko pelanggaran affiliate)'
+        : 'Produk tidak terlihat di frame (berisiko pelanggaran affiliate)',
+      emptyType: isTrans ? 'empty_transition' : isCamWalk ? 'camera_setup_walk' : 'empty_background',
+    };
   }
 
   // Confirmed no product & no meaningful activity
@@ -264,7 +293,12 @@ export function evaluateVisualMomentUsability(input: MomentUsabilityInput): Mome
     };
   }
 
-  return { usable: true, reason: null, emptyType: 'none' };
+  return {
+    usable: true,
+    reason: null,
+    emptyType: 'none',
+    ...(productUnverified ? { productUnverified: true } : {}),
+  };
 }
 
 /**
@@ -365,6 +399,15 @@ export interface UnifiedBeamCandidate {
   isBrandHero?: boolean;
   isMacroDetail?: boolean;
   isClosingHero?: boolean;
+  /** 4-part Panduan Visual & chronological ordering metadata */
+  unboxingStage?: UnboxingStage | string | null;
+  hasProductVisible?: boolean | null;
+  hasVerifiedVision?: boolean;
+  isScrollStopper?: boolean;
+  isUnboxingReveal?: boolean;
+  isProductInUse?: boolean;
+  hasColorVariants?: boolean;
+  isPackingHero?: boolean;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -376,6 +419,10 @@ export interface UnifiedBeamSlotMeta {
   /** Story-arc pillar & priority flag (true = Hook / Pengenalan Brand / Detail Close-up / Closing) */
   pillar?: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup' | string | null;
   isCorePillar?: boolean;
+  /** Optional Panduan Visual segment index for chronological same-video ordering */
+  segmentIndex?: number | null;
+  allowBackwardJump?: boolean;
+  allowProductAbsent?: boolean;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -384,15 +431,28 @@ export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
     candidateIndex: number;
     overlapReuse: boolean;
     sliceCountForUnit: number;
+    usedUnusableFallback?: boolean;
   }>;
   overlapReuseCount: number;
   nonOverlappingSliceReuseCount: number;
+  unusableFallbackSlots?: number[];
+}
+
+function unboxingStageOrderRank(raw?: UnboxingStage | string | null): number {
+  const s = normalizeUnboxingStage(raw);
+  if (s === 'sealed_package') return 1;
+  if (s === 'opening_process') return 2;
+  if (s === 'full_unboxing_sequence') return 2.5;
+  if (s === 'product_reveal') return 3;
+  return 0;
 }
 
 /**
  * Shared Global Beam Search used by Local & Server editorial planners.
  * Optimizes across the entire VO timeline simultaneously instead of greedy per-slot selection:
- * - Hard-filters unusable/empty/idle candidates whenever clean candidates exist
+ * - Strictly filters unusable / no-product candidates (never silently falls back without flagging)
+ * - Enforces 4-part Panduan Visual progression (Hook -> Solusi/Unboxing -> Detail/Fitur -> CTA/Terbaik)
+ * - Enforces chronological forward ordering for same-video slices & unboxing stage monotonicity
  * - Enforces non-overlapping window slicing across long videos (`safetyBufferSec = 0.42`)
  * - Reserves Hero/Scroll-Stopper moments for priority narrative slots
  * - Maintains shot scale contrast, Demo/Detail balance, exposure/motion continuity & dHash dedup
@@ -405,6 +465,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   hasDetailAndDemo?: boolean;
   enforceRoleQuota?: boolean;
   strictNoReuse?: boolean;
+  strictAffiliateGate?: boolean;
+  enforceChronological?: boolean;
   safetyBufferSec?: number;
   beamWidth?: number;
   topBranch?: number;
@@ -417,6 +479,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     hasDetailAndDemo = false,
     enforceRoleQuota = false,
     strictNoReuse = false,
+    strictAffiliateGate = true,
+    enforceChronological = true,
     safetyBufferSec = 0.42,
     beamWidth = 10,
     topBranch = 8,
@@ -424,7 +488,12 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
 
   const nSlots = slots.length;
   if (nSlots === 0) {
-    return { chosenPerSlot: [], overlapReuseCount: 0, nonOverlappingSliceReuseCount: 0 };
+    return {
+      chosenPerSlot: [],
+      overlapReuseCount: 0,
+      nonOverlappingSliceReuseCount: 0,
+      unusableFallbackSlots: [],
+    };
   }
 
   const targetRoleFloor = enforceRoleQuota ? Math.max(1, Math.floor(nSlots * 0.4)) : 0;
@@ -443,6 +512,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     indices: number[];
     usedUnits: Map<number, number>;
     usedIntervals: PlacedInterval[];
+    lastEndByVideo: Map<number, number>;
+    lastSegmentIndex: number | null;
+    maxUnboxingRank: number;
     lastShot: string | null;
     lastVideoId: number | null;
     lastRole: string | null;
@@ -461,6 +533,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       indices: [],
       usedUnits: new Map(),
       usedIntervals: [],
+      lastEndByVideo: new Map(),
+      lastSegmentIndex: null,
+      maxUnboxingRank: 0,
       lastShot: null,
       lastVideoId: null,
       lastRole: null,
@@ -517,12 +592,30 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     return { collides, overlapAmount, nearTimeDist: minTimeDist, adjacentDup };
   };
 
+  const unusableFallbackSlots: number[] = [];
+
   for (let i = 0; i < nSlots; i++) {
     const rawCands = scoredMatrix[i] || [];
     if (rawCands.length === 0) continue;
-    const usableCands = rawCands.filter((c) => !c.isUnusable);
-    const allMatrixCands = usableCands.length > 0 ? usableCands : rawCands;
     const slotMeta = slots[i];
+    const usableCands = rawCands.filter((c) => {
+      if (c.isUnusable) return false;
+      if (
+        strictAffiliateGate &&
+        !slotMeta.allowProductAbsent &&
+        c.hasProductVisible === false &&
+        !c.isBrandHero
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const nonUnusableOnly = usableCands.length > 0 ? usableCands : rawCands.filter((c) => !c.isUnusable);
+    const allMatrixCands = nonUnusableOnly.length > 0 ? nonUnusableOnly : rawCands;
+    if (nonUnusableOnly.length === 0) {
+      unusableFallbackSlots.push(i);
+    }
+
     let futureHeroSlots = 0;
     for (let j = i + 1; j < nSlots; j++) {
       if (slots[j].isPriorityHeroSlot) futureHeroSlots++;
@@ -571,6 +664,13 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         let adj = cand.score;
         const candEnd = cand.startSec + cand.durationSec;
 
+        if (strictAffiliateGate && cand.isUnusable) {
+          adj -= 2.5;
+        }
+        if (strictAffiliateGate && !slotMeta.allowProductAbsent && cand.hasProductVisible === false && !cand.isBrandHero) {
+          adj -= 1.6;
+        }
+
         if (emergency) {
           const col = checkCollision(cand, beam);
           const ovPen = overlapAmount > 0.08 ? (strictNoReuse ? 0.95 : 0.65) : 0.15;
@@ -589,6 +689,26 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           }
         }
 
+        // 4-Part Panduan Visual Story-Arc Prioritization:
+        // 1. Hook -> Scroll-stopper
+        // 2. Solusi produk -> First reveal / unboxing / sealed package + brand label
+        // 3. Penjelasan produk -> Close-up / macro detail / features & benefits
+        // 4. Penutup / CTA -> Product worn/used comfortably or color/size variants
+        if (slotMeta.pillar === 'hook') {
+          if (cand.isScrollStopper || cand.unitPillar === 'hook') adj += 0.16;
+        } else if (slotMeta.pillar === 'solusi_produk') {
+          const unboxRankCur = unboxingStageOrderRank(cand.unboxingStage);
+          if (unboxRankCur > 0 || cand.isUnboxingReveal) adj += 0.18;
+          if (cand.isBrandHero) adj += 0.16;
+        } else if (slotMeta.pillar === 'penjelasan_produk') {
+          if (cand.isMacroDetail || (slotMeta.preferDetail && cand.shotType === 'close-up')) {
+            adj += 0.16;
+          }
+        } else if (slotMeta.pillar === 'penutup') {
+          if (cand.hasColorVariants) adj += 0.2;
+          if (cand.isProductInUse || cand.isClosingHero || cand.isPackingHero) adj += 0.16;
+        }
+
         // Story-arc pillar protection: reserve brand-hero / closing-hero / macro-detail assets for their core slots
         if (slotMeta.isCorePillar && typeof cand.pillarFitScore === 'number') {
           adj += cand.pillarFitScore * 0.24;
@@ -598,17 +718,51 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           }
         }
 
+        // Chronological Monotonicity & Unboxing Stage Sequence Enforcement
+        const curUnboxRank = unboxingStageOrderRank(cand.unboxingStage);
+        if (enforceChronological && curUnboxRank > 0 && beam.maxUnboxingRank > 0) {
+          if (curUnboxRank >= beam.maxUnboxingRank) {
+            adj += 0.14;
+          } else if (curUnboxRank < beam.maxUnboxingRank - 0.1) {
+            // Penalize showing sealed_package AFTER opening_process/product_reveal!
+            adj -= 0.42;
+          }
+        }
+
+        const prevEndSameVid = beam.lastEndByVideo.get(cand.videoId);
+        const sameSegmentAsPrev =
+          slotMeta.segmentIndex != null &&
+          beam.lastSegmentIndex != null &&
+          slotMeta.segmentIndex === beam.lastSegmentIndex;
+        const isProcessOrUnboxingPillar =
+          slotMeta.pillar === 'solusi_produk' || slotMeta.pillar === 'penjelasan_produk';
+        let isChronologicalSameVideoContinuation = false;
+
+        if (enforceChronological && prevEndSameVid != null && !slotMeta.allowBackwardJump) {
+          if (cand.startSec >= prevEndSameVid - 0.15) {
+            isChronologicalSameVideoContinuation = true;
+            // Smooth forward chronological storytelling inside same source clip
+            adj += isProcessOrUnboxingPillar || sameSegmentAsPrev ? 0.14 : 0.06;
+          } else if (cand.startSec < prevEndSameVid - 0.65) {
+            // Backward jump in time on the same video clip
+            if (isProcessOrUnboxingPillar || sameSegmentAsPrev) {
+              adj -= 0.28;
+            } else if (slotMeta.pillar !== 'penutup') {
+              adj -= 0.12;
+            }
+          }
+        }
+
         const isStrictDetailRun =
           slotMeta.pillar === 'penjelasan_produk' && Boolean(slotMeta.preferDetail);
         const isCoreNarrationSlot = Boolean(slotMeta.isCorePillar);
 
         if (beam.lastShot && beam.lastShot === cand.shotType) {
-          // Allow consecutive close-ups during detail explanation if visual score is high, only light penalty
           const sameShotPen = isStrictDetailRun
             ? 0.04
             : cand.shotType === 'close-up'
-              ? 0.12
-              : 0.08;
+              ? 0.1
+              : 0.07;
           adj -= sameShotPen;
         } else if (beam.lastShot && beam.lastShot !== cand.shotType) {
           const tightVsWide =
@@ -639,36 +793,38 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           }
         }
 
-        // Video rotation penalty must never override strong narration/pillar relevance on core slots
-        const sameVideoPen = isCoreNarrationSlot
+        // Video rotation penalty must never break strong narration/chronological single-take sequences
+        let sameVideoPen = isCoreNarrationSlot
           ? slotMeta.isOpeningMicroCut
             ? 0.34
-            : 0.12
+            : 0.1
           : slotMeta.isOpeningMicroCut
             ? 0.56
-            : 0.24;
+            : 0.2;
+        if (isChronologicalSameVideoContinuation && (isProcessOrUnboxingPillar || sameSegmentAsPrev)) {
+          sameVideoPen *= 0.25;
+        }
         if (beam.lastVideoId !== null && beam.lastVideoId === cand.videoId && videoCount > 1) {
           adj -= sameVideoPen;
         } else if (videoCount > 2 && beam.recentVideos.slice(-2).includes(cand.videoId)) {
-          adj -= isCoreNarrationSlot ? 0.07 : 0.14;
+          adj -= isCoreNarrationSlot ? 0.06 : 0.12;
         }
         if (beam.recentBins.slice(-3).includes(cand.binKey)) {
-          adj -= isCoreNarrationSlot ? 0.08 : 0.15;
+          adj -= isCoreNarrationSlot ? 0.07 : 0.13;
         }
         if (hasDetailAndDemo && beam.lastRole && cand.role && beam.lastRole === cand.role) {
-          // Do not force mechanical demo<->detail alternation when consecutive narration slots genuinely need the same mode
           const alignsWithSlotMode =
             (slotMeta.preferDetail && cand.role === 'detail') ||
             (slotMeta.preferDemo && cand.role === 'demo');
           if (!alignsWithSlotMode) {
-            adj -= slotMeta.isOpeningMicroCut ? 0.38 : 0.16;
+            adj -= slotMeta.isOpeningMicroCut ? 0.38 : 0.14;
           } else if (!isCoreNarrationSlot) {
-            adj -= 0.05;
+            adj -= 0.04;
           }
         }
         if (enforceRoleQuota) {
-          const boost = isCoreNarrationSlot ? 0.09 : 0.24;
-          const pen = isCoreNarrationSlot ? 0.09 : 0.22;
+          const boost = isCoreNarrationSlot ? 0.08 : 0.18;
+          const pen = isCoreNarrationSlot ? 0.08 : 0.16;
           if (cand.role === 'demo') {
             if (beam.demoUsed < targetRoleFloor) adj += beam.detailUsed > beam.demoUsed ? boost : boost * 0.75;
             else if (beam.demoUsed >= softRoleCap) adj -= pen;
@@ -678,11 +834,15 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           }
         }
         if (slotMeta.isSegmentSwitch && beam.lastVideoId !== null && beam.lastVideoId !== cand.videoId) {
-          adj += 0.1;
+          adj += 0.08;
         }
 
         const nextUsed = new Map(beam.usedUnits);
         nextUsed.set(cand.unitId, useCnt + 1);
+        const nextLastEndByVideo = new Map(beam.lastEndByVideo);
+        const prevVidEnd = nextLastEndByVideo.get(cand.videoId) ?? 0;
+        nextLastEndByVideo.set(cand.videoId, Math.max(prevVidEnd, candEnd));
+
         nextBeams.push({
           score: beam.score + adj,
           indices: [...beam.indices, candIdx],
@@ -697,6 +857,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
               dhash: cand.dhash,
             },
           ],
+          lastEndByVideo: nextLastEndByVideo,
+          lastSegmentIndex: slotMeta.segmentIndex ?? beam.lastSegmentIndex,
+          maxUnboxingRank: Math.max(beam.maxUnboxingRank, curUnboxRank),
           lastShot: cand.shotType,
           lastVideoId: cand.videoId,
           lastRole: cand.role || null,
@@ -718,6 +881,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   const bestBeam = beams[0];
   const seenUnit = new Map<number, number>();
   const placedByVideo = new Map<number, Array<[number, number]>>();
+  const fallbackSet = new Set(unusableFallbackSlots);
   let overlapReuseCount = 0;
   let nonOverlappingSliceReuseCount = 0;
 
@@ -755,6 +919,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       candidateIndex: candIdx,
       overlapReuse,
       sliceCountForUnit,
+      ...(fallbackSet.has(i) || candidate.isUnusable ? { usedUnusableFallback: true } : {}),
     };
   });
 
@@ -762,6 +927,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     chosenPerSlot,
     overlapReuseCount,
     nonOverlappingSliceReuseCount,
+    unusableFallbackSlots,
   };
 }
 
@@ -1720,7 +1886,7 @@ export interface PillarVisualAlignmentResult {
 }
 
 const COLOR_VARIANT_TEXT_RE =
-  /\b(warna|color|colour|varian|variant|pilihan|shade|swatch|koleksi|seri|model\s+lain|beberapa\s+warna)\b/i;
+  /\b(warna|color|colour|varian|variant|ukuran|size|pilihan|shade|swatch|koleksi|seri|model\s+lain|beberapa\s+(?:warna|ukuran|varian))\b/i;
 
 /**
  * Shared 4-stage story-arc visual alignment evaluator.

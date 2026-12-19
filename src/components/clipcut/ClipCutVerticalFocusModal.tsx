@@ -43,6 +43,11 @@ import {
   X,
 } from 'lucide-react';
 import { clipcutApi } from '../../services/clipcutApi';
+import { BlueprintSyncPanel } from './BlueprintSyncPanel';
+import type {
+  BlueprintSyncAudit,
+  PanduanVisualPreflightReport,
+} from '../../../shared/clipcutBlueprintSync';
 import type {
   ColorLookPreset,
   CtaPosisi,
@@ -1411,9 +1416,17 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const editingTelemetry = rencana?.ringkasan?.editing_telemetry as
     | { editorial_shot_count?: number; held_sentence_count?: number }
     | undefined;
+  const blueprintSyncAudit = rencana?.ringkasan?.blueprint_sync_audit as
+    | BlueprintSyncAudit
+    | undefined;
+  const panduanVisualPreflight = rencana?.ringkasan?.panduan_visual_preflight as
+    | PanduanVisualPreflightReport
+    | undefined;
   const isWeakSlot = Boolean((hasSlotScore && slotScore! < 70) || selectedSlot?.unmatched_visual_gap);
   const hasSceneInfo = Boolean(hasSlotScore || missingHints.length > 0 || dualNeedsAction || selectedSlot);
-  const hasQcDiagnostics = Boolean(dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors);
+  const hasQcDiagnostics = Boolean(
+    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight
+  );
   const infoText =
     (selectedSlot?.unmatched_visual_gap && selectedSlot?.gap_hint) ||
     (dualNeedsAction && dualVal?.pesan?.[0]) ||
@@ -3515,6 +3528,16 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
               <p className="text-[11px] text-zinc-400">
                 Jalankan audit kualitas untuk memeriksa sinkronisasi VO, keutuhan kalimat, dan ketajaman klip.
               </p>
+            )}
+
+            {(blueprintSyncAudit || panduanVisualPreflight) && (
+              <BlueprintSyncPanel
+                compact
+                defaultExpanded={Boolean(blueprintSyncAudit?.warnings?.length)}
+                audit={blueprintSyncAudit}
+                preflight={panduanVisualPreflight}
+                slots={rencana?.slot}
+              />
             )}
 
             {onRunQualityAudit && (

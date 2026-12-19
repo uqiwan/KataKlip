@@ -12,14 +12,17 @@ import {
   Coffee,
   ListTodo,
   Pause,
+  PictureInPicture2,
   Play,
   RotateCcw,
   Settings,
   Square,
+  Target,
   Timer,
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   FocusAudioPreferences,
@@ -396,9 +399,22 @@ export const HeaderFocusTimer: React.FC<HeaderFocusTimerProps> = ({
           </div>
         </div>
 
-        {/* Inline Quick Duration Switcher when Idle */}
+        {/* Inline Quick Duration Switcher + 5-Min Anti-Procrastination Micro-Start */}
         {isIdle && (
-          <div className="mt-3 w-full space-y-1.5">
+          <div className="mt-3 w-full space-y-2">
+            <button
+              type="button"
+              data-testid="focusflow-micro-start-btn"
+              onClick={() => {
+                setIsOpen(false);
+                void session.startMicroSession();
+              }}
+              className="w-full h-9 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/45 dark:hover:bg-amber-900/50 border border-amber-200/90 dark:border-amber-800/70 text-amber-800 dark:text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Zap className="w-3.5 h-3.5 shrink-0" />
+              <span>Malas? Mulai 5 Menit Dulu</span>
+            </button>
+
             <div
               role="group"
               aria-label="Pilih cepat durasi fokus"
@@ -440,27 +456,56 @@ export const HeaderFocusTimer: React.FC<HeaderFocusTimerProps> = ({
           </div>
         )}
 
-        {/* Active Focus Complete / Stop Actions */}
+        {/* Active Focus Complete / Stop + 1-Tap Return to Tunnel Mode & Floating Window */}
         {isSessionActive && (
-          <div className="mt-3 w-full grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              data-testid="focusflow-companion-complete-btn"
-              onClick={session.completeSession}
-              className="h-10 sm:h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-            >
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>Selesai</span>
-            </button>
+          <div className="mt-3 w-full space-y-2">
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                data-testid="focusflow-companion-complete-btn"
+                onClick={session.completeSession}
+                className="h-10 sm:h-9 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>Selesai</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={session.interruptSession}
-              className="h-10 sm:h-9 px-3 rounded-xl bg-slate-100 dark:bg-zinc-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-zinc-300 hover:text-rose-600 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-            >
-              <Square className="w-3.5 h-3.5 fill-current shrink-0" />
-              <span>Hentikan</span>
-            </button>
+              <button
+                type="button"
+                onClick={session.interruptSession}
+                className="h-10 sm:h-9 px-3 rounded-xl bg-slate-100 dark:bg-zinc-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-zinc-300 hover:text-rose-600 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+                <span>Hentikan</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="focusflow-open-tunnel-btn"
+                onClick={() => {
+                  setIsOpen(false);
+                  void session.recoverFocusNow();
+                }}
+                className="flex-1 h-9 px-3 rounded-xl bg-blue-50 dark:bg-sky-950/45 hover:bg-blue-100 text-[#1677FF] dark:text-sky-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Target className="w-3.5 h-3.5 shrink-0" />
+                <span>Kembali Fokus</span>
+              </button>
+
+              {session.isFloatingSupported && (
+                <button
+                  type="button"
+                  onClick={() => void session.toggleWebFloatingWindow()}
+                  aria-label="Buka jendela fokus melayang"
+                  title="Tampilkan kontrol fokus melayang di atas aplikasi lain"
+                  className="h-9 px-2.5 rounded-xl bg-slate-100 dark:bg-zinc-800 hover:bg-blue-50 text-slate-600 dark:text-zinc-300 hover:text-[#1677FF] inline-flex items-center justify-center cursor-pointer transition-colors shrink-0"
+                >
+                  <PictureInPicture2 className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
         )}
 

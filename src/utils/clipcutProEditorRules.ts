@@ -659,7 +659,7 @@ export function computeIllustrationContradictionPenalty(params: {
   clauseTokens?: string[];
   unitMood?: string | null;
   motionLevel?: number;
-}): { penaltyNorm: number; reason: string | null } {
+}): { penaltyNorm: number; reason: string | null; hardReject?: boolean } {
   const {
     clauseProfile,
     unitCategory,
@@ -694,8 +694,9 @@ export function computeIllustrationContradictionPenalty(params: {
     });
     if (antiHits > 0) {
       return {
-        penaltyNorm: 0.34,
+        penaltyNorm: 0.42,
         reason: `Kontradiksi anti-match tag visual: klip justru menghindari konsep yang sedang dibahas`,
+        hardReject: true,
       };
     }
   }
@@ -706,16 +707,18 @@ export function computeIllustrationContradictionPenalty(params: {
     (inferredVisPolarity === 'payoff' || unitMood === 'hangat' || unitMood === 'triumphant')
   ) {
     return {
-      penaltyNorm: 0.28,
+      penaltyNorm: 0.36,
       reason: 'Kontradiksi: narasi masalah tetapi visual menampilkan hasil akhir/senyum puas',
+      hardReject: true,
     };
   }
 
   // Narrator describes PAYOFF / CLEAN RESULT while visual shows MESSY PROBLEM STATE
   if (clauseProfile.polarity === 'payoff' && inferredVisPolarity === 'problem') {
     return {
-      penaltyNorm: 0.30,
+      penaltyNorm: 0.38,
       reason: 'Kontradiksi: narasi hasil akhir tetapi visual menampilkan kondisi masalah/before',
+      hardReject: true,
     };
   }
 
@@ -725,12 +728,13 @@ export function computeIllustrationContradictionPenalty(params: {
     (unitCategory === 'broll' || motionLevel < 0.16)
   ) {
     return {
-      penaltyNorm: 0.14,
+      penaltyNorm: 0.16,
       reason: 'Kurang gerak aksi saat narasi menjelaskan tindakan pemakaian',
+      hardReject: false,
     };
   }
 
-  return { penaltyNorm: 0, reason: null };
+  return { penaltyNorm: 0, reason: null, hardReject: false };
 }
 
 export interface VisualCutBoundary {
@@ -753,9 +757,11 @@ export function computeVisualCutBoundaries(
     j_cut_lead_sec?: number;
     l_cut_tail_sec?: number;
     visual_lead_sec?: number;
+    stt_confidence_high?: boolean;
     terkunci?: boolean;
   }>,
-  totalDurOverride?: number
+  totalDurOverride?: number,
+  options?: { allowJlCut?: boolean }
 ): VisualCutBoundary[] {
   if (!slots.length) return [];
   const totalDur = Math.max(
@@ -764,6 +770,7 @@ export function computeVisualCutBoundaries(
   );
   const boundaries: number[] = [0];
   const minVisualSlot = 0.72;
+  const globalAllowJlCut = options?.allowJlCut !== false;
 
   for (let i = 0; i < slots.length - 1; i++) {
     const sA = slots[i];
@@ -771,17 +778,23 @@ export function computeVisualCutBoundaries(
     const voBoundary = Number(sA.akhir || (Number(sA.mulai) + Number(sA.durasi || 0.5)));
     let shift = 0;
 
-    if (!sA.terkunci && !sB.terkunci) {
+    // Only apply J-Cut / L-Cut anticipation shifts when upstream word timing confidence is high
+    const pairHighConf =
+      globalAllowJlCut &&
+      sA.stt_confidence_high !== false &&
+      sB.stt_confidence_high !== false;
+
+    if (!sA.terkunci && !sB.terkunci && pairHighConf) {
       const leadB = Number(sB.visual_lead_sec ?? 0);
-      const jLead = sB.transition_in === 'j_cut' ? Number(sB.j_cut_lead_sec ?? 0.18) : 0;
-      const lTail = sA.transition_in === 'l_cut' ? Number(sA.l_cut_tail_sec ?? 0.20) : 0;
+      const jLead = sB.transition_in === 'j_cut' ? Number(sB.j_cut_lead_sec ?? 0.16) : 0;
+      const lTail = sA.transition_in === 'l_cut' ? Number(sA.l_cut_tail_sec ?? 0.18) : 0;
 
       if (leadB > 0.02 || jLead > 0.02) {
-        // Negative shift: next visual enters early (J-cut / Illustration Anticipation 120-200ms)
-        shift = -Math.min(0.24, Math.max(leadB, jLead));
+        // Negative shift: next visual enters early (J-cut / Illustration Anticipation 120-180ms)
+        shift = -Math.min(0.2, Math.max(leadB, jLead));
       } else if (lTail > 0.02) {
         // Positive shift: current visual holds past VO end into next slot (L-cut)
-        shift = Math.min(0.26, lTail);
+        shift = Math.min(0.22, lTail);
       }
     }
 
@@ -890,32 +903,32 @@ export function computeDynamicPacingBudget(params: {
     bucket = 'demo';
   }
 
-  // 1. Base durations per story-arc role (Rhythm Wave)
+  // 1. Base durations per story-arc role (relaxed maxHold so continuous single-idea narration holds cleanly)
   const baseByBucket: Record<PacingRoleBucket, { min: number; target: number; max: number }> = {
     hook: {
-      min: 0.9,
-      target: ritme === 'cepat' ? 1.25 : ritme === 'santai' ? 1.85 : 1.45,
-      max: ritme === 'cepat' ? 1.6 : ritme === 'santai' ? 2.4 : 1.95,
+      min: 1.1,
+      target: ritme === 'cepat' ? 1.55 : ritme === 'santai' ? 2.2 : 1.85,
+      max: ritme === 'cepat' ? 2.4 : ritme === 'santai' ? 3.2 : 2.8,
     },
     masalah: {
-      min: 1.35,
-      target: ritme === 'cepat' ? 1.85 : ritme === 'santai' ? 2.9 : 2.3,
-      max: ritme === 'cepat' ? 2.6 : ritme === 'santai' ? 4.0 : 3.25,
+      min: 1.5,
+      target: ritme === 'cepat' ? 2.2 : ritme === 'santai' ? 3.3 : 2.75,
+      max: ritme === 'cepat' ? 3.4 : ritme === 'santai' ? 4.8 : 4.1,
     },
     demo: {
-      min: ritme === 'cepat' ? 2.0 : 2.5,
-      target: ritme === 'cepat' ? 2.8 : ritme === 'santai' ? 4.4 : 3.55,
-      max: ritme === 'cepat' ? 3.9 : ritme === 'santai' ? 6.0 : 5.0,
+      min: ritme === 'cepat' ? 2.2 : 2.7,
+      target: ritme === 'cepat' ? 3.2 : ritme === 'santai' ? 4.8 : 3.9,
+      max: ritme === 'cepat' ? 4.8 : ritme === 'santai' ? 6.8 : 5.8,
     },
     bukti: {
-      min: ritme === 'cepat' ? 1.7 : 2.1,
-      target: ritme === 'cepat' ? 2.4 : ritme === 'santai' ? 3.8 : 3.1,
-      max: ritme === 'cepat' ? 3.4 : ritme === 'santai' ? 5.2 : 4.3,
+      min: ritme === 'cepat' ? 1.9 : 2.3,
+      target: ritme === 'cepat' ? 2.8 : ritme === 'santai' ? 4.2 : 3.5,
+      max: ritme === 'cepat' ? 4.2 : ritme === 'santai' ? 6.2 : 5.2,
     },
     cta: {
-      min: 1.8,
-      target: ritme === 'cepat' ? 2.3 : ritme === 'santai' ? 3.5 : 2.85,
-      max: ritme === 'cepat' ? 3.2 : ritme === 'santai' ? 4.9 : 4.1,
+      min: 2.0,
+      target: ritme === 'cepat' ? 2.6 : ritme === 'santai' ? 3.9 : 3.2,
+      max: ritme === 'cepat' ? 3.9 : ritme === 'santai' ? 5.6 : 4.8,
     },
   };
   const base = baseByBucket[bucket];
@@ -1098,7 +1111,7 @@ export function classifyAffiliateStoryPillar(params: {
   const isExplicitHook =
     params.isFirstSlot ||
     fase === 'opening' ||
-    /\b(hook|pembuka|teaser|stop\s*scroll)\b/.test(roleLow);
+    /\b(hook|pembuka|teaser|before|stop\s*scroll|panduan\s*1)\b/.test(roleLow);
   if (isExplicitHook) {
     return {
       pillar: 'hook',
@@ -1110,31 +1123,31 @@ export function classifyAffiliateStoryPillar(params: {
   const isClosingRole =
     params.isLastSlot ||
     fase === 'closing' ||
-    /\b(cta|closing|penutup|ajakan)\b/.test(roleLow) ||
-    (/\b(keranjang|checkout|klik\s+tautan|beli\s+sekarang|buruan\s+order|langsung\s+pesan|siap\s+kirim|packing|pengemasan|di\s+tautan|pilihan\s+warna|varian\s+warna|tersedia\s+warna|pilih\s+warna|stok\s+terbatas)\b/.test(
+    /\b(cta|call\s*to\s*action|closing|penutup|ajakan|panduan\s*4)\b/.test(roleLow) ||
+    (/\b(keranjang|checkout|klik\s+tautan|beli\s+sekarang|buruan\s+order|langsung\s+pesan|siap\s+kirim|packing|pengemasan|di\s+tautan|pilihan\s+warna|varian\s+warna|pilihan\s+ukuran|tersedia\s+ukuran|tersedia\s+warna|pilih\s+warna|stok\s+terbatas)\b/.test(
       textLow
     ) &&
-      ratio >= 0.58);
+      ratio >= 0.56);
   if (isClosingRole) {
-    const prefersVariantOrDetail = /\b(warna|varian|shade|koleksi|motif|pilihan)\b/.test(textLow);
+    const prefersVariantOrDetail = /\b(warna|varian|ukuran|size|shade|koleksi|motif|pilihan)\b/.test(textLow);
     return {
       pillar: 'penutup',
       reason: prefersVariantOrDetail
-        ? 'Penutup: tampilkan pilihan warna/varian yang tersedia atau produk saat digunakan'
-        : 'Penutup: tampilkan produk saat digunakan, pilihan warna, atau hero shot siap beli',
+        ? 'CTA / Penutup: tampilkan pilihan warna, ukuran, atau varian terbaik yang tersedia'
+        : 'CTA / Penutup: tampilkan produk/model dalam keadaan terbaik saat dipakai dengan nyaman',
       prefersMode: prefersVariantOrDetail ? 'any' : 'demo',
     };
   }
 
   const isExplainProof =
-    /\b(bukti|detail|keunggulan|fitur|spesifikasi|uji|test)\b/.test(roleLow) ||
-    /\b(tekstur|jahitan|serat|benang|bahan|material|kuat|kokoh|awet|tebal|halus|lembut|lentur|melar|elastis|anti\s+\w+|tahan\s+air|waterproof|komposisi|kandungan|bagian|ukuran|kancing|resleting|saku|karet|oles|semprot|meresap|saat\s+dipakai|pas\s+dipakai|tile|keramik|ubin|granit|marmer|motif|corak|pola|permukaan|finishing|glossy|matte|doff|desain|detailnya|lapisan|ujung|sudut|tali|strap|sol|lengan|kerah)\b/.test(
+    /\b(bukti|detail|detail\s+produk|fitur|manfaat|keunggulan|spesifikasi|uji|test|panduan\s*3)\b/.test(roleLow) ||
+    /\b(tekstur|jahitan|serat|benang|bahan|material|kuat|kokoh|awet|tebal|halus|lembut|lentur|melar|elastis|anti\s+\w+|tahan\s+air|waterproof|komposisi|kandungan|bagian|ukuran|kancing|resleting|saku|karet|oles|semprot|meresap|saat\s+dipakai|pas\s+dipakai|tile|keramik|ubin|granit|marmer|motif|corak|pola|permukaan|finishing|glossy|matte|doff|desain|detailnya|lapisan|ujung|sudut|tali|strap|sol|lengan|kerah|fitur|manfaat)\b/.test(
       textLow
     );
 
   const isSolutionReveal =
-    /\b(solusi|perkenalan|reveal|unboxing|produk|brand|merek)\b/.test(roleLow) ||
-    /\b(kenalin|kenalkan|perkenalkan|jawabannya|solusinya|hadir|sekarang\s+ada|pakai\s+ini|ganti\s+ke|buka\s+kemasan|unbox|unboxing|kemasan|kotak|box|merek|brand|label|asli|resmi|bpom|halal|pertama\s+kali|ini\s+dia|namanya)\b/.test(
+    /\b(solusi|produk\s+sebagai\s+solusi|perkenalan|reveal|unboxing|produk|brand|merek|panduan\s*2)\b/.test(roleLow) ||
+    /\b(kenalin|kenalkan|perkenalkan|jawabannya|solusinya|hadir|sekarang\s+ada|pakai\s+ini|ganti\s+ke|buka\s+kemasan|mau\s+dibuka|terbungkus|tersegel|unbox|unboxing|kemasan|kotak|box|merek|brand|label|identitas|asli|resmi|bpom|halal|pertama\s+kali|ini\s+dia|namanya)\b/.test(
       textLow
     ) ||
     (mentionsProd && ratio <= 0.48 && !isExplainProof);
@@ -1142,7 +1155,7 @@ export function classifyAffiliateStoryPillar(params: {
   if (isSolutionReveal && !isExplainProof) {
     return {
       pillar: 'solusi_produk',
-      reason: 'Pengenalan produk & identitas merek: tampilkan kemasan, label/merek, dan wujud produk utuh',
+      reason: 'Produk sebagai solusi: tampilkan pertama kali produk terbungkus/dibuka beserta label & identitas merek',
       prefersMode: 'demo',
     };
   }
@@ -1158,8 +1171,8 @@ export function classifyAffiliateStoryPillar(params: {
     return {
       pillar: 'penjelasan_produk',
       reason: prefersDemoFunc
-        ? 'Penjelasan produk (fungsi): tampilkan produk sedang digunakan/diuji secara nyata dan informatif'
-        : 'Penjelasan produk (detail): sorot close-up bagian penting, tekstur bahan, jahitan, dan material',
+        ? 'Detail & manfaat (fungsi): tampilkan produk sedang digunakan/diuji secara nyata dan informatif'
+        : 'Detail & fitur produk: sorot close-up jarak dekat bagian penting, tekstur bahan, jahitan, dan material',
       prefersMode: prefersDemoFunc ? 'demo' : 'detail',
     };
   }
@@ -1167,16 +1180,99 @@ export function classifyAffiliateStoryPillar(params: {
   if (ratio <= 0.42 && (/\b(masalah|solusi|rekomendasi|wajib\s+punya|kenapa|pilih)\b/.test(`${roleLow} ${textLow}`) || mentionsProd)) {
     return {
       pillar: 'solusi_produk',
-      reason: 'Pengenalan produk & identitas merek: perkenalkan produk sebagai jawaban masalah audiens',
+      reason: 'Produk sebagai solusi: perkenalkan produk & identitas merek sebagai jawaban masalah audiens',
       prefersMode: 'demo',
     };
   }
 
   return {
     pillar: 'penjelasan_produk',
-    reason: 'Penjelasan produk: tunjukkan visual informatif detail/pemakaian produk sesuai narasi',
+    reason: 'Detail produk: tunjukkan visual informatif jarak dekat / pemakaian produk sesuai narasi',
     prefersMode: 'detail',
   };
+}
+
+/**
+ * Idea-Unit Editing evaluator: returns true when two consecutive narration clauses
+ * convey the same visual subject/claim so the editor should HOLD the current shot
+ * instead of needlessly switching to a new clip mid-message.
+ */
+export function shouldMergeSameVisualIdea(
+  prev: {
+    teks?: string | null;
+    pillar?: string | null;
+    objek_fokus?: string[];
+    aksi_bukti?: string[];
+    label_bukti?: string[];
+    kata_visual?: string[];
+    shot_grammar?: string | null;
+  },
+  curr: {
+    teks?: string | null;
+    pillar?: string | null;
+    objek_fokus?: string[];
+    aksi_bukti?: string[];
+    label_bukti?: string[];
+    kata_visual?: string[];
+    shot_grammar?: string | null;
+  }
+): boolean {
+  const prevPillar = String(prev.pillar || '').toLowerCase();
+  const currPillar = String(curr.pillar || '').toLowerCase();
+  if (prevPillar && currPillar && prevPillar !== currPillar) {
+    return false;
+  }
+
+  const prevEntities = expandSharedSemanticTokens([
+    ...(prev.objek_fokus || []),
+    ...(prev.aksi_bukti || []),
+    ...(prev.label_bukti || []),
+  ]);
+  const currEntities = expandSharedSemanticTokens([
+    ...(curr.objek_fokus || []),
+    ...(curr.aksi_bukti || []),
+    ...(curr.label_bukti || []),
+  ]);
+
+  let entityOverlap = 0;
+  currEntities.forEach((tok) => {
+    if (prevEntities.has(tok)) entityOverlap++;
+  });
+  if (entityOverlap >= 1 && currEntities.size <= 3) return true;
+  if (entityOverlap >= 2) return true;
+
+  // Check if next clause is a demonstrative continuation ("ini", "dia", "jadinya", "makanya", "bikin")
+  const currTextLow = String(curr.teks || '').trim().toLowerCase();
+  const isContinuation = /^(jadi|jadinya|nah\s+ini|bikin|membuat|dan\s+|plus|apalagi|bahkan|soalnya|karena|rasanya|enak\s+banget|nyaman\s+banget)\b/.test(
+    currTextLow
+  );
+  if (isContinuation && (prevPillar === currPillar || !currPillar)) {
+    return true;
+  }
+
+  const prevVis = expandSharedSemanticTokens(prev.kata_visual || []);
+  const currVis = expandSharedSemanticTokens(curr.kata_visual || []);
+  if (prevVis.size > 0 && currVis.size > 0) {
+    let hit = 0;
+    currVis.forEach((t) => {
+      if (prevVis.has(t)) hit++;
+    });
+    const minSz = Math.min(prevVis.size, currVis.size);
+    if (minSz > 0 && hit / minSz >= 0.45) {
+      return true;
+    }
+  }
+
+  if (
+    prev.shot_grammar &&
+    prev.shot_grammar !== 'neutral' &&
+    prev.shot_grammar === curr.shot_grammar &&
+    currEntities.size === 0
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export interface DualFootageCandidateInput {

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { jalankanPerintah } from "./ffmpeg.ts";
+import { jalankanPerintah, verifikasiTigaTitikKlip } from "./ffmpeg.ts";
 import type { Rencana, SlotRencana, ValidasiResult } from "./types.ts";
 
 export interface PostQcSegment {
@@ -121,70 +121,103 @@ export function findImpactedSlotIndices(
 }
 
 /**
- * Attempts a single bounded repair on slots hit by post-render freeze/black defects.
+ * Detects slots whose boundary slices through the middle of a spoken word.
+ */
+export function findMidWordCutSlotIndices(slots: SlotRencana[]): number[] {
+  const impacted: number[] = [];
+  for (let i = 1; i < slots.length; i++) {
+    const prev = slots[i - 1];
+    const curr = slots[i];
+    if (!prev || !curr || curr.hold_with_prev) continue;
+    const cut = Number(curr.mulai || 0);
+    const wordsToCheck = [
+      ...(Array.isArray(prev.kata) ? prev.kata : []),
+      ...(Array.isArray(curr.kata) ? curr.kata : []),
+    ];
+    const slicesWord = wordsToCheck.some((w) => {
+      const ws = Number(w.mulai);
+      const we = Number(w.akhir);
+      return Number.isFinite(ws) && Number.isFinite(we) && cut > ws + 0.045 && cut < we - 0.045;
+    });
+    if (slicesWord) impacted.push(i);
+  }
+  return impacted;
+}
+
+/**
+ * Finds affiliate slots explicitly lacking visible product (excluding pain/problem intro slots).
+ */
+export function findAffiliateNoProductSlotIndices(slots: SlotRencana[]): {
+  noProductSlots: number[];
+  unusableFallbackSlots: number[];
+} {
+  const noProductSlots: number[] = [];
+  const unusableFallbackSlots: number[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (!s) continue;
+    if (s.unusable_fallback) unusableFallbackSlots.push(i);
+    const isProblemSlot = /\b(masalah|problem|pain)\b/i.test(String(s.peran_alur || ""));
+    if (s.has_product_visible === false && !isProblemSlot) {
+      noProductSlots.push(i);
+    }
+  }
+  return { noProductSlots, unusableFallbackSlots };
+}
+
+/**
+ * Attempts a single bounded repair on slots hit by post-render freeze/black/no-product defects.
+ * Only replaces with verified product-visible alternatives (never blindly shifts into unverified frames).
  */
 export function repairImpactedSlotsForPostQc(
   rencana: Rencana,
   impactedIndices: number[]
 ): number[] {
   const slots = rencana.slot || [];
-  const videos = rencana.video_sumber || [];
   if (!slots.length || !impactedIndices.length) return [];
-  const videoMap = new Map(videos.map((v) => [Number(v.id), v] as const));
   const repaired: number[] = [];
 
   for (const idx of impactedIndices) {
     const s = slots[idx];
     if (!s || s.terkunci) continue;
 
-    let fixed = false;
     const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-    const alt = alts.find(
-      (c) =>
-        Number(c.video_id) !== Number(s.video_id) ||
-        Math.abs(Number(c.sumber_mulai || 0) - Number(s.sumber_mulai || 0)) >= 0.8
-    );
+    const allowAbsent = /\b(masalah|problem|pain)\b/i.test(String(s.peran_alur || ""));
+    const isDifferentAlt = (c: (typeof alts)[number]) =>
+      Number(c.video_id) !== Number(s.video_id) ||
+      Math.abs(Number(c.sumber_mulai || 0) - Number(s.sumber_mulai || 0)) >= 0.8;
 
-    if (alt) {
-      s.video_id = Number(alt.video_id);
-      s.video_file = alt.video_file;
-      if (alt.video_path) s.video_path = alt.video_path;
-      s.sumber_mulai = Number(alt.sumber_mulai || 0);
-      s.sumber_durasi = Number(alt.sumber_durasi || s.durasi || 1);
-      if (alt.kategori_media) s.kategori_media = alt.kategori_media;
-      if (alt.jenis_bidikan) s.jenis_bidikan = alt.jenis_bidikan;
-      s.hold_with_prev = false;
-      s.visual_hold_group_id = null;
-      s.alasan = `Post-QC Auto-Fix: ganti ke ${alt.video_file}`;
-      fixed = true;
-    } else {
-      const vid = videoMap.get(Number(s.video_id));
-      const vidDur = Number(vid?.durasi || 0);
-      const curStart = Number(s.sumber_mulai || 0);
-      const span = Math.max(0.4, Math.min(vidDur || 2, Number(s.sumber_durasi || s.durasi || 1)));
-      if (vidDur > span + 0.8) {
-        const nextStart =
-          curStart + span + 0.6 <= vidDur - span
-            ? curStart + span * 0.6
-            : Math.max(0, curStart - 0.8);
-        if (Math.abs(nextStart - curStart) >= 0.35) {
-          s.sumber_mulai = Number(nextStart.toFixed(3));
-          s.sumber_durasi = Number(Math.min(span, vidDur - nextStart).toFixed(3));
-          s.hold_with_prev = false;
-          s.visual_hold_group_id = null;
-          s.alasan = `Post-QC Auto-Fix: geser ke ${nextStart.toFixed(1)}s`;
-          fixed = true;
-        }
-      }
-    }
+    const alt =
+      alts.find(
+        (c) =>
+          isDifferentAlt(c) &&
+          (allowAbsent || c.has_product_visible !== false) &&
+          c.status_bukti !== "perlu_cek"
+      ) ||
+      alts.find((c) => isDifferentAlt(c) && (allowAbsent || c.has_product_visible !== false));
 
-    if (fixed) {
-      if (idx + 1 < slots.length && slots[idx + 1].hold_with_prev) {
-        slots[idx + 1].hold_with_prev = false;
-        slots[idx + 1].visual_hold_group_id = null;
-      }
-      repaired.push(idx);
+    if (!alt) continue;
+
+    s.video_id = Number(alt.video_id);
+    s.video_file = alt.video_file;
+    if (alt.video_path) s.video_path = alt.video_path;
+    s.sumber_mulai = Number(alt.sumber_mulai || 0);
+    s.sumber_durasi = Number(alt.sumber_durasi || s.durasi || 1);
+    if (alt.kategori_media) s.kategori_media = alt.kategori_media;
+    if (alt.jenis_bidikan) s.jenis_bidikan = alt.jenis_bidikan;
+    if (typeof alt.has_product_visible === "boolean") {
+      s.has_product_visible = alt.has_product_visible;
     }
+    s.unusable_fallback = false;
+    s.hold_with_prev = false;
+    s.visual_hold_group_id = null;
+    s.alasan = `Post-QC Auto-Fix: ganti ke ${alt.video_file}`;
+
+    if (idx + 1 < slots.length && slots[idx + 1].hold_with_prev) {
+      slots[idx + 1].hold_with_prev = false;
+      slots[idx + 1].visual_hold_group_id = null;
+    }
+    repaired.push(idx);
   }
 
   return repaired;
@@ -282,7 +315,30 @@ export async function inspectRenderedVideoQuality(params: {
   ).length;
   const kalimatTerjaga = slots.length > 0 && slots.every((s) => s.sentence_complete !== false);
 
-  const criticalSlotIndices = findImpactedSlotIndices(slots, freezeSegments, blackSegments);
+  const criticalSlotSet = new Set(findImpactedSlotIndices(slots, freezeSegments, blackSegments));
+  const { noProductSlots, unusableFallbackSlots } = findAffiliateNoProductSlotIndices(slots);
+  const midWordCutSlots = findMidWordCutSlotIndices(slots);
+  const edgeDefectSlots: number[] = [];
+
+  if (!skipFullFrameScan && fs.existsSync(outputPath) && slots.length > 0 && slots.length <= 24) {
+    for (let i = 0; i < slots.length; i++) {
+      const sl = slots[i];
+      const sa = Number(sl.mulai || 0);
+      const sb = Math.min(durVideo, Number(sl.akhir || sa + Number(sl.durasi || 0.5)));
+      if (sb - sa < 0.45) continue;
+      const check = await verifikasiTigaTitikKlip(outputPath, sa, sb).catch(() => null);
+      if (check && (check.startBad || check.midBad || check.endBad)) {
+        edgeDefectSlots.push(i);
+        if (!sl.terkunci && check.midBad) criticalSlotSet.add(i);
+      }
+    }
+  }
+
+  for (const idx of noProductSlots) {
+    if (!slots[idx]?.terkunci) criticalSlotSet.add(idx);
+  }
+  const criticalSlotIndices = Array.from(criticalSlotSet).sort((a, b) => a - b);
+
   const severeFreezeCount = freezeSegments.filter((f) => f.duration >= 0.45).length;
   const severeBlackCount = blackSegments.filter((b) => b.duration >= 0.12).length;
 
@@ -290,6 +346,10 @@ export async function inspectRenderedVideoQuality(params: {
   if (selisihAv > 0.2) skor -= Math.min(25, Math.round((selisihAv - 0.15) * 35));
   skor -= severeFreezeCount * 16;
   skor -= severeBlackCount * 20;
+  skor -= noProductSlots.length * 18;
+  skor -= unusableFallbackSlots.length * 10;
+  skor -= midWordCutSlots.length * 6;
+  skor -= edgeDefectSlots.length * 5;
   if (!kalimatTerjaga) skor -= 8;
   if (
     validasiPraRender?.dual_footage_validation?.wajib_dua_kategori &&
@@ -315,6 +375,26 @@ export async function inspectRenderedVideoQuality(params: {
       catatan.push(`Terdeteksi ${severeBlackCount} segmen frame hitam/kosong.`);
     }
   }
+  if (noProductSlots.length > 0) {
+    catatan.push(
+      `PERINGATAN AFFILIATE: ${noProductSlots.length} slot tidak menampakkan produk (${noProductSlots.map((i) => `#${i + 1}`).join(", ")}).`
+    );
+  }
+  if (unusableFallbackSlots.length > 0) {
+    catatan.push(
+      `Peringatan: ${unusableFallbackSlots.length} slot memakai klip cadangan karena kekurangan footage produk tajam.`
+    );
+  }
+  if (midWordCutSlots.length > 0) {
+    catatan.push(
+      `Terdeteksi ${midWordCutSlots.length} potongan visual mendekati tengah kata (${midWordCutSlots.map((i) => `#${i + 1}`).join(", ")}).`
+    );
+  }
+  if (edgeDefectSlots.length > 0) {
+    catatan.push(
+      `Terdeteksi ${edgeDefectSlots.length} slot dengan tepi gelap/datar pada pemeriksaan 3-titik.`
+    );
+  }
   if (repairedSlots && repairedSlots.length > 0) {
     catatan.push(
       `Auto-repair (${repairAttempts || 1}x) memperbaiki ${repairedSlots.length} slot bermasalah sebelum ekspor ulang.`
@@ -325,6 +405,7 @@ export async function inspectRenderedVideoQuality(params: {
     selisihAv <= 0.25 &&
       severeBlackCount === 0 &&
       severeFreezeCount === 0 &&
+      noProductSlots.length === 0 &&
       skor >= 75
   );
 
@@ -340,6 +421,10 @@ export async function inspectRenderedVideoQuality(params: {
       demo_terpakai: demoTerpakai,
       detail_terpakai: detailTerpakai,
       kalimat_terjaga: kalimatTerjaga,
+      ...(noProductSlots.length > 0 ? { no_product_slots: noProductSlots } : {}),
+      ...(unusableFallbackSlots.length > 0 ? { unusable_fallback_slots: unusableFallbackSlots } : {}),
+      ...(midWordCutSlots.length > 0 ? { mid_word_cut_slots: midWordCutSlots } : {}),
+      ...(edgeDefectSlots.length > 0 ? { edge_defect_slots: edgeDefectSlots } : {}),
       ...(repairedSlots && repairedSlots.length > 0 ? { repaired_slots: repairedSlots } : {}),
       catatan,
     },

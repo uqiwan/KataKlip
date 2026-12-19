@@ -945,16 +945,24 @@ export async function deteksiJedaMikroDanEnergi(
       }
       rmsArr.push(Math.sqrt(sq / winSamples));
     }
-    const active = rmsArr.filter((r) => r > 0.003).sort((a, b) => a - b);
-    const med = active.length ? active[Math.floor(active.length * 0.5)] : 0.02;
-    const dipThresh = Math.max(0.0035, med * 0.16);
+    const sortedRms = [...rmsArr].sort((a, b) => a - b);
+    const noiseFloor = sortedRms.length
+      ? sortedRms[Math.floor(sortedRms.length * 0.1)]
+      : 0.002;
+    const active = sortedRms.filter((r) => r > Math.max(0.004, noiseFloor * 2.2));
+    const speechMed = active.length ? active[Math.floor(active.length * 0.5)] : 0.02;
+    // Adaptive threshold anchored between room noise floor and median speech level
+    const dipThresh = Math.max(
+      0.0035,
+      Math.min(speechMed * 0.24, Math.max(noiseFloor * 1.65, speechMed * 0.14))
+    );
     let dipStart: number | null = null;
     for (let idx = 0; idx < rmsArr.length; idx++) {
       const t = idx * 0.020;
       if (rmsArr[idx] <= dipThresh) {
         if (dipStart === null) dipStart = t;
       } else if (dipStart !== null) {
-        if (t - dipStart >= 0.075) {
+        if (t - dipStart >= 0.085) {
           valleys.push({
             start: Number(dipStart.toFixed(3)),
             end: Number(t.toFixed(3)),
@@ -963,7 +971,7 @@ export async function deteksiJedaMikroDanEnergi(
         dipStart = null;
       }
     }
-    if (dipStart !== null && durAudio - dipStart >= 0.08) {
+    if (dipStart !== null && durAudio - dipStart >= 0.085) {
       valleys.push({
         start: Number(dipStart.toFixed(3)),
         end: Number(durAudio.toFixed(3)),
@@ -974,7 +982,7 @@ export async function deteksiJedaMikroDanEnergi(
   }
 
   const combined = [...macroSilences, ...microSilences, ...valleys]
-    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + 0.06)
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start + 0.065)
     .sort((a, b) => a.start - b.start);
 
   const merged: Array<{ start: number; end: number }> = [];
@@ -987,6 +995,159 @@ export async function deteksiJedaMikroDanEnergi(
     }
   }
   return merged;
+}
+
+/**
+ * Detects hard scene cuts / sudden whip-pan transitions inside a source video
+ * using FFmpeg's `select='gt(scene,threshold)'` metadata output.
+ */
+export async function deteksiShotBoundariesFFmpeg(
+  videoPath: string,
+  durasi: number,
+  threshold = 0.28
+): Promise<number[]> {
+  if (!videoPath || !fs.existsSync(videoPath) || durasi < 0.8) return [];
+  const safeThresh = Math.max(0.18, Math.min(0.6, threshold));
+  try {
+    const { stderr } = await jalankanPerintah(
+      "ffmpeg",
+      [
+        "-v",
+        "info",
+        "-i",
+        videoPath,
+        "-an",
+        "-vf",
+        `scale=160:-2,select='gt(scene,${safeThresh.toFixed(2)})',showinfo`,
+        "-f",
+        "null",
+        "-",
+      ],
+      undefined,
+      { timeoutMs: 14_000 }
+    );
+    const cuts: number[] = [];
+    const lines = String(stderr || "").split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/pts_time:\s*([0-9]+(?:\.[0-9]+)?)/i);
+      if (!m) continue;
+      const t = Number(m[1]);
+      if (Number.isFinite(t) && t > 0.12 && t < durasi - 0.12) {
+        if (!cuts.length || t - cuts[cuts.length - 1] >= 0.25) {
+          cuts.push(Number(t.toFixed(3)));
+        }
+      }
+    }
+    return cuts;
+  } catch {
+    return [];
+  }
+}
+
+export interface ThreePointCheckResult {
+  passed: boolean;
+  startBad: boolean;
+  midBad: boolean;
+  endBad: boolean;
+  trimStartSec: number;
+  trimEndSec: number;
+  reason: string | null;
+}
+
+/**
+ * Fast 3-point edge verification (12%, 50%, 88%) over a candidate slice using raw gray frames
+ * to detect black frames, blown-out flashes, or sudden blank/empty-wall dips at slice edges.
+ */
+export async function verifikasiTigaTitikKlip(
+  videoPath: string,
+  startSec: number,
+  endSec: number
+): Promise<ThreePointCheckResult> {
+  const dur = Math.max(0.25, endSec - startSec);
+  const defaultOk: ThreePointCheckResult = {
+    passed: true,
+    startBad: false,
+    midBad: false,
+    endBad: false,
+    trimStartSec: startSec,
+    trimEndSec: endSec,
+    reason: null,
+  };
+  if (!videoPath || !fs.existsSync(videoPath) || dur < 0.45) return defaultOk;
+
+  const sampleAt = async (tSec: number): Promise<{ luma: number; contrast: number } | null> => {
+    try {
+      const buf = await jalankanPerintahBuffer(
+        "ffmpeg",
+        [
+          "-v",
+          "error",
+          "-ss",
+          Math.max(0, tSec).toFixed(3),
+          "-i",
+          videoPath,
+          "-frames:v",
+          "1",
+          "-vf",
+          "scale=48:48:flags=area,format=gray",
+          "-f",
+          "rawvideo",
+          "-",
+        ],
+        6_000
+      );
+      if (buf.length < 48 * 48) return null;
+      let sum = 0;
+      let sq = 0;
+      const n = 48 * 48;
+      for (let i = 0; i < n; i++) {
+        const v = buf[i] / 255;
+        sum += v;
+        sq += v * v;
+      }
+      const mean = sum / n;
+      const variance = Math.max(0, sq / n - mean * mean);
+      return { luma: mean, contrast: Math.sqrt(variance) };
+    } catch {
+      return null;
+    }
+  };
+
+  const tStart = startSec + dur * 0.1;
+  const tMid = startSec + dur * 0.5;
+  const tEnd = startSec + dur * 0.9;
+  const [sStat, mStat, eStat] = await Promise.all([
+    sampleAt(tStart),
+    sampleAt(tMid),
+    sampleAt(tEnd),
+  ]);
+
+  const isPointBad = (p: { luma: number; contrast: number } | null) =>
+    p != null && (p.luma < 0.08 || p.luma > 0.94 || p.contrast < 0.035);
+
+  const startBad = isPointBad(sStat);
+  const midBad = isPointBad(mStat);
+  const endBad = isPointBad(eStat);
+
+  if (!startBad && !midBad && !endBad) return defaultOk;
+
+  const trimStartSec = startBad && !midBad ? Number(Math.min(endSec - 0.5, startSec + dur * 0.18).toFixed(3)) : startSec;
+  const trimEndSec = endBad && !midBad ? Number(Math.max(trimStartSec + 0.5, endSec - dur * 0.18).toFixed(3)) : endSec;
+
+  const reasons: string[] = [];
+  if (startBad) reasons.push("awal gelap/kosong");
+  if (midBad) reasons.push("tengah gelap/kosong");
+  if (endBad) reasons.push("akhir gelap/kosong");
+
+  return {
+    passed: !midBad && (!startBad || !endBad),
+    startBad,
+    midBad,
+    endBad,
+    trimStartSec,
+    trimEndSec,
+    reason: reasons.join(", "),
+  };
 }
 
 export async function deteksiAdeganVideo(
@@ -2466,7 +2627,12 @@ export async function generateTimestampedStoryboardSheet(params: {
 }
 
 export async function generateTimelineSlotsContactStrip(params: {
-  slots: Array<{ slotIdx: number; videoPath: string; timestampSec: number }>;
+  slots: Array<{
+    slotIdx: number;
+    videoPath: string;
+    timestampSec: number;
+    timestampsSec?: number[];
+  }>;
   outJpgPath: string;
   maxSlots?: number;
 }): Promise<{
@@ -2482,31 +2648,68 @@ export async function generateTimelineSlotsContactStrip(params: {
 
   try {
     fs.mkdirSync(path.dirname(outJpgPath), { recursive: true });
-    const cols = Math.min(4, valid.length);
+    const hasTriplet = valid.some(
+      (s) => Array.isArray(s.timestampsSec) && s.timestampsSec.length >= 2
+    );
+    const cols = hasTriplet ? Math.min(2, valid.length) : Math.min(4, valid.length);
     const rows = Math.max(1, Math.ceil(valid.length / cols));
     const args: string[] = ["-y"];
     const filterParts: string[] = [];
     const concatInputs: string[] = [];
     const mapLabels: string[] = [];
 
+    let inputIdx = 0;
     valid.forEach((s, idx) => {
-      const ts = Math.max(0, Number(s.timestampSec || 0));
-      args.push("-ss", ts.toFixed(3), "-i", s.videoPath);
-      filterParts.push(
-        `[${idx}:v]trim=frames=1,scale=200:280:force_original_aspect_ratio=increase,crop=200:280,pad=206:286:3:3:color=#0B1020,setsar=1[v${idx}]`
-      );
-      concatInputs.push(`[v${idx}]`);
+      const rawTimes =
+        Array.isArray(s.timestampsSec) && s.timestampsSec.length >= 2
+          ? s.timestampsSec.slice(0, 3).map((t) => Math.max(0, Number(t || 0)))
+          : [Math.max(0, Number(s.timestampSec || 0))];
+
       const row = Math.floor(idx / cols) + 1;
       const col = (idx % cols) + 1;
-      mapLabels.push(
-        `Kotak #${idx + 1} (baris ${row}, kol ${col}) = Slot #${s.slotIdx} (${path.basename(s.videoPath)} @ ${ts.toFixed(2)}s)`
-      );
+
+      if (hasTriplet) {
+        const subLabels: string[] = [];
+        const paddedTimes =
+          rawTimes.length === 3
+            ? rawTimes
+            : rawTimes.length === 2
+              ? [rawTimes[0], (rawTimes[0] + rawTimes[1]) / 2, rawTimes[1]]
+              : [rawTimes[0], rawTimes[0], rawTimes[0]];
+
+        paddedTimes.forEach((ts, fi) => {
+          args.push("-ss", ts.toFixed(3), "-i", s.videoPath);
+          const lbl = `[f${idx}_${fi}]`;
+          filterParts.push(
+            `[${inputIdx}:v]trim=frames=1,scale=136:210:force_original_aspect_ratio=increase,crop=136:210,setsar=1${lbl}`
+          );
+          subLabels.push(lbl);
+          inputIdx++;
+        });
+        filterParts.push(
+          `${subLabels.join("")}hstack=inputs=3,pad=416:218:4:4:color=#0B1020,setsar=1[v${idx}]`
+        );
+        mapLabels.push(
+          `Kotak #${idx + 1} (baris ${row}, kol ${col}) = Slot #${s.slotIdx} (${path.basename(s.videoPath)} | awal ${paddedTimes[0].toFixed(2)}s, tengah ${paddedTimes[1].toFixed(2)}s, akhir ${paddedTimes[2].toFixed(2)}s)`
+        );
+      } else {
+        const ts = rawTimes[0];
+        args.push("-ss", ts.toFixed(3), "-i", s.videoPath);
+        filterParts.push(
+          `[${inputIdx}:v]trim=frames=1,scale=200:280:force_original_aspect_ratio=increase,crop=200:280,pad=206:286:3:3:color=#0B1020,setsar=1[v${idx}]`
+        );
+        inputIdx++;
+        mapLabels.push(
+          `Kotak #${idx + 1} (baris ${row}, kol ${col}) = Slot #${s.slotIdx} (${path.basename(s.videoPath)} @ ${ts.toFixed(2)}s)`
+        );
+      }
+      concatInputs.push(`[v${idx}]`);
     });
 
     const filterComplex = `${filterParts.join(";")};${concatInputs.join("")}concat=n=${valid.length}:v=1:a=0,tile=${cols}x${rows}[out]`;
     args.push("-an", "-filter_complex", filterComplex, "-map", "[out]", "-frames:v", "1", "-q:v", "4", outJpgPath);
 
-    await jalankanPerintah("ffmpeg", args, undefined, { timeoutMs: 18_000 });
+    await jalankanPerintah("ffmpeg", args, undefined, { timeoutMs: 26_000 });
     if (!fs.existsSync(outJpgPath) || fs.statSync(outJpgPath).size < 256) {
       return null;
     }
@@ -2918,14 +3121,14 @@ export async function analisisSinyalUnitVideo(params: {
     );
 
     const hasMacroTexture =
-      avgCenterSharp >= 0.22 || macroDetailQuality >= 0.42 || avgEdgeDensity >= 0.08;
+      avgCenterSharp >= 0.29 || (macroDetailQuality >= 0.48 && avgEdgeDensity >= 0.11);
     const isUnusable =
       avgLuma < 0.09 ||
       avgLuma > 0.94 ||
       avgClipped >= 0.52 ||
-      (avgSharp < 0.14 && avgCenterSharp < 0.16) ||
-      shakeRatio > 0.7 ||
-      (freezeRatio >= 0.92 && avgMotion < 0.025 && avgSharp < 0.24 && !hasMacroTexture);
+      (avgSharp < 0.16 && avgCenterSharp < 0.19) ||
+      shakeRatio > 0.65 ||
+      (freezeRatio >= 0.9 && avgMotion < 0.025 && avgSharp < 0.28 && !hasMacroTexture);
 
     const isActionPeak =
       !isUnusable &&
