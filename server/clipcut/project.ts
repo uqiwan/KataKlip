@@ -1,0 +1,855 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  EKSTENSI_AUDIO,
+  EKSTENSI_SKRIP,
+  EKSTENSI_VIDEO,
+  EKSTENSI_VIDEO_MASUK,
+  FOLDER_UTAMA,
+  PRESET_KATEGORI_PRODUK,
+  VERSI_SKEMA_RENCANA,
+  resolusiOutputDefault,
+  resolusiWorkspaceDefault,
+} from "./config.ts";
+import {
+  deteksiInfoVideo,
+  durasiFile,
+  ensureRenderableVideoFile,
+  hasValidVideoStream,
+} from "./ffmpeg.ts";
+import type {
+  GagaswaraScriptBlueprint,
+  InfoProyek,
+  InfoVideo,
+  KonfigurasiData,
+  OverlayInfo,
+  Rencana,
+  SlotRencana,
+} from "./types.ts";
+import { atomicWriteJsonSync } from "./utils/fs_safe.ts";
+
+const ABAIKAN_FOLDER = new Set([
+  "editor",
+  "bgm",
+  "client",
+  "node_modules",
+  "tests",
+  "frames",
+  "src",
+  "dist",
+  "public",
+  "workspace",
+  "output",
+]);
+
+export function daftarFolderProyek(folderUtama?: string | null): string[] {
+  const akar = path.resolve(folderUtama || resolusiWorkspaceDefault());
+  if (!fs.existsSync(akar)) return [];
+  return fs
+    .readdirSync(akar)
+    .filter((d) => {
+      if (d.startsWith(".") || d.startsWith("_") || ABAIKAN_FOLDER.has(d)) return false;
+      const full = path.join(akar, d);
+      return fs.existsSync(full) && fs.statSync(full).isDirectory();
+    })
+    .sort((a, b) => a.localeCompare(b));
+}
+
+export function namaProyekBerikutnya(folderWorkspace?: string | null): string {
+  const daftar = daftarFolderProyek(folderWorkspace);
+  let maks = 0;
+  for (const d of daftar) {
+    const m = d.trim().match(/^projek_(\d+)$/i);
+    if (m) {
+      maks = Math.max(maks, parseInt(m[1], 10));
+    }
+  }
+  return `projek_${String(maks + 1).padStart(3, "0")}`;
+}
+
+export function pastikanProyekAwal(
+  folderWorkspace?: string | null,
+  proyekAwal?: string | null
+): string {
+  const akar = path.resolve(folderWorkspace || resolusiWorkspaceDefault());
+  fs.mkdirSync(akar, { recursive: true });
+  const daftar = daftarFolderProyek(akar);
+  if (proyekAwal && daftar.includes(proyekAwal)) return proyekAwal;
+  if (!daftar.length) {
+    const awal = "projek_001";
+    fs.mkdirSync(path.join(akar, awal), { recursive: true });
+    return awal;
+  }
+  return daftar[0];
+}
+
+export function selesaikanFolderProyek(
+  namaAtauPath: string,
+  folderUtama?: string | null
+): string {
+  const kandidat = namaAtauPath.trim();
+  const akarWs = path.resolve(folderUtama || resolusiWorkspaceDefault());
+  const paths = [kandidat, path.join(akarWs, kandidat)];
+  if (path.resolve(FOLDER_UTAMA) !== akarWs) {
+    paths.push(path.join(FOLDER_UTAMA, kandidat));
+  }
+  for (const p of paths) {
+    if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+      return path.resolve(p);
+    }
+  }
+  throw new Error(`Folder proyek '${namaAtauPath}' tidak ditemukan.`);
+}
+
+export function pathOutputProyek(
+  namaProyek: string,
+  folderProyek: string,
+  outputDir?: string | null,
+  outputKustom?: string | null,
+  campaignSubdir?: string | null
+): string {
+  if (outputKustom && path.isAbsolute(outputKustom)) {
+    const outAbs = path.resolve(outputKustom);
+    fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+    return outAbs;
+  }
+  const targetDir = outputDir !== undefined && outputDir !== null ? outputDir : resolusiOutputDefault();
+  if (targetDir) {
+    const dirAbs = campaignSubdir
+      ? path.resolve(targetDir, campaignSubdir)
+      : path.resolve(targetDir);
+    fs.mkdirSync(dirAbs, { recursive: true });
+    const fileName = outputKustom
+      ? path.basename(outputKustom)
+      : campaignSubdir
+        ? `${namaProyek}.mp4`
+        : `hasil_${namaProyek}.mp4`;
+    return path.join(dirAbs, fileName);
+  }
+  const fallbackName = outputKustom ? path.basename(outputKustom) : `hasil_${namaProyek}.mp4`;
+  return path.join(path.resolve(folderProyek), fallbackName);
+}
+
+export function bacaNamaProdukTxt(folder: string): string | null {
+  const p = path.join(folder, "produk.txt");
+  if (fs.existsSync(p)) {
+    const first = fs.readFileSync(p, "utf8").split(/\r?\n/)[0]?.trim();
+    if (first) return first;
+  }
+  return null;
+}
+
+export function bacaGagaswaraBlueprint(folder: string): GagaswaraScriptBlueprint | null {
+  const p = path.join(folder, "gagaswara_blueprint.json");
+  if (!fs.existsSync(p) || !fs.statSync(p).isFile()) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as GagaswaraScriptBlueprint;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.segments)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function bacaSkripNarasi(folder: string): { path: string | null; teks: string } {
+  const prioritas = ["skrip.srt", "skrip.txt", "narasi.txt", "script.txt"];
+  for (const nama of prioritas) {
+    const p = path.join(folder, nama);
+    if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+      try {
+        return { path: path.resolve(p), teks: fs.readFileSync(p, "utf8").trim() };
+      } catch {
+        return { path: path.resolve(p), teks: "" };
+      }
+    }
+  }
+  const abaikanTxt = new Set(["produk.txt", "requirements.txt", "laporan_lingkungan.txt"]);
+  for (const nama of fs.readdirSync(folder).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))) {
+    if (nama.startsWith(".") || abaikanTxt.has(nama.toLowerCase())) continue;
+    if (EKSTENSI_SKRIP.has(path.extname(nama.toLowerCase()))) {
+      const p = path.join(folder, nama);
+      if (fs.statSync(p).isFile()) {
+        try {
+          return { path: path.resolve(p), teks: fs.readFileSync(p, "utf8").trim() };
+        } catch {
+          return { path: path.resolve(p), teks: "" };
+        }
+      }
+    }
+  }
+  return { path: null, teks: "" };
+}
+
+export function muatInfoProyek(folderProyek: string): InfoProyek {
+  const absFolder = path.resolve(folderProyek);
+  const nama = path.basename(absFolder);
+  const proyekJson = path.join(absFolder, "proyek.json");
+  let data: Record<string, any> = {};
+  let sumber: string | null = null;
+
+  if (fs.existsSync(proyekJson)) {
+    data = JSON.parse(fs.readFileSync(proyekJson, "utf8"));
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      throw new Error("Isi proyek.json harus berupa objek JSON.");
+    }
+    sumber = proyekJson;
+  }
+
+  const gagaswaraBlueprint = bacaGagaswaraBlueprint(absFolder);
+
+  let namaProduk: string | null =
+    (typeof gagaswaraBlueprint?.product_name === "string" && gagaswaraBlueprint.product_name.trim()
+      ? gagaswaraBlueprint.product_name.trim()
+      : null) ||
+    (typeof data.nama_produk === "string" ? data.nama_produk.trim() || null : null);
+  if (!namaProduk) {
+    namaProduk = bacaNamaProdukTxt(absFolder);
+  }
+
+  const pengaturan: Record<string, any> = { ...(data.pengaturan || {}) };
+  if (data.bahasa && !pengaturan.bahasa) {
+    pengaturan.bahasa = data.bahasa;
+  }
+
+  const kunciMeta = new Set([
+    "nama_produk",
+    "kategori_produk",
+    "daftar_bukti",
+    "hook_text",
+    "hook_text_override",
+    "cta_text",
+    "cta_alasan",
+    "bahasa",
+    "pengaturan",
+    "preset",
+    "hook_varian",
+    "strategi_hook",
+    "strategi_cta",
+    "social_caption",
+    "hashtags",
+    "angle",
+    "comment_starters",
+    "media_roles",
+    "larang_pakai_ulang_ketat",
+  ]);
+  for (const [k, v] of Object.entries(data)) {
+    if (!kunciMeta.has(k)) {
+      pengaturan[k] = v;
+    }
+  }
+
+  const daftarBukti =
+    Array.isArray(gagaswaraBlueprint?.daftar_bukti) && gagaswaraBlueprint.daftar_bukti.length > 0
+      ? gagaswaraBlueprint.daftar_bukti.map(String).filter(Boolean)
+      : Array.isArray(data.daftar_bukti)
+        ? data.daftar_bukti.map(String)
+        : [];
+  const hookVarianRaw = Array.isArray(data.hook_varian)
+    ? data.hook_varian
+    : data.hook_varian
+      ? [String(data.hook_varian)]
+      : [];
+  const hookVarian = hookVarianRaw.map((x) => String(x).trim()).filter(Boolean);
+
+  const presetNama = String(data.preset || "").trim().toLowerCase() || null;
+  let kategori =
+    (typeof gagaswaraBlueprint?.product_category === "string" &&
+    gagaswaraBlueprint.product_category.trim()
+      ? gagaswaraBlueprint.product_category.trim()
+      : null) ||
+    data.kategori_produk ||
+    null;
+  let daftarBuktiFinal = [...daftarBukti];
+
+  if (presetNama && PRESET_KATEGORI_PRODUK[presetNama]) {
+    const pDef = PRESET_KATEGORI_PRODUK[presetNama];
+    if (!kategori) kategori = pDef.kategori_produk;
+    if (!daftarBuktiFinal.length) daftarBuktiFinal = [...pDef.daftar_bukti];
+  }
+
+  const mediaRoles: Record<string, "detail" | "demo" | "umum"> = {};
+  if (data.media_roles && typeof data.media_roles === "object" && !Array.isArray(data.media_roles)) {
+    for (const [fName, roleVal] of Object.entries(data.media_roles)) {
+      const r = String(roleVal).toLowerCase();
+      if (r === "detail" || r === "demo" || r === "umum") {
+        mediaRoles[fName] = r;
+      }
+    }
+  }
+
+  const hookOverride =
+    typeof data.hook_text_override === "string" && data.hook_text_override.trim()
+      ? data.hook_text_override.trim()
+      : null;
+  const gagaswaraHook =
+    typeof gagaswaraBlueprint?.hook_overlay === "string" && gagaswaraBlueprint.hook_overlay.trim()
+      ? gagaswaraBlueprint.hook_overlay.trim()
+      : null;
+  const gagaswaraCta =
+    typeof gagaswaraBlueprint?.cta_text === "string" && gagaswaraBlueprint.cta_text.trim()
+      ? gagaswaraBlueprint.cta_text.trim()
+      : null;
+
+  return {
+    folder: absFolder,
+    nama,
+    nama_produk: namaProduk,
+    kategori_produk: kategori,
+    daftar_bukti: daftarBuktiFinal,
+    hook_text: hookOverride || gagaswaraHook || data.hook_text || null,
+    cta_text: gagaswaraCta || data.cta_text || null,
+    cta_alasan: data.cta_alasan || null,
+    bahasa: data.bahasa || null,
+    pengaturan,
+    sumber_config: sumber,
+    preset: presetNama,
+    hook_varian: hookVarian,
+    strategi_hook: data.strategi_hook || null,
+    strategi_cta: data.strategi_cta || null,
+    social_caption: gagaswaraBlueprint?.social_caption || data.social_caption || null,
+    hashtags: Array.isArray(gagaswaraBlueprint?.hashtags)
+      ? gagaswaraBlueprint!.hashtags
+      : Array.isArray(data.hashtags)
+        ? data.hashtags
+        : null,
+    angle: gagaswaraBlueprint?.angle || data.angle || null,
+    comment_starters: Array.isArray(gagaswaraBlueprint?.comment_starters)
+      ? gagaswaraBlueprint!.comment_starters
+      : Array.isArray(data.comment_starters)
+        ? data.comment_starters
+        : null,
+    media_roles: mediaRoles,
+    larang_pakai_ulang_ketat: Boolean(data.larang_pakai_ulang_ketat),
+    gagaswara_blueprint: gagaswaraBlueprint,
+  };
+}
+
+export function terapkanPresetProyek(infoProyek: InfoProyek, preset?: string | null): InfoProyek {
+  if (!preset) return infoProyek;
+  const k = preset.trim().toLowerCase();
+  if (!PRESET_KATEGORI_PRODUK[k]) {
+    throw new Error(`Preset '${preset}' tidak dikenal.`);
+  }
+  const pDef = PRESET_KATEGORI_PRODUK[k];
+  infoProyek.preset = k;
+  if (!infoProyek.kategori_produk) infoProyek.kategori_produk = pDef.kategori_produk;
+  if (!infoProyek.daftar_bukti.length) infoProyek.daftar_bukti = [...pDef.daftar_bukti];
+  return infoProyek;
+}
+
+export function cariFileMedia(folderProyek: string): { audio: string[]; video: string[] } {
+  const audio: string[] = [];
+  const video: string[] = [];
+  if (!fs.existsSync(folderProyek)) return { audio, video };
+
+  const folderBaseLower = path.basename(path.resolve(folderProyek)).toLowerCase();
+  const legacyOutputLower = `hasil_${folderBaseLower}.mp4`;
+  const registeredFootage = new Set<string>();
+  let registeredVoLower: string | null = null;
+  let renderedOutputLower: string | null = null;
+
+  const metaPath = path.join(folderProyek, "_video_meta.json");
+  if (fs.existsSync(metaPath)) {
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, any>;
+      for (const arrKey of ["detail_files", "demo_files", "umum_files"]) {
+        if (Array.isArray(meta[arrKey])) {
+          for (const f of meta[arrKey]) {
+            const base = path.basename(String(f || "")).trim().toLowerCase();
+            if (base) registeredFootage.add(base);
+          }
+        }
+      }
+      if (typeof meta.vo_file === "string" && meta.vo_file.trim()) {
+        registeredVoLower = path.basename(meta.vo_file).trim().toLowerCase();
+      }
+      if (typeof meta.output_file === "string" && meta.output_file.trim()) {
+        renderedOutputLower = path.basename(meta.output_file).trim().toLowerCase();
+      }
+    } catch {
+      // ignore unreadable _video_meta.json
+    }
+  }
+
+  for (const nama of fs
+    .readdirSync(folderProyek)
+    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))) {
+    const namaLower = nama.toLowerCase();
+    if (nama.startsWith(".")) continue;
+    const isRegisteredFoot = registeredFootage.has(namaLower);
+    const isRegisteredVo = registeredVoLower === namaLower;
+    if (!isRegisteredFoot && !isRegisteredVo) {
+      if (namaLower.startsWith("sfx_")) continue;
+      if (namaLower === legacyOutputLower) continue;
+      if (renderedOutputLower && namaLower === renderedOutputLower) continue;
+      if (namaLower === "preview_cepat.mp4" || namaLower === "preview.mp4") continue;
+    }
+
+    const p = path.join(folderProyek, nama);
+    if (!fs.statSync(p).isFile()) continue;
+    const ext = path.extname(nama).toLowerCase();
+    if (EKSTENSI_AUDIO.has(ext)) {
+      audio.push(p);
+    } else if (EKSTENSI_VIDEO.has(ext) || EKSTENSI_VIDEO_MASUK.has(ext)) {
+      video.push(p);
+    }
+  }
+  return { audio, video };
+}
+
+export function selesaikanAudio(
+  audioList: string[],
+  folderProyek: string,
+  pilihanAudio?: string | null
+): string {
+  if (!audioList.length) {
+    throw new Error("Tidak ada file audio (mp3/wav/m4a/aac/ogg/flac) di folder proyek.");
+  }
+  if (pilihanAudio) {
+    for (const p of [pilihanAudio, path.join(folderProyek, pilihanAudio)]) {
+      if (fs.existsSync(p) && fs.statSync(p).isFile()) return path.resolve(p);
+    }
+    const match = audioList.find((a) => path.basename(a) === pilihanAudio);
+    if (match) return match;
+    throw new Error(`File audio '${pilihanAudio}' tidak ditemukan di proyek.`);
+  }
+  if (audioList.length === 1) return audioList[0];
+  return audioList[0];
+}
+
+export async function validasiVideo(
+  videoList: string[]
+): Promise<{ videoSah: string[]; durasiVideo: number[]; peringatan: string[] }> {
+  const videoSah: string[] = [];
+  const durasiVideo: number[] = [];
+  const peringatan: string[] = [];
+  for (const v of videoList) {
+    let currentPath = v;
+    try {
+      const stat = fs.statSync(currentPath);
+      if (!stat.isFile() || stat.size < 256) {
+        peringatan.push(`${path.basename(currentPath)} berukuran kosong/terlalu kecil, dilewati`);
+        continue;
+      }
+
+      const ext = path.extname(currentPath).toLowerCase();
+      let d: number | null = null;
+      let hasStream = false;
+      let iv: InfoVideo | null = null;
+
+      if (EKSTENSI_VIDEO.has(ext)) {
+        try {
+          d = await durasiFile(currentPath);
+        } catch {
+          d = null;
+        }
+        hasStream = await hasValidVideoStream(currentPath);
+        if (hasStream) {
+          try {
+            iv = await deteksiInfoVideo(currentPath);
+          } catch {
+            iv = null;
+          }
+        }
+      }
+
+      const needsAutoRepair =
+        !EKSTENSI_VIDEO.has(ext) ||
+        d === null ||
+        !Number.isFinite(d) ||
+        d < 0.15 ||
+        !hasStream ||
+        !iv ||
+        iv.lebar < 16 ||
+        iv.tinggi < 16;
+
+      if (needsAutoRepair) {
+        try {
+          const repaired = await ensureRenderableVideoFile(currentPath, {
+            stripAudio: false,
+            forceNormalize: true,
+          });
+          currentPath = repaired.finalPath;
+          d = repaired.durasi;
+          hasStream = true;
+          iv = await deteksiInfoVideo(currentPath);
+        } catch (repairErr: any) {
+          peringatan.push(
+            `${path.basename(v)} tidak valid (${repairErr?.message || "codec/header rusak"})`
+          );
+          continue;
+        }
+      }
+
+      if (!Number.isFinite(d) || Number(d) < 0.15) {
+        peringatan.push(`${path.basename(currentPath)} berdurasi tidak valid, dilewati`);
+        continue;
+      }
+      if (!hasStream || !iv || iv.lebar < 16 || iv.tinggi < 16) {
+        peringatan.push(`${path.basename(currentPath)} tidak memiliki stream video yang valid, dilewati`);
+        continue;
+      }
+      videoSah.push(currentPath);
+      durasiVideo.push(Number(d));
+    } catch (err: any) {
+      peringatan.push(
+        `${path.basename(currentPath)} tidak bisa dibaca atau rusak (${err?.message || "error"}), dilewati`
+      );
+    }
+  }
+  if (!videoSah.length) {
+    const detail = peringatan.length
+      ? ` Detail: ${peringatan.slice(0, 3).join("; ")}`
+      : " Folder video belum berisi berkas klip video.";
+    throw new Error(
+      `Tidak ada file video yang valid (mp4/mov/mkv/avi/webm/m4v) di folder proyek.${detail}`
+    );
+  }
+  return { videoSah, durasiVideo, peringatan };
+}
+
+export function simpanRencana(rencana: Rencana, rencanaPath: string): string {
+  atomicWriteJsonSync(rencanaPath, rencana);
+  return rencanaPath;
+}
+
+export function muatRencana(rencanaPath: string): Rencana {
+  if (!fs.existsSync(rencanaPath)) {
+    throw new Error(`File rencana tidak ditemukan: ${rencanaPath}`);
+  }
+  const data = JSON.parse(fs.readFileSync(rencanaPath, "utf8")) as Rencana;
+  if (!data || !Array.isArray(data.slot) || !data.slot.length) {
+    throw new Error("Format rencana.json tidak valid atau slot kosong.");
+  }
+
+  const folderProyek = path.dirname(path.resolve(rencanaPath));
+  const mediaProyek = cariFileMedia(folderProyek);
+  let repaired = false;
+
+  const isExistingFile = (p?: string | null): p is string => {
+    if (!p) return false;
+    try {
+      return fs.existsSync(p) && fs.statSync(p).isFile() && fs.statSync(p).size > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  // Auto-repair missing or stale audio path (e.g., if _cache/vo_rapi_*.wav was cleaned or moved)
+  if (!isExistingFile(data.audio)) {
+    const audioBasename = data.audio ? path.basename(data.audio) : "";
+    const candidates = [
+      audioBasename ? path.join(folderProyek, audioBasename) : "",
+      audioBasename ? path.join(folderProyek, "_cache", audioBasename) : "",
+      ...mediaProyek.audio,
+    ];
+    const resolvedAudio = candidates.find((c) => isExistingFile(c));
+    if (!resolvedAudio) {
+      throw new Error(`File audio pada rencana.json tidak ditemukan: ${data.audio}`);
+    }
+    data.audio = path.resolve(resolvedAudio);
+    repaired = true;
+  }
+
+  const resolveSlotVideoPath = (item: SlotRencana): string | null => {
+    if (isExistingFile(item.video_path)) return path.resolve(item.video_path);
+    const byFile = item.video_file ? path.basename(item.video_file) : "";
+    const byPathBase = item.video_path ? path.basename(item.video_path) : "";
+    const candidates: string[] = [];
+    if (byFile) {
+      candidates.push(path.join(folderProyek, byFile));
+    }
+    if (byPathBase && byPathBase !== byFile) {
+      candidates.push(path.join(folderProyek, byPathBase));
+    }
+    if (Array.isArray(data.video_sumber)) {
+      const byId = data.video_sumber.find((v) => Number(v.id) === Number(item.video_id));
+      if (byId?.path) candidates.push(byId.path);
+      if (byId?.file) candidates.push(path.join(folderProyek, path.basename(byId.file)));
+    }
+    for (const mv of mediaProyek.video) {
+      const b = path.basename(mv);
+      if (b === byFile || b === byPathBase) {
+        candidates.unshift(mv);
+      }
+    }
+    const found = candidates.find((c) => isExistingFile(c));
+    if (found) return path.resolve(found);
+    // Final fallback if the project only has valid video(s) in folderProyek
+    const firstValid = mediaProyek.video.find((v) => isExistingFile(v));
+    return firstValid ? path.resolve(firstValid) : null;
+  };
+
+  if (Array.isArray(data.video_sumber)) {
+    for (const vs of data.video_sumber) {
+      if (!isExistingFile(vs.path)) {
+        const candidate = vs.file ? path.join(folderProyek, path.basename(vs.file)) : "";
+        const found = isExistingFile(candidate)
+          ? candidate
+          : mediaProyek.video.find((v) => path.basename(v) === path.basename(vs.file || "")) ||
+            mediaProyek.video[0];
+        if (found && isExistingFile(found)) {
+          vs.path = path.resolve(found);
+          vs.file = path.basename(vs.path);
+          repaired = true;
+        }
+      }
+    }
+  }
+
+  for (const item of data.slot) {
+    const resolvedVid = resolveSlotVideoPath(item);
+    if (!resolvedVid) {
+      throw new Error(`Video sumber pada slot ${item.indeks} tidak ditemukan: ${item.video_path}`);
+    }
+    if (path.resolve(item.video_path || "") !== resolvedVid) {
+      item.video_path = resolvedVid;
+      item.video_file = path.basename(resolvedVid);
+      repaired = true;
+    }
+    if (!Number.isFinite(Number(item.sumber_mulai)) || Number(item.sumber_mulai) < 0) {
+      item.sumber_mulai = 0;
+      repaired = true;
+    }
+    if (!Number.isFinite(Number(item.sumber_durasi)) || Number(item.sumber_durasi) < 0.15) {
+      item.sumber_durasi = Math.max(0.5, Number(item.durasi) || 1.0);
+      repaired = true;
+    }
+    if (!Number.isFinite(Number(item.faktor_slowmo)) || Number(item.faktor_slowmo) <= 0.2) {
+      item.faktor_slowmo = 1;
+      repaired = true;
+    }
+  }
+
+  if (repaired) {
+    try {
+      simpanRencana(data, rencanaPath);
+    } catch {
+      // non-fatal if directory is read-only
+    }
+  }
+  return data;
+}
+
+export function susunRencana(params: {
+  infoProyek: InfoProyek;
+  cfg: KonfigurasiData;
+  fileAudio: string;
+  durAudio: number;
+  videoSah: string[];
+  durasiVideo: number[];
+  slots: any[];
+  pilihan: any[];
+  pakaiUlang: number;
+  catatanTambahan?: Record<string, any>;
+  overlayInfo?: OverlayInfo;
+}): Rencana {
+  const {
+    infoProyek,
+    cfg,
+    fileAudio,
+    durAudio,
+    videoSah,
+    durasiVideo,
+    slots,
+    pilihan,
+    pakaiUlang,
+    catatanTambahan,
+    overlayInfo,
+  } = params;
+
+  const daftarSlot: SlotRencana[] = slots.map((s, i) => {
+    const p = pilihan[i];
+    const butuh = Number((s.akhir - s.mulai).toFixed(6));
+    const vidIdx = Number(p.video);
+    const totalVidDur = Number(durasiVideo[vidIdx] || 0);
+    const srcStart = Math.max(0, Number(p.mulai) || 0);
+    let srcDur = Math.max(0.25, Number(p.panjang) || 0.5);
+    const slowmoCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
+    if (totalVidDur > srcStart + srcDur + 0.05 && butuh > srcDur * slowmoCap) {
+      const availHeadroom = Math.max(srcDur, totalVidDur - srcStart - 0.03);
+      srcDur = Math.min(availHeadroom, Math.max(srcDur, butuh));
+    }
+    const gentleRatio = butuh / Math.max(0.15, srcDur);
+    const effSlowmo = Number(Math.min(slowmoCap, Math.max(1.0, gentleRatio)).toFixed(6));
+    const arahZoom: "in" | "out" = i % 2 === 0 ? "in" : "out";
+    const kekuatanZoom = i === 0 ? cfg.zoom_hook : cfg.zoom_maks;
+
+    const slotOverlay = {
+      hook_text: null as string | null,
+      cta_text: null as string | null,
+      subtitle: null as string | null,
+    };
+    if (overlayInfo) {
+      if (overlayInfo.hook_aktif && s.mulai < overlayInfo.hook_akhir) {
+        slotOverlay.hook_text = overlayInfo.hook_text;
+      }
+      if (
+        overlayInfo.cta_aktif &&
+        (i === slots.length - 1 || s.fase_pacing === "closing" || s.peran_alur === "CTA")
+      ) {
+        slotOverlay.cta_text = overlayInfo.cta_text;
+      }
+      if (overlayInfo.subtitle_aktif) {
+        slotOverlay.subtitle = s.teks_asli || null;
+      }
+    }
+
+    return {
+      indeks: i,
+      mulai: Number(s.mulai.toFixed(6)),
+      akhir: Number(s.akhir.toFixed(6)),
+      durasi: butuh,
+      teks_asli: s.teks_asli ?? null,
+      teks_terjemahan: s.teks_terjemahan || s.teks || "",
+      padat: Boolean(s.padat),
+      kepadatan_kata: s.kepadatan_kata ?? null,
+      kata: s.kata || [],
+      video_id: vidIdx,
+      video_file: path.basename(videoSah[vidIdx]),
+      video_path: videoSah[vidIdx],
+      sumber_mulai: Number(srcStart.toFixed(6)),
+      sumber_durasi: Number(srcDur.toFixed(6)),
+      faktor_slowmo: effSlowmo,
+      arah_zoom: arahZoom,
+      kekuatan_zoom: kekuatanZoom,
+      level: Number(p.level),
+      unit: Number(p.unit),
+      bin: Number(p.bin),
+      frame_tengah: p.frame_tengah ?? null,
+      jenis_bidikan: p.jenis_bidikan ?? null,
+      isi_utama: p.isi_utama ?? null,
+      kategori_bukti_klip: [...(p.kategori_bukti || [])],
+      skor: { ...(p.skor_detail || {}) },
+      alasan: p.alasan || "",
+      peran_alur: s.peran_alur ?? null,
+      metode_peran: s.metode_peran ?? null,
+      ...(s.segmen_nama ? { segmen_nama: s.segmen_nama } : {}),
+      ...(s.segmen_indeks != null ? { segmen_indeks: Number(s.segmen_indeks) } : {}),
+      ...(s.arahan_visual ? { arahan_visual: s.arahan_visual } : {}),
+      ...(s.overlay_segmen ? { overlay_segmen: s.overlay_segmen } : {}),
+      ...(s.fase_pacing ? { fase_pacing: s.fase_pacing } : {}),
+      label_bukti: [...(s.label_bukti || [])],
+      kandidat_alternatif: [...(p.kandidat_alternatif || [])],
+      overlay: slotOverlay,
+      terkunci: false,
+      pakai_ulang_slot: Boolean(p.pakai_ulang_slot),
+      ...(p.focus_x != null ? { focus_x: Number(p.focus_x) } : {}),
+      ...(p.focus_y != null ? { focus_y: Number(p.focus_y) } : {}),
+      ...(p.kecemerlangan != null ? { kecemerlangan: Number(p.kecemerlangan) } : {}),
+      ...(p.variasi_ulang ? { variasi_ulang: p.variasi_ulang } : {}),
+      ...(p.kategori_media ? { kategori_media: p.kategori_media } : {}),
+      ...(p.skor_bukti_klaim != null ? { skor_bukti_klaim: Number(p.skor_bukti_klaim) } : {}),
+      ...(p.status_bukti ? { status_bukti: p.status_bukti } : {}),
+      ...(p.catatan_bukti ? { catatan_bukti: String(p.catatan_bukti) } : {}),
+      ...(p.apex_terdeteksi ? { apex_terdeteksi: true } : {}),
+      ...(p.event_label ? { event_label: String(p.event_label) } : {}),
+      ...(p.roi_box ? { roi_box: p.roi_box } : {}),
+      ...(Array.isArray(p.visible_text_ocr) && p.visible_text_ocr.length
+        ? { visible_text_ocr: p.visible_text_ocr }
+        : {}),
+      ...(typeof p.brand_visibility_score === "number"
+        ? { brand_visibility_score: Number(p.brand_visibility_score) }
+        : {}),
+      ...(p.is_packaging_hero ? { is_packaging_hero: true } : {}),
+      ...(p.brand_focus_box ? { brand_focus_box: p.brand_focus_box } : {}),
+      ...(s.emotion_tone ? { emotion_tone: s.emotion_tone } : {}),
+      ...(s.energy_score != null ? { energy_score: Number(s.energy_score) } : {}),
+      ...(s.vocal_stress_time != null ? { vocal_stress_time: Number(s.vocal_stress_time) } : {}),
+      ...(s.vocal_stress_word ? { vocal_stress_word: String(s.vocal_stress_word) } : {}),
+      ...(s.dramatic_pause_after != null ? { dramatic_pause_after: Boolean(s.dramatic_pause_after) } : {}),
+      ...(s.pace_feel ? { pace_feel: s.pace_feel } : {}),
+      ...(s.visual_metaphor ? { visual_metaphor: String(s.visual_metaphor) } : {}),
+      ...(s.narrative_genre ? { narrative_genre: s.narrative_genre } : {}),
+      ...(s.contrast_role ? { contrast_role: s.contrast_role } : {}),
+      ...(s.transition_in ? { transition_in: s.transition_in } : {}),
+      ...(s.j_cut_lead_sec != null ? { j_cut_lead_sec: Number(s.j_cut_lead_sec) } : {}),
+      ...(s.l_cut_tail_sec != null ? { l_cut_tail_sec: Number(s.l_cut_tail_sec) } : {}),
+      ...(s.visual_lead_sec != null ? { visual_lead_sec: Number(s.visual_lead_sec) } : {}),
+      ...(p.has_clean_diegetic_audio != null && cfg.diegetic_audio_aktif !== false && !cfg.bisukan_audio_footage
+        ? {
+            diegetic_audio_aktif: Boolean(p.has_clean_diegetic_audio),
+            diegetic_gain: Number(cfg.diegetic_audio_volume ?? 0.18),
+          }
+        : {}),
+      ...(p.apex_sync_offset_ms != null ? { apex_sync_offset_ms: Number(p.apex_sync_offset_ms) } : {}),
+      ...(p.apex_start != null ? { apex_start: Number(p.apex_start) } : {}),
+      ...(p.apex_end != null ? { apex_end: Number(p.apex_end) } : {}),
+      ...(p.apex_peak_t != null ? { apex_peak_t: Number(p.apex_peak_t) } : {}),
+      ...(p.luma_avg != null ? { luma_avg: Number(p.luma_avg) } : {}),
+      ...(p.warmth_score != null ? { warmth_score: Number(p.warmth_score) } : {}),
+      ...(p.motion_direction ? { motion_direction: p.motion_direction } : {}),
+      ...(p.affiliate_pillar || s.affiliate_pillar
+        ? { affiliate_pillar: (p.affiliate_pillar || s.affiliate_pillar) as SlotRencana["affiliate_pillar"] }
+        : {}),
+      ...(p.anchor_type ? { anchor_type: p.anchor_type } : {}),
+      ...(p.anchor_status ? { anchor_status: p.anchor_status } : {}),
+      ...(p.unmatched_visual_gap ? { unmatched_visual_gap: true } : {}),
+      ...(p.gap_hint ? { gap_hint: p.gap_hint } : {}),
+      ...(s.visual_hold_group_id ? { visual_hold_group_id: String(s.visual_hold_group_id) } : {}),
+      ...(s.hold_with_prev ? { hold_with_prev: true } : {}),
+      ...(typeof s.sentence_complete === "boolean"
+        ? { sentence_complete: s.sentence_complete }
+        : { sentence_complete: true }),
+    };
+  });
+
+  const bp = infoProyek.gagaswara_blueprint;
+  const hasGagaswara = Boolean(bp && Array.isArray(bp.segments) && bp.segments.length > 0);
+  const pengaturan = { ...cfg } as Record<string, any>;
+  return {
+    versi_skema: VERSI_SKEMA_RENCANA,
+    proyek: infoProyek.nama,
+    dibuat_pada: new Date().toISOString().slice(0, 19),
+    algoritma: cfg.algoritma,
+    audio: fileAudio,
+    durasi_audio: Number(durAudio.toFixed(6)),
+    struktur_sumber: hasGagaswara ? "gagaswara" : "manual",
+    struktur_id: bp?.structure_id ?? null,
+    struktur_nama: bp?.structure_name ?? null,
+    produk: {
+      nama_produk: infoProyek.nama_produk,
+      kategori_produk: infoProyek.kategori_produk,
+      daftar_bukti: infoProyek.daftar_bukti,
+      hook_text: infoProyek.hook_text,
+      cta_text: infoProyek.cta_text,
+      cta_alasan: infoProyek.cta_alasan || null,
+      preset: infoProyek.preset,
+      hook_varian: [...infoProyek.hook_varian],
+      ...(infoProyek.strategi_hook ? { strategi_hook: infoProyek.strategi_hook } : {}),
+      ...(infoProyek.strategi_cta ? { strategi_cta: infoProyek.strategi_cta } : {}),
+      ...(infoProyek.social_caption ? { social_caption: infoProyek.social_caption } : {}),
+      ...(infoProyek.hashtags?.length ? { hashtags: infoProyek.hashtags } : {}),
+      ...(infoProyek.angle ? { angle: infoProyek.angle } : {}),
+      ...(infoProyek.comment_starters?.length
+        ? { comment_starters: infoProyek.comment_starters }
+        : {}),
+    },
+    pengaturan,
+    ringkasan: {
+      jumlah_slot: daftarSlot.length,
+      potongan_adegan_dipakai_ulang: pakaiUlang,
+      durasi_total: Number(daftarSlot.reduce((acc, x) => acc + x.durasi, 0).toFixed(6)),
+      ...(catatanTambahan || {}),
+    },
+    video_sumber: videoSah.map((v, vi) => ({
+      id: vi,
+      file: path.basename(v),
+      path: v,
+      durasi: Number(durasiVideo[vi].toFixed(6)),
+      ...(infoProyek.media_roles?.[path.basename(v)]
+        ? { role: infoProyek.media_roles[path.basename(v)] }
+        : {}),
+    })),
+    slot: daftarSlot,
+    ...(overlayInfo ? { overlay: overlayInfo } : {}),
+  };
+}
+
+export function bersihkanNamaFile(nama: string, fallback: string): string {
+  const dasar = path.basename(nama.trim().replace(/\\/g, "/"));
+  const bersih = dasar.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^[ .]+|[ .]+$/g, "");
+  return bersih || fallback;
+}

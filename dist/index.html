@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      (function() {
+        try {
+          var currentFetch = window.fetch;
+          try {
+            Object.defineProperty(window, 'fetch', {
+              get: function() {
+                return currentFetch;
+              },
+              set: function(val) {
+                currentFetch = val;
+              },
+              configurable: true,
+              enumerable: true
+            });
+          } catch (e1) {
+            try {
+              Object.defineProperty(Window.prototype, 'fetch', {
+                get: function() {
+                  return currentFetch;
+                },
+                set: function(val) {
+                  currentFetch = val;
+                },
+                configurable: true,
+                enumerable: true
+              });
+            } catch (e2) {}
+          }
+        } catch (e) {}
+
+        window.addEventListener('error', function(event) {
+          if (
+            (event.filename && event.filename.indexOf('chrome-extension://') !== -1) ||
+            (event.message && event.message.indexOf('Cannot set property fetch of #<Window>') !== -1)
+          ) {
+            if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+            if (event.preventDefault) event.preventDefault();
+            return true;
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          var reason = event.reason;
+          var msg = reason && reason.message ? reason.message : '';
+          var stack = reason && reason.stack ? reason.stack : '';
+          if (
+            msg.indexOf('Cannot set property fetch of #<Window>') !== -1 ||
+            stack.indexOf('chrome-extension://') !== -1
+          ) {
+            if (event.stopImmediatePropagation) event.stopImmediatePropagation();
+            if (event.preventDefault) event.preventDefault();
+          }
+        }, true);
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="KataKlip" />
+    <title>KataKlip — Studio Ide, Skrip, Teleprompter &amp; Edit Video</title>
+    <link rel="icon" type="image/png" href="/favicon.png?v=4" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=4" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fredoka:wght@700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <meta name="theme-color" content="#F2F5FB" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090D16" media="(prefers-color-scheme: dark)" />
+    <meta name="description" content="Studio terpadu KataKlip untuk membuat ide konten, skrip siap rekam, voice over, teleprompter melayang, dan edit video otomatis." />
+    <meta property="og:title" content="KataKlip — Studio Ide, Skrip, Teleprompter & Edit Video" />
+    <meta property="og:description" content="Studio terpadu KataKlip untuk membuat ide konten, skrip siap rekam, voice over, teleprompter melayang, dan edit video otomatis." />
+    <meta property="og:image" content="/logo.png?v=4" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <script type="module" crossorigin src="/assets/index-DcSjHUsD.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-9C0vUP4u.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-icons-BRkgskOZ.js">
+    <link rel="modulepreload" crossorigin href="/assets/vendor-react-BDdRBqhe.js">
+    <link rel="modulepreload" crossorigin href="/assets/api-W5YYt8pD.js">
+    <link rel="modulepreload" crossorigin href="/assets/androidBackground-RiHbf16A.js">
+    <link rel="modulepreload" crossorigin href="/assets/preload-helper-B-olfLcW.js">
+    <link rel="modulepreload" crossorigin href="/assets/clipcutApi-Cu8U9_I-.js">
+    <link rel="modulepreload" crossorigin href="/assets/constants-CL66YBDS.js">
+    <link rel="modulepreload" crossorigin href="/assets/scriptStructures-DMJh-Ern.js">
+    <link rel="modulepreload" crossorigin href="/assets/voiceOverPrompts-Ciqa9CIr.js">
+    <link rel="modulepreload" crossorigin href="/assets/directVoiceOverService-CojlaM1y.js">
+    <link rel="modulepreload" crossorigin href="/assets/scriptNaming-BptbpPiL.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-pPVTzLxW.css">
+    <meta name="kataklip-build-id" content="2026-12-18T09:47:33.570Z" />
+</head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+

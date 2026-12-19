@@ -1,0 +1,966 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type {
+  BestMomentSegment,
+  BrandKitSettings,
+  CampaignConfig,
+  CustomEditPreset,
+  GagaswaraScriptBlueprint,
+  LedgerEntry,
+  ProjectTemplate,
+  QueueState,
+  Rencana,
+  SessionState,
+  StudioSettings,
+  ValidasiResult,
+  VideoUnitSummary,
+} from '../types/clipcut';
+import type { AffiliateStoryPillar } from '../types/clipcut';
+import type {
+  ActivityTemporalPhase,
+  EmptyMomentType,
+  UnboxingStage,
+} from '../../shared/clipcutEditorialBrain';
+
+export interface LocalVisualEvent {
+  start_frac: number;
+  end_frac: number;
+  apex_start_frac?: number;
+  apex_end_frac?: number;
+  event_label: string;
+  shot_type: string;
+  polarity: 'problem' | 'process' | 'payoff' | 'neutral';
+  motion_score: number;
+  sharpness_score?: number;
+  dhash?: string;
+  visible_text_ocr?: string[];
+  is_packaging_hero?: boolean;
+  brand_visibility_score?: number;
+  brand_focus_box?: { x: number; y: number; w: number; h: number } | null;
+  is_scroll_stopper?: boolean;
+  scroll_stop_score?: number;
+  scroll_stop_reason?: string;
+  visible_parts?: string[];
+  content_category?: string;
+  fit_roles?: string[];
+  visible_actions?: string[];
+  visible_objects?: string[];
+  anti_match_tags?: string[];
+  usable?: boolean;
+  has_product_visible?: boolean;
+  has_meaningful_activity?: boolean;
+  empty_moment_type?: EmptyMomentType;
+  unusable_reason?: string;
+  quality_score?: number;
+  avg_luma?: number;
+  warmth_score?: number;
+  luma_histogram?: number[];
+  motion_curve?: Array<{ t: number; motion: number }>;
+  has_clean_diegetic_audio?: boolean;
+  is_black?: boolean;
+  is_blurry?: boolean;
+  is_frozen?: boolean;
+  freeze_ratio?: number;
+  macro_detail_quality?: number;
+  affiliate_pillar?: AffiliateStoryPillar;
+  is_unboxing_reveal?: boolean;
+  is_packing_hero?: boolean;
+  is_product_in_use?: boolean;
+  has_color_variants?: boolean;
+  activity_phase?: ActivityTemporalPhase;
+  unboxing_stage?: UnboxingStage;
+  scene_peak?: boolean;
+  visual_tags?: string[];
+  human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
+  emotion_mood?: string;
+  has_talking_head?: boolean;
+}
+
+export interface LocalLedgerRecord extends LedgerEntry {
+  campaign_id: string;
+  media_key?: string;
+  thumb_key?: string;
+  script_text?: string;
+  srt_text?: string;
+  blueprint?: GagaswaraScriptBlueprint;
+  visual_summary?: string;
+  shot_type?: string;
+  visible_text_ocr?: string[];
+  brand_visibility_score?: number;
+  is_packaging_hero?: boolean;
+  is_scroll_stopper?: boolean;
+  scroll_stop_score?: number;
+  scroll_stop_reason?: string;
+  visible_parts?: string[];
+  is_unboxing_reveal?: boolean;
+  is_packing_hero?: boolean;
+  macro_detail_quality?: number;
+  affiliate_pillar?: AffiliateStoryPillar;
+  is_frozen?: boolean;
+  freeze_ratio?: number;
+  brand_focus_box?: { x: number; y: number; w: number; h: number } | null;
+  content_category?: string;
+  fit_roles?: string[];
+  visible_actions?: string[];
+  visible_objects?: string[];
+  anti_match_tags?: string[];
+  usable?: boolean;
+  has_product_visible?: boolean;
+  has_meaningful_activity?: boolean;
+  empty_moment_type?: EmptyMomentType;
+  unusable_reason?: string | null;
+  quality_score?: number;
+  motion_score?: number;
+  sharpness_score?: number;
+  visual_dhash?: string;
+  avg_luma?: number;
+  warmth_score?: number;
+  luma_histogram?: number[];
+  motion_curve?: Array<{ t: number; motion: number }>;
+  has_clean_diegetic_audio?: boolean;
+  visual_events?: LocalVisualEvent[];
+  best_moments?: BestMomentSegment[];
+  ai_vision_done?: boolean;
+  vision_schema_version?: number;
+  human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
+  emotion_mood?: string;
+  visual_tags?: string[];
+  has_talking_head?: boolean;
+}
+
+export interface LocalVideoRecord extends VideoUnitSummary {
+  vo_entry_id?: string | null;
+  detail_entry_ids: string[];
+  demo_entry_ids: string[];
+  umum_entry_ids: string[];
+  script_text?: string;
+  srt_text?: string;
+  blueprint?: GagaswaraScriptBlueprint;
+  preview_media_key?: string;
+  final_media_key?: string;
+  cover_media_key?: string;
+}
+
+export interface LocalRencanaRecord {
+  proyek_key: string;
+  campaign_id: string;
+  video_id: string;
+  rencana: Rencana;
+  validasi: ValidasiResult | null;
+  updated_at: string;
+}
+
+export interface LocalMediaRecord {
+  key: string;
+  blob: Blob;
+  mime: string;
+  name: string;
+  updated_at: number;
+}
+
+export interface LocalMetaState {
+  session: SessionState;
+  templates: ProjectTemplate[];
+  custom_presets: CustomEditPreset[];
+  studio_settings: StudioSettings;
+}
+
+export interface ProyekMediaBinding {
+  voKey?: string;
+  previewKey?: string;
+  finalKey?: string;
+  coverKey?: string;
+  versionKeys?: Record<number, string>;
+  sourceVideoKeys: Record<number, string>;
+  thumbKeys: Record<string, string>;
+}
+
+const DB_NAME = 'gagaswara_clipcut_local_v1';
+const DB_VERSION = 1;
+
+const STORE_KV = 'kv';
+const STORE_CAMPAIGNS = 'campaigns';
+const STORE_LEDGER = 'ledger';
+const STORE_VIDEOS = 'videos';
+const STORE_RENCANA = 'rencana';
+const STORE_MEDIA = 'media';
+
+// Synchronous URL & blob caches so JSX <video src>, <audio src>, <img src>, and downloads work immediately
+const objectUrlCache = new Map<string, string>();
+const blobHotCache = new Map<string, Blob>();
+const proyekBindingCache = new Map<string, ProyekMediaBinding>();
+const videoCoverThumbByKey = new Map<string, string>();
+const virtualZipResolvers = new Map<string, () => Promise<{ blob: Blob; filename: string }>>();
+
+// In-memory fallback stores when IndexedDB is unavailable
+const memKv = new Map<string, any>();
+const memCampaigns = new Map<string, CampaignConfig>();
+const memLedger = new Map<string, LocalLedgerRecord>();
+const memVideos = new Map<string, LocalVideoRecord>();
+const memRencana = new Map<string, LocalRencanaRecord>();
+const memMedia = new Map<string, LocalMediaRecord>();
+
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
+function openClipcutDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_KV)) db.createObjectStore(STORE_KV);
+        if (!db.objectStoreNames.contains(STORE_CAMPAIGNS)) {
+          db.createObjectStore(STORE_CAMPAIGNS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_LEDGER)) {
+          const store = db.createObjectStore(STORE_LEDGER, { keyPath: 'id' });
+          store.createIndex('by_campaign', 'campaign_id', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_VIDEOS)) {
+          const store = db.createObjectStore(STORE_VIDEOS, { keyPath: 'id' });
+          store.createIndex('by_campaign', 'campaign_id', { unique: false });
+          store.createIndex('by_proyek', 'proyek_key', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_RENCANA)) {
+          db.createObjectStore(STORE_RENCANA, { keyPath: 'proyek_key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_MEDIA)) {
+          db.createObjectStore(STORE_MEDIA, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+  return dbPromise;
+}
+
+async function idbGet<T>(storeName: string, key: string): Promise<T | undefined> {
+  const db = await openClipcutDb();
+  if (!db) {
+    if (storeName === STORE_KV) return memKv.get(key);
+    if (storeName === STORE_CAMPAIGNS) return memCampaigns.get(key) as any;
+    if (storeName === STORE_LEDGER) return memLedger.get(key) as any;
+    if (storeName === STORE_VIDEOS) return memVideos.get(key) as any;
+    if (storeName === STORE_RENCANA) return memRencana.get(key) as any;
+    if (storeName === STORE_MEDIA) return memMedia.get(key) as any;
+    return undefined;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result as T | undefined);
+      req.onerror = () => resolve(undefined);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+async function idbGetAll<T>(storeName: string): Promise<T[]> {
+  const db = await openClipcutDb();
+  if (!db) {
+    if (storeName === STORE_CAMPAIGNS) return Array.from(memCampaigns.values()) as any;
+    if (storeName === STORE_LEDGER) return Array.from(memLedger.values()) as any;
+    if (storeName === STORE_VIDEOS) return Array.from(memVideos.values()) as any;
+    if (storeName === STORE_RENCANA) return Array.from(memRencana.values()) as any;
+    return [];
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
+async function idbPut<T>(storeName: string, value: T, explicitKey?: string): Promise<void> {
+  const db = await openClipcutDb();
+  if (!db) {
+    if (storeName === STORE_KV && explicitKey) memKv.set(explicitKey, value);
+    else if (storeName === STORE_CAMPAIGNS) memCampaigns.set((value as any).id, value as any);
+    else if (storeName === STORE_LEDGER) memLedger.set((value as any).id, value as any);
+    else if (storeName === STORE_VIDEOS) memVideos.set((value as any).id, value as any);
+    else if (storeName === STORE_RENCANA) memRencana.set((value as any).proyek_key, value as any);
+    else if (storeName === STORE_MEDIA) memMedia.set((value as any).key, value as any);
+    return;
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      const store = tx.objectStore(storeName);
+      if (explicitKey !== undefined) {
+        store.put(value, explicitKey);
+      } else {
+        store.put(value);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('Gagal menulis ke penyimpanan lokal perangkat.'));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+async function idbDelete(storeName: string, key: string): Promise<void> {
+  const db = await openClipcutDb();
+  if (!db) {
+    if (storeName === STORE_KV) memKv.delete(key);
+    else if (storeName === STORE_CAMPAIGNS) memCampaigns.delete(key);
+    else if (storeName === STORE_LEDGER) memLedger.delete(key);
+    else if (storeName === STORE_VIDEOS) memVideos.delete(key);
+    else if (storeName === STORE_RENCANA) memRencana.delete(key);
+    else if (storeName === STORE_MEDIA) memMedia.delete(key);
+    return;
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readwrite');
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export function defaultLocalBrandKit(): BrandKitSettings {
+  return {
+    enabled: false,
+    auto_apply_new_campaign: true,
+    platform_target: 'universal',
+    mode_bingkai: 'crop',
+    gaya_edit: 'ugc_natural',
+    profil_warna: 'natural_crisp',
+    transisi_gaya: 'none',
+    motion_preset: 'dynamic',
+    efek_vignette: false,
+    hook_gaya_teks: 'box_kontras',
+    hook_warna_tekanan: 'kuning',
+    hook_animasi_mode: 'instant_pop',
+    cta_text_default: 'Cek produknya di tautan sekarang!',
+    cta_gaya_visual: 'floating_pill',
+    cta_warna_tema: 'neutral_contrast',
+    cta_animasi: 'shimmer_pop',
+    subtitle_ukuran: 'sedang',
+    subtitle_posisi: 'standar',
+    font_gaya: 'tebal_modern',
+    watermark_text: '',
+    watermark_posisi: 'kanan_atas',
+    bgm_aktif: true,
+    bgm_volume: 0.22,
+    sfx_aktif: true,
+    vo_mastering: true,
+  };
+}
+
+export function defaultMetaState(): LocalMetaState {
+  const now = new Date().toISOString();
+  const defBk = defaultLocalBrandKit();
+  return {
+    session: {
+      last_campaign_id: null,
+      last_video_id: null,
+      last_proyek_key: null,
+      output_dir: 'Downloads/KataKlip',
+      studio_settings: {
+        output_naming_format: 'order_title',
+        render_quality_preset: 'cepat_720p',
+        jumlah_worker_render: 1,
+        brand_kit: defBk,
+      },
+      updated_at: now,
+    },
+    templates: [],
+    custom_presets: [],
+    studio_settings: {
+      output_naming_format: 'order_title',
+      render_quality_preset: 'cepat_720p',
+      jumlah_worker_render: 1,
+      brand_kit: defBk,
+    },
+  };
+}
+
+export async function getLocalMetaState(): Promise<LocalMetaState> {
+  const saved = await idbGet<LocalMetaState>(STORE_KV, 'meta');
+  if (!saved) {
+    const def = defaultMetaState();
+    await idbPut(STORE_KV, def, 'meta').catch(() => {});
+    return def;
+  }
+  const def = defaultMetaState();
+  return {
+    ...def,
+    ...saved,
+    session: {
+      ...def.session,
+      ...(saved.session || {}),
+    },
+    studio_settings: {
+      ...def.studio_settings,
+      ...(saved.studio_settings || {}),
+      brand_kit: {
+        ...defaultLocalBrandKit(),
+        ...(saved.studio_settings?.brand_kit || {}),
+      },
+    },
+  };
+}
+
+export async function saveLocalMetaState(meta: LocalMetaState): Promise<void> {
+  await idbPut(STORE_KV, meta, 'meta');
+}
+
+export async function getLocalQueueState(): Promise<QueueState> {
+  const saved = await idbGet<QueueState>(STORE_KV, 'queue');
+  if (saved && Array.isArray(saved.jobs)) {
+    return saved;
+  }
+  return {
+    status: 'idle',
+    pause_after_current: false,
+    anti_sleep: false,
+    active_job_id: null,
+    jobs: [],
+    updated_at: new Date().toISOString(),
+  };
+}
+
+export async function saveLocalQueueState(queue: QueueState): Promise<void> {
+  await idbPut(STORE_KV, queue, 'queue');
+}
+
+export async function recoverInterruptedLocalQueueState(): Promise<QueueState> {
+  const q = await getLocalQueueState();
+  let changed = false;
+  for (const job of q.jobs) {
+    if (job.status === 'running') {
+      job.status = 'queued';
+      job.progress_pct = 0;
+      job.step = 'Siap dilanjutkan setelah aplikasi tertutup';
+      changed = true;
+    }
+  }
+  if (q.status === 'running') {
+    q.status = q.jobs.some((j) => j.status === 'queued') ? 'paused' : 'idle';
+    q.active_job_id = null;
+    q.pause_after_current = false;
+    changed = true;
+  }
+  if (changed) {
+    q.updated_at = new Date().toISOString();
+    await saveLocalQueueState(q);
+  }
+  return q;
+}
+
+export async function checkLocalStorageHeadroom(minFreeBytes = 40 * 1024 * 1024): Promise<{
+  ok: boolean;
+  availableBytes: number | null;
+}> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      const est = await navigator.storage.estimate();
+      if (typeof est.quota === 'number' && typeof est.usage === 'number') {
+        const available = Math.max(0, est.quota - est.usage);
+        if (available < minFreeBytes) {
+          await pruneCachedMediaBlobs('', 16);
+          const estAfter = await navigator.storage.estimate();
+          const availAfter =
+            typeof estAfter.quota === 'number' && typeof estAfter.usage === 'number'
+              ? Math.max(0, estAfter.quota - estAfter.usage)
+              : available;
+          return { ok: availAfter >= minFreeBytes, availableBytes: availAfter };
+        }
+        return { ok: true, availableBytes: available };
+      }
+    }
+  } catch {
+    // ignore unsupported estimate API
+  }
+  return { ok: true, availableBytes: null };
+}
+
+export async function listLocalCampaigns(): Promise<CampaignConfig[]> {
+  const all = await idbGetAll<CampaignConfig>(STORE_CAMPAIGNS);
+  return all.sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+
+export async function getLocalCampaign(id: string): Promise<CampaignConfig | undefined> {
+  return idbGet<CampaignConfig>(STORE_CAMPAIGNS, id);
+}
+
+export async function saveLocalCampaign(campaign: CampaignConfig): Promise<void> {
+  await idbPut(STORE_CAMPAIGNS, campaign);
+}
+
+export async function deleteLocalCampaign(id: string): Promise<void> {
+  await idbDelete(STORE_CAMPAIGNS, id);
+}
+
+export async function listLocalLedgerByCampaign(campaignId: string): Promise<LocalLedgerRecord[]> {
+  const all = await idbGetAll<LocalLedgerRecord>(STORE_LEDGER);
+  return all
+    .filter((item) => item.campaign_id === campaignId)
+    .sort((a, b) => (a.added_at || '').localeCompare(b.added_at || ''));
+}
+
+export async function getLocalLedgerEntry(id: string): Promise<LocalLedgerRecord | undefined> {
+  return idbGet<LocalLedgerRecord>(STORE_LEDGER, id);
+}
+
+export async function saveLocalLedgerEntry(entry: LocalLedgerRecord): Promise<void> {
+  await idbPut(STORE_LEDGER, entry);
+}
+
+export async function deleteLocalLedgerEntry(id: string): Promise<void> {
+  await idbDelete(STORE_LEDGER, id);
+}
+
+export async function listLocalVideosByCampaign(campaignId: string): Promise<LocalVideoRecord[]> {
+  const all = await idbGetAll<LocalVideoRecord>(STORE_VIDEOS);
+  return all
+    .filter((v) => v.campaign_id === campaignId)
+    .sort((a, b) => (a.order || 0) - (b.order || 0));
+}
+
+export async function getLocalVideoById(id: string): Promise<LocalVideoRecord | undefined> {
+  return idbGet<LocalVideoRecord>(STORE_VIDEOS, id);
+}
+
+export function parseProyekKeyParts(
+  proyekKey: string
+): { campaignId: string; videoId: string } | null {
+  const key = String(proyekKey || '').trim();
+  if (!key) return null;
+  const colonMatch = key.match(/^c:([^:]+):(.+)$/);
+  if (colonMatch) {
+    return { campaignId: colonMatch[1], videoId: colonMatch[2] };
+  }
+  const sepIdx = key.lastIndexOf('__');
+  if (sepIdx > 0 && sepIdx < key.length - 2) {
+    return {
+      campaignId: key.slice(0, sepIdx),
+      videoId: key.slice(sepIdx + 2),
+    };
+  }
+  return null;
+}
+
+export function getProyekKeyAliases(proyekKey: string): string[] {
+  const key = String(proyekKey || '').trim();
+  if (!key) return [];
+  const aliases = new Set<string>([key]);
+  const parts = parseProyekKeyParts(key);
+  if (parts) {
+    aliases.add(`${parts.campaignId}__${parts.videoId}`);
+    aliases.add(`c:${parts.campaignId}:${parts.videoId}`);
+  }
+  return Array.from(aliases);
+}
+
+export async function getLocalVideoByProyekKey(proyekKey: string): Promise<LocalVideoRecord | undefined> {
+  const aliases = getProyekKeyAliases(proyekKey);
+  const parts = parseProyekKeyParts(proyekKey);
+  const all = await idbGetAll<LocalVideoRecord>(STORE_VIDEOS);
+  return (
+    all.find((v) => v.proyek_key === proyekKey) ||
+    all.find((v) => aliases.includes(v.proyek_key)) ||
+    (parts
+      ? all.find((v) => v.campaign_id === parts.campaignId && v.id === parts.videoId)
+      : undefined) ||
+    all.find((v) => v.id === proyekKey)
+  );
+}
+
+export async function saveLocalVideo(video: LocalVideoRecord): Promise<void> {
+  await idbPut(STORE_VIDEOS, video);
+}
+
+export async function deleteLocalVideo(id: string): Promise<void> {
+  await idbDelete(STORE_VIDEOS, id);
+}
+
+export async function getLocalRencanaRecord(
+  proyekKey: string
+): Promise<LocalRencanaRecord | undefined> {
+  for (const alias of getProyekKeyAliases(proyekKey)) {
+    const found = await idbGet<LocalRencanaRecord>(STORE_RENCANA, alias);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export async function saveLocalRencanaRecord(rec: LocalRencanaRecord): Promise<void> {
+  await idbPut(STORE_RENCANA, rec);
+}
+
+export async function deleteLocalRencanaRecord(proyekKey: string): Promise<void> {
+  await Promise.all(getProyekKeyAliases(proyekKey).map((alias) => idbDelete(STORE_RENCANA, alias)));
+}
+
+const MAX_BLOB_HOT_CACHE_ITEMS = 20;
+const MAX_BLOB_HOT_CACHE_BYTES = 180 * 1024 * 1024;
+
+function setBoundedBlobHotCache(key: string, blob: Blob): void {
+  if (blobHotCache.has(key)) {
+    blobHotCache.delete(key);
+  }
+  blobHotCache.set(key, blob);
+
+  let totalBytes = 0;
+  for (const b of blobHotCache.values()) {
+    totalBytes += b.size || 0;
+  }
+  for (const [oldKey, oldBlob] of blobHotCache.entries()) {
+    if (blobHotCache.size <= MAX_BLOB_HOT_CACHE_ITEMS && totalBytes <= MAX_BLOB_HOT_CACHE_BYTES) {
+      break;
+    }
+    if (oldKey === key) continue;
+    blobHotCache.delete(oldKey);
+    totalBytes -= oldBlob.size || 0;
+  }
+}
+
+export function registerMediaObjectUrl(key: string, blob: Blob): string {
+  setBoundedBlobHotCache(key, blob);
+  const existing = objectUrlCache.get(key);
+  if (existing) {
+    return existing;
+  }
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const url = URL.createObjectURL(blob);
+    objectUrlCache.set(key, url);
+    return url;
+  }
+  return '';
+}
+
+export function replaceMediaObjectUrl(key: string, blob: Blob): string {
+  setBoundedBlobHotCache(key, blob);
+  const existing = objectUrlCache.get(key);
+  if (existing && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(existing);
+    } catch {
+      // ignore
+    }
+    objectUrlCache.delete(key);
+  }
+  return registerMediaObjectUrl(key, blob);
+}
+
+export function revokeMediaObjectUrl(key: string): void {
+  blobHotCache.delete(key);
+  const existing = objectUrlCache.get(key);
+  if (existing && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    try {
+      URL.revokeObjectURL(existing);
+    } catch {
+      // ignore
+    }
+  }
+  objectUrlCache.delete(key);
+}
+
+async function pruneCachedMediaBlobs(excludeKey: string, maxEvict = 8): Promise<number> {
+  const db = await openClipcutDb();
+  if (!db) return 0;
+  try {
+    const all = await idbGetAll<LocalMediaRecord>(STORE_MEDIA);
+    // Only evict regenerable caches (thumbnails and preview renders), never user source footage/VO/final exports
+    const evictable = all
+      .filter(
+        (m) =>
+          m.key !== excludeKey &&
+          (m.key.startsWith('thumb_') || m.key.startsWith('preview_'))
+      )
+      .sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0))
+      .slice(0, maxEvict);
+    for (const item of evictable) {
+      revokeMediaObjectUrl(item.key);
+      await idbDelete(STORE_MEDIA, item.key);
+    }
+    return evictable.length;
+  } catch {
+    return 0;
+  }
+}
+
+export async function saveLocalMediaBlob(
+  key: string,
+  blob: Blob,
+  name: string,
+  mime?: string
+): Promise<string> {
+  const rec: LocalMediaRecord = {
+    key,
+    blob,
+    mime: mime || blob.type || 'application/octet-stream',
+    name,
+    updated_at: Date.now(),
+  };
+  try {
+    await idbPut(STORE_MEDIA, rec);
+  } catch (err: any) {
+    const errName = String(err?.name || '');
+    const errMsg = String(err?.message || '').toLowerCase();
+    if (errName === 'QuotaExceededError' || errMsg.includes('quota')) {
+      const pruned = await pruneCachedMediaBlobs(key, 12);
+      if (pruned > 0) {
+        await idbPut(STORE_MEDIA, rec);
+      } else {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
+  return replaceMediaObjectUrl(key, blob);
+}
+
+export async function getLocalMediaBlob(key: string): Promise<Blob | null> {
+  const hot = blobHotCache.get(key);
+  if (hot) return hot;
+  const rec = await idbGet<LocalMediaRecord>(STORE_MEDIA, key);
+  if (!rec?.blob) return null;
+  registerMediaObjectUrl(key, rec.blob);
+  return rec.blob;
+}
+
+export async function deleteLocalMediaBlob(key: string): Promise<void> {
+  revokeMediaObjectUrl(key);
+  await idbDelete(STORE_MEDIA, key);
+}
+
+export async function listLocalMediaSizes(): Promise<Map<string, number>> {
+  const sizes = new Map<string, number>();
+  const db = await openClipcutDb();
+  if (!db) {
+    for (const [k, rec] of memMedia.entries()) {
+      sizes.set(k, rec?.blob?.size || 0);
+    }
+    return sizes;
+  }
+  try {
+    const all = await idbGetAll<LocalMediaRecord>(STORE_MEDIA);
+    for (const rec of all) {
+      if (rec?.key) {
+        sizes.set(rec.key, rec.blob?.size || 0);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return sizes;
+}
+
+export async function hydrateMediaObjectUrl(key?: string | null): Promise<string> {
+  if (!key) return '';
+  const existing = objectUrlCache.get(key);
+  if (existing) return existing;
+  const blob = await getLocalMediaBlob(key);
+  if (!blob) return '';
+  return registerMediaObjectUrl(key, blob);
+}
+
+export function getCachedObjectUrlByMediaKey(key?: string | null): string {
+  if (!key) return '';
+  return objectUrlCache.get(key) || '';
+}
+
+export function getCachedBlobByUrl(url: string): Blob | null {
+  for (const [key, cachedUrl] of objectUrlCache.entries()) {
+    if (cachedUrl === url) {
+      return blobHotCache.get(key) || null;
+    }
+  }
+  return null;
+}
+
+export function setProyekMediaBinding(proyekKey: string, binding: ProyekMediaBinding): void {
+  for (const alias of getProyekKeyAliases(proyekKey)) {
+    proyekBindingCache.set(alias, binding);
+  }
+}
+
+export function getProyekMediaBinding(proyekKey: string): ProyekMediaBinding | undefined {
+  for (const alias of getProyekKeyAliases(proyekKey)) {
+    const found = proyekBindingCache.get(alias);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export function setVideoCoverThumbKey(videoId: string, thumbKey: string): void {
+  videoCoverThumbByKey.set(videoId, thumbKey);
+}
+
+export function getVideoCoverThumbUrl(proyekKey: string, videoUnitId?: string): string {
+  const binding = getProyekMediaBinding(proyekKey);
+  if (binding?.coverKey) {
+    const url = objectUrlCache.get(binding.coverKey);
+    if (url) return url;
+  }
+  if (binding) {
+    const firstThumbKey = Object.values(binding.thumbKeys)[0];
+    if (firstThumbKey) {
+      const url = objectUrlCache.get(firstThumbKey);
+      if (url) return url;
+    }
+  }
+  if (videoUnitId) {
+    const tk = videoCoverThumbByKey.get(videoUnitId);
+    if (tk) {
+      return objectUrlCache.get(tk) || '';
+    }
+  }
+  return '';
+}
+
+export function registerVirtualZipDownload(
+  virtualUrl: string,
+  resolver: () => Promise<{ blob: Blob; filename: string }>
+): void {
+  virtualZipResolvers.set(virtualUrl, resolver);
+}
+
+export function getVirtualZipDownloadResolver(
+  virtualUrl: string
+): (() => Promise<{ blob: Blob; filename: string }>) | undefined {
+  return virtualZipResolvers.get(virtualUrl);
+}
+
+export function getLocalClipcutStreamUrlSync(
+  proyekKey: string,
+  jenis: 'preview' | 'final' | 'source' | 'vo' | 'file',
+  opts?: { videoId?: number; file?: string; version?: number }
+): string {
+  const binding = getProyekMediaBinding(proyekKey);
+  if (!binding) return '';
+
+  if (jenis === 'vo') {
+    return getCachedObjectUrlByMediaKey(binding.voKey);
+  }
+  if (jenis === 'preview') {
+    return (
+      getCachedObjectUrlByMediaKey(binding.previewKey) ||
+      getCachedObjectUrlByMediaKey(binding.finalKey)
+    );
+  }
+  if (jenis === 'final') {
+    if (opts?.version != null && binding.versionKeys?.[Number(opts.version)]) {
+      const verUrl = getCachedObjectUrlByMediaKey(binding.versionKeys[Number(opts.version)]);
+      if (verUrl) return verUrl;
+    }
+    return (
+      getCachedObjectUrlByMediaKey(binding.finalKey) ||
+      getCachedObjectUrlByMediaKey(binding.previewKey)
+    );
+  }
+  if (jenis === 'source' && opts?.videoId !== undefined) {
+    const key = binding.sourceVideoKeys[Number(opts.videoId)];
+    return getCachedObjectUrlByMediaKey(key);
+  }
+  if (jenis === 'file' && opts?.file) {
+    const key = binding.thumbKeys[`file:${opts.file}`];
+    return getCachedObjectUrlByMediaKey(key);
+  }
+  return '';
+}
+
+export function getLocalClipcutThumbUrlSync(
+  proyekKey: string,
+  videoId?: number,
+  t?: number
+): string {
+  const binding = getProyekMediaBinding(proyekKey);
+  if (!binding) return '';
+  if (videoId !== undefined && t !== undefined) {
+    const exactKey = binding.thumbKeys[`${videoId}:${t.toFixed(2)}`];
+    if (exactKey) {
+      const url = getCachedObjectUrlByMediaKey(exactKey);
+      if (url) return url;
+    }
+    const baseKey = binding.thumbKeys[`${videoId}:cover`];
+    if (baseKey) {
+      const url = getCachedObjectUrlByMediaKey(baseKey);
+      if (url) return url;
+    }
+  }
+  if (binding.coverKey) {
+    const url = getCachedObjectUrlByMediaKey(binding.coverKey);
+    if (url) return url;
+  }
+  const anyThumb = Object.values(binding.thumbKeys)[0];
+  return anyThumb ? getCachedObjectUrlByMediaKey(anyThumb) : '';
+}
+
+export async function clearAllLocalClipcutData(): Promise<void> {
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    for (const url of objectUrlCache.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  objectUrlCache.clear();
+  blobHotCache.clear();
+  proyekBindingCache.clear();
+  videoCoverThumbByKey.clear();
+  virtualZipResolvers.clear();
+  memKv.clear();
+  memCampaigns.clear();
+  memLedger.clear();
+  memVideos.clear();
+  memRencana.clear();
+  memMedia.clear();
+
+  const db = await openClipcutDb();
+  if (!db) return;
+
+  const storeNames = [
+    STORE_KV,
+    STORE_CAMPAIGNS,
+    STORE_LEDGER,
+    STORE_VIDEOS,
+    STORE_RENCANA,
+    STORE_MEDIA,
+  ];
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(storeNames, 'readwrite');
+      for (const name of storeNames) {
+        if (db.objectStoreNames.contains(name)) {
+          tx.objectStore(name).clear();
+        }
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+

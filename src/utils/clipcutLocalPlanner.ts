@@ -1,0 +1,4103 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import type { LocalLedgerRecord, LocalVideoRecord } from '../services/clipcutLocalDb';
+import {
+  assignCameraMotionToSlots,
+  computeSlotColorContinuityAdjustments,
+} from '../../shared/clipcutCameraMotion';
+import type {
+  AffiliateStoryPillar,
+  AlignSrtCue,
+  AssetBucket,
+  AutoPairPlanItem,
+  AutoPairPreview,
+  BgmMood,
+  CampaignConfig,
+  CampaignSummary,
+  EmotionMood,
+  FootageMode,
+  ForcedFootageBucket,
+  GagaswaraScriptBlueprint,
+  KandidatItem,
+  MediaRole,
+  NarrativeGenre,
+  OverlayInfo,
+  Rencana,
+  SlotRencana,
+  SmartClassifiedItem,
+  TransitionHint,
+  ValidasiResult,
+  VideoUnitStatus,
+  VideoUnitSummary,
+  VisualContrastRole,
+} from '../types/clipcut';
+import {
+  type AudioSpeechAnalysis,
+  computeBlobSha256,
+  computeLocalWindowProsody,
+} from './clipcutLocalMedia';
+import {
+  assignVisualHoldGroups,
+  buildAcousticWordTimings,
+  buildEditingTelemetry,
+  classifyAffiliateStoryPillar,
+  classifyClauseIllustration,
+  computeDynamicPacingBudget,
+  computeIllustrationContradictionPenalty,
+  evaluateDualFootageRequirements,
+  expandSharedSemanticTokens,
+  findBestNaturalCutPoint,
+  isDanglingTailWord,
+  splitIntoVisualIdeaSentences,
+} from './clipcutProEditorRules';
+import { inferRecommendedFootageMode } from './clipcutAdapter';
+import { recomputeSlotTimings } from './clipcutTimelineHelpers';
+import {
+  auditAndAutoFixLocalRencana,
+  classifyNarrativeRoleDetailed,
+  pickBestMomentOffsetForClip,
+  realignCuesToSpeechIntervals,
+} from './clipcutQualityAudit';
+import {
+  buildFourAnchorsAuditSummary,
+  computeAlignedSlotClipOffset,
+  evaluateContractVisualMatch,
+  evaluateNarrationVisualModalityMatch,
+  evaluatePillarVisualAlignment,
+  evaluateTrueFootageShortage,
+  evaluateVisualMomentUsability,
+  extractFeedbackKeywords,
+  extractVocalStressTimeFromTextAndTimings,
+  resolveFourAnchorType,
+  resolvePreferredUnitFocus,
+  runUnifiedEditorialBeamSearch,
+  scoreCandidateWithManualFeedback,
+  snapCutTimeToBgmBeats,
+  type FourAnchorType,
+  type ManualSwapFeedbackRule,
+  type UnifiedBeamCandidate,
+  type UnifiedBeamSlotMeta,
+  type VisualRequirementContract,
+} from '../../shared/clipcutEditorialBrain';
+
+const MANUAL_FEEDBACK_STORAGE_KEY = 'clipcut_manual_feedback_v1';
+
+export function loadLocalManualSwapFeedback(): ManualSwapFeedbackRule[] {
+  if (typeof localStorage === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(MANUAL_FEEDBACK_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordLocalManualSwapFeedback(input: {
+  proyek_key?: string;
+  peran_alur?: string | null;
+  clause_text?: string | null;
+  rejected_video_id?: number | null;
+  rejected_video_file?: string | null;
+  rejected_event_label?: string | null;
+  preferred_video_id?: number | null;
+  preferred_video_file?: string | null;
+  preferred_tags?: string[];
+  preferred_shot_type?: string | null;
+}): void {
+  if (typeof localStorage === 'undefined') return;
+  const kws = extractFeedbackKeywords(input.clause_text);
+  if (kws.length === 0 && !input.peran_alur) return;
+  const existing = loadLocalManualSwapFeedback();
+  const nextRule: ManualSwapFeedbackRule = {
+    id: `mfb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    proyek_key: input.proyek_key,
+    created_at: new Date().toISOString(),
+    peran_alur: input.peran_alur || null,
+    clause_keywords: kws,
+    rejected_video_id: input.rejected_video_id ?? undefined,
+    rejected_video_file: input.rejected_video_file ?? undefined,
+    rejected_event_label: input.rejected_event_label ?? undefined,
+    preferred_video_id: input.preferred_video_id ?? undefined,
+    preferred_video_file: input.preferred_video_file ?? undefined,
+    preferred_tags: Array.isArray(input.preferred_tags) ? input.preferred_tags.slice(0, 8) : undefined,
+    preferred_shot_type: input.preferred_shot_type ?? null,
+    weight: 1.0,
+  };
+  try {
+    localStorage.setItem(MANUAL_FEEDBACK_STORAGE_KEY, JSON.stringify([...existing, nextRule].slice(-60)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function slugAman(str: string, fallback = 'item'): string {
+  const cleaned = String(str || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toLowerCase();
+  return cleaned || fallback;
+}
+
+export function formatScriptCode(order: number): string {
+  const n = Math.max(1, Math.floor(Number(order) || 1));
+  return `S${String(n).padStart(2, '0')}`;
+}
+
+export function stripExtension(filename: string): string {
+  return String(filename || '').replace(/\.[^.]+$/, '');
+}
+
+export function parseSrtTimestampSec(ts: string): number {
+  const m = String(ts || '').trim().match(/^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$/);
+  if (!m) return 0;
+  const h = Number(m[1]) || 0;
+  const min = Number(m[2]) || 0;
+  const s = Number(m[3]) || 0;
+  const ms = Number(m[4].padEnd(3, '0')) || 0;
+  return h * 3600 + min * 60 + s + ms / 1000;
+}
+
+export function parseSrtCues(srtText?: string | null): AlignSrtCue[] {
+  if (!srtText || !srtText.trim()) return [];
+  const blocks = srtText.replace(/\r\n/g, '\n').trim().split(/\n\s*\n+/);
+  const cues: AlignSrtCue[] = [];
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeLineIdx < 0) continue;
+    const [rawStart, rawEnd] = lines[timeLineIdx].split('-->').map((s) => s.trim());
+    const start = parseSrtTimestampSec(rawStart);
+    const end = Math.max(start + 0.15, parseSrtTimestampSec(rawEnd));
+    const text = lines.slice(timeLineIdx + 1).join(' ').trim();
+    if (!text) continue;
+    cues.push({
+      index: cues.length + 1,
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      text,
+    });
+  }
+  return cues;
+}
+
+export function classifyBgmMoodLocal(filename: string): BgmMood {
+  const lower = filename.toLowerCase();
+  if (/energi|upbeat|promo|flash|beat|fast|hype|happy/.test(lower)) return 'enerjik';
+  if (/estetik|aesthetic|lofi|piano|dream|luxury|soft|minimal/.test(lower)) return 'estetik';
+  return 'santai';
+}
+
+export function summarizeLocalCampaign(
+  campaign: CampaignConfig,
+  ledger: LocalLedgerRecord[],
+  videos: LocalVideoRecord[]
+): CampaignSummary {
+  const isAvailableFootage = (e: LocalLedgerRecord) =>
+    e.status === 'available' || (!campaign.larang_pakai_ulang_ketat && e.status !== 'consumed');
+
+  const voAvail = ledger.filter((e) => e.bucket === 'vo' && e.status === 'available');
+  const detailAvail = ledger.filter((e) => e.bucket === 'detail' && isAvailableFootage(e));
+  const demoAvail = ledger.filter((e) => e.bucket === 'demo' && isAvailableFootage(e));
+  const umumAvail = ledger.filter((e) => e.bucket === 'umum' && isAvailableFootage(e));
+  const hybridAvail = ledger.filter(
+    (e) =>
+      (e.bucket === 'detail' || e.bucket === 'demo' || e.bucket === 'umum') &&
+      e.media_role === 'hybrid' &&
+      isAvailableFootage(e)
+  );
+  const bgmAvail = ledger.filter((e) => e.bucket === 'bgm');
+  const consumedCount = ledger.filter((e) => e.status === 'consumed').length;
+
+  const sumDur = (arr: LocalLedgerRecord[]) =>
+    Number(arr.reduce((acc, x) => acc + Math.max(0, Number(x.durasi || 0)), 0).toFixed(2));
+
+  const countStatus = (st: VideoUnitStatus) => videos.filter((v) => v.status === st).length;
+
+  return {
+    ...campaign,
+    stok: {
+      vo_tersedia: voAvail.length,
+      detail_tersedia: detailAvail.length,
+      demo_tersedia: demoAvail.length,
+      umum_tersedia: umumAvail.length,
+      hybrid_tersedia: hybridAvail.length,
+      bgm_tersedia: bgmAvail.length,
+      total_terpakai: consumedCount,
+      durasi_detail_tersedia: sumDur(detailAvail),
+      durasi_demo_tersedia: sumDur(demoAvail),
+      durasi_umum_tersedia: sumDur(umumAvail),
+    },
+    progres: {
+      total_video: videos.length,
+      selesai: countStatus('selesai'),
+      siap_ekspor: countStatus('siap_ekspor'),
+      draft: countStatus('draft_timeline'),
+      siap_proses: countStatus('siap_proses'),
+      menunggu_bahan: countStatus('menunggu_bahan'),
+      perlu_perhatian: countStatus('perlu_perhatian') + countStatus('perlu_ekspor_ulang'),
+    },
+  };
+}
+
+export function buildLocalAutoPairPreview(
+  campaign: CampaignConfig,
+  ledger: LocalLedgerRecord[],
+  videos: LocalVideoRecord[],
+  params?: {
+    min_detail?: number;
+    min_demo?: number;
+    rasio_durasi_min?: number;
+    wajib_detail_dan_demo?: boolean;
+    maks_video?: number | null;
+    footage_mode?: FootageMode;
+  }
+): AutoPairPreview {
+  const modeUsed: FootageMode =
+    params?.footage_mode ||
+    campaign.footage_mode ||
+    inferRecommendedFootageMode([campaign.nama_produk, campaign.preset, campaign.title].join(' '));
+
+  const existingByVoId = new Map<string, LocalVideoRecord>();
+  for (const v of videos) {
+    if (v.vo_entry_id) existingByVoId.set(v.vo_entry_id, v);
+  }
+
+  // Only pair VOs that either have no video unit yet or whose video unit has no footage yet
+  const voPool = ledger.filter((e) => {
+    if (e.bucket !== 'vo' || e.status === 'consumed') return false;
+    const existing = existingByVoId.get(e.id);
+    if (!existing) return true;
+    return (
+      existing.detail_files.length === 0 &&
+      existing.demo_files.length === 0 &&
+      existing.umum_files.length === 0
+    );
+  });
+
+  const detailPool = ledger.filter((e) => e.bucket === 'detail' && e.status !== 'consumed');
+  const demoPool = ledger.filter((e) => e.bucket === 'demo' && e.status !== 'consumed');
+  const umumPool = ledger.filter((e) => e.bucket === 'umum' && e.status !== 'consumed');
+  const allFootage = [...demoPool, ...detailPool, ...umumPool];
+
+  const siapDibuat: AutoPairPlanItem[] = [];
+  const sisaVoKurang: AutoPairPreview['sisa_vo_kurang'] = [];
+
+  if (allFootage.length === 0) {
+    for (const vo of voPool) {
+      const targetDur = Math.max(4, Number(vo.durasi || 15));
+      sisaVoKurang.push({
+        vo,
+        alasan: 'Tambahkan minimal 1 klip video (.mp4/.mov) ke Bank Bahan.',
+        kurang_detail: 1,
+        kurang_demo: modeUsed === 'multi_demo_detail' ? 1 : 0,
+        kurang_footage: 1,
+        kurang_durasi_detik: targetDur,
+      });
+    }
+    return {
+      footage_mode: modeUsed,
+      siap_dibuat: [],
+      sisa_vo_kurang: sisaVoKurang,
+      ringkasan: {
+        vo_tersedia: voPool.length,
+        footage_tersedia: 0,
+        akan_dibuat: 0,
+        vo_menunggu_bahan: voPool.length,
+        butuh_detail_tambahan: voPool.length,
+        butuh_demo_tambahan: modeUsed === 'multi_demo_detail' ? voPool.length : 0,
+        butuh_footage_tambahan: voPool.length,
+        butuh_durasi_tambahan: Number(
+          voPool.reduce((acc, v) => acc + Math.max(4, Number(v.durasi || 15)), 0).toFixed(1)
+        ),
+        detail_tersedia: 0,
+        demo_tersedia: 0,
+        umum_tersedia: 0,
+        hybrid_tersedia: 0,
+        unique_videos_available: 0,
+      },
+      dual_footage_warnings: [],
+      dual_footage_valid: true,
+      preflight_gate: {
+        status: voPool.length > 0 ? 'blocked' : 'ready',
+        can_proceed: false,
+        blocking_issues:
+          voPool.length > 0
+            ? [
+                modeUsed === 'multi_demo_detail'
+                  ? 'Mode 2 kategori footage wajib memiliki minimal 1 klip Demo dan 1 klip Detail.'
+                  : 'Tambahkan minimal 1 klip video (.mp4/.mov) ke Bank Bahan.',
+              ]
+            : [],
+        warnings: [],
+        recommended_actions:
+          voPool.length > 0
+            ? modeUsed === 'multi_demo_detail'
+              ? ['upload_demo', 'upload_detail', 'switch_single_per_video']
+              : ['upload_footage']
+            : [],
+      },
+    };
+  }
+
+  const isLedgerUsable = (e: LocalLedgerRecord): boolean => {
+    const anyE = e as any;
+    if (anyE.manual_usable_override === true) return true;
+    if (e.usable === false) return false;
+    if (typeof anyE.black_ratio === 'number' && anyE.black_ratio >= 0.72) return false;
+    const hasCrispDetailTexture =
+      (typeof anyE.macro_detail_quality === 'number' && anyE.macro_detail_quality >= 0.35) ||
+      (typeof anyE.sharpness_center === 'number' && anyE.sharpness_center >= 0.22) ||
+      (typeof anyE.edge_density === 'number' && anyE.edge_density >= 0.08) ||
+      (e.bucket === 'detail' &&
+        typeof anyE.sharpness_score === 'number' &&
+        anyE.sharpness_score >= 0.16);
+    if (
+      typeof anyE.freeze_ratio === 'number' &&
+      anyE.freeze_ratio >= 0.92 &&
+      !hasCrispDetailTexture
+    ) {
+      return false;
+    }
+    if (
+      typeof anyE.sharpness_score === 'number' &&
+      anyE.sharpness_score < 0.08 &&
+      !hasCrispDetailTexture
+    ) {
+      return false;
+    }
+    return true;
+  };
+  const usableDetailPool = detailPool.filter(isLedgerUsable);
+  const usableDemoPool = demoPool.filter(isLedgerUsable);
+  const usableUmumPool = umumPool.filter(isLedgerUsable);
+  const hasHybridAvail = usableUmumPool.some((e) => e.media_role === 'hybrid') || umumPool.length > 0;
+  const allowPreflightOverride = Boolean((params as any)?.allow_preflight_override);
+  const wajibKeduanya =
+    modeUsed === 'multi_demo_detail' &&
+    !hasHybridAvail &&
+    !allowPreflightOverride &&
+    params?.wajib_detail_dan_demo !== false;
+  const strictUniquePerScript = campaign.larang_pakai_ulang_ketat !== false;
+
+  const maxVideos =
+    typeof params?.maks_video === 'number' && params.maks_video > 0
+      ? Math.min(voPool.length, params.maks_video)
+      : voPool.length;
+
+  let sharedReuseCount = 0;
+  let needDetailTotal = 0;
+  let needDemoTotal = 0;
+  const detQueue = [...usableDetailPool];
+  const demQueue = [...usableDemoPool];
+
+  for (let i = 0; i < maxVideos; i++) {
+    const vo = voPool[i];
+    const targetDur = Math.max(4, Number(vo.durasi || 15));
+    const existing = existingByVoId.get(vo.id);
+
+    if (wajibKeduanya) {
+      if (usableDetailPool.length === 0 || usableDemoPool.length === 0) {
+        const kurangDet = usableDetailPool.length === 0 ? 1 : 0;
+        const kurangDem = usableDemoPool.length === 0 ? 1 : 0;
+        needDetailTotal += kurangDet;
+        needDemoTotal += kurangDem;
+        const reasonParts: string[] = [];
+        if (kurangDem > 0) {
+          reasonParts.push(
+            demoPool.length === 0 ? 'kurang 1 video Demo' : 'semua video Demo tidak layak (blur/gelap/freeze)'
+          );
+        }
+        if (kurangDet > 0) {
+          reasonParts.push(
+            detailPool.length === 0 ? 'kurang 1 video Detail' : 'semua video Detail tidak layak (blur/gelap/freeze)'
+          );
+        }
+        sisaVoKurang.push({
+          vo,
+          alasan: reasonParts.join(' & '),
+          kurang_detail: kurangDet,
+          kurang_demo: kurangDem,
+          kurang_footage: kurangDet + kurangDem,
+          kurang_durasi_detik: targetDur,
+        });
+        continue;
+      }
+      if (strictUniquePerScript && (detQueue.length === 0 || demQueue.length === 0)) {
+        const kurangDet = detQueue.length === 0 ? 1 : 0;
+        const kurangDem = demQueue.length === 0 ? 1 : 0;
+        needDetailTotal += kurangDet;
+        needDemoTotal += kurangDem;
+        const reasonParts: string[] = [];
+        if (kurangDem > 0) reasonParts.push('stok video Demo unik habis');
+        if (kurangDet > 0) reasonParts.push('stok video Detail unik habis');
+        sisaVoKurang.push({
+          vo,
+          alasan: `${reasonParts.join(' & ')} (tambah klip atau ubah ke 1 Klip/Video)`,
+          kurang_detail: kurangDet,
+          kurang_demo: kurangDem,
+          kurang_footage: kurangDet + kurangDem,
+          kurang_durasi_detik: targetDur,
+        });
+        continue;
+      }
+    } else if (modeUsed === 'single_per_video') {
+      const poolSingleAll = [
+        ...usableUmumPool,
+        ...usableDetailPool,
+        ...usableDemoPool,
+      ];
+      if (poolSingleAll.length === 0 || (strictUniquePerScript && i >= poolSingleAll.length)) {
+        sisaVoKurang.push({
+          vo,
+          alasan:
+            poolSingleAll.length === 0
+              ? 'Menunggu minimal 1 video footage (1-Shot Lengkap)'
+              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
+          kurang_detail: 0,
+          kurang_demo: 0,
+          kurang_footage: 1,
+          kurang_durasi_detik: targetDur,
+        });
+        continue;
+      }
+    } else {
+      const poolAllMixed = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
+      if (strictUniquePerScript && !allowPreflightOverride && i >= poolAllMixed.length) {
+        sisaVoKurang.push({
+          vo,
+          alasan:
+            poolAllMixed.length === 0
+              ? 'Menunggu minimal 1 video footage layak pakai'
+              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
+          kurang_detail: 0,
+          kurang_demo: 0,
+          kurang_footage: 1,
+          kurang_durasi_detik: targetDur,
+        });
+        continue;
+      }
+    }
+
+    const chosenDetail: LocalLedgerRecord[] = [];
+    const chosenDemo: LocalLedgerRecord[] = [];
+    const chosenUmum: LocalLedgerRecord[] = [];
+
+    if (modeUsed === 'single_per_video' || (hasHybridAvail && allFootage.length === 1)) {
+      const poolSingle =
+        usableUmumPool.length > 0
+          ? [...usableUmumPool, ...usableDetailPool, ...usableDemoPool]
+          : allFootage;
+      const clip = poolSingle[i % poolSingle.length];
+      if (clip.bucket === 'detail') chosenDetail.push(clip);
+      else if (clip.bucket === 'demo') chosenDemo.push(clip);
+      else chosenUmum.push(clip);
+      if (poolSingle.length < voPool.length) sharedReuseCount++;
+    } else if (wajibKeduanya) {
+      const detClip = detQueue.length > 0 ? detQueue.shift()! : usableDetailPool[i % usableDetailPool.length];
+      const demClip = demQueue.length > 0 ? demQueue.shift()! : usableDemoPool[i % usableDemoPool.length];
+      chosenDetail.push(detClip);
+      chosenDemo.push(demClip);
+      if (usableDetailPool.length < voPool.length || usableDemoPool.length < voPool.length) {
+        sharedReuseCount++;
+      }
+    } else if (strictUniquePerScript && !allowPreflightOverride) {
+      const poolUnique = [...usableUmumPool, ...usableDemoPool, ...usableDetailPool];
+      const clip = poolUnique[i];
+      if (clip.bucket === 'detail') chosenDetail.push(clip);
+      else if (clip.bucket === 'demo') chosenDemo.push(clip);
+      else chosenUmum.push(clip);
+    } else {
+      const detSrc = usableDetailPool;
+      const demSrc = usableDemoPool;
+      if (detSrc.length > 0) chosenDetail.push(detSrc[i % detSrc.length]);
+      if (demSrc.length > 0) chosenDemo.push(demSrc[i % demSrc.length]);
+      if (chosenDetail.length === 0 && chosenDemo.length === 0 && umumPool.length > 0) {
+        chosenUmum.push(umumPool[i % umumPool.length]);
+      } else if (umumPool.length > 0 && chosenDetail.length + chosenDemo.length < 2) {
+        chosenUmum.push(umumPool[i % umumPool.length]);
+      }
+      if (detSrc.length < voPool.length || demSrc.length < voPool.length) {
+        sharedReuseCount++;
+      }
+    }
+
+    const totalFootageDur = [...chosenDetail, ...chosenDemo, ...chosenUmum].reduce(
+      (acc, f) => acc + Math.max(1, Number(f.durasi || 4)),
+      0
+    );
+
+    const strategy: AutoPairPlanItem['pairing_strategy'] =
+      chosenDetail.length > 0 && chosenDemo.length > 0
+        ? 'balanced_demo_detail'
+        : allFootage.length === 1
+        ? 'shared_master_slice'
+        : 'single_shot';
+
+    siapDibuat.push({
+      vo,
+      skrip_file: vo.script_file || null,
+      detail: chosenDetail,
+      demo: chosenDemo,
+      umum: chosenUmum,
+      total_durasi_footage: Number(totalFootageDur.toFixed(2)),
+      target_durasi: Number(targetDur.toFixed(2)),
+      mode_used: modeUsed,
+      pairing_strategy: strategy,
+      shared_entry_ids:
+        sharedReuseCount > 0 ? [...chosenDetail, ...chosenDemo, ...chosenUmum].map((e) => e.id) : undefined,
+      segment_slice_index: allFootage.length === 1 && voPool.length > 1 ? i : undefined,
+      segment_slice_total: allFootage.length === 1 && voPool.length > 1 ? voPool.length : undefined,
+      virtual_punch_in_detail: false,
+      existing_video_id: existing?.id,
+      existing_video_title: existing?.title,
+    });
+  }
+
+  const hasPendingPairingTarget = maxVideos > 0;
+  const dualRequiredCheck =
+    hasPendingPairingTarget && modeUsed === 'multi_demo_detail' && umumPool.length === 0;
+  const dualCheck = evaluateDualFootageRequirements({
+    dualFootageRequired: dualRequiredCheck,
+    sources: [...demoPool, ...detailPool].map((e) => ({
+      id: e.id,
+      nama: e.filename,
+      role: e.bucket,
+      usable: isLedgerUsable(e),
+    })),
+    slots: siapDibuat.flatMap((it, idx) => [
+      ...it.demo.map((d) => ({ indeks: idx * 2, video_id: d.id, kategori_media: 'demo', durasi: Number(d.durasi || 4) })),
+      ...it.detail.map((d) => ({ indeks: idx * 2 + 1, video_id: d.id, kategori_media: 'detail', durasi: Number(d.durasi || 4) })),
+    ]),
+  });
+
+  const recommendedActions: NonNullable<AutoPairPreview['preflight_gate']>['recommended_actions'] = [];
+  if (dualRequiredCheck && demoPool.length === 0) recommendedActions.push('upload_demo');
+  if (dualRequiredCheck && detailPool.length === 0) recommendedActions.push('upload_detail');
+  if (
+    dualRequiredCheck &&
+    ((demoPool.length > 0 && usableDemoPool.length === 0) ||
+      (detailPool.length > 0 && usableDetailPool.length === 0))
+  ) {
+    recommendedActions.push('replace_blurry_clips');
+  }
+  if (dualRequiredCheck && (!dualCheck.valid || sisaVoKurang.some((s) => s.kurang_detail > 0 || s.kurang_demo > 0))) {
+    recommendedActions.push('switch_single_per_video');
+  }
+
+  const usableSingleTotal = usableUmumPool.length + usableDetailPool.length + usableDemoPool.length;
+  const quotaBlockingReasons: string[] = [];
+  if (maxVideos > 0 && strictUniquePerScript && !allowPreflightOverride) {
+    if (modeUsed === 'single_per_video') {
+      if (usableSingleTotal < maxVideos) {
+        const missingSingle = maxVideos - usableSingleTotal;
+        quotaBlockingReasons.push(
+          `Mode 1 Klip/Video butuh minimal ${maxVideos} footage untuk ${maxVideos} skrip (baru tersedia ${usableSingleTotal}, kurang ${missingSingle} footage).`
+        );
+        recommendedActions.push('upload_footage');
+      }
+    } else if (dualRequiredCheck) {
+      if (usableDemoPool.length < maxVideos) {
+        const missingDemo = maxVideos - usableDemoPool.length;
+        quotaBlockingReasons.push(
+          `Kurang ${missingDemo} Klip Demo untuk ${maxVideos} skrip (tersedia ${usableDemoPool.length}/${maxVideos}).`
+        );
+        recommendedActions.push('upload_demo');
+      }
+      if (usableDetailPool.length < maxVideos) {
+        const missingDetail = maxVideos - usableDetailPool.length;
+        quotaBlockingReasons.push(
+          `Kurang ${missingDetail} Klip Detail untuk ${maxVideos} skrip (tersedia ${usableDetailPool.length}/${maxVideos}).`
+        );
+        recommendedActions.push('upload_detail');
+      }
+    } else if (usableSingleTotal < maxVideos) {
+      const missingAny = maxVideos - usableSingleTotal;
+      quotaBlockingReasons.push(
+        `Dibutuhkan minimal ${maxVideos} footage untuk ${maxVideos} skrip (baru tersedia ${usableSingleTotal}, kurang ${missingAny} footage).`
+      );
+      recommendedActions.push('upload_footage');
+    }
+  }
+
+  const gateBlocked =
+    quotaBlockingReasons.length > 0 ||
+    (dualRequiredCheck &&
+      !allowPreflightOverride &&
+      (usableDemoPool.length === 0 || usableDetailPool.length === 0));
+
+  return {
+    footage_mode: modeUsed,
+    siap_dibuat: siapDibuat,
+    sisa_vo_kurang: sisaVoKurang,
+    ringkasan: {
+      vo_tersedia: voPool.length,
+      footage_tersedia: allFootage.length,
+      akan_dibuat: siapDibuat.length,
+      vo_menunggu_bahan: sisaVoKurang.length,
+      required_scripts: maxVideos,
+      butuh_detail_tambahan: needDetailTotal,
+      butuh_demo_tambahan: needDemoTotal,
+      butuh_footage_tambahan: needDetailTotal + needDemoTotal,
+      butuh_durasi_tambahan: 0,
+      detail_tersedia: usableDetailPool.length,
+      demo_tersedia: usableDemoPool.length,
+      umum_tersedia: umumPool.length,
+      hybrid_tersedia: allFootage.filter((e) => e.media_role === 'hybrid').length,
+      unique_videos_available: usableSingleTotal,
+      shared_reuse_count: sharedReuseCount,
+      virtual_punch_in_count: 0,
+    },
+    dual_footage_warnings: dualCheck.warnings,
+    dual_footage_valid: dualCheck.valid,
+    preflight_gate: {
+      status: gateBlocked
+        ? 'blocked'
+        : !dualCheck.valid || sisaVoKurang.length > 0 || dualCheck.warnings.length > 0
+          ? 'warning'
+          : 'ready',
+      can_proceed: !gateBlocked && siapDibuat.length > 0,
+      blocking_issues: gateBlocked
+        ? Array.from(new Set([...quotaBlockingReasons, ...dualCheck.blocking_reasons]))
+        : [],
+      warnings: dualCheck.warnings,
+      recommended_actions: Array.from(new Set(recommendedActions)),
+    },
+  };
+}
+
+function inferRoleFromIndex(
+  idx: number,
+  total: number,
+  segName?: string,
+  spokenText?: string
+): string {
+  const upper = String(segName || '').toUpperCase();
+  if (upper) {
+    if (upper.includes('HOOK') || upper.includes('PEMBUKA') || upper.includes('TEASER')) return 'hook';
+    if (upper.includes('CTA') || upper.includes('PENUTUP') || upper.includes('AJAKAN')) return 'cta';
+    if (upper.includes('BUKTI') || upper.includes('HASIL') || upper.includes('PROOF') || upper.includes('KEUNGGULAN')) return 'bukti';
+    if (upper.includes('DEMO') || upper.includes('CARA') || upper.includes('SOLUSI') || upper.includes('TRANSFORMASI')) return 'demo';
+    if (upper.includes('MASALAH') || upper.includes('BEFORE') || upper.includes('PROBLEM')) return 'masalah';
+  }
+  if (idx === 0) return 'hook';
+  if (idx >= total - 1) return 'cta';
+  const textLower = String(spokenText || '').toLowerCase();
+  if (/\b(cek|klik|tap|keranjang|checkout|order|beli|tautan|link|mumpung|promo)\b/.test(textLower) && idx >= total - 2) {
+    return 'cta';
+  }
+  if (/\b(sering|susah|ribet|gerah|kusam|kusut|bocor|capek|nyesel|masalah|kesel|pengap)\b/.test(textLower) && idx <= Math.ceil(total * 0.45)) {
+    return 'masalah';
+  }
+  if (/\b(lihat|terbukti|jahitan|bahan|serat|tekstur|melar|tahan|awet|hasil|halus|glowing)\b/.test(textLower)) {
+    return 'bukti';
+  }
+  if (/\b(pakai|tinggal|caranya|coba|oles|semprot|tarik|ganti|solusi|dilengkapi)\b/.test(textLower)) {
+    return 'demo';
+  }
+  return idx <= 1 ? 'masalah' : 'demo';
+}
+
+function inferLocalNarrativeGenre(
+  textAll: string,
+  campaign: CampaignConfig,
+  blueprint?: GagaswaraScriptBlueprint
+): NarrativeGenre {
+  const low = `${textAll} ${campaign.preset || ''} ${blueprint?.structure_name || ''}`.toLowerCase();
+  if (
+    /\b(checkout|keranjang|diskon|promo|order|affiliate|harga)\b/.test(low) ||
+    Boolean(campaign.nama_produk && !/^(proyek|untitled|video|umum)$/i.test(campaign.nama_produk.trim()))
+  ) {
+    return 'affiliate_persuasion';
+  }
+  if (/\b(tutorial|langkah|tips|penjelasan|fakta|edukasi|belajar|kenapa)\b/.test(low)) {
+    return 'education_explainer';
+  }
+  if (/\b(vlog|perjalanan|liburan|alam|pagi\s+ini|travel|kopi)\b/.test(low)) {
+    return 'cinematic_vlog';
+  }
+  return 'creator_storytelling';
+}
+
+function inferLocalSlotMood(
+  text: string,
+  role: string,
+  idx: number
+): {
+  emotion_tone: EmotionMood;
+  energy_score: number;
+  contrast_role: VisualContrastRole;
+  transition_in: TransitionHint;
+} {
+  const low = String(text || '').toLowerCase();
+  if (role === 'masalah' || /\b(capek|nyesel|kesal|bingung|susah|bocor|gagal)\b/.test(low)) {
+    return { emotion_tone: 'tegang', energy_score: 6, contrast_role: 'setup', transition_in: idx === 0 ? 'hard_cut' : 'j_cut' };
+  }
+  if (/\b(ingat|dulu|pernah|jujur|pelan|sendiri|tenang|sepi)\b/.test(low)) {
+    return { emotion_tone: 'intim', energy_score: 4, contrast_role: 'resolution', transition_in: idx === 0 ? 'hard_cut' : 'l_cut' };
+  }
+  if (/\b(bukti|ternyata|akhirnya|nyaman|lega|puas|hasil)\b/.test(low) || role === 'bukti') {
+    return { emotion_tone: 'hangat', energy_score: 7, contrast_role: 'climax_payoff', transition_in: idx === 0 ? 'hard_cut' : 'beat_drop' };
+  }
+  if (role === 'hook' || text.includes('?') || text.includes('!')) {
+    return { emotion_tone: 'antusias', energy_score: 8, contrast_role: 'setup', transition_in: idx === 0 ? 'hard_cut' : 'j_cut' };
+  }
+  return { emotion_tone: 'netral', energy_score: 6, contrast_role: 'escalation', transition_in: idx === 0 ? 'hard_cut' : 'hard_cut' };
+}
+
+function tokenizeLocalText(text?: string | null): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3);
+}
+
+function calcLocalIntervalIoU(a1: number, b1: number, a2: number, b2: number): number {
+  const ov = Math.max(0, Math.min(b1, b2) - Math.max(a1, a2));
+  if (ov <= 0) return 0;
+  const un = Math.max(0.1, Math.max(b1, b2) - Math.min(a1, a2));
+  return ov / un;
+}
+
+function buildLocalWordTimings(
+  text: string,
+  a: number,
+  b: number,
+  silences?: Array<{ start: number; end: number }>,
+  speechIntervals?: Array<{ start: number; end: number }>
+): Array<{ kata: string; mulai: number; akhir: number }> {
+  return buildAcousticWordTimings({
+    text,
+    start: a,
+    end: b,
+    silences,
+    speechIntervals,
+  });
+}
+
+const GENERIC_PRODUCT_CATEGORIES = new Set([
+  'produk', 'promo', 'video', 'viral', 'paket', 'untuk', 'yang', 'dengan', 'original', 'ori', 'asli',
+  'serum', 'krim', 'cream', 'sabun', 'toner', 'lotion', 'bedak', 'lipstik', 'parfum', 'gel', 'minyak',
+  'oil', 'masker', 'scrub', 'shampoo', 'conditioner', 'vitamin', 'suplemen', 'kapsul', 'teh', 'kopi',
+  'madu', 'baju', 'kaos', 'kemeja', 'celana', 'jaket', 'dress', 'hijab', 'jilbab', 'sepatu', 'sandal',
+  'tas', 'dompet', 'jam', 'kacamata', 'botol', 'gelas', 'panci', 'wajan', 'lampu', 'kipas', 'kabel',
+  'charger', 'case', 'casing', 'stiker', 'alat', 'mesin', 'mini', 'pro', 'max', 'plus', 'new', 'murah',
+  'bagus', 'terbaru', 'fyp', 'skincare', 'bodycare', 'haircare', 'makeup', 'kosmetik', 'herbal',
+]);
+
+function normalizeLocalProductTokens(namaProduk?: string | null): Set<string> {
+  const stopWords = new Set(['produk', 'promo', 'video', 'viral', 'paket', 'untuk', 'yang', 'dengan', 'original']);
+  const tokens = String(namaProduk || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !stopWords.has(t));
+  return new Set(tokens);
+}
+
+function extractBrandProperTokens(namaProduk?: string | null): Set<string> {
+  const tokens = String(namaProduk || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !GENERIC_PRODUCT_CATEGORIES.has(t));
+  return new Set(tokens);
+}
+
+function localDHashHamming(a?: string | null, b?: string | null): number | null {
+  if (!a || !b || a.length !== b.length || a.length < 8) return null;
+  let dist = 0;
+  for (let i = 0; i < a.length; i++) {
+    const xor = (parseInt(a[i], 16) || 0) ^ (parseInt(b[i], 16) || 0);
+    dist += ((xor >> 3) & 1) + ((xor >> 2) & 1) + ((xor >> 1) & 1) + (xor & 1);
+  }
+  return dist;
+}
+
+function countDistinctLocalVisualAngles(entries: LocalLedgerRecord[]): number {
+  const uniqueIds = new Set<string>();
+  const uniqueRoles = new Set<string>();
+  const hashes: string[] = [];
+  for (const e of entries) {
+    uniqueIds.add(e.id);
+    if (e.media_role) uniqueRoles.add(e.media_role);
+    if (e.visual_dhash && !hashes.some((h) => {
+      const d = localDHashHamming(h, e.visual_dhash);
+      return d !== null && d <= 8;
+    })) {
+      hashes.push(e.visual_dhash);
+    }
+  }
+  if (uniqueIds.size <= 1) {
+    return Number(entries[0]?.durasi || 0) >= 6 ? 2 : 1;
+  }
+  return Math.max(hashes.length, uniqueIds.size >= 2 && uniqueRoles.size >= 2 ? 2 : uniqueIds.size);
+}
+
+function localRerollHash(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export interface LocalRerollOptions {
+  seed: string;
+  priorSignatures: Array<{
+    slotIdx: number;
+    videoId: number;
+    sumberMulai: number;
+    arahZoom?: 'in' | 'out';
+  }>;
+}
+
+interface ExpandedLocalUnit {
+  unitId: number;
+  src: {
+    id: number;
+    file: string;
+    path: string;
+    durasi: number;
+    role: string;
+  };
+  sIdx: number;
+  entry?: LocalLedgerRecord;
+  startSec: number;
+  endSec: number;
+  subEvent: NonNullable<LocalLedgerRecord['visual_events']>[number] | null;
+  subEventIdx: number | null;
+  simKey: string;
+  clipSimKey: string;
+  apexStartSec: number | null;
+  apexEndSec: number | null;
+  apexPeakSec: number | null;
+  peakMotionOffset: number | null;
+  isActionPeak: boolean;
+  shotType: string;
+  dhash: string | null;
+  isUnusable: boolean;
+  isScrollStopper: boolean;
+  isPackagingHero: boolean;
+  brandVis: number;
+  ocrList: string[];
+  conceptSet: Set<string>;
+}
+
+function buildExpandedLocalUnits(params: {
+  videoSumber: Array<{ id: number; file: string; path: string; durasi: number; role: string }>;
+  entryByVideoId: Map<number, LocalLedgerRecord>;
+  targetUnitSpanSec: number;
+}): ExpandedLocalUnit[] {
+  const { videoSumber, entryByVideoId, targetUnitSpanSec } = params;
+  const units: ExpandedLocalUnit[] = [];
+  let nextUnitId = 1;
+
+  for (let sIdx = 0; sIdx < videoSumber.length; sIdx++) {
+    const src = videoSumber[sIdx];
+    const entry = entryByVideoId.get(src.id);
+    const clipSimKey = `${entry?.id || src.path}::clip`;
+    const entryVerdict = entry
+      ? evaluateVisualMomentUsability({
+          usable: entry.usable,
+          manual_usable_override: entry.manual_usable_override,
+          bucket: entry.bucket,
+          empty_moment_type: entry.empty_moment_type,
+          has_product_visible: entry.has_product_visible,
+          has_meaningful_activity: entry.has_meaningful_activity,
+          is_frozen: entry.is_frozen,
+          freeze_ratio: entry.freeze_ratio,
+          motion_score: entry.motion_score,
+          sharpness_score: entry.sharpness_score,
+          sharpness_center: entry.sharpness_center,
+          edge_density: entry.edge_density,
+          macro_detail_quality: entry.macro_detail_quality,
+          avg_luma: entry.avg_luma,
+          is_packaging_hero: entry.is_packaging_hero,
+          brand_visibility_score: entry.brand_visibility_score,
+          visible_text_ocr: entry.visible_text_ocr,
+          visual_summary: entry.visual_summary,
+          unusable_reason: entry.unusable_reason,
+        })
+      : { usable: true, reason: null, emptyType: 'none' as const };
+
+    const rawEvents = Array.isArray(entry?.visual_events) ? entry!.visual_events : [];
+    const usableEventsIndexed = rawEvents
+      .map((ev, evIdx) => ({ ev, evIdx }))
+      .filter(({ ev }) =>
+        evaluateVisualMomentUsability({
+          ...ev,
+          bucket: entry?.bucket,
+          manual_usable_override: entry?.manual_usable_override,
+        }).usable
+      );
+    const badEvents = rawEvents.filter(
+      (ev) =>
+        !evaluateVisualMomentUsability({
+          ...ev,
+          bucket: entry?.bucket,
+          manual_usable_override: entry?.manual_usable_override,
+        }).usable
+    );
+    const clipLevelUnusable =
+      entry?.usable === false ||
+      (rawEvents.length > 0 ? usableEventsIndexed.length === 0 : !entryVerdict.usable);
+
+    const addedWindows: Array<[number, number]> = [];
+    const pushUnit = (
+      startSec: number,
+      endSec: number,
+      subEvent: NonNullable<LocalLedgerRecord['visual_events']>[number] | null,
+      isUnusable: boolean,
+      subEventIdx: number | null = null
+    ) => {
+      const safeStart = Number(Math.max(0, Math.min(Math.max(0, src.durasi - 0.5), startSec)).toFixed(3));
+      const safeEnd = Number(Math.min(src.durasi, Math.max(safeStart + 0.5, endSec)).toFixed(3));
+      const ocrList = Array.from(
+        new Set([...(subEvent?.visible_text_ocr || []), ...(entry?.visible_text_ocr || [])])
+      );
+      const conceptSet = expandSharedSemanticTokens([
+        ...tokenizeLocalText(src.file),
+        ...tokenizeLocalText(entry?.visual_summary),
+        ...tokenizeLocalText(subEvent?.event_label),
+        ...tokenizeLocalText((subEvent?.visible_actions || []).join(' ')),
+        ...tokenizeLocalText((subEvent?.visible_objects || []).join(' ')),
+        ...tokenizeLocalText((subEvent?.visual_tags || []).join(' ')),
+      ]);
+      const isStopper = Boolean(subEvent ? subEvent.is_scroll_stopper : entry?.is_scroll_stopper);
+      const isPkgHero = Boolean(subEvent ? subEvent.is_packaging_hero : entry?.is_packaging_hero);
+      const brandVis = Number(subEvent?.brand_visibility_score ?? entry?.brand_visibility_score ?? 0);
+
+      let apexStartSec: number | null = null;
+      let apexEndSec: number | null = null;
+      let apexPeakSec: number | null = null;
+      let peakMotionOffset: number | null = null;
+
+      if (subEvent) {
+        if (typeof subEvent.apex_start_frac === 'number' && Number.isFinite(subEvent.apex_start_frac)) {
+          apexStartSec = Number(
+            Math.max(safeStart, Math.min(safeEnd - 0.25, subEvent.apex_start_frac * src.durasi)).toFixed(3)
+          );
+        }
+        if (typeof subEvent.apex_end_frac === 'number' && Number.isFinite(subEvent.apex_end_frac)) {
+          const baseStart = apexStartSec ?? safeStart;
+          apexEndSec = Number(
+            Math.max(baseStart + 0.3, Math.min(safeEnd, subEvent.apex_end_frac * src.durasi)).toFixed(3)
+          );
+        } else if (apexStartSec != null) {
+          apexEndSec = Number(Math.min(safeEnd, apexStartSec + 0.9).toFixed(3));
+        }
+        if (apexStartSec != null && apexEndSec != null) {
+          apexPeakSec = Number(((apexStartSec + apexEndSec) * 0.5).toFixed(3));
+        }
+      }
+
+      if (apexStartSec == null && Array.isArray(entry?.best_moments) && entry!.best_moments.length > 0) {
+        const overlappingMoment = entry!.best_moments.find(
+          (m) => m.end_sec > safeStart + 0.2 && m.start_sec < safeEnd - 0.2
+        );
+        if (overlappingMoment) {
+          peakMotionOffset = Number(
+            Math.max(safeStart, Math.min(safeEnd - 0.25, overlappingMoment.start_sec)).toFixed(3)
+          );
+        }
+      }
+
+      const isActionPeak = Boolean(
+        subEvent &&
+          (subEvent.scene_peak ||
+            subEvent.is_scroll_stopper ||
+            (apexStartSec != null && apexEndSec != null) ||
+            (subEvent.motion_score ?? 0) >= 0.62)
+      );
+
+      units.push({
+        unitId: nextUnitId++,
+        src,
+        sIdx,
+        entry,
+        startSec: safeStart,
+        endSec: safeEnd,
+        subEvent,
+        subEventIdx,
+        simKey: subEventIdx != null && entry ? `${entry.id}::ev:${subEventIdx}` : clipSimKey,
+        clipSimKey,
+        apexStartSec,
+        apexEndSec,
+        apexPeakSec,
+        peakMotionOffset,
+        isActionPeak,
+        shotType:
+          subEvent?.shot_type ||
+          entry?.shot_type ||
+          (src.role === 'detail' ? 'close-up' : 'medium'),
+        dhash: subEvent?.dhash || entry?.visual_dhash || null,
+        isUnusable,
+        isScrollStopper: isStopper,
+        isPackagingHero: isPkgHero,
+        brandVis,
+        ocrList,
+        conceptSet,
+      });
+      addedWindows.push([safeStart, safeEnd]);
+    };
+
+    for (const { ev, evIdx } of usableEventsIndexed) {
+      let evStart = Math.max(0, ev.start_frac * src.durasi);
+      let evEnd = Math.min(src.durasi, Math.max(evStart + 0.6, ev.end_frac * src.durasi));
+      // Tighten long event windows to their clean apex range to avoid empty transition edges
+      if (
+        evEnd - evStart > 2.4 &&
+        typeof ev.apex_start_frac === 'number' &&
+        typeof ev.apex_end_frac === 'number' &&
+        Number.isFinite(ev.apex_start_frac) &&
+        Number.isFinite(ev.apex_end_frac)
+      ) {
+        const axStart = Math.max(evStart, ev.apex_start_frac * src.durasi - 0.15);
+        const axEnd = Math.min(evEnd, ev.apex_end_frac * src.durasi + 0.25);
+        if (axEnd - axStart >= 1.1) {
+          evStart = axStart;
+          evEnd = axEnd;
+        }
+      }
+      pushUnit(evStart, evEnd, ev, clipLevelUnusable, evIdx);
+    }
+
+    // Sub-slice long source files into non-overlapping usable windows (skipping bad/empty segments)
+    const sliceSpan = Math.max(1.8, Math.min(4.2, targetUnitSpanSec));
+    if (src.durasi >= 4.0) {
+      const step = Math.max(1.8, sliceSpan);
+      const maxStart = Math.max(0, src.durasi - 1.0);
+      for (let t = 0; t <= maxStart; t += step) {
+        const wEnd = Math.min(src.durasi, t + step);
+        if (wEnd - t < 0.75) continue;
+        const tFrac = t / Math.max(0.5, src.durasi);
+        const wEndFrac = wEnd / Math.max(0.5, src.durasi);
+        const midFrac = (tFrac + wEndFrac) * 0.5;
+        const sliceFracLen = Math.max(0.02, wEndFrac - tFrac);
+        const touchesBad = badEvents.some((ev) => {
+          const ov = Math.min(wEndFrac, ev.end_frac) - Math.max(tFrac, ev.start_frac);
+          return ov > sliceFracLen * 0.14 || (midFrac >= ev.start_frac - 0.03 && midFrac <= ev.end_frac + 0.03);
+        });
+        if (touchesBad) continue;
+        const alreadyCovered = addedWindows.some(
+          ([a, b]) => Math.min(b, wEnd) - Math.max(a, t) > Math.min(wEnd - t, b - a) * 0.55
+        );
+        if (alreadyCovered) continue;
+        const nearMatch = usableEventsIndexed.find(
+          ({ ev }) => midFrac >= ev.start_frac - 0.06 && midFrac <= ev.end_frac + 0.06
+        );
+        pushUnit(t, wEnd, nearMatch?.ev || null, clipLevelUnusable, nearMatch?.evIdx ?? null);
+      }
+    }
+
+    if (addedWindows.length === 0) {
+      const firstUsable = usableEventsIndexed[0];
+      const fallbackEv = firstUsable?.ev || rawEvents[0] || null;
+      const fallbackIdx = firstUsable ? firstUsable.evIdx : rawEvents.length > 0 ? 0 : null;
+      pushUnit(0, src.durasi, fallbackEv, clipLevelUnusable, fallbackIdx);
+    }
+  }
+
+  return units;
+}
+
+export function buildLocalRencanaForVideo(params: {
+  campaign: CampaignConfig;
+  video: LocalVideoRecord;
+  voEntry: LocalLedgerRecord | null;
+  voDuration: number;
+  scriptText: string;
+  srtText?: string;
+  blueprint?: GagaswaraScriptBlueprint;
+  sourceEntries: LocalLedgerRecord[];
+  bgmFiles: string[];
+  audioAnalysis?: AudioSpeechAnalysis | null;
+  rerollOptions?: LocalRerollOptions | null;
+  cueSemanticSimMatrix?: number[][] | null;
+  segmentSemanticSimMatrix?: number[][] | null;
+  cueSemanticSimByKey?: Array<Record<string, number>> | null;
+  segmentSemanticSimByKey?: Array<Record<string, number>> | null;
+  bgmBeats?: { beats: number[]; bpm: number | null } | null;
+  storyBeats?: Array<{
+    slot_idx: number;
+    target_mood?: EmotionMood;
+    target_energy?: number;
+    visual_metaphor?: string;
+    contrast_role?: VisualContrastRole;
+    transition_hint?: TransitionHint;
+    visual_contract?: VisualRequirementContract;
+  }> | null;
+  narrativeGenre?: NarrativeGenre | null;
+}): { rencana: Rencana; validasi: ValidasiResult } {
+  const {
+    campaign,
+    video,
+    voEntry,
+    scriptText,
+    srtText,
+    blueprint,
+    sourceEntries,
+    bgmFiles,
+    audioAnalysis = null,
+    rerollOptions = null,
+    cueSemanticSimMatrix = null,
+    segmentSemanticSimMatrix = null,
+    cueSemanticSimByKey = null,
+    segmentSemanticSimByKey = null,
+    bgmBeats = null,
+    storyBeats = null,
+    narrativeGenre: overrideNarrativeGenre = null,
+  } = params;
+  const rerollPriorMap = new Map<
+    number,
+    { videoId: number; sumberMulai: number; arahZoom?: 'in' | 'out' }
+  >();
+  if (rerollOptions?.priorSignatures?.length) {
+    for (const sig of rerollOptions.priorSignatures) {
+      rerollPriorMap.set(Number(sig.slotIdx), {
+        videoId: Number(sig.videoId),
+        sumberMulai: Number(sig.sumberMulai || 0),
+        arahZoom: sig.arahZoom,
+      });
+    }
+  }
+  const durAudio = Math.max(3, Number(params.voDuration || voEntry?.durasi || 15));
+  const rawCues = parseSrtCues(srtText);
+  const cues =
+    rawCues.length > 0
+      ? realignCuesToSpeechIntervals(rawCues, audioAnalysis, durAudio)
+      : rawCues;
+
+  const entryByVideoId = new Map<number, LocalLedgerRecord>();
+  const videoSumber = sourceEntries.map((entry, idx) => {
+    const id = idx + 1;
+    entryByVideoId.set(id, entry);
+    return {
+      id,
+      file: entry.filename,
+      path: entry.media_key || entry.id,
+      durasi: Math.max(1.5, Number(entry.durasi || 6)),
+      role: entry.media_role || (entry.bucket === 'detail' ? 'detail' : entry.bucket === 'demo' ? 'demo' : 'umum'),
+    };
+  });
+
+  const productBrandTokens = normalizeLocalProductTokens(campaign.nama_produk || campaign.title);
+  const properBrandTokens = extractBrandProperTokens(campaign.nama_produk || campaign.title);
+  const manualFeedbackRules = loadLocalManualSwapFeedback();
+  const totalUniqueSourceDuration = videoSumber.reduce((acc, v) => acc + Math.max(0, Number(v.durasi || 0)), 0);
+  let footageShortageReuse = false;
+
+  const slots: SlotRencana[] = [];
+
+  if (videoSumber.length > 0 && cues.length > 0) {
+    // Role-aware Visual Continuity Merging:
+    // - Hook stays snappy (dynamic 1.0-1.6s beats)
+    // - Demo/Solusi/Bukti hold comfortably across related cues (2.6-5.0s) so video stays calm & legible
+    const maxAudioEnd = Math.max(durAudio, cues[cues.length - 1].end);
+    const segs = blueprint?.segments || [];
+    const cueSegMap = blueprint?.cue_segment_map || [];
+    const ritme = campaign.ritme_editing || 'standar';
+    const hasPackagingAssets = sourceEntries.some(
+      (e) =>
+        e.usable !== false &&
+        (e.is_packaging_hero || (e.brand_visibility_score ?? 0) >= 0.6 || (e.visible_text_ocr?.length ?? 0) > 0)
+    );
+    const silences = audioAnalysis?.silences || [];
+
+    interface GroupedScene {
+      start: number;
+      end: number;
+      texts: string[];
+      cues: AlignSrtCue[];
+      segIdx: number;
+      role: string;
+      emotionTone: EmotionMood;
+      energyScore: number;
+      dramaticPauseAfter: boolean;
+      contrastRole: VisualContrastRole;
+      transitionIn: TransitionHint;
+      isHookSubSlot?: boolean;
+    }
+
+    const groups: GroupedScene[] = [];
+    for (let i = 0; i < cues.length; i++) {
+      const cue = cues[i];
+      const segIdx =
+        segs.length > 0
+          ? cueSegMap[i] ??
+            Math.min(
+              segs.length - 1,
+              Math.floor((i / cues.length) * segs.length)
+            )
+          : -1;
+      const seg = segIdx >= 0 ? segs[segIdx] : undefined;
+      const cueRole = inferRoleFromIndex(i, cues.length, seg?.segment_name, cue.text);
+      const cueMood = inferLocalSlotMood(cue.text, cueRole, i);
+      const cueWordCount = cue.text.trim().split(/\s+/).filter(Boolean).length;
+      const cueProsody = computeLocalWindowProsody(audioAnalysis, cue.start, cue.end, { wordCount: cueWordCount });
+      const cueEnergy = cueProsody ? Math.round((cueMood.energy_score + cueProsody.energyScore) * 0.5) : cueMood.energy_score;
+      const cuePauseAfter = Boolean(cueProsody?.dramaticPauseAfter);
+
+      const current = groups[groups.length - 1];
+      if (!current) {
+        groups.push({
+          start: cue.start,
+          end: cue.end,
+          texts: [cue.text],
+          cues: [cue],
+          segIdx,
+          role: cueRole,
+          emotionTone: cueMood.emotion_tone,
+          energyScore: cueEnergy,
+          dramaticPauseAfter: cuePauseAfter,
+          contrastRole: cueMood.contrast_role,
+          transitionIn: cueMood.transition_in,
+        });
+        continue;
+      }
+
+      const currentDur = current.end - current.start;
+      const combinedDur = cue.end - current.start;
+      const prevText = current.texts[current.texts.length - 1] || '';
+      const prevTrimmed = prevText.trim();
+      const prevWords = prevTrimmed.split(/\s+/).filter(Boolean);
+      const prevLastWord = prevWords[prevWords.length - 1] || '';
+      const endsSentence = /[.!?]["']?$/.test(prevTrimmed);
+      const endsCommaPause = /[,;:—]["']?$/.test(prevTrimmed);
+      const hasSilenceAtBoundary = silences.some(
+        (s) => s.end > s.start + 0.075 && current.end >= s.start - 0.14 && current.end <= s.end + 0.14
+      );
+      const danglingTail = !endsSentence && !endsCommaPause && isDanglingTailWord(prevLastWord);
+
+      const segChanged = segIdx >= 0 && current.segIdx >= 0 && segIdx !== current.segIdx;
+      const roleChanged =
+        cueRole !== current.role &&
+        !(
+          (cueRole === 'demo' || cueRole === 'bukti') &&
+          (current.role === 'demo' || current.role === 'bukti') &&
+          currentDur < 2.2
+        );
+
+      const curSeg = current.segIdx >= 0 ? segs[current.segIdx] : undefined;
+      const budget = computeDynamicPacingBudget({
+        roleOrSegment: curSeg?.segment_name || current.role,
+        fasePacing: current.role === 'hook' ? 'opening' : current.role === 'cta' ? 'closing' : 'body',
+        ritme,
+        text: current.texts.join(' '),
+        durationSec: currentDur,
+        energyScore: current.energyScore,
+        emotionTone: current.emotionTone,
+        dramaticPauseAfter: current.dramaticPauseAfter,
+        hasOcrOrPackaging: hasPackagingAssets && (current.role === 'demo' || current.role === 'bukti'),
+        isDetailTexture: current.role === 'bukti',
+      });
+
+      const isHookMerge =
+        current.role === 'hook' &&
+        ((currentDur < Math.max(1.25, budget.minHold) || cue.end - cue.start < 0.9) || danglingTail || (!endsSentence && combinedDur <= 3.6)) &&
+        combinedDur <= Math.max(3.6, budget.maxHold + 1.1);
+
+      // Keep complete VisualIdeaBlock sentences intact BEFORE heuristic cue-role boundaries split mid-sentence.
+      const keepWholeSentence =
+        !endsSentence &&
+        !segChanged &&
+        (!endsCommaPause || combinedDur <= 6.2) &&
+        combinedDur <= Math.max(6.8, budget.maxHold + 2.0);
+
+      const shouldMerge =
+        isHookMerge ||
+        (danglingTail && combinedDur <= budget.maxHold + 1.5) ||
+        keepWholeSentence ||
+        (!segChanged &&
+          !roleChanged &&
+          current.role !== 'hook' &&
+          combinedDur <= budget.maxHold &&
+          (currentDur < budget.minHold ||
+            (!endsSentence && !hasSilenceAtBoundary) ||
+            cue.end - cue.start < 1.15));
+
+      if (!shouldMerge) {
+        groups.push({
+          start: cue.start,
+          end: cue.end,
+          texts: [cue.text],
+          cues: [cue],
+          segIdx,
+          role: cueRole,
+          emotionTone: cueMood.emotion_tone,
+          energyScore: cueEnergy,
+          dramaticPauseAfter: cuePauseAfter,
+          contrastRole: cueMood.contrast_role,
+          transitionIn: cueMood.transition_in,
+        });
+      } else {
+        current.end = Math.max(current.end, cue.end);
+        current.texts.push(cue.text);
+        current.cues.push(cue);
+        current.energyScore = Math.round((current.energyScore + cueEnergy) * 0.5);
+        current.dramaticPauseAfter = cuePauseAfter;
+        const mergedJoined = current.texts.join(' ');
+        const segForCur = current.segIdx >= 0 ? segs[current.segIdx] : undefined;
+        current.role = inferRoleFromIndex(groups.length - 1, Math.max(groups.length + 1, 3), segForCur?.segment_name, mergedJoined);
+      }
+    }
+
+    // Refine intermediate group boundaries to snap into genuine acoustic silence gaps within ±0.45s
+    if (silences.length > 0 && groups.length > 1) {
+      for (let gIdx = 0; gIdx < groups.length - 1; gIdx++) {
+        const gA = groups[gIdx];
+        const gB = groups[gIdx + 1];
+        const curCut = gA.end;
+        let bestSil: { start: number; end: number } | null = null;
+        let bestDist = 0.45;
+        for (const s of silences) {
+          const mid = (s.start + s.end) * 0.5;
+          const d = Math.abs(mid - curCut);
+          if (d < bestDist && mid > gA.start + 0.95 && mid < gB.end - 0.95) {
+            bestDist = d;
+            bestSil = s;
+          }
+        }
+        if (bestSil) {
+          const preSpeechCut = Number(
+            Math.max(bestSil.start + 0.02, bestSil.end - 0.04).toFixed(3)
+          );
+          gA.end = preSpeechCut;
+          gB.start = preSpeechCut;
+        }
+      }
+    }
+
+    // Action-First Hook Gate: split opening Hook ONLY when >=2 distinct angles exist AND a natural pause/syntax cut exists
+    const distinctAngleCount = countDistinctLocalVisualAngles(sourceEntries);
+    if (groups.length >= 2 && ritme !== 'santai' && distinctAngleCount >= 2) {
+      const g0 = groups[0];
+      const dur0 = g0.end - g0.start;
+      const joined0 = g0.texts.join(' ').trim();
+      const words0 = joined0.split(/\s+/).filter(Boolean);
+      const hookBudget = computeDynamicPacingBudget({
+        roleOrSegment: 'hook',
+        fasePacing: 'opening',
+        ritme,
+        text: joined0,
+        durationSec: dur0,
+        energyScore: g0.energyScore,
+        emotionTone: g0.emotionTone,
+      });
+      if (g0.role === 'hook' && dur0 >= Math.max(2.55, hookBudget.targetHold + 0.85) && words0.length >= 6) {
+        const g0Timings = buildLocalWordTimings(joined0, g0.start, g0.end, audioAnalysis?.silences, audioAnalysis?.intervals);
+        const cutCand = findBestNaturalCutPoint({
+          words: words0,
+          kataTimings: g0Timings,
+          silences,
+          segStart: g0.start,
+          segEnd: g0.end,
+          targetTime: g0.start + dur0 * 0.5,
+          minTime: g0.start + 0.9,
+          maxTime: g0.end - 0.9,
+        });
+        if (cutCand && cutCand.wordSplitIdx > 0 && cutCand.wordSplitIdx < words0.length) {
+          const midT = cutCand.splitTime;
+          const t1 = words0.slice(0, cutCand.wordSplitIdx).join(' ');
+          const t2 = words0.slice(cutCand.wordSplitIdx).join(' ');
+          const m1 = inferLocalSlotMood(t1, 'hook', 0);
+          const m2 = inferLocalSlotMood(t2, 'hook', 1);
+          groups.splice(
+            0,
+            1,
+            {
+              start: g0.start,
+              end: midT,
+              texts: [t1],
+              cues: [{ index: 1, start: g0.start, end: midT, text: t1 }],
+              segIdx: g0.segIdx,
+              role: 'hook',
+              emotionTone: m1.emotion_tone,
+              energyScore: g0.energyScore,
+              dramaticPauseAfter: false,
+              contrastRole: m1.contrast_role,
+              transitionIn: 'hard_cut',
+              isHookSubSlot: true,
+            },
+            {
+              start: midT,
+              end: g0.end,
+              texts: [t2],
+              cues: [{ index: 2, start: midT, end: g0.end, text: t2 }],
+              segIdx: g0.segIdx,
+              role: 'hook',
+              emotionTone: m2.emotion_tone,
+              energyScore: g0.energyScore,
+              dramaticPauseAfter: g0.dramaticPauseAfter,
+              contrastRole: m2.contrast_role,
+              transitionIn: 'hard_cut',
+              isHookSubSlot: true,
+            }
+          );
+        }
+      }
+    }
+
+    // Merge tiny trailing/intermediate non-hook micro-scenes (< 0.95s) into neighbor
+    for (let idx = groups.length - 1; idx >= 0; idx--) {
+      if (groups.length <= 2) break;
+      const g = groups[idx];
+      if (g.role === 'hook' || g.end - g.start >= 0.95) continue;
+      const prev = idx > 0 ? groups[idx - 1] : null;
+      const prevBudget = prev
+        ? computeDynamicPacingBudget({
+            roleOrSegment: prev.role,
+            ritme,
+            text: prev.texts.join(' '),
+            energyScore: prev.energyScore,
+            emotionTone: prev.emotionTone,
+          })
+        : null;
+      if (
+        prev &&
+        prev.role !== 'hook' &&
+        (prev.segIdx < 0 || g.segIdx < 0 || prev.segIdx === g.segIdx) &&
+        prevBudget &&
+        g.end - prev.start <= prevBudget.maxHold + 1.0
+      ) {
+        prev.end = g.end;
+        prev.texts.push(...g.texts);
+        prev.cues.push(...g.cues);
+        groups.splice(idx, 1);
+      }
+    }
+
+    // Snap intermediate group boundaries to BGM beats (±0.22s) when BGM beats are present & active
+    if (
+      campaign.bgm_aktif !== false &&
+      bgmBeats?.beats?.length &&
+      groups.length > 1
+    ) {
+      for (let gIdx = 0; gIdx < groups.length - 1; gIdx++) {
+        const gA = groups[gIdx];
+        const gB = groups[gIdx + 1];
+        const snapped = snapCutTimeToBgmBeats({
+          cutTime: gA.end,
+          minTime: gA.start + 0.95,
+          maxTime: gB.end - 0.95,
+          beatsBgm: bgmBeats.beats,
+          silences,
+          maxShiftSec: 0.22,
+        });
+        if (snapped.snapped) {
+          gA.end = snapped.time;
+          gB.start = snapped.time;
+        }
+      }
+    }
+
+    const SAFETY_BUFFER_SEC = 0.42;
+    const avgSlotSpan = Math.max(1.8, durAudio / Math.max(2, groups.length));
+    const expandedUnits = buildExpandedLocalUnits({
+      videoSumber,
+      entryByVideoId,
+      targetUnitSpanSec: avgSlotSpan,
+    });
+    const usableHeroIds = new Set(
+      expandedUnits
+        .filter((u) => !u.isUnusable && (u.isScrollStopper || u.isPackagingHero))
+        .map((u) => u.unitId)
+    );
+    const usableRoleSet = new Set(
+      expandedUnits.filter((u) => !u.isUnusable).map((u) => u.src.role)
+    );
+    const hasBothDemoAndDetail =
+      usableRoleSet.has('demo') && usableRoleSet.has('detail');
+
+    interface BeamSlotCand extends UnifiedBeamCandidate {
+      unit: ExpandedLocalUnit;
+      rawScore: number;
+      conceptHits: number;
+      contradictionReason: string | null;
+      modalityDeltaNorm: number;
+      modalityReason: string | null;
+      storyMetaphor: string | null;
+      isHookBeat: boolean;
+      isSolusiBeat: boolean;
+      slotPillar: AffiliateStoryPillar;
+      narrativeClass: ReturnType<typeof classifyNarrativeRoleDetailed>;
+      clauseProfile: ReturnType<typeof classifyClauseIllustration>;
+      joinedText: string;
+      endSec: number;
+      slotDur: number;
+      clipSpan: number;
+      grp: GroupedScene;
+      seg: any;
+      kataTimings: Array<{ kata: string; mulai: number; akhir: number }>;
+      vocalStressTime: number;
+      vocalStressWord: string | null;
+      apexSyncOffsetMs?: number;
+      anchorType: FourAnchorType;
+      anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
+      unmatchedVisualGap?: boolean;
+      contractGapHint?: string | null;
+    }
+
+    const slotMetaList: UnifiedBeamSlotMeta[] = [];
+    const scoredMatrix: BeamSlotCand[][] = [];
+
+    groups.forEach((grp, i) => {
+      const seg = grp.segIdx >= 0 ? segs[grp.segIdx] : undefined;
+      const endSec = i === groups.length - 1 ? Number(Math.max(grp.end, maxAudioEnd).toFixed(3)) : grp.end;
+      const slotDur = Math.max(0.6, endSec - grp.start);
+      const role = grp.role;
+      const joinedText = grp.texts.join(' ').trim();
+      const joinedLower = joinedText.toLowerCase();
+      const kataTimings = grp.cues.flatMap((c) =>
+        buildLocalWordTimings(c.text, c.start, c.end, audioAnalysis?.silences, audioAnalysis?.intervals)
+      );
+      const vocalStress = extractVocalStressTimeFromTextAndTimings({
+        text: joinedText,
+        slotStart: grp.start,
+        slotEnd: endSec,
+        wordTimings: kataTimings,
+        prosody200ms: audioAnalysis?.prosody200ms,
+        productName: campaign.nama_produk || campaign.title,
+      });
+      const vocalStressRel = Math.max(
+        0.08,
+        Math.min(slotDur - 0.08, vocalStress.vocalStressTime - grp.start)
+      );
+      const clauseProfile = classifyClauseIllustration(
+        joinedText,
+        seg?.segment_name || role,
+        seg?.visual_direction || ''
+      );
+      const mentionsBrandToken = Array.from(properBrandTokens).some((tok) => joinedLower.includes(tok));
+      const isHookBeat = role === 'hook' || i === 0;
+      const explicitSolusiCue =
+        /\b(solusi|solusinya|kenalin|perkenalkan|rekomendasi|kemasan|merek|brand|nametag|name\s*tag|produk_hero)\b/i.test(
+          `${seg?.segment_name || ''} ${seg?.visual_direction || ''}`
+        ) ||
+        /\b(solusi|solusinya|kenalin|pakai aja|cukup pakai|varian|kemasan|botol|merek|brand|label|name\s*tag|nametag)\b/i.test(
+          joinedLower
+        ) ||
+        clauseProfile.requiresReadableBrand;
+      const isSolusiBeat =
+        !isHookBeat &&
+        (explicitSolusiCue ||
+          role === 'solusi' ||
+          (mentionsBrandToken && clauseProfile.intent !== 'demonstration'));
+      const faseInit = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
+      const pillarInfo = classifyAffiliateStoryPillar({
+        text: joinedText,
+        roleOrSegment: seg?.segment_name || role,
+        fasePacing: faseInit,
+        isFirstSlot: i === 0,
+        isLastSlot: i === groups.length - 1,
+        productName: campaign.nama_produk || campaign.title,
+        indexRatio: i / Math.max(1, groups.length - 1),
+      });
+      const slotPillar: AffiliateStoryPillar = pillarInfo.pillar;
+      const narrativeClass = classifyNarrativeRoleDetailed(
+        joinedText,
+        seg?.segment_name || role,
+        seg?.visual_direction || ''
+      );
+      const preferDetail =
+        slotPillar === 'penjelasan_produk'
+          ? pillarInfo.prefersMode === 'detail'
+          : narrativeClass.preferredMode === 'detail' ||
+            (narrativeClass.preferredMode === 'hybrid' && (isHookBeat || role === 'bukti' || role === 'cta' || isSolusiBeat));
+      const sbTargetIdx =
+        grp.segIdx >= 0 && segs.length > 0
+          ? grp.segIdx
+          : Math.max(0, Number(grp.cues[0]?.index || i + 1) - 1);
+      const sbRow =
+        storyBeats?.find((b) => b.slot_idx === sbTargetIdx) ||
+        storyBeats?.find((b) => b.slot_idx === i);
+      if (sbRow) {
+        if (sbRow.target_mood) grp.emotionTone = sbRow.target_mood;
+        if (typeof sbRow.target_energy === 'number' && Number.isFinite(sbRow.target_energy)) {
+          grp.energyScore = Math.max(1, Math.min(10, Math.round(sbRow.target_energy)));
+        }
+        if (sbRow.contrast_role) grp.contrastRole = sbRow.contrast_role;
+        if (sbRow.transition_hint && i > 0) grp.transitionIn = sbRow.transition_hint;
+      }
+      const storyMetaphor = sbRow?.visual_metaphor?.trim() || null;
+      const slotTokens = tokenizeLocalText(`${joinedText} ${seg?.visual_direction || ''} ${storyMetaphor || ''}`);
+      const slotConceptSet = expandSharedSemanticTokens([
+        ...slotTokens,
+        ...clauseProfile.metaphorProxyTokens,
+        ...(blueprint?.daftar_bukti || []).flatMap((b) => tokenizeLocalText(b)),
+      ]);
+
+      const isCorePillar =
+        isHookBeat ||
+        isSolusiBeat ||
+        slotPillar === 'solusi_produk' ||
+        slotPillar === 'penutup' ||
+        (slotPillar === 'penjelasan_produk' && (preferDetail || role === 'bukti'));
+
+      slotMetaList.push({
+        isPriorityHeroSlot: isHookBeat || isSolusiBeat || slotPillar === 'solusi_produk' || slotPillar === 'penutup',
+        isOpeningMicroCut: i === 0 || Boolean(grp.isHookSubSlot),
+        isSegmentSwitch: i > 0 && grp.segIdx >= 0 && groups[i - 1]?.segIdx !== grp.segIdx,
+        preferDetail,
+        preferDemo: !preferDetail,
+        pillar: slotPillar,
+        isCorePillar,
+      });
+
+      const slotCands: BeamSlotCand[] = expandedUnits.map((unit) => {
+        const src = unit.src;
+        const entry = unit.entry;
+        const subEv = unit.subEvent;
+        const clipSpan = Math.min(src.durasi, Math.max(0.6, slotDur));
+        const maxVidStart = Math.max(0, src.durasi - clipSpan);
+        const alignedOffset = computeAlignedSlotClipOffset({
+          unitStart: unit.startSec,
+          unitEnd: unit.endSec,
+          slotDuration: clipSpan,
+          isOpeningHook: i === 0 || role === 'hook',
+          prosodySyncEnabled: true,
+          vocalStressRel,
+          isActionPeak: unit.isActionPeak,
+          apexStart: unit.apexStartSec,
+          apexEnd: unit.apexEndSec,
+          apexPeakT: unit.apexPeakSec,
+          peakMotionOffset: unit.peakMotionOffset,
+          gerakAwal: subEv?.motion_score ?? entry?.motion_score ?? null,
+          preferActionOrDemo: clauseProfile.requiresMotionAction || src.role === 'demo',
+        });
+        const startOffset = Number(
+          Math.max(0, Math.min(maxVidStart, alignedOffset.startOffset)).toFixed(3)
+        );
+        const apexSyncOffsetMs = alignedOffset.apexSyncOffsetMs;
+
+        let sc = unit.isUnusable ? -950 : 200;
+        if (apexSyncOffsetMs != null && Math.abs(apexSyncOffsetMs) <= 180) {
+          sc += 14;
+        }
+        let conceptHits = 0;
+        unit.conceptSet.forEach((tok) => {
+          if (slotConceptSet.has(tok)) conceptHits++;
+        });
+        sc += Math.min(54, conceptHits * 13);
+
+        // Gemini Embeddings cosine similarity when online (per-sub-event exact lookup with clip fallback)
+        if (
+          (Array.isArray(cueSemanticSimByKey) && cueSemanticSimByKey.length > 0) ||
+          (Array.isArray(cueSemanticSimMatrix) && cueSemanticSimMatrix.length > 0 && unit.sIdx >= 0)
+        ) {
+          let simSum = 0;
+          let simCnt = 0;
+          for (const cue of grp.cues) {
+            const cIdx = Math.max(0, Number(cue.index) - 1);
+            const rowByKey = cueSemanticSimByKey?.[cIdx];
+            const keyVal =
+              rowByKey?.[unit.simKey] ??
+              rowByKey?.[unit.clipSimKey] ??
+              cueSemanticSimMatrix?.[cIdx]?.[unit.sIdx];
+            if (typeof keyVal === 'number' && Number.isFinite(keyVal)) {
+              simSum += keyVal;
+              simCnt++;
+            }
+          }
+          if (simCnt > 0) {
+            const avgSim = simSum / simCnt;
+            sc += Math.round((avgSim - 0.35) * 140);
+          }
+        }
+
+        if (subEv) {
+          if ((subEv.sharpness_score ?? 0) >= 0.48) sc += 18;
+          if (subEv.scene_peak) sc += 14;
+          if (Array.isArray(subEv.anti_match_tags) && subEv.anti_match_tags.length > 0) {
+            const antiTokens = new Set(subEv.anti_match_tags.flatMap((t) => tokenizeLocalText(t)));
+            let antiHits = 0;
+            slotTokens.forEach((t) => {
+              if (antiTokens.has(t)) antiHits++;
+            });
+            if (antiHits > 0) sc -= antiHits * 55;
+          }
+          if (clauseProfile.intent === 'pain_state' && subEv.polarity === 'problem') sc += 38;
+          else if (clauseProfile.intent === 'payoff_state' && subEv.polarity === 'payoff') sc += 32;
+          else if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'process') sc += 32;
+          else if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'payoff' && !clauseProfile.requiresReadableBrand && !isSolusiBeat) sc -= 12;
+          else if (clauseProfile.requiresMotionAction && subEv.motion_score >= 0.45) sc += 18;
+          else if (
+            clauseProfile.intent === 'macro_proof' &&
+            (String(subEv.shot_type || '').includes('close') ||
+              subEv.content_category === 'detail_produk' ||
+              (subEv.macro_detail_quality ?? 0) >= 0.45)
+          ) {
+            sc += 34;
+          }
+        }
+        if (clauseProfile.intent === 'macro_proof' && src.role === 'detail') {
+          sc += 36;
+        }
+        if (clauseProfile.intent === 'demonstration' && src.role === 'demo') {
+          sc += 28;
+        }
+
+        const unitFitRoles = new Set([
+          ...((entry?.fit_roles || []).map((r) => String(r).toLowerCase())),
+          ...((subEv?.fit_roles || []).map((r) => String(r).toLowerCase())),
+        ]);
+
+        const unitCategory =
+          subEv?.content_category ||
+          (unit.isPackagingHero ? 'kemasan' : src.role === 'detail' ? 'detail_produk' : src.role === 'demo' ? 'demo_pemakaian' : 'broll');
+        const pillarAlign = evaluatePillarVisualAlignment({
+          slotPillar,
+          prefersMode: pillarInfo.prefersMode,
+          unitPillar: subEv?.affiliate_pillar,
+          shotType: unit.shotType,
+          role: src.role,
+          contentCategory: unitCategory,
+          isScrollStopper: unit.isScrollStopper,
+          isActionPeak: unit.isActionPeak,
+          isPackagingHero: unit.isPackagingHero,
+          isUnboxingReveal: Boolean(subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
+          isProductInUse: Boolean(subEv?.is_product_in_use),
+          hasColorVariants: Boolean(subEv?.has_color_variants),
+          brandVisibilityScore: unit.brandVis,
+          macroDetailQuality: subEv?.macro_detail_quality ?? entry?.macro_detail_quality,
+          motionScore: subEv?.motion_score ?? entry?.motion_score,
+          sharpnessScore: subEv?.sharpness_score ?? entry?.sharpness_score,
+          textBlob: `${subEv?.event_label || ''} ${entry?.visual_summary || ''} ${src.file}`,
+          activityPhase: subEv?.activity_phase || null,
+          unboxingStage: subEv?.unboxing_stage || null,
+        });
+        sc += Math.round(pillarAlign.score * 115);
+
+        const anchorType = resolveFourAnchorType({
+          slotIdx: i,
+          totalSlots: groups.length,
+          pillar: slotPillar,
+          peranAlur: role,
+          segmenNama: seg?.segment_name || role,
+          fasePacing: faseInit,
+          teks: joinedText,
+        });
+
+        const slotContract: VisualRequirementContract = sbRow?.visual_contract || {
+          pillar: slotPillar,
+          strictness: anchorType !== 'PENDUKUNG' ? 'strict' : 'flexible',
+          required_parts: slotTokens.filter((t) =>
+            /jahitan|kerah|kancing|resleting|saku|tekstur|serat|bahan|pipet|tutup|label|logo|warna|ukuran|size|lengan|tali|sol/.test(
+              t
+            )
+          ),
+          preferred_shot_scale: preferDetail || anchorType === 'DETAIL_PRODUK' ? 'close-up' : 'any',
+          unboxing_stage_needed: slotPillar === 'solusi_produk' ? 'full_unboxing_sequence' : 'none',
+          require_brand_visible: slotPillar === 'solusi_produk' || isSolusiBeat,
+        };
+        const contractEval = evaluateContractVisualMatch(slotContract, {
+          shotType: unit.shotType,
+          role: src.role,
+          contentCategory: unitCategory,
+          activityPhase: subEv?.activity_phase || null,
+          unboxingStage: subEv?.unboxing_stage || null,
+          isScrollStopper: unit.isScrollStopper,
+          scrollStopScore: subEv?.scroll_stop_score ?? null,
+          isActionPeak: unit.isActionPeak,
+          isPackagingHero: unit.isPackagingHero,
+          isUnboxingReveal: Boolean(subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
+          isProductInUse: Boolean(subEv?.is_product_in_use),
+          hasColorVariants: Boolean(subEv?.has_color_variants),
+          brandVisibilityScore: unit.brandVis,
+          macroDetailQuality: subEv?.macro_detail_quality ?? entry?.macro_detail_quality,
+          motionScore: subEv?.motion_score ?? entry?.motion_score,
+          sharpnessScore: subEv?.sharpness_score ?? entry?.sharpness_score,
+          visibleParts: subEv?.visible_parts,
+          visibleObjects: subEv?.visible_objects || entry?.visible_objects,
+          visibleActions: subEv?.visible_actions || entry?.visible_actions,
+          visualTags: [...(subEv?.visual_tags || []), ...(entry?.visual_tags || [])],
+          eventLabel: subEv?.event_label,
+          visualSummary: entry?.visual_summary,
+        });
+        sc += Math.round(contractEval.score * 125);
+
+        if (slotPillar === 'hook' || isHookBeat) {
+          if (unit.isScrollStopper || subEv?.affiliate_pillar === 'hook') sc += 48;
+          if (unitFitRoles.has('hook') || unitFitRoles.has('opening') || unitFitRoles.has('before_problem')) sc += 26;
+          if (subEv?.polarity === 'problem' && clauseProfile.intent === 'pain_state') sc += 28;
+          const effMotion = subEv?.motion_score ?? entry?.motion_score ?? 0.3;
+          if (effMotion >= 0.45 || src.role === 'demo') sc += 18;
+          if (!unit.isScrollStopper && effMotion < 0.24 && subEv?.polarity !== 'problem') sc -= 36;
+        } else if (slotPillar === 'solusi_produk' || isSolusiBeat) {
+          if (subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal || subEv?.affiliate_pillar === 'solusi_produk') sc += 38;
+          if (unit.isPackagingHero) sc += 42;
+        } else if (slotPillar === 'penjelasan_produk') {
+          const macroQ = Math.max(subEv?.macro_detail_quality ?? 0, entry?.macro_detail_quality ?? 0);
+          if (pillarInfo.prefersMode === 'detail' && macroQ >= 0.58) sc += 24;
+        } else if (slotPillar === 'penutup') {
+          if (subEv?.is_packing_hero || entry?.is_packing_hero || subEv?.affiliate_pillar === 'penutup') sc += 34;
+          if (unit.isPackagingHero) sc += 20;
+        } else {
+          if (narrativeClass.preferredMode === 'detail') {
+            if (src.role === 'detail') sc += 36;
+            else if (src.role === 'demo') sc -= 12;
+          } else if (narrativeClass.preferredMode === 'demo') {
+            if (src.role === 'demo') sc += 38;
+            else if (src.role === 'detail') sc -= 12;
+          } else if (preferDetail && src.role === 'detail') sc += 24;
+          else if (!preferDetail && src.role === 'demo') sc += 28;
+          else if (src.role === 'hybrid') sc += 22;
+        }
+
+        if (src.durasi >= slotDur) sc += 12;
+
+        const ocrJoined = unit.ocrList.join(' ').toLowerCase();
+        let brandHits = 0;
+        if (ocrJoined) {
+          productBrandTokens.forEach((tok) => {
+            if (ocrJoined.includes(tok)) brandHits++;
+          });
+        }
+        const wantsBrandOrPackaging =
+          clauseProfile.requiresReadableBrand ||
+          isSolusiBeat ||
+          mentionsBrandToken ||
+          role === 'cta' ||
+          role === 'bukti' ||
+          /kemasan|botol|merek|brand|label|varian|paket|name\s*tag|nametag/i.test(joinedLower);
+
+        if (ocrJoined && wantsBrandOrPackaging) {
+          let dialogueHits = 0;
+          slotTokens.forEach((tok) => {
+            if (ocrJoined.includes(tok)) dialogueHits++;
+          });
+          sc += Math.min(64, brandHits * 30 + dialogueHits * 12);
+        }
+        if (wantsBrandOrPackaging && !isHookBeat) {
+          if (unit.isPackagingHero) sc += 72;
+          if (unit.brandVis > 0) sc += Math.round(unit.brandVis * 56);
+          if (brandHits > 0) sc += Math.min(84, brandHits * 42);
+          if (hasPackagingAssets && !unit.isPackagingHero && unit.brandVis < 0.35 && brandHits === 0) {
+            sc -= 55;
+          }
+        }
+
+        const unitTags = Array.from(new Set([...(subEv?.visual_tags || []), ...(entry?.visual_tags || [])]));
+        const antiMatchTags = Array.from(new Set([...(subEv?.anti_match_tags || []), ...(entry?.anti_match_tags || [])]));
+        const unitMood = subEv?.emotion_mood || entry?.emotion_mood || null;
+        const contradiction = computeIllustrationContradictionPenalty({
+          clauseProfile,
+          unitCategory,
+          unitPolarity: subEv?.polarity || null,
+          unitSummary: subEv?.event_label || entry?.visual_summary || src.file,
+          unitTags,
+          antiMatchTags,
+          clauseTokens: slotTokens,
+          unitMood,
+          motionLevel: subEv?.motion_score ?? 0.45,
+        });
+        if (contradiction.penaltyNorm > 0) {
+          sc -= Math.round(contradiction.penaltyNorm * 145);
+        }
+
+        const modalityMatch = evaluateNarrationVisualModalityMatch({
+          spokenText: joinedText,
+          visualCue: seg?.visual_direction || storyMetaphor || '',
+          spokenTokens: slotTokens,
+          humanPresence: subEv?.human_presence || entry?.human_presence,
+          shotType: unit.shotType,
+          contentCategory: unitCategory,
+          hasTalkingHead: subEv?.has_talking_head ?? entry?.has_talking_head,
+          macroDetailQuality: subEv?.macro_detail_quality ?? entry?.macro_detail_quality,
+          isPackagingHero: unit.isPackagingHero,
+          visibleActions: subEv?.visible_actions || entry?.visible_actions,
+          visibleObjects: subEv?.visible_objects || entry?.visible_objects,
+          visualTags: unitTags,
+          eventLabel: subEv?.event_label,
+          visualSummary: entry?.visual_summary,
+        });
+        if (modalityMatch.deltaNorm !== 0) {
+          sc += Math.round(modalityMatch.deltaNorm * 145);
+        }
+
+        if (manualFeedbackRules.length > 0) {
+          const fbRes = scoreCandidateWithManualFeedback({
+            rules: manualFeedbackRules,
+            clauseText: joinedText,
+            peranAlur: role,
+            candidateVideoId: src.id,
+            candidateVideoFile: src.file,
+            candidateText: `${subEv?.event_label || ''} ${entry?.visual_summary || ''}`,
+            candidateTags: unitTags,
+            candidateShotType: unit.shotType,
+          });
+          if (fbRes.delta !== 0) {
+            sc += Math.round(fbRes.delta * 140);
+          }
+        }
+
+        if (rerollOptions?.seed) {
+          const priorSig = rerollPriorMap.get(i);
+          const hVal = localRerollHash(`${rerollOptions.seed}:${i}:${src.id}:${unit.unitId}:${src.file}`);
+          const jitter = ((hVal % 37) - 18) * (i === 0 ? 1.5 : 1.0);
+          sc += jitter;
+          if (priorSig && src.id === priorSig.videoId) {
+            sc -= i === 0 ? (videoSumber.length > 1 ? 65 : 22) : videoSumber.length > 1 ? 38 : 14;
+          }
+        }
+
+        return {
+          unitId: unit.unitId,
+          videoId: src.id,
+          binKey: `${src.id}_b${Math.floor(startOffset / 3)}`,
+          startSec: startOffset,
+          durationSec: clipSpan,
+          score: Number((sc / 100).toFixed(4)),
+          shotType: unit.shotType,
+          role: src.role || 'umum',
+          dhash: unit.dhash,
+          lumaAvg: subEv?.avg_luma ?? entry?.avg_luma ?? null,
+          proofScore: Math.max(25, Math.min(98, Math.round(60 + conceptHits * 8))),
+          isUnusable: unit.isUnusable,
+          isActionPeak: unit.isActionPeak,
+          unitPillar: subEv?.affiliate_pillar || null,
+          pillarFitScore: pillarAlign.score,
+          isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
+          isMacroDetail: (subEv?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
+          isClosingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero || subEv?.is_product_in_use || subEv?.has_color_variants),
+          unit,
+          rawScore: sc,
+          conceptHits,
+          contradictionReason: contradiction.reason,
+          modalityDeltaNorm: modalityMatch.deltaNorm,
+          modalityReason: modalityMatch.reason,
+          storyMetaphor,
+          isHookBeat,
+          isSolusiBeat,
+          slotPillar,
+          narrativeClass,
+          clauseProfile,
+          joinedText,
+          endSec,
+          slotDur,
+          clipSpan,
+          grp,
+          seg,
+          kataTimings,
+          vocalStressTime: vocalStress.vocalStressTime,
+          vocalStressWord: vocalStress.vocalStressWord,
+          apexSyncOffsetMs,
+          anchorType,
+          anchorStatus:
+            anchorType === 'PENDUKUNG'
+              ? 'fleksibel'
+              : contractEval.meetsContract
+                ? 'valid'
+                : 'perlu_perbaikan',
+          unmatchedVisualGap: !contractEval.meetsContract,
+          contractGapHint: contractEval.gapHint || pillarAlign.missingRequirementHint || null,
+        };
+      });
+
+      slotCands.sort((a, b) => b.rawScore - a.rawScore);
+      scoredMatrix.push(slotCands);
+    });
+
+    const beamSelection = runUnifiedEditorialBeamSearch({
+      slots: slotMetaList,
+      scoredMatrix,
+      videoCount: videoSumber.length,
+      heroUnitIds: usableHeroIds,
+      hasDetailAndDemo: hasBothDemoAndDetail,
+      enforceRoleQuota: hasBothDemoAndDetail && groups.length >= 3,
+      strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
+      safetyBufferSec: SAFETY_BUFFER_SEC,
+      beamWidth: 10,
+      topBranch: 8,
+    });
+
+    const usedOffsetsByVideo = new Map<number, Array<[number, number]>>();
+    const hasCleanWindow = (
+      vidId: number,
+      srcTotal: number,
+      clipSpan: number,
+      searchStart: number,
+      searchEnd: number
+    ): number | null => {
+      const existing = usedOffsetsByVideo.get(vidId) || [];
+      const step = Math.max(0.2, Math.min(0.45, Math.max(0.15, searchEnd - searchStart) / 14));
+      for (let cand = searchStart; cand <= searchEnd + 0.01; cand += step) {
+        const clamped = Math.min(searchEnd, cand);
+        const candEnd = clamped + clipSpan;
+        const collides = existing.some(
+          ([ra, rb]) => !(candEnd <= ra - SAFETY_BUFFER_SEC || clamped >= rb + SAFETY_BUFFER_SEC)
+        );
+        if (!collides && clamped + clipSpan <= srcTotal + 0.02) {
+          return Number(clamped.toFixed(3));
+        }
+      }
+      return null;
+    };
+
+    beamSelection.chosenPerSlot.forEach((choice, i) => {
+      const picked = choice.candidate;
+      const unit = picked.unit;
+      const src = unit.src;
+      const entry = unit.entry;
+      const grp = picked.grp;
+      const seg = picked.seg;
+      const endSec = picked.endSec;
+      const slotDur = picked.slotDur;
+      const clipSpan = picked.clipSpan;
+      const role = grp.role;
+      const joinedText = picked.joinedText;
+      const isHookBeat = picked.isHookBeat;
+      const isSolusiBeat = picked.isSolusiBeat;
+      const slotPillar = picked.slotPillar;
+      const narrativeClass = picked.narrativeClass;
+      const clauseProfile = picked.clauseProfile;
+
+      const srcTotal = src.durasi;
+      const maxStart = Math.max(0, srcTotal - clipSpan);
+      const existingRanges = usedOffsetsByVideo.get(src.id) || [];
+
+      let sumberMulai = Math.max(0, Math.min(maxStart, picked.startSec));
+      let usedEmergencyFallback = false;
+
+      const collidesCur = existingRanges.some(
+        ([ra, rb]) => !(sumberMulai + clipSpan <= ra - SAFETY_BUFFER_SEC || sumberMulai >= rb + SAFETY_BUFFER_SEC)
+      );
+      if (collidesCur) {
+        const unitSearchStart = Math.max(0, Math.min(maxStart, unit.startSec));
+        const unitSearchEnd = Math.max(unitSearchStart, Math.min(maxStart, unit.endSec - clipSpan));
+        const altInUnit = hasCleanWindow(src.id, srcTotal, clipSpan, unitSearchStart, unitSearchEnd);
+        if (altInUnit !== null) {
+          sumberMulai = altInUnit;
+        } else {
+          const altAnywhere = hasCleanWindow(src.id, srcTotal, clipSpan, 0, maxStart);
+          if (altAnywhere !== null) {
+            sumberMulai = altAnywhere;
+          } else if (maxStart > 0.1) {
+            usedEmergencyFallback = existingRanges.length > 0;
+            let bestOffset = 0;
+            let lowestPenalty = Infinity;
+            const step = Math.max(0.25, Math.min(0.6, Math.max(0.2, maxStart) / 10));
+            for (let cand = 0; cand <= maxStart + 0.01; cand += step) {
+              const clamped = Math.min(maxStart, cand);
+              const candEnd = clamped + clipSpan;
+              const ov = existingRanges.reduce(
+                (acc, [ra, rb]) =>
+                  acc +
+                  Math.max(0, Math.min(candEnd, rb + SAFETY_BUFFER_SEC) - Math.max(clamped, ra - SAFETY_BUFFER_SEC)) +
+                  calcLocalIntervalIoU(clamped, candEnd, ra, rb) * 2.0,
+                0
+              );
+              if (ov < lowestPenalty) {
+                lowestPenalty = ov;
+                bestOffset = clamped;
+              }
+            }
+            sumberMulai = Number(bestOffset.toFixed(3));
+          } else {
+            usedEmergencyFallback = existingRanges.length > 0;
+          }
+        }
+      }
+
+      const priorSig = rerollOptions?.seed ? rerollPriorMap.get(i) : undefined;
+      if (
+        priorSig &&
+        src.id === priorSig.videoId &&
+        Math.abs(sumberMulai - priorSig.sumberMulai) < 1.1 &&
+        maxStart >= 0.8
+      ) {
+        const hShift = localRerollHash(`${rerollOptions!.seed}:offset:${i}:${src.id}`);
+        const altRatio = 0.22 + ((hShift % 6) * 0.13);
+        const candidateAlt = Number(Math.min(maxStart, Math.max(0, maxStart * altRatio)).toFixed(3));
+        const collides = existingRanges.some(
+          ([ra, rb]) => !(candidateAlt + clipSpan <= ra - SAFETY_BUFFER_SEC || candidateAlt >= rb + SAFETY_BUFFER_SEC)
+        );
+        if (!collides && Math.abs(candidateAlt - priorSig.sumberMulai) >= 0.45) {
+          sumberMulai = candidateAlt;
+        }
+      }
+
+      usedOffsetsByVideo.set(src.id, [...existingRanges, [sumberMulai, sumberMulai + clipSpan]]);
+
+      const fase = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
+      const kataTimings = picked.kataTimings;
+      const moodMeta = {
+        emotion_tone: grp.emotionTone,
+        energy_score: grp.energyScore,
+        contrast_role: grp.contrastRole,
+        transition_in: grp.transitionIn,
+      };
+      const paceFeel: 'cepat' | 'normal' | 'lambat_reflektif' =
+        grp.energyScore >= 8 || role === 'hook'
+          ? 'cepat'
+          : grp.energyScore <= 4 || grp.dramaticPauseAfter || grp.emotionTone === 'intim'
+            ? 'lambat_reflektif'
+            : 'normal';
+
+      const gentleRatio = slotDur / Math.max(0.3, clipSpan);
+      const visualLeadSec =
+        i > 0 &&
+        (moodMeta.transition_in === 'j_cut' ||
+          moodMeta.contrast_role === 'climax_payoff' ||
+          moodMeta.contrast_role === 'reversal')
+          ? 0.15
+          : 0;
+
+      const focusInfo = resolvePreferredUnitFocus({
+        brandFocusBox: unit.subEvent?.brand_focus_box || entry?.brand_focus_box || null,
+      });
+      const resolvedFocusBox = focusInfo.effectiveRoiBox || null;
+      const resolvedOcr = unit.ocrList;
+      const resolvedBrandVis = unit.brandVis;
+      const resolvedPkgHero = unit.isPackagingHero;
+      const ocrJoinedFinal = resolvedOcr.join(' ').toLowerCase();
+      let brandOcrMatched = false;
+      if (ocrJoinedFinal) {
+        productBrandTokens.forEach((tok) => {
+          if (ocrJoinedFinal.includes(tok)) brandOcrMatched = true;
+        });
+      }
+      const polarityBonus =
+        (clauseProfile.intent === 'demonstration' && unit.subEvent?.polarity === 'process') ||
+        (clauseProfile.intent === 'payoff_state' && unit.subEvent?.polarity === 'payoff') ||
+        (clauseProfile.intent === 'pain_state' && unit.subEvent?.polarity === 'problem')
+          ? 12
+          : 0;
+      const rawBuktiScore =
+        60 +
+        Math.min(18, picked.conceptHits * 8) +
+        (unit.subEvent ? 8 : 0) +
+        (resolvedPkgHero && (isSolusiBeat || clauseProfile.requiresReadableBrand) ? 14 : 0) +
+        (brandOcrMatched ? 12 : 0) +
+        (isHookBeat && unit.isScrollStopper ? 12 : 0) +
+        Math.round(picked.modalityDeltaNorm * 32) +
+        polarityBonus -
+        (picked.contradictionReason ? 26 : 0);
+      const buktiScore = Math.max(25, Math.min(98, Math.round(rawBuktiScore)));
+      const statusBukti: 'kuat' | 'cukup' | 'perlu_cek' =
+        buktiScore >= 74 ? 'kuat' : buktiScore >= 54 ? 'cukup' : 'perlu_cek';
+
+      slots.push({
+        indeks: i,
+        mulai: grp.start,
+        akhir: endSec,
+        durasi: Number(slotDur.toFixed(3)),
+        teks_asli: joinedText,
+        teks_terjemahan: joinedText,
+        padat: joinedText.split(/\s+/).length >= 12,
+        kata: kataTimings,
+        video_id: src.id,
+        video_file: src.file,
+        video_path: src.path,
+        sumber_mulai: sumberMulai,
+        sumber_durasi: Number(clipSpan.toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        arah_zoom: (() => {
+          const priorZoom = rerollPriorMap.get(i)?.arahZoom;
+          if (rerollOptions?.seed && priorZoom) {
+            return priorZoom === 'in' ? 'out' : 'in';
+          }
+          if (rerollOptions?.seed) {
+            return i % 2 === 0 ? 'out' : 'in';
+          }
+          return i % 2 === 0 ? 'in' : 'out';
+        })(),
+        kekuatan_zoom: i === 0 ? 0.04 : usedEmergencyFallback ? 0.042 : 0.022,
+        jenis_bidikan:
+          unit.subEvent?.shot_type || (src.role === 'detail' ? 'close-up' : 'medium'),
+        isi_utama:
+          unit.subEvent?.event_label || entry?.visual_summary || seg?.visual_direction || null,
+        event_label: unit.subEvent?.event_label || entry?.visual_summary || undefined,
+        peran_alur: role,
+        segmen_nama: seg?.segment_name || null,
+        segmen_indeks: grp.segIdx >= 0 ? grp.segIdx : null,
+        arahan_visual: seg?.visual_direction || null,
+        overlay_segmen: seg?.overlay_text || null,
+        fase_pacing: fase,
+        alasan: resolvedPkgHero && isSolusiBeat
+          ? `Kemasan/Brand fokus (${src.file}) — ${narrativeClass.reasonLabel}`
+          : isHookBeat && unit.isScrollStopper
+            ? `Hook Scroll-Stopper (${unit.subEvent?.scroll_stop_reason || entry?.scroll_stop_reason || src.file})`
+            : unit.subEvent?.event_label
+              ? `${unit.subEvent.event_label} · ${narrativeClass.reasonLabel}`
+              : `${narrativeClass.reasonLabel} · ${src.file}`,
+        label_bukti: blueprint?.daftar_bukti?.slice(0, 2) || [],
+        terkunci: false,
+        kategori_media: src.role || 'umum',
+        emotion_tone: moodMeta.emotion_tone,
+        energy_score: moodMeta.energy_score,
+        dramatic_pause_after: grp.dramaticPauseAfter,
+        pace_feel: paceFeel,
+        contrast_role: moodMeta.contrast_role,
+        transition_in: moodMeta.transition_in,
+        ...(picked.storyMetaphor ? { visual_metaphor: picked.storyMetaphor } : {}),
+        ...(moodMeta.transition_in === 'j_cut' ? { j_cut_lead_sec: 0.2 } : {}),
+        ...(moodMeta.transition_in === 'l_cut' ? { l_cut_tail_sec: 0.2 } : {}),
+        ...(visualLeadSec > 0 ? { visual_lead_sec: visualLeadSec } : {}),
+        skor_bukti_klaim: buktiScore,
+        status_bukti: statusBukti,
+        catatan_bukti:
+          picked.contradictionReason ||
+          (picked.modalityDeltaNorm < -0.06 && picked.modalityReason ? picked.modalityReason : null) ||
+          (statusBukti === 'kuat'
+            ? `Visual selaras: ${unit.subEvent?.event_label || entry?.visual_summary || src.file}`
+            : `Ilustrasi adegan (${role})`),
+        ...(resolvedFocusBox
+          ? { roi_box: resolvedFocusBox, brand_focus_box: resolvedFocusBox, focus_x: focusInfo.focusX, focus_y: focusInfo.focusY }
+          : { focus_x: focusInfo.focusX, focus_y: focusInfo.focusY }),
+        ...(unit.isActionPeak ? { apex_terdeteksi: true } : {}),
+        ...(unit.apexStartSec != null ? { apex_start: unit.apexStartSec } : {}),
+        ...(unit.apexEndSec != null ? { apex_end: unit.apexEndSec } : {}),
+        ...(unit.apexPeakSec != null ? { apex_peak_t: unit.apexPeakSec } : {}),
+        ...(typeof (unit.subEvent?.avg_luma ?? entry?.avg_luma) === 'number'
+          ? { luma_avg: Number((unit.subEvent?.avg_luma ?? entry?.avg_luma)!.toFixed(3)) }
+          : {}),
+        ...(typeof (unit.subEvent?.warmth_score ?? entry?.warmth_score) === 'number'
+          ? { warmth_score: Number((unit.subEvent?.warmth_score ?? entry?.warmth_score)!.toFixed(3)) }
+          : {}),
+        ...((unit.subEvent?.has_clean_diegetic_audio ?? entry?.has_clean_diegetic_audio)
+          ? { diegetic_audio_aktif: true }
+          : {}),
+        vocal_stress_time: picked.vocalStressTime,
+        ...(picked.vocalStressWord ? { vocal_stress_word: picked.vocalStressWord } : {}),
+        ...(picked.apexSyncOffsetMs != null ? { apex_sync_offset_ms: picked.apexSyncOffsetMs } : {}),
+        ...(resolvedOcr.length ? { visible_text_ocr: resolvedOcr } : {}),
+        ...(resolvedBrandVis > 0 ? { brand_visibility_score: Number(resolvedBrandVis.toFixed(3)) } : {}),
+        ...(resolvedPkgHero ? { is_packaging_hero: true } : {}),
+        affiliate_pillar: slotPillar,
+        anchor_type: picked.anchorType,
+        anchor_status: picked.anchorStatus,
+        sentence_complete: !isDanglingTailWord(joinedText.trim().split(/\s+/).pop() || ''),
+        ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
+        ...(picked.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
+        ...(picked.contractGapHint ? { gap_hint: picked.contractGapHint } : {}),
+      });
+    });
+
+    footageShortageReuse = evaluateTrueFootageShortage({
+      totalUniqueSourceDuration,
+      durAudio,
+      overlapReuseCount: beamSelection.overlapReuseCount,
+      slots,
+      videoDurationsById: new Map(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)])),
+    });
+
+    // Post-selection Hook Anti-Repeat Gate: merge opening sub-slots if they share the exact same angle/video without contrast
+    if (slots.length >= 2 && groups[0]?.isHookSubSlot && groups[1]?.isHookSubSlot) {
+      const s0 = slots[0];
+      const s1 = slots[1];
+      const sameVideo = Number(s0.video_id) === Number(s1.video_id);
+      const e0 = entryByVideoId.get(s0.video_id);
+      const e1 = entryByVideoId.get(s1.video_id);
+      const dDist = localDHashHamming(e0?.visual_dhash, e1?.visual_dhash);
+      const sameVisual = dDist !== null && dDist <= 8;
+      const closeTime = sameVideo && Math.abs((s0.sumber_mulai || 0) - (s1.sumber_mulai || 0)) < 1.8;
+      const weakContrast = sameVideo && (s0.kategori_media === s1.kategori_media);
+      if (sameVisual || closeTime || weakContrast) {
+        const mergedText = [s0.teks_asli, s1.teks_asli].filter(Boolean).join(' ').trim();
+        const mergedDur = Number(((s1.akhir || s0.akhir) - s0.mulai).toFixed(3));
+        const vidDur = videoSumber.find((v) => v.id === s0.video_id)?.durasi || 6;
+        s0.akhir = s1.akhir;
+        s0.durasi = mergedDur;
+        s0.teks_asli = mergedText;
+        s0.teks_terjemahan = mergedText;
+        s0.kata = [...(s0.kata || []), ...(s1.kata || [])];
+        s0.sumber_durasi = Number(Math.min(Math.max(0.5, vidDur - s0.sumber_mulai), mergedDur).toFixed(3));
+        slots.splice(1, 1);
+      }
+    }
+  } else if (videoSumber.length > 0) {
+    // Silence- & Pacing-Driven Fallback when SRT is unavailable (browser offline / Android)
+    const silences = audioAnalysis?.silences || [];
+    const ritme = campaign.ritme_editing || 'standar';
+    const rawSegs = blueprint?.segments?.length
+      ? blueprint.segments.map((s) => ({
+          name: s.segment_name,
+          text: s.spoken_dialogue,
+          visual: s.visual_direction,
+          overlay: s.overlay_text,
+        }))
+      : splitIntoVisualIdeaSentences(scriptText || 'Narasi video produk')
+          .slice(0, 12)
+          .map((line, idx, arr) => ({
+            name: idx === 0 ? 'HOOK' : idx === arr.length - 1 ? 'CTA' : `SEGMEN ${idx + 1}`,
+            text: line,
+            visual: '',
+            overlay: '',
+          }));
+
+    const safeSegs = rawSegs.length ? rawSegs : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '' }];
+    const weights = safeSegs.map((s, idx) => {
+      const role = inferRoleFromIndex(idx, safeSegs.length, s.name, s.text);
+      const budget = computeDynamicPacingBudget({
+        roleOrSegment: s.name || role,
+        fasePacing: role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body',
+        ritme,
+        text: s.text,
+      });
+      return Math.max(4, s.text.length) * (budget.targetHold / 2.2);
+    });
+    const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+    const rawBounds: number[] = [0];
+    let accW = 0;
+    for (let i = 0; i < safeSegs.length - 1; i++) {
+      accW += weights[i];
+      const idealT = (accW / totalW) * durAudio;
+      const minLeft = rawBounds[rawBounds.length - 1] + 0.95;
+      const maxRight = durAudio - (safeSegs.length - 1 - i) * 0.95;
+      let chosenT = Math.max(minLeft, Math.min(maxRight, idealT));
+      let bestSilDist = 0.75;
+      for (const sil of silences) {
+        if (sil.end - sil.start < 0.075) continue;
+        const mid = Number(Math.max(sil.start + 0.02, sil.end - 0.04).toFixed(3));
+        const d = Math.abs(mid - idealT);
+        if (d < bestSilDist && mid >= minLeft && mid <= maxRight) {
+          bestSilDist = d;
+          chosenT = mid;
+        }
+      }
+      if (campaign.bgm_aktif !== false && bgmBeats?.beats?.length) {
+        const beatSnap = snapCutTimeToBgmBeats({
+          cutTime: chosenT,
+          minTime: minLeft,
+          maxTime: maxRight,
+          beatsBgm: bgmBeats.beats,
+          silences,
+          maxShiftSec: 0.22,
+        });
+        if (beatSnap.snapped) chosenT = beatSnap.time;
+      }
+      rawBounds.push(Number(chosenT.toFixed(3)));
+    }
+    rawBounds.push(Number(durAudio.toFixed(3)));
+
+    const SAFETY_FB = 0.42;
+    const avgFbSpan = Math.max(1.8, durAudio / Math.max(2, safeSegs.length));
+    const expandedFbUnits = buildExpandedLocalUnits({
+      videoSumber,
+      entryByVideoId,
+      targetUnitSpanSec: avgFbSpan,
+    });
+    const fbHeroIds = new Set(
+      expandedFbUnits
+        .filter((u) => !u.isUnusable && (u.isScrollStopper || u.isPackagingHero))
+        .map((u) => u.unitId)
+    );
+    const fbRoleSet = new Set(expandedFbUnits.filter((u) => !u.isUnusable).map((u) => u.src.role));
+    const fbDualAvailable = fbRoleSet.has('demo') && fbRoleSet.has('detail');
+    const hasPackagingAssetsFb = expandedFbUnits.some(
+      (u) => !u.isUnusable && (u.isPackagingHero || u.brandVis >= 0.45)
+    );
+
+    interface FbBeamCand extends UnifiedBeamCandidate {
+      unit: ExpandedLocalUnit;
+      rawScore: number;
+      isHookFb: boolean;
+      isSolusiFb: boolean;
+      segStart: number;
+      segEnd: number;
+      span: number;
+      clipSpan: number;
+      slotRole: string;
+      fase: 'opening' | 'body' | 'closing';
+      seg: { name: string; text: string; visual: string; overlay: string };
+      segWordCount: number;
+      segProsody: ReturnType<typeof computeLocalWindowProsody>;
+      moodMeta: ReturnType<typeof inferLocalSlotMood>;
+      finalEnergy: number;
+      kataTimings: Array<{ kata: string; mulai: number; akhir: number }>;
+      vocalStressTime: number;
+      vocalStressWord: string | null;
+      apexSyncOffsetMs?: number;
+      anchorType: FourAnchorType;
+      anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
+      unmatchedVisualGap?: boolean;
+      contractGapHint?: string | null;
+    }
+
+    const fbSlotMeta: UnifiedBeamSlotMeta[] = [];
+    const fbScoredMatrix: FbBeamCand[][] = [];
+
+    safeSegs.forEach((seg, i) => {
+      const segStart = rawBounds[i];
+      const segEnd = rawBounds[i + 1];
+      const span = Math.max(0.8, segEnd - segStart);
+      const role = inferRoleFromIndex(i, safeSegs.length, seg.name, seg.text);
+      const fase: 'opening' | 'body' | 'closing' = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
+      const segTextLower = String(seg.text || '').toLowerCase();
+      const clauseProfile = classifyClauseIllustration(seg.text, seg.name, seg.visual);
+      const mentionsBrandFb = Array.from(properBrandTokens).some((tok) => segTextLower.includes(tok));
+      const isHookFb = role === 'hook' || i === 0;
+      const explicitSolusiFb =
+        /\b(solusi|solusinya|kenalin|perkenalkan|rekomendasi|kemasan|merek|brand|nametag|name\s*tag|produk_hero)\b/i.test(
+          `${seg.name || ''} ${seg.visual || ''}`
+        ) ||
+        /\b(solusi|solusinya|kenalin|pakai aja|cukup pakai|varian|kemasan|botol|merek|brand|label|name\s*tag|nametag)\b/i.test(
+          segTextLower
+        ) ||
+        clauseProfile.requiresReadableBrand;
+      const isSolusiFb =
+        !isHookFb &&
+        (explicitSolusiFb ||
+          role === 'solusi' ||
+          (mentionsBrandFb && clauseProfile.intent !== 'demonstration'));
+
+      const sbRowFb = storyBeats?.find((b) => b.slot_idx === i);
+      const storyMetaphorFb = sbRowFb?.visual_metaphor?.trim() || null;
+      const slotTokens = tokenizeLocalText(`${seg.text} ${seg.visual || ''} ${storyMetaphorFb || ''}`);
+      const slotConceptSet = expandSharedSemanticTokens([
+        ...slotTokens,
+        ...clauseProfile.metaphorProxyTokens,
+        ...(blueprint?.daftar_bukti || []).flatMap((b) => tokenizeLocalText(b)),
+      ]);
+      const segWordCount = seg.text.trim().split(/\s+/).filter(Boolean).length;
+      const segProsody = computeLocalWindowProsody(audioAnalysis, segStart, segEnd, { wordCount: segWordCount });
+      const moodMeta = inferLocalSlotMood(seg.text, role, i);
+      if (sbRowFb) {
+        if (sbRowFb.target_mood) moodMeta.emotion_tone = sbRowFb.target_mood;
+        if (sbRowFb.contrast_role) moodMeta.contrast_role = sbRowFb.contrast_role;
+        if (sbRowFb.transition_hint && i > 0) moodMeta.transition_in = sbRowFb.transition_hint;
+      }
+      const rawEnergyFb = segProsody ? Math.round((moodMeta.energy_score + segProsody.energyScore) * 0.5) : moodMeta.energy_score;
+      const finalEnergy =
+        sbRowFb && typeof sbRowFb.target_energy === 'number' && Number.isFinite(sbRowFb.target_energy)
+          ? Math.max(1, Math.min(10, Math.round(sbRowFb.target_energy)))
+          : rawEnergyFb;
+      const fbKataTimings = buildLocalWordTimings(seg.text, segStart, segEnd, audioAnalysis?.silences, audioAnalysis?.intervals);
+      const fbStress = extractVocalStressTimeFromTextAndTimings({
+        text: seg.text,
+        slotStart: segStart,
+        slotEnd: segEnd,
+        wordTimings: fbKataTimings,
+        prosody200ms: audioAnalysis?.prosody200ms,
+        productName: campaign.nama_produk || campaign.title,
+      });
+      const fbStressRel = Math.max(0.08, Math.min(span - 0.08, fbStress.vocalStressTime - segStart));
+
+      fbSlotMeta.push({
+        isPriorityHeroSlot: isHookFb || isSolusiFb || role === 'cta',
+        isOpeningMicroCut: isHookFb,
+        isSegmentSwitch: true,
+        preferDetail: isSolusiFb || role === 'bukti' || role === 'cta',
+        preferDemo: !isSolusiFb && role === 'demo',
+      });
+
+      const fbCands: FbBeamCand[] = expandedFbUnits.map((unit) => {
+        const src = unit.src;
+        const entry = unit.entry;
+        const ev = unit.subEvent;
+        const clipSpan = Math.min(src.durasi, Math.max(0.5, span));
+        const maxStart = Math.max(0, src.durasi - clipSpan);
+        const fbAligned = computeAlignedSlotClipOffset({
+          unitStart: unit.startSec,
+          unitEnd: unit.endSec,
+          slotDuration: clipSpan,
+          isOpeningHook: isHookFb,
+          prosodySyncEnabled: true,
+          vocalStressRel: fbStressRel,
+          isActionPeak: unit.isActionPeak,
+          apexStart: unit.apexStartSec,
+          apexEnd: unit.apexEndSec,
+          apexPeakT: unit.apexPeakSec,
+          peakMotionOffset: unit.peakMotionOffset,
+          gerakAwal: ev?.motion_score ?? entry?.motion_score ?? null,
+          preferActionOrDemo: clauseProfile.requiresMotionAction || src.role === 'demo',
+        });
+        const startOffset = Number(Math.max(0, Math.min(maxStart, fbAligned.startOffset)).toFixed(3));
+
+        let hits = 0;
+        unit.conceptSet.forEach((t) => {
+          if (slotConceptSet.has(t)) hits++;
+        });
+
+        let sc = unit.isUnusable ? -900 : 120 + hits * 12;
+        if (fbAligned.apexSyncOffsetMs != null && Math.abs(fbAligned.apexSyncOffsetMs) <= 180) {
+          sc += 14;
+        }
+
+        const fbRowByKey = segmentSemanticSimByKey?.[i];
+        const semSim =
+          fbRowByKey?.[unit.simKey] ??
+          fbRowByKey?.[unit.clipSimKey] ??
+          (Array.isArray(segmentSemanticSimMatrix) && unit.sIdx >= 0 ? segmentSemanticSimMatrix[i]?.[unit.sIdx] : undefined);
+        if (typeof semSim === 'number' && Number.isFinite(semSim)) {
+          sc += Math.round((semSim - 0.35) * 140);
+        }
+
+        const fbCategory =
+          ev?.content_category ||
+          (unit.isPackagingHero ? 'kemasan' : src.role === 'detail' ? 'detail_produk' : src.role === 'demo' ? 'demo_pemakaian' : 'broll');
+        const fbTags = Array.from(new Set([...(ev?.visual_tags || []), ...(entry?.visual_tags || [])]));
+        const fbAntiTags = Array.from(new Set([...(ev?.anti_match_tags || []), ...(entry?.anti_match_tags || [])]));
+        const fbMood = ev?.emotion_mood || entry?.emotion_mood || null;
+        if (ev || fbAntiTags.length > 0 || fbTags.length > 0) {
+          const evContra = computeIllustrationContradictionPenalty({
+            clauseProfile,
+            unitCategory: fbCategory,
+            unitPolarity: ev?.polarity || null,
+            unitSummary: ev?.event_label || entry?.visual_summary || src.file,
+            unitTags: fbTags,
+            antiMatchTags: fbAntiTags,
+            clauseTokens: slotTokens,
+            unitMood: fbMood,
+            motionLevel: ev?.motion_score ?? entry?.motion_score ?? 0.45,
+          });
+          sc += -evContra.penaltyNorm * 125 + (ev && ev.polarity === clauseProfile.polarity ? 26 : 0);
+        }
+        const fbModality = evaluateNarrationVisualModalityMatch({
+          spokenText: seg.text,
+          visualCue: seg.visual || storyMetaphorFb || '',
+          spokenTokens: slotTokens,
+          humanPresence: ev?.human_presence || entry?.human_presence,
+          shotType: unit.shotType,
+          contentCategory: fbCategory,
+          hasTalkingHead: ev?.has_talking_head ?? entry?.has_talking_head,
+          macroDetailQuality: ev?.macro_detail_quality ?? entry?.macro_detail_quality,
+          isPackagingHero: unit.isPackagingHero,
+          visibleActions: ev?.visible_actions || entry?.visible_actions,
+          visibleObjects: ev?.visible_objects || entry?.visible_objects,
+          visualTags: fbTags,
+          eventLabel: ev?.event_label,
+          visualSummary: entry?.visual_summary,
+        });
+        if (fbModality.deltaNorm !== 0) {
+          sc += Math.round(fbModality.deltaNorm * 135);
+        }
+
+        if (manualFeedbackRules.length > 0) {
+          const fbManual = scoreCandidateWithManualFeedback({
+            rules: manualFeedbackRules,
+            clauseText: seg.text,
+            peranAlur: role,
+            candidateVideoId: src.id,
+            candidateVideoFile: src.file,
+            candidateText: `${ev?.event_label || ''} ${entry?.visual_summary || ''}`,
+            candidateTags: fbTags,
+            candidateShotType: unit.shotType,
+          });
+          if (fbManual.delta !== 0) {
+            sc += Math.round(fbManual.delta * 135);
+          }
+        }
+
+        if (isHookFb) {
+          if (unit.isScrollStopper) sc += 84;
+          if (entry?.fit_roles?.some((r) => /opening|hook|before_problem/i.test(r))) sc += 24;
+          const fbMotion = ev?.motion_score ?? entry?.motion_score ?? 0.3;
+          if (fbMotion >= 0.45) sc += 20;
+          if (!unit.isScrollStopper && fbMotion < 0.24 && ev?.polarity !== 'problem') sc -= 42;
+        }
+        const fbOcrJoined = unit.ocrList.join(' ').toLowerCase();
+        const fbBrandHits = Array.from(productBrandTokens).filter((tok) => fbOcrJoined.includes(tok)).length;
+        if (!isHookFb && (isSolusiFb || clauseProfile.requiresReadableBrand || mentionsBrandFb || role === 'cta' || role === 'bukti')) {
+          if (unit.isPackagingHero) sc += 68;
+          if (unit.brandVis > 0) sc += Math.round(unit.brandVis * 52);
+          if (fbBrandHits > 0) sc += Math.min(80, fbBrandHits * 38);
+          if (hasPackagingAssetsFb && !unit.isPackagingHero && unit.brandVis < 0.35 && fbBrandHits === 0) sc -= 52;
+        }
+        if (role === 'demo' && src.role === 'demo') sc += 18;
+        if ((role === 'bukti' || role === 'cta') && src.role === 'detail') sc += 18;
+
+        return {
+          unitId: unit.unitId,
+          videoId: src.id,
+          binKey: `${src.id}_b${Math.floor(startOffset / 3)}`,
+          startSec: startOffset,
+          durationSec: clipSpan,
+          score: Number((sc / 100).toFixed(4)),
+          shotType: unit.shotType,
+          role: src.role || 'umum',
+          dhash: unit.dhash,
+          lumaAvg: ev?.avg_luma ?? entry?.avg_luma ?? null,
+          proofScore: Math.max(25, Math.min(98, Math.round(60 + hits * 8))),
+          isUnusable: unit.isUnusable,
+          isActionPeak: unit.isActionPeak,
+          unitPillar: ev?.affiliate_pillar || null,
+          isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
+          isMacroDetail: (ev?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
+          isClosingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero || ev?.is_product_in_use || ev?.has_color_variants),
+          unit,
+          rawScore: sc,
+          isHookFb,
+          isSolusiFb,
+          segStart,
+          segEnd,
+          span,
+          clipSpan,
+          slotRole: role,
+          fase,
+          seg,
+          segWordCount,
+          segProsody,
+          moodMeta,
+          finalEnergy,
+          kataTimings: fbKataTimings,
+          vocalStressTime: fbStress.vocalStressTime,
+          vocalStressWord: fbStress.vocalStressWord,
+          apexSyncOffsetMs: fbAligned.apexSyncOffsetMs,
+        } as FbBeamCand;
+      });
+
+      fbCands.sort((a, b) => b.rawScore - a.rawScore);
+      fbScoredMatrix.push(fbCands);
+    });
+
+    const fbBeamSelection = runUnifiedEditorialBeamSearch({
+      slots: fbSlotMeta,
+      scoredMatrix: fbScoredMatrix,
+      videoCount: videoSumber.length,
+      heroUnitIds: fbHeroIds,
+      hasDetailAndDemo: fbDualAvailable,
+      enforceRoleQuota: fbDualAvailable && safeSegs.length >= 3,
+      strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
+      safetyBufferSec: SAFETY_FB,
+      beamWidth: 10,
+      topBranch: 8,
+    });
+
+    const usedOffsetsFb = new Map<number, Array<[number, number]>>();
+    fbBeamSelection.chosenPerSlot.forEach((choice, i) => {
+      const chosen = choice.candidate;
+      const unit = chosen.unit;
+      const src = unit.src;
+      const entry = unit.entry;
+      const srcTotal = src.durasi;
+      const clipSpan = chosen.clipSpan;
+      const maxStart = Math.max(0, srcTotal - clipSpan);
+      const existing = usedOffsetsFb.get(src.id) || [];
+
+      let sumberMulai = Math.max(0, Math.min(maxStart, chosen.startSec));
+      const collidesFb = existing.some(
+        ([ra, rb]) => !(sumberMulai + clipSpan <= ra - SAFETY_FB || sumberMulai >= rb + SAFETY_FB)
+      );
+      if (collidesFb && maxStart > 0.1) {
+        let placed = false;
+        for (let cand = 0; cand <= maxStart + 0.01; cand += 0.35) {
+          const c = Math.min(maxStart, cand);
+          const cEnd = c + clipSpan;
+          if (!existing.some(([ra, rb]) => !(cEnd <= ra - SAFETY_FB || c >= rb + SAFETY_FB))) {
+            sumberMulai = Number(c.toFixed(3));
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) {
+          sumberMulai = Number(((existing.length * 1.45) % Math.max(0.2, maxStart)).toFixed(3));
+        }
+      }
+      usedOffsetsFb.set(src.id, [...existing, [sumberMulai, sumberMulai + clipSpan]]);
+
+      const gentleRatio = chosen.span / Math.max(0.3, clipSpan);
+      const visualLeadSec =
+        i > 0 &&
+        (chosen.moodMeta.transition_in === 'j_cut' ||
+          chosen.moodMeta.contrast_role === 'climax_payoff' ||
+          chosen.moodMeta.contrast_role === 'reversal')
+          ? 0.15
+          : 0;
+
+      const fbFocusInfo = resolvePreferredUnitFocus({
+        brandFocusBox: unit.subEvent?.brand_focus_box || entry?.brand_focus_box || null,
+      });
+      const fbFocusBox = fbFocusInfo.effectiveRoiBox || null;
+      const fbOcr = unit.ocrList;
+      const fbBrandVis = unit.brandVis;
+      const fbPkgHero = unit.isPackagingHero;
+
+      slots.push({
+        indeks: i,
+        mulai: Number(chosen.segStart.toFixed(3)),
+        akhir: Number(chosen.segEnd.toFixed(3)),
+        durasi: Number(chosen.span.toFixed(3)),
+        teks_asli: chosen.seg.text,
+        teks_terjemahan: chosen.seg.text,
+        padat: chosen.segWordCount >= 10,
+        kata: chosen.kataTimings,
+        video_id: src.id,
+        video_file: src.file,
+        video_path: src.path,
+        sumber_mulai: sumberMulai,
+        sumber_durasi: Number(clipSpan.toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        arah_zoom: i % 2 === 0 ? 'in' : 'out',
+        kekuatan_zoom: i === 0 ? 0.04 : 0.022,
+        jenis_bidikan: unit.subEvent?.shot_type || (src.role === 'detail' ? 'close_up' : 'medium'),
+        isi_utama: unit.subEvent?.event_label || entry?.visual_summary || chosen.seg.visual || null,
+        event_label: unit.subEvent?.event_label || entry?.visual_summary || undefined,
+        peran_alur: chosen.slotRole,
+        segmen_nama: chosen.seg.name,
+        segmen_indeks: i,
+        arahan_visual: chosen.seg.visual || null,
+        overlay_segmen: chosen.seg.overlay || null,
+        fase_pacing: chosen.fase,
+        alasan: fbPkgHero && chosen.isSolusiFb
+          ? `Kemasan/Brand fokus (${src.file})`
+          : chosen.isHookFb && unit.isScrollStopper
+            ? `Hook Scroll-Stopper (${src.file})`
+            : unit.subEvent?.event_label || chosen.seg.visual || `Segmen ${chosen.seg.name}`,
+        label_bukti: blueprint?.daftar_bukti?.slice(0, 2) || [],
+        terkunci: false,
+        kategori_media: src.role || 'umum',
+        emotion_tone: chosen.moodMeta.emotion_tone,
+        energy_score: chosen.finalEnergy,
+        dramatic_pause_after: Boolean(chosen.segProsody?.dramaticPauseAfter),
+        contrast_role: chosen.moodMeta.contrast_role,
+        transition_in: chosen.moodMeta.transition_in,
+        ...(storyBeats?.find((b) => b.slot_idx === i)?.visual_metaphor
+          ? { visual_metaphor: storyBeats.find((b) => b.slot_idx === i)!.visual_metaphor }
+          : {}),
+        ...(chosen.moodMeta.transition_in === 'j_cut' ? { j_cut_lead_sec: 0.2 } : {}),
+        ...(chosen.moodMeta.transition_in === 'l_cut' ? { l_cut_tail_sec: 0.2 } : {}),
+        ...(visualLeadSec > 0 ? { visual_lead_sec: visualLeadSec } : {}),
+        ...(fbPkgHero ? { is_packaging_hero: true } : {}),
+        ...(fbOcr.length ? { visible_text_ocr: fbOcr } : {}),
+        ...(fbBrandVis > 0 ? { brand_visibility_score: Number(fbBrandVis.toFixed(3)) } : {}),
+        ...(fbFocusBox
+          ? { roi_box: fbFocusBox, brand_focus_box: fbFocusBox, focus_x: fbFocusInfo.focusX, focus_y: fbFocusInfo.focusY }
+          : { focus_x: fbFocusInfo.focusX, focus_y: fbFocusInfo.focusY }),
+        ...(unit.isActionPeak ? { apex_terdeteksi: true } : {}),
+        ...(unit.apexStartSec != null ? { apex_start: unit.apexStartSec } : {}),
+        ...(unit.apexEndSec != null ? { apex_end: unit.apexEndSec } : {}),
+        ...(unit.apexPeakSec != null ? { apex_peak_t: unit.apexPeakSec } : {}),
+        ...(typeof (unit.subEvent?.avg_luma ?? entry?.avg_luma) === 'number'
+          ? { luma_avg: Number((unit.subEvent?.avg_luma ?? entry?.avg_luma)!.toFixed(3)) }
+          : {}),
+        ...(typeof (unit.subEvent?.warmth_score ?? entry?.warmth_score) === 'number'
+          ? { warmth_score: Number((unit.subEvent?.warmth_score ?? entry?.warmth_score)!.toFixed(3)) }
+          : {}),
+        ...((unit.subEvent?.has_clean_diegetic_audio ?? entry?.has_clean_diegetic_audio)
+          ? { diegetic_audio_aktif: true }
+          : {}),
+        vocal_stress_time: chosen.vocalStressTime,
+        ...(chosen.vocalStressWord ? { vocal_stress_word: chosen.vocalStressWord } : {}),
+        ...(chosen.apexSyncOffsetMs != null ? { apex_sync_offset_ms: chosen.apexSyncOffsetMs } : {}),
+        affiliate_pillar: classifyAffiliateStoryPillar({
+          text: chosen.seg.text,
+          roleOrSegment: chosen.seg.name || chosen.role,
+          fasePacing: chosen.fase,
+          isFirstSlot: i === 0,
+          isLastSlot: i === safeSegs.length - 1,
+          productName: campaign.nama_produk || campaign.title,
+          indexRatio: i / Math.max(1, safeSegs.length - 1),
+        }).pillar,
+        sentence_complete: !isDanglingTailWord(chosen.seg.text.trim().split(/\s+/).pop() || ''),
+        ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
+      });
+    });
+
+    footageShortageReuse = evaluateTrueFootageShortage({
+      totalUniqueSourceDuration,
+      durAudio,
+      overlapReuseCount: fbBeamSelection.overlapReuseCount,
+      slots,
+      videoDurationsById: new Map(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)])),
+    });
+  }
+
+  // Pillar 3 1-Pass Post-Visual-Match Feedback Loop:
+  // If any non-hook slot (< 2.3s) carries packaging hero, >=2 OCR tokens, or dense macro detail,
+  // gently borrow up to needed time from its adjacent compatible slot (keeping neighbor >= 0.95s)
+  // and snapping the shifted boundary to a nearby silence gap when available.
+  if (slots.length >= 2) {
+    const silences = audioAnalysis?.silences || [];
+    for (let i = 1; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s || s.peran_alur === 'hook' || s.fase_pacing === 'opening') continue;
+      const curDur = Number(s.akhir) - Number(s.mulai);
+      const hasComplexOcr = Array.isArray(s.visible_text_ocr) && s.visible_text_ocr.length >= 2;
+      const isComplexVisual =
+        Boolean(s.is_packaging_hero) ||
+        hasComplexOcr ||
+        (String(s.jenis_bidikan || '').includes('close') && Boolean(s.padat));
+      if (!isComplexVisual || curDur >= 2.3) continue;
+
+      const needed = 2.3 - curDur;
+      const next = i + 1 < slots.length ? slots[i + 1] : null;
+      if (next && Number(next.akhir) - Number(next.mulai) >= 0.95 + needed) {
+        let newCut = Number(s.akhir) + needed;
+        let bestSilDist = 0.35;
+        for (const sil of silences) {
+          const mid = (sil.start + sil.end) * 0.5;
+          if (Math.abs(mid - newCut) < bestSilDist && mid - Number(s.mulai) >= 2.15 && Number(next.akhir) - mid >= 0.95) {
+            bestSilDist = Math.abs(mid - newCut);
+            newCut = mid;
+          }
+        }
+        s.akhir = Number(newCut.toFixed(3));
+        s.durasi = Number((s.akhir - Number(s.mulai)).toFixed(3));
+        next.mulai = s.akhir;
+        next.durasi = Number((Number(next.akhir) - next.mulai).toFixed(3));
+        const vidDur = videoSumber.find((v) => v.id === s.video_id)?.durasi || s.durasi;
+        const maxAvail = Math.max(Number(s.sumber_durasi || 0.5), vidDur - Number(s.sumber_mulai || 0));
+        s.sumber_durasi = Number(Math.min(maxAvail, s.durasi).toFixed(3));
+      }
+    }
+  }
+
+  let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.35) : [];
+  const narrativeGenre =
+    overrideNarrativeGenre ||
+    inferLocalNarrativeGenre(
+      normalizedSlots.map((s) => s.teks_asli || '').join(' ') || scriptText,
+      campaign,
+      blueprint
+    );
+  const vidDurLookup = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
+  for (let i = 0; i < normalizedSlots.length; i++) {
+    const s = normalizedSlots[i];
+    s.narrative_genre = narrativeGenre;
+    const fullVidDur = vidDurLookup.get(Number(s.video_id)) || 0;
+    const slotDur = Math.max(0.3, Number(s.durasi) || 1.5);
+    const minNeededSrc = slotDur / 1.35;
+    if (fullVidDur > 0.3) {
+      let sm = Math.max(0, Number(s.sumber_mulai || 0));
+      let sd = Math.max(0.3, Math.min(Number(s.sumber_durasi || slotDur), fullVidDur - sm));
+      if (sd < minNeededSrc) {
+        if (fullVidDur >= minNeededSrc) {
+          sm = Math.max(0, Math.min(sm, fullVidDur - minNeededSrc));
+          sd = Math.min(slotDur, fullVidDur - sm);
+        } else {
+          // Option A: If slotDur > 1.8s and another Bank Bahan clip is available, split into 2 consecutive sub-clips
+          const altSrc =
+            !s.terkunci && slotDur > 1.8
+              ? videoSumber.find((v) => Number(v.id) !== Number(s.video_id) && Number(v.durasi || 0) >= 0.6)
+              : undefined;
+          if (altSrc) {
+            const halfA = Number((slotDur * 0.5).toFixed(3));
+            const halfB = Number((slotDur - halfA).toFixed(3));
+            const words = String(s.teks_asli || '').trim().split(/\s+/).filter(Boolean);
+            const cutIdx = words.length >= 2 ? Math.max(1, Math.floor(words.length * 0.5)) : 0;
+            const srcDurA = Math.max(0.3, Math.min(halfA, fullVidDur));
+            const altDur = Math.max(0.3, Number(altSrc.durasi || halfB));
+            const srcDurB = Math.max(0.3, Math.min(halfB, altDur));
+            const slotA: SlotRencana = {
+              ...s,
+              akhir: Number((Number(s.mulai || 0) + halfA).toFixed(3)),
+              durasi: halfA,
+              teks_asli: cutIdx > 0 ? words.slice(0, cutIdx).join(' ') : s.teks_asli,
+              sumber_mulai: 0,
+              sumber_durasi: Number(srcDurA.toFixed(3)),
+              faktor_slowmo: Number(Math.min(1.35, Math.max(1.0, halfA / srcDurA)).toFixed(3)),
+              boomerang: srcDurA * 1.35 < halfA - 0.04,
+              hold_with_prev: false,
+              visual_hold_group_id: null,
+            };
+            const slotB: SlotRencana = {
+              ...s,
+              indeks: i + 1,
+              mulai: slotA.akhir,
+              akhir: Number((Number(s.mulai || 0) + slotDur).toFixed(3)),
+              durasi: halfB,
+              teks_asli: cutIdx > 0 ? words.slice(cutIdx).join(' ') : s.teks_asli,
+              video_id: Number(altSrc.id),
+              video_file: altSrc.file,
+              video_path: altSrc.path,
+              ...(altSrc.role ? { kategori_media: altSrc.role } : {}),
+              sumber_mulai: 0,
+              sumber_durasi: Number(srcDurB.toFixed(3)),
+              faktor_slowmo: Number(Math.min(1.35, Math.max(1.0, halfB / srcDurB)).toFixed(3)),
+              boomerang: srcDurB * 1.35 < halfB - 0.04,
+              hold_with_prev: false,
+              visual_hold_group_id: null,
+              alasan: `Sub-klip lanjutan anti-freeze (${altSrc.file})`,
+            };
+            normalizedSlots.splice(i, 1, slotA, slotB);
+            i++;
+            continue;
+          }
+          sd = Math.max(0.3, fullVidDur - sm);
+          s.boomerang = true;
+        }
+      }
+      s.sumber_mulai = Number(sm.toFixed(3));
+      s.sumber_durasi = Number(sd.toFixed(3));
+      s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / Math.max(0.25, sd))).toFixed(3));
+      if (sd * 1.35 < slotDur - 0.04 && sd >= 0.3) {
+        s.boomerang = true;
+      }
+    }
+  }
+  normalizedSlots = recomputeSlotTimings(normalizedSlots, durAudio, 1.35);
+  normalizedSlots = assignCameraMotionToSlots(
+    normalizedSlots,
+    campaign.motion_preset || 'dynamic',
+    campaign.id || video.proyek_key
+  );
+
+  const hookText = (video.hook_text_override || blueprint?.hook_overlay || campaign.hook_text_default || '').trim();
+  const ctaText = (blueprint?.cta_text || campaign.cta_text_default || 'Cek produknya sekarang!').trim();
+  const ctaWindow = Math.min(3.6, Math.max(1.8, durAudio * 0.2));
+  const motionPreset = campaign.motion_preset || 'dynamic';
+
+  const overlay: OverlayInfo = {
+    hook_aktif: Boolean(hookText),
+    hook_text: hookText,
+    hook_warna_tekanan: campaign.hook_warna_tekanan || 'kuning',
+    hook_mulai: 0,
+    hook_akhir: Math.min(3.5, Math.max(1.5, durAudio * 0.28)),
+    hook_animasi_mode: campaign.hook_animasi_mode || 'instant_pop',
+    hook_gaya_teks: campaign.hook_gaya_teks || 'box_kontras',
+    hook_posisi: 'atas',
+    strategi_hook: video.strategi_hook || 'Direct Value Hook',
+    cta_aktif: Boolean(ctaText),
+    cta_text: ctaText,
+    cta_jenis: campaign.cta_jenis || 'keranjang',
+    cta_posisi: campaign.cta_posisi || 'bawah',
+    cta_mulai: Math.max(0, Number((durAudio - ctaWindow).toFixed(2))),
+    cta_akhir: Number(durAudio.toFixed(2)),
+    cta_alasan_aktif: Boolean(campaign.cta_alasan_default),
+    cta_alasan_text: campaign.cta_alasan_default || '',
+    cta_gaya_visual: campaign.cta_gaya_visual || 'floating_pill',
+    cta_warna_tema: campaign.cta_warna_tema || 'coral_amber',
+    cta_ikon: campaign.cta_ikon || 'cart',
+    cta_animasi: campaign.cta_animasi || 'shimmer_pop',
+    cta_sfx_preset: campaign.cta_sfx_preset || 'whoosh_click',
+    outro_detik: 0,
+    durasi_video_total: Number(durAudio.toFixed(3)),
+    subtitle_aktif: Boolean(campaign.subtitle_aktif),
+    bgm_file: bgmFiles[0] || null,
+    progress_bar_aktif: campaign.progress_bar_aktif !== false,
+    proof_callout_aktif: Boolean(campaign.proof_callout_aktif),
+    subtitle_ukuran_font:
+      campaign.subtitle_ukuran === 'kecil' ? 48 : campaign.subtitle_ukuran === 'besar' ? 68 : 58,
+    subtitle_posisi: campaign.subtitle_posisi || 'standar',
+    font_gaya: campaign.font_gaya || 'tebal_modern',
+    watermark_text: campaign.watermark_text || '',
+    watermark_posisi: campaign.watermark_posisi || 'kanan_atas',
+    gaya_edit: video.gaya_edit || campaign.gaya_edit || 'ugc_natural',
+    profil_warna: campaign.profil_warna || 'natural_crisp',
+    transisi_gaya: campaign.transisi_gaya || 'none',
+    motion_preset: motionPreset,
+    efek_vignette: Boolean(campaign.efek_vignette),
+    vo_mastering: campaign.vo_mastering !== false,
+    promo_badge_text: campaign.promo_badge_text || '',
+    variasi_anti_duplikat: Boolean(campaign.variasi_anti_duplikat),
+    seamless_loop: Boolean(campaign.seamless_loop),
+    subtitle_highlight_bukti: campaign.subtitle_highlight_bukti !== false,
+    efek_layout_bukti: campaign.efek_layout_bukti || 'normal',
+    efek_spotlight_bukti: Boolean(campaign.efek_spotlight_bukti),
+    narrative_genre: narrativeGenre,
+  };
+
+  const missingClipHints: string[] = [];
+  const hasAnyHookScrollStopper = sourceEntries.some(
+    (e) =>
+      e.usable !== false &&
+      (e.is_scroll_stopper || e.visual_events?.some((ev) => ev.usable !== false && (ev.is_scroll_stopper || ev.polarity === 'problem')))
+  );
+  if (!hasAnyHookScrollStopper && normalizedSlots.length > 0) {
+    missingClipHints.push('Belum ada klip Hook scroll-stopper kuat — tambahkan klip aksi/ekspresi pembuka.');
+  }
+  const hasAnyPackagingHero = sourceEntries.some(
+    (e) =>
+      e.usable !== false &&
+      (e.is_packaging_hero || (e.brand_visibility_score ?? 0) >= 0.55 || (e.visible_text_ocr?.length ?? 0) >= 2)
+  );
+  if (!hasAnyPackagingHero && normalizedSlots.length > 1) {
+    missingClipHints.push('Belum ada klip kemasan/merek terbaca jelas untuk segmen Solusi.');
+  }
+
+  // Mandatory Dual-Footage Guarantee Pass (Local Mode):
+  // If both usable Demo and usable Detail exist in videoSumber, BOTH MUST appear on normalizedSlots.
+  const demoSrcListLoc = videoSumber.filter((v) => v.role === 'demo');
+  const detailSrcListLoc = videoSumber.filter((v) => v.role === 'detail');
+  const isSrcUsableForDual = (v: (typeof videoSumber)[number]) => {
+    const e = entryByVideoId.get(v.id);
+    if (!e) return true;
+    if (!evaluateVisualMomentUsability(e).usable) return false;
+    if (e.visual_events && e.visual_events.length > 0 && e.visual_events.every((ev) => !evaluateVisualMomentUsability(ev).usable)) {
+      return false;
+    }
+    return true;
+  };
+  const usableDemoSrcs = demoSrcListLoc.filter(isSrcUsableForDual);
+  const usableDetailSrcs = detailSrcListLoc.filter(isSrcUsableForDual);
+  if (normalizedSlots.length >= 2 && usableDemoSrcs.length > 0 && usableDetailSrcs.length > 0) {
+    const ensureLocalRole = (missingRole: 'demo' | 'detail', pool: typeof videoSumber) => {
+      if (normalizedSlots.some((s) => s.kategori_media === missingRole)) return;
+      const slotPriority = (s: SlotRencana, idx: number): number => {
+        const sEntry = entryByVideoId.get(Number(s.video_id));
+        const isHeroProtected = Boolean(
+          s.is_packaging_hero ||
+            sEntry?.is_packaging_hero ||
+            (s.brand_visibility_score ?? 0) >= 0.6 ||
+            sEntry?.is_scroll_stopper ||
+            (idx === 0 && normalizedSlots.length > 2)
+        );
+        let p = isHeroProtected ? -100 : 0;
+        if (missingRole === 'detail' && s.affiliate_pillar === 'penjelasan_produk') p += 30;
+        else if (missingRole === 'demo' && s.affiliate_pillar === 'penutup') p += 30;
+        else if (missingRole === 'demo' && s.affiliate_pillar === 'solusi_produk') p += 15;
+        else if (missingRole === 'detail' && s.affiliate_pillar === 'penutup') p += 15;
+        p -= Number(s.skor_bukti_klaim || 50) * 0.1;
+        return p;
+      };
+      const targetSlot = normalizedSlots
+        .map((s, idx) => ({ s, idx, p: slotPriority(s, idx) }))
+        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || normalizedSlots.length <= 2))
+        .sort((a, b) => b.p - a.p)[0]?.s;
+      const chosenSrc = pool[0];
+      if (!targetSlot || !chosenSrc) return;
+      const chosenEntry = entryByVideoId.get(chosenSrc.id);
+      const span = Math.min(chosenSrc.durasi, Math.max(0.5, Number(targetSlot.durasi || 1.5)));
+      const { offset: bestOff } = pickBestMomentOffsetForClip({
+        entry: chosenEntry,
+        vidDur: chosenSrc.durasi,
+        clipSpan: span,
+        preferredMode: missingRole,
+        affiliatePillar: targetSlot.affiliate_pillar,
+        usedRanges: [],
+      });
+      targetSlot.video_id = chosenSrc.id;
+      targetSlot.video_file = chosenSrc.file;
+      targetSlot.video_path = chosenSrc.path;
+      targetSlot.kategori_media = missingRole;
+      targetSlot.sumber_mulai = Number(bestOff.toFixed(3));
+      targetSlot.sumber_durasi = Number(span.toFixed(3));
+      targetSlot.variasi_ulang = 'normal';
+      targetSlot.alasan = `Distribusi Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${chosenSrc.file}`;
+    };
+    ensureLocalRole('demo', usableDemoSrcs);
+    ensureLocalRole('detail', usableDetailSrcs);
+  }
+
+  // Multi-sentence continuous visual hold pass (keeps relevant Demo/Detail rolling across consecutive same-pillar sentences)
+  if (normalizedSlots.length >= 2) {
+    const durByVidId = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
+    assignVisualHoldGroups(normalizedSlots, {
+      sourceDurationsByVideoId: durByVidId,
+      productName: campaign.nama_produk || campaign.title,
+    });
+  }
+
+  const effectiveMode =
+    video.footage_mode || campaign.footage_mode || 'multi_demo_detail';
+  const hasHybridLocal = videoSumber.some((v) => v.role === 'hybrid');
+  const isStrictDualLocal =
+    (effectiveMode === 'multi_demo_detail' && !hasHybridLocal) ||
+    (demoSrcListLoc.length > 0 && detailSrcListLoc.length > 0);
+
+  const rencana: Rencana = {
+    proyek: video.proyek_key,
+    audio: voEntry?.filename || 'voiceover.wav',
+    durasi_audio: Number(durAudio.toFixed(3)),
+    produk: {
+      nama_produk: campaign.nama_produk || campaign.title,
+      kategori_produk: blueprint?.product_category || null,
+      daftar_bukti: blueprint?.daftar_bukti || [],
+      hook_text: hookText || null,
+      cta_text: ctaText || null,
+      cta_alasan: campaign.cta_alasan_default || null,
+      preset: campaign.preset || 'ugc_natural',
+      strategi_hook: video.strategi_hook || null,
+      strategi_cta: video.strategi_cta || null,
+      social_caption: blueprint?.social_caption || null,
+      hashtags: Array.isArray(blueprint?.hashtags) ? blueprint!.hashtags : [],
+      angle: blueprint?.angle || null,
+      comment_starters: Array.isArray(blueprint?.comment_starters)
+        ? blueprint!.comment_starters
+        : null,
+    },
+    pengaturan: {
+      platform_target: campaign.platform_target || 'tiktok',
+      mode_bingkai: campaign.mode_bingkai || 'crop',
+      footage_mode: effectiveMode,
+      subtitle_aktif: overlay.subtitle_aktif,
+      bgm_aktif: campaign.bgm_aktif !== false,
+      bgm_volume: campaign.bgm_volume ?? 0.14,
+      bisukan_audio_footage: campaign.bisukan_audio_footage !== false,
+      slowmo_maks: 1.35,
+      gaya_edit: overlay.gaya_edit,
+      profil_warna: overlay.profil_warna,
+      transisi_gaya: overlay.transisi_gaya,
+      motion_preset: overlay.motion_preset,
+      efek_vignette: overlay.efek_vignette,
+    },
+    video_sumber: videoSumber,
+    slot: normalizedSlots,
+    overlay,
+    ringkasan: {
+      jumlah_slot: normalizedSlots.length,
+      durasi_total: Number(durAudio.toFixed(3)),
+      wajib_dua_kategori: isStrictDualLocal,
+      demo_tersedia: demoSrcListLoc.length,
+      detail_tersedia: detailSrcListLoc.length,
+      demo_layak: usableDemoSrcs.length,
+      detail_layak: usableDetailSrcs.length,
+      ...(bgmBeats?.beats?.length
+        ? {
+            beat_sync_aktif: true,
+            bgm_beats_count: bgmBeats.beats.length,
+            ...(bgmBeats.bpm ? { bgm_bpm: bgmBeats.bpm } : {}),
+          }
+        : {}),
+      ...(() => {
+        const gapHints = Array.from(
+          new Set(
+            normalizedSlots
+              .filter((s) => s.unmatched_visual_gap && s.gap_hint)
+              .map((s) => String(s.gap_hint))
+          )
+        );
+        const allHints = Array.from(new Set([...missingClipHints, ...gapHints]));
+        return allHints.length > 0 ? { missing_clip_hints: allHints } : {};
+      })(),
+      ...(evaluateTrueFootageShortage({
+        totalUniqueSourceDuration,
+        durAudio,
+        hasExplicitShortageFlag: footageShortageReuse,
+        slots: normalizedSlots,
+        videoDurationsById: new Map(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)])),
+      })
+        ? { footage_lebih_pendek_dari_vo: true }
+        : {}),
+    },
+    struktur_sumber: blueprint ? 'gagaswara' : 'manual',
+    struktur_id: blueprint?.structure_id || null,
+    struktur_nama: blueprint?.structure_name || null,
+  };
+
+  // Pre-populate Top-5 MMR contextual alternatives per slot (passing sourceEntries for rich OCR/vision ranking)
+  rencana.slot.forEach((s, idx) => {
+    const ranked = generateLocalKandidatRanked(rencana, idx, sourceEntries);
+    s.kandidat_alternatif = ranked.alternatif;
+  });
+
+  // Jalankan pass Auto-Repair QC pra-simpan untuk mencegah overlap klip, frame hitam/blur, & memastikan VO utuh
+  repairLocalRencanaQC(rencana);
+  const audited = auditAndAutoFixLocalRencana({
+    rencana,
+    sourceEntries,
+    voDuration: durAudio,
+    applyFix: true,
+  });
+
+  const contAdj = computeSlotColorContinuityAdjustments(audited.rencana.slot);
+  audited.rencana.slot.forEach((s, idx) => {
+    s.color_continuity_luma_delta = contAdj[idx]?.lumaDelta ?? 0;
+    s.color_continuity_warmth_delta = contAdj[idx]?.warmthDelta ?? 0;
+  });
+
+  audited.rencana.ringkasan = {
+    ...(audited.rencana.ringkasan || {}),
+    editing_telemetry: buildEditingTelemetry(
+      audited.rencana.slot,
+      audited.rencana.video_sumber
+    ),
+  };
+
+  const validasi = validateLocalRencana(audited.rencana, audited.validasiPatch, audited.extraIssues);
+  return { rencana: audited.rencana, validasi };
+}
+
+function localIntervalOverlap(a1: number, d1: number, a2: number, d2: number): number {
+  return Math.max(0, Math.min(a1 + d1, a2 + d2) - Math.max(a1, a2));
+}
+
+export function repairLocalRencanaQC(rencana: Rencana): string[] {
+  const slots = rencana.slot || [];
+  if (!slots.length) return [];
+  const videoList = rencana.video_sumber || [];
+  const videoMap = new Map(videoList.map((v) => [Number(v.id), v] as const));
+  const log: string[] = [];
+
+  const collides = (skipIdx: number, vidId: number, start: number, dur: number): boolean => {
+    const safeBuf = 0.5;
+    for (let k = 0; k < slots.length; k++) {
+      if (k === skipIdx || Number(slots[k].video_id) !== Number(vidId)) continue;
+      const kStart = Number(slots[k].sumber_mulai || 0);
+      const kEnd = kStart + Math.max(0.3, Number(slots[k].sumber_durasi || slots[k].durasi || 0.8));
+      const cEnd = start + Math.max(0.3, dur);
+      if (!(cEnd <= kStart - safeBuf || start >= kEnd + safeBuf)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (s.terkunci) continue;
+    const vid = videoMap.get(Number(s.video_id));
+    if (!vid) continue;
+    const vidDur = Math.max(0.35, Number(vid.durasi || 0));
+    if (s.sumber_mulai < 0 || s.sumber_mulai + s.sumber_durasi > vidDur + 0.05) {
+      const m = Math.max(0, Math.min(Number(s.sumber_mulai || 0), Math.max(0, vidDur - 0.35)));
+      const d = Math.max(0.3, Math.min(Number(s.sumber_durasi || s.durasi), Math.max(0.3, vidDur - m)));
+      s.sumber_mulai = Number(m.toFixed(3));
+      s.sumber_durasi = Number(d.toFixed(3));
+      log.push(`Adegan #${i + 1} dirapikan ke batas durasi ${vid.file}.`);
+    }
+    const slotDur = Math.max(0.3, Number(s.durasi || 1.0));
+    const minSrc = slotDur / 1.35;
+    const curStart = Math.max(0, Number(s.sumber_mulai || 0));
+    const curSpan = Math.max(0.3, Number(s.sumber_durasi || slotDur));
+    if (!s.boomerang && !s.hold_with_prev && curSpan < minSrc - 0.04 && vidDur < 990) {
+      if (vidDur - curStart >= minSrc) {
+        const exp = Math.min(slotDur, vidDur - curStart);
+        s.sumber_durasi = Number(exp.toFixed(3));
+        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / exp)).toFixed(3));
+        log.push(`Adegan #${i + 1} diperpanjang sumbernya agar bebas freeze.`);
+      } else if (vidDur >= minSrc) {
+        const sh = Math.max(0, vidDur - minSrc);
+        const exp = Math.min(slotDur, vidDur - sh);
+        s.sumber_mulai = Number(sh.toFixed(3));
+        s.sumber_durasi = Number(exp.toFixed(3));
+        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / exp)).toFixed(3));
+        log.push(`Adegan #${i + 1} digeser awal sumbernya agar klip tidak berhenti di ujung.`);
+      } else {
+        s.sumber_mulai = 0;
+        s.sumber_durasi = Number(Math.max(0.3, vidDur).toFixed(3));
+        s.boomerang = true;
+        log.push(`Adegan #${i + 1} diaktifkan boomerang halus agar bebas freeze pada klip pendek.`);
+      }
+    }
+  }
+
+  for (let i = 0; i < slots.length; i++) {
+    for (let j = i + 1; j < slots.length; j++) {
+      if (Number(slots[i].video_id) !== Number(slots[j].video_id)) continue;
+      const vid = videoMap.get(Number(slots[i].video_id));
+      if (videoList.length <= 1 && Number(vid?.durasi || 99) < 2.6) continue;
+      const ov = localIntervalOverlap(
+        Number(slots[i].sumber_mulai || 0),
+        Math.max(0.3, Number(slots[i].sumber_durasi || slots[i].durasi || 0.8)),
+        Number(slots[j].sumber_mulai || 0),
+        Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
+      );
+      if (ov <= 0.38) continue;
+
+      const idx = !slots[j].terkunci ? j : !slots[i].terkunci ? i : -1;
+      if (idx < 0) continue;
+      const target = slots[idx];
+      const alts = target.kandidat_alternatif || [];
+      const alt = alts.find(
+        (c) => !collides(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
+      );
+      if (alt) {
+        const src = videoMap.get(Number(alt.video_id));
+        target.video_id = alt.video_id;
+        target.video_file = alt.video_file;
+        if (src) target.video_path = src.path;
+        target.sumber_mulai = alt.sumber_mulai;
+        target.sumber_durasi = alt.sumber_durasi;
+        target.jenis_bidikan = alt.jenis_bidikan || target.jenis_bidikan;
+        if (alt.kategori_media) target.kategori_media = alt.kategori_media;
+        target.alasan = `Auto-QC Anti-Ulang: ${alt.alasan}`;
+        log.push(`Anti-duplikat: adegan #${idx + 1} dipindah ke ${alt.video_file} [${alt.sumber_mulai.toFixed(1)}s].`);
+        continue;
+      }
+
+      const curVidDur = Number(videoMap.get(Number(target.video_id))?.durasi || 0);
+      const tDur = Math.max(0.4, Number(target.sumber_durasi || target.durasi || 1.0));
+      for (let off = 0; off + tDur <= curVidDur + 0.01; off += 0.5) {
+        if (!collides(idx, target.video_id, off, tDur)) {
+          target.sumber_mulai = Number(off.toFixed(3));
+          target.alasan = `Auto-QC: offset digeser ke ${off.toFixed(1)}s agar tidak berulang.`;
+          log.push(`Adegan #${idx + 1} digeser ke ${off.toFixed(1)}s agar tidak bertumpuk.`);
+          break;
+        }
+      }
+    }
+  }
+
+  for (let i = 1; i < slots.length; i++) {
+    const prev = slots[i - 1];
+    const cur = slots[i];
+    if (cur.hold_with_prev) continue;
+    if (
+      Number(prev.video_id) === Number(cur.video_id) &&
+      (prev.jenis_bidikan || 'medium') === (cur.jenis_bidikan || 'medium')
+    ) {
+      const idx = !cur.terkunci ? i : !prev.terkunci ? i - 1 : -1;
+      if (idx >= 0 && (!slots[idx].variasi_ulang || slots[idx].variasi_ulang === 'normal')) {
+        slots[idx].variasi_ulang = 'subklip_geser';
+        slots[idx].kekuatan_zoom = Math.max(0.045, Number(slots[idx].kekuatan_zoom || 0.03));
+        log.push(`Adegan #${idx + 1} diberi variasi sub-klip agar transisi tidak identik.`);
+      }
+    }
+  }
+
+  // Dual-Footage Balance Auto-Repair: ensure both Demo and Detail are used when both sources exist
+  const demoVids = videoList.filter((v) => v.role === 'demo');
+  const detailVids = videoList.filter((v) => v.role === 'detail');
+  if (demoVids.length > 0 && detailVids.length > 0 && slots.length >= 2) {
+    const ensureRole = (missingRole: 'demo' | 'detail', pool: typeof videoList) => {
+      if (slots.some((s) => (s.kategori_media || videoMap.get(Number(s.video_id))?.role) === missingRole)) {
+        return;
+      }
+      const candidates = slots
+        .map((s, idx) => ({
+          s,
+          idx,
+          prio:
+            (s.is_packaging_hero || (s.brand_visibility_score ?? 0) >= 0.6 ? -100 : 0) +
+            (missingRole === 'demo' && s.affiliate_pillar === 'penutup' ? 30 : 0) +
+            (missingRole === 'detail' && s.affiliate_pillar === 'penjelasan_produk' ? 30 : 0),
+        }))
+        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || slots.length <= 2))
+        .sort((a, b) => b.prio - a.prio);
+      for (const { s, idx } of candidates) {
+        const alt = (s.kandidat_alternatif || []).find(
+          (c) =>
+            (c.kategori_media === missingRole || videoMap.get(Number(c.video_id))?.role === missingRole) &&
+            !collides(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
+        );
+        if (alt) {
+          const src = videoMap.get(Number(alt.video_id));
+          s.video_id = alt.video_id;
+          s.video_file = alt.video_file;
+          if (src) s.video_path = src.path;
+          s.sumber_mulai = alt.sumber_mulai;
+          s.sumber_durasi = alt.sumber_durasi;
+          s.kategori_media = missingRole;
+          s.variasi_ulang = 'normal';
+          s.alasan = `Auto-QC Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${alt.video_file}`;
+          log.push(`Adegan #${idx + 1} diarahkan ke klip ${missingRole} (${alt.video_file}).`);
+          return;
+        }
+        const vid = pool[0];
+        if (vid) {
+          const tDur = Math.max(0.4, Math.min(Number(vid.durasi || 1.2), Number(s.durasi || 1.5)));
+          s.video_id = vid.id;
+          s.video_file = vid.file;
+          s.video_path = vid.path;
+          s.kategori_media = missingRole;
+          s.sumber_mulai = 0;
+          s.sumber_durasi = Number(tDur.toFixed(3));
+          s.variasi_ulang = 'normal';
+          s.alasan = `Auto-QC Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${vid.file}`;
+          log.push(`Adegan #${idx + 1} memakai klip ${missingRole} (${vid.file}).`);
+          return;
+        }
+      }
+    };
+    ensureRole('demo', demoVids);
+    ensureRole('detail', detailVids);
+  }
+
+  rencana.ringkasan = rencana.ringkasan || {};
+  rencana.ringkasan.qc_perbaikan_otomatis = log;
+  return log;
+}
+
+export function validateLocalRencana(
+  rencana: Rencana,
+  extraAuditPatch?: {
+    bebas_blur_hitam?: number;
+    kecocokan_demo_detail?: number;
+    ringkasan_audit?: string[];
+  },
+  extraAuditIssues?: NonNullable<ValidasiResult['qc_audit']>['isu_terdeteksi']
+): ValidasiResult {
+  const slots = rencana.slot || [];
+  const totalSlotDur = Number(
+    slots.reduce((acc, s) => acc + Math.max(0, Number(s.durasi) || 0), 0).toFixed(3)
+  );
+  const durAudio = Number(rencana.durasi_audio || totalSlotDur || 0);
+  const diff = Number(Math.abs(totalSlotDur - durAudio).toFixed(3));
+  const avgCut = slots.length ? Number((totalSlotDur / slots.length).toFixed(2)) : 0;
+  const maxCut = slots.length
+    ? Number(Math.max(...slots.map((s) => Number(s.durasi) || 0)).toFixed(2))
+    : 0;
+  const sinkron = diff <= 0.35 && slots.length > 0;
+
+  const hookSkor = rencana.overlay?.hook_aktif ? 88 : 65;
+  const retSkor = avgCut <= 3.5 ? 86 : 72;
+  const ctaSkor = rencana.overlay?.cta_aktif ? 86 : 68;
+
+  const vidMap = new Map((rencana.video_sumber || []).map((v) => [Number(v.id), v] as const));
+  const singleShort =
+    (rencana.video_sumber || []).length === 1 &&
+    Number(rencana.video_sumber?.[0]?.durasi || 99) < 2.6;
+
+  let overlapCount = 0;
+  let oobCount = 0;
+  let samePairs = 0;
+  const isuTerdeteksi: NonNullable<ValidasiResult['qc_audit']>['isu_terdeteksi'] = [];
+
+  if (!sinkron) {
+    isuTerdeteksi.push({
+      kode: 'SYNC_MISMATCH',
+      tingkat: 'kritis',
+      pesan: `Durasi slot (${totalSlotDur.toFixed(2)}s) selisih ${diff.toFixed(2)}s dengan audio.`,
+    });
+  }
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (
+      i > 0 &&
+      !s.hold_with_prev &&
+      Number(s.video_id) === Number(slots[i - 1].video_id) &&
+      s.jenis_bidikan === slots[i - 1].jenis_bidikan
+    ) {
+      samePairs++;
+    }
+    const vid = vidMap.get(Number(s.video_id));
+    if (vid && Number(vid.durasi || 0) > 0) {
+      if (Number(s.sumber_mulai || 0) < -0.02 || Number(s.sumber_mulai || 0) + Number(s.sumber_durasi || s.durasi || 0) > Number(vid.durasi) + 0.12) {
+        oobCount++;
+        if (isuTerdeteksi.length < 6) {
+          isuTerdeteksi.push({
+            kode: 'SOURCE_OOB',
+            tingkat: 'kritis',
+            slot_idx: i,
+            pesan: `Adegan #${i + 1} melewati batas durasi klip ${s.video_file}.`,
+          });
+        }
+      }
+      if (
+        !s.boomerang &&
+        !s.hold_with_prev &&
+        Number(s.durasi || 0) > Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0)) * 1.35 + 0.08 &&
+        isuTerdeteksi.length < 8
+      ) {
+        isuTerdeteksi.push({
+          kode: 'FRAME_FREEZE_RISK',
+          tingkat: 'kritis',
+          slot_idx: i,
+          pesan: `Adegan #${i + 1} berisiko diam/freeze (${Number(s.durasi).toFixed(1)}s vs sumber ${Number(s.sumber_durasi).toFixed(1)}s).`,
+        });
+      }
+    }
+    for (let j = i + 1; j < slots.length; j++) {
+      if (Number(s.video_id) !== Number(slots[j].video_id) || singleShort) continue;
+      const ov = localIntervalOverlap(
+        Number(s.sumber_mulai || 0),
+        Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0.8)),
+        Number(slots[j].sumber_mulai || 0),
+        Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
+      );
+      if (ov > 0.38) {
+        overlapCount++;
+        if (isuTerdeteksi.length < 6) {
+          isuTerdeteksi.push({
+            kode: 'OVERLAP_KLIP',
+            tingkat: 'peringatan',
+            slot_idx: j,
+            pesan: `Adegan #${i + 1} dan #${j + 1} bertumpuk pada klip ${s.video_file}.`,
+          });
+        }
+      }
+    }
+  }
+
+  const slotBuktiScores = slots.map((s) =>
+    typeof s.skor_bukti_klaim === 'number'
+      ? Math.max(0, Math.min(100, Math.round(s.skor_bukti_klaim)))
+      : s.kategori_media === 'detail' || s.kategori_media === 'demo'
+        ? 80
+        : 68
+  );
+  const buktiSkor = slotBuktiScores.length
+    ? Math.round(slotBuktiScores.reduce((a, b) => a + b, 0) / slotBuktiScores.length)
+    : 65;
+  const jumlahKuat = slotBuktiScores.filter((v) => v >= 74).length;
+  const jumlahPerluCek = slotBuktiScores.filter((v) => v < 54).length;
+
+  if (Array.isArray(extraAuditIssues) && extraAuditIssues.length > 0) {
+    for (const iss of extraAuditIssues) {
+      if (isuTerdeteksi.length < 10 && !isuTerdeteksi.some((x) => x.kode === iss.kode && x.slot_idx === iss.slot_idx)) {
+        isuTerdeteksi.push(iss);
+      }
+    }
+  }
+
+  const videoSrcList = rencana.video_sumber || [];
+  const demoSrcList = videoSrcList.filter((v) => v.role === 'demo');
+  const detailSrcList = videoSrcList.filter((v) => v.role === 'detail');
+  const hasHybridSrc = videoSrcList.some((v) => v.role === 'hybrid');
+  const ringLoc = (rencana.ringkasan || {}) as Record<string, any>;
+  const dualRequired = Boolean(
+    ringLoc.wajib_dua_kategori ||
+      (demoSrcList.length > 0 && detailSrcList.length > 0) ||
+      (rencana.pengaturan?.footage_mode === 'multi_demo_detail' && !hasHybridSrc)
+  );
+  const demoLayakLoc =
+    typeof ringLoc.demo_layak === 'number' ? Number(ringLoc.demo_layak) : demoSrcList.length;
+  const detailLayakLoc =
+    typeof ringLoc.detail_layak === 'number' ? Number(ringLoc.detail_layak) : detailSrcList.length;
+  const dualReport = evaluateDualFootageRequirements({
+    dualFootageRequired: dualRequired,
+    sources: videoSrcList.map((v) => ({
+      id: v.id,
+      nama: v.file,
+      role: v.role || null,
+      usable: v.role === 'demo' ? demoLayakLoc > 0 : v.role === 'detail' ? detailLayakLoc > 0 : true,
+    })),
+    slots: slots.map((s) => ({
+      indeks: s.indeks,
+      video_id: s.video_id,
+      kategori_media: s.kategori_media || videoSrcList.find((v) => v.id === s.video_id)?.role || null,
+      variasi_ulang: s.variasi_ulang || null,
+      durasi: s.durasi,
+    })),
+  });
+
+  const completeSentenceCount = slots.filter((s) => s.sentence_complete !== false).length;
+  const qcKeutuhanKalimat = slots.length
+    ? Math.max(40, Math.min(100, Math.round((completeSentenceCount / slots.length) * 100)))
+    : 100;
+  const uniquePillars = new Set(slots.map((s) => s.affiliate_pillar).filter(Boolean));
+  const qc4Pilar =
+    slots.length >= 4
+      ? Math.min(100, 56 + uniquePillars.size * 11)
+      : slots.length > 0
+        ? Math.min(100, 65 + uniquePillars.size * 12)
+        : 70;
+
+  const qcVisual = Math.max(0, Math.min(100, buktiSkor));
+  const qcRitme = Math.max(0, Math.min(100, Math.round(hookSkor * 0.3 + retSkor * 0.45 + ctaSkor * 0.25)));
+  const qcAntiUlang = Math.max(0, Math.min(100, 100 - overlapCount * 22 - samePairs * 10));
+  const qcAudioSync = Math.max(0, Math.min(100, (sinkron ? 100 : Math.max(25, Math.round(90 - diff * 35))) - oobCount * 15));
+  const qcBlurBlack = extraAuditPatch?.bebas_blur_hitam ?? (dualReport.status === 'unusable_category' ? 55 : 100);
+  const qcDemoDetail =
+    extraAuditPatch?.kecocokan_demo_detail ??
+    (dualRequired ? (dualReport.valid ? 96 : dualReport.status === 'warning' ? 72 : 42) : Math.max(70, qcVisual));
+  const qcSkor = Math.max(
+    0,
+    Math.min(100, Math.round(qcVisual * 0.24 + qcRitme * 0.18 + qcAntiUlang * 0.18 + qcAudioSync * 0.2 + qcBlurBlack * 0.1 + qcDemoDetail * 0.1))
+  );
+  const lulusOtomasi = Boolean(
+    sinkron &&
+      overlapCount === 0 &&
+      oobCount === 0 &&
+      qcSkor >= 72 &&
+      (!dualRequired || dualReport.valid)
+  );
+  const qcStatus: 'siap_tayang' | 'layak_dengan_catatan' | 'perlu_perbaikan' =
+    lulusOtomasi && qcSkor >= 80
+      ? 'siap_tayang'
+      : qcSkor >= 62 && oobCount === 0
+        ? 'layak_dengan_catatan'
+        : 'perlu_perbaikan';
+  const perbaikanOtomatis: string[] = Array.isArray(rencana.ringkasan?.qc_perbaikan_otomatis)
+    ? rencana.ringkasan!.qc_perbaikan_otomatis.map((x: unknown) => String(x))
+    : [];
+
+  const totalUniqueDur = (rencana.video_sumber || []).reduce(
+    (acc, v) => acc + Math.max(0, Number(v.durasi || 0)),
+    0
+  );
+  const hasShortageWarning = evaluateTrueFootageShortage({
+    totalUniqueSourceDuration: totalUniqueDur,
+    durAudio,
+    overlapReuseCount: overlapCount,
+    hasExplicitShortageFlag: Boolean(rencana.ringkasan?.footage_lebih_pendek_dari_vo),
+    slots,
+    videoDurationsById: new Map(
+      (rencana.video_sumber || []).map((v) => [Number(v.id), Number(v.durasi || 0)])
+    ),
+  });
+  const warnings: string[] = [];
+  if (slots.length === 0) warnings.push('Belum ada slot klip di timeline.');
+  if (hasShortageWarning) warnings.push('Stok footage lebih pendek dari durasi VO');
+  if (!dualReport.valid) {
+    for (const msg of dualReport.warnings) {
+      if (!warnings.includes(msg)) warnings.push(msg);
+      if (isuTerdeteksi.length < 10) {
+        const isCritical =
+          dualRequired &&
+          (dualReport.status === 'missing_category' ||
+            dualReport.status === 'unusable_category' ||
+            dualReport.status === 'unbalanced_timeline');
+        isuTerdeteksi.push({
+          kode:
+            dualReport.status === 'missing_category'
+              ? 'DUAL_FOOTAGE_MISSING'
+              : dualReport.status === 'unusable_category'
+                ? 'DUAL_FOOTAGE_UNUSABLE'
+                : 'DUAL_FOOTAGE_IMBALANCED',
+          tingkat: isCritical ? 'kritis' : 'peringatan',
+          pesan: msg,
+        });
+      }
+    }
+  }
+
+  return {
+    sinkron,
+    selisih_detik: diff,
+    durasi_slot_total: totalSlotDur,
+    durasi_audio: durAudio,
+    outro_detik: 0,
+    durasi_video_total: durAudio,
+    peringatan_alur: warnings,
+    hook_audit: {
+      skor: hookSkor,
+      status: rencana.overlay?.hook_aktif ? 'kuat' : 'perlu_cek',
+      catatan: rencana.overlay?.hook_aktif
+        ? ['Hook pembuka siap tampil di detik awal.']
+        : ['Tambahkan teks hook agar 3 detik pertama lebih menarik.'],
+      strategi: rencana.produk?.strategi_hook || 'Hook Langsung',
+    },
+    retensi_audit: {
+      skor: retSkor,
+      status: avgCut <= 3.5 ? 'kuat' : 'cukup',
+      rata_durasi_cut: avgCut,
+      maks_durasi_cut: maxCut,
+      catatan: [`Rata-rata perpindahan klip setiap ${avgCut} dtk.`],
+    },
+    cta_audit: {
+      skor: ctaSkor,
+      status: rencana.overlay?.cta_aktif ? 'kuat' : 'perlu_cek',
+      catatan: rencana.overlay?.cta_aktif
+        ? ['CTA penutup aktif di akhir video.']
+        : ['Aktifkan CTA penutup untuk mendorong klik keranjang.'],
+    },
+    bukti_audit: {
+      skor: buktiSkor,
+      status: buktiSkor >= 74 ? 'kuat' : buktiSkor >= 55 ? 'cukup' : 'lemah',
+      jumlah_klaim_kuat: jumlahKuat,
+      jumlah_perlu_cek: jumlahPerluCek,
+      catatan: jumlahPerluCek > 0 ? [`${jumlahPerluCek} adegan perlu dicek kesesuaian visualnya.`] : [],
+    },
+    qc_audit: {
+      skor: qcSkor,
+      status: qcStatus,
+      lulus_otomasi: lulusOtomasi,
+      dimensi: {
+        kesesuaian_visual: qcVisual,
+        alur_ritme: qcRitme,
+        anti_pengulangan: qcAntiUlang,
+        sinkron_audio: qcAudioSync,
+        bebas_blur_hitam: qcBlurBlack,
+        kecocokan_demo_detail: qcDemoDetail,
+        keutuhan_kalimat: qcKeutuhanKalimat,
+        kejelasan_4_pilar: qc4Pilar,
+      },
+      isu_terdeteksi: isuTerdeteksi,
+      perbaikan_otomatis: perbaikanOtomatis,
+      ...(extraAuditPatch?.ringkasan_audit ? { ringkasan_audit: extraAuditPatch.ringkasan_audit } : {}),
+    },
+    dual_footage_validation: {
+      wajib_dua_kategori: dualReport.required,
+      demo_tersedia: demoSrcList.length,
+      detail_tersedia: detailSrcList.length,
+      demo_terpakai: dualReport.used_demo_slots,
+      detail_terpakai: dualReport.used_detail_slots,
+      demo_layak: dualReport.usable_demo_count,
+      detail_layak: dualReport.usable_detail_count,
+      status: dualReport.valid
+        ? 'valid'
+        : dualReport.status === 'warning'
+          ? 'peringatan'
+          : 'butuh_penyesuaian',
+      pesan: dualReport.warnings,
+    },
+    ...(ringLoc.post_render_qc ? { post_render_qc: ringLoc.post_render_qc } : {}),
+    four_anchors_audit: buildFourAnchorsAuditSummary(slots),
+    storytelling_audit: {
+      skor: Math.round((buktiSkor + (sinkron ? 88 : 65) + retSkor) / 3),
+      genre: rencana.overlay?.narrative_genre || slots[0]?.narrative_genre || 'affiliate_persuasion',
+      koherensi_emosi: buktiSkor,
+      sinkron_stres_vokal: sinkron ? 86 : 62,
+      ritme_dramatis: retSkor,
+      catatan: [],
+    },
+    transkrip_status: 'sinkron_lokal',
+    transkrip_sumber: 'perangkat_lokal',
+  };
+}
+
+export function generateLocalKandidatRanked(
+  rencana: Rencana,
+  slotIdx: number,
+  sourceEntries?: LocalLedgerRecord[]
+): { alternatif: KandidatItem[]; semua_kandidat: KandidatItem[] } {
+  const slots = rencana.slot || [];
+  const slot = slots[slotIdx];
+  const targetDur = Math.max(0.8, Number(slot?.durasi || 2.2));
+  const slotRole = String(slot?.segmen_nama || slot?.peran_alur || '').toLowerCase();
+  const slotTextLower = String(slot?.teks_asli || '').toLowerCase();
+  const prevSlot = slotIdx > 0 ? slots[slotIdx - 1] : null;
+  const nextSlot = slotIdx + 1 < slots.length ? slots[slotIdx + 1] : null;
+  const productBrandTokens = normalizeLocalProductTokens(rencana.produk?.nama_produk);
+
+  const properBrandTokens = extractBrandProperTokens(rencana.produk?.nama_produk);
+  const slotClause = classifyClauseIllustration(slotTextLower, slotRole, slot?.arahan_visual || '');
+
+  const isHookSlot = slotIdx === 0 || slotRole.includes('hook') || slot?.fase_pacing === 'opening';
+  const explicitSolusiSlot =
+    /\b(solusi|solusinya|kenalin|perkenalkan|rekomendasi|kemasan|merek|brand|nametag|name\s*tag|produk_hero)\b/i.test(
+      `${slotRole} ${slot?.arahan_visual || ''}`
+    ) ||
+    /\b(solusi|solusinya|kenalin|pakai aja|cukup pakai|varian|kemasan|botol|merek|brand|label|name\s*tag|nametag)\b/i.test(
+      slotTextLower
+    ) ||
+    slotClause.requiresReadableBrand;
+  const isSolusiSlot =
+    !isHookSlot &&
+    (explicitSolusiSlot ||
+      slotRole === 'solusi' ||
+      (Array.from(properBrandTokens).some((tok) => slotTextLower.includes(tok)) &&
+        slotClause.intent !== 'demonstration'));
+  const preferDetail =
+    isHookSlot ||
+    isSolusiSlot ||
+    /\b(bukti|detail|cta|kemasan|bahan|hasil)\b/.test(slotRole) ||
+    slot?.fase_pacing === 'closing';
+  const preferDemo = /\b(demo|cara|pakai|masalah|transformasi)\b/.test(slotRole) && !isSolusiSlot;
+
+  const entryBySrcPath = new Map<string, LocalLedgerRecord>();
+  const entryByFilename = new Map<string, LocalLedgerRecord>();
+  for (const e of sourceEntries || []) {
+    if (e.media_key) entryBySrcPath.set(e.media_key, e);
+    entryBySrcPath.set(e.id, e);
+    if (e.filename) entryByFilename.set(e.filename.toLowerCase(), e);
+  }
+
+  const clauseProfile = classifyClauseIllustration(
+    String(slot?.teks_asli || ''),
+    slotRole,
+    String(slot?.arahan_visual || '')
+  );
+  const slotTokens = expandSharedSemanticTokens([
+    ...tokenizeLocalText(slot?.teks_asli),
+    ...tokenizeLocalText(slot?.arahan_visual),
+    ...clauseProfile.metaphorProxyTokens,
+    ...(slot?.label_bukti || []).flatMap((lb) => tokenizeLocalText(lb)),
+  ]);
+
+  const overlapSec = (a1: number, d1: number, a2: number, d2: number) =>
+    Math.max(0, Math.min(a1 + d1, a2 + d2) - Math.max(a1, a2));
+
+  const scored: Array<{ score: number; item: KandidatItem }> = [];
+
+  const usableEntryCheck = (entry?: LocalLedgerRecord) =>
+    !entry ||
+    evaluateVisualMomentUsability({
+      usable: entry.usable,
+      empty_moment_type: entry.empty_moment_type,
+      has_product_visible: entry.has_product_visible,
+      has_meaningful_activity: entry.has_meaningful_activity,
+      is_frozen: entry.is_frozen,
+      freeze_ratio: entry.freeze_ratio,
+      motion_score: entry.motion_score,
+      sharpness_score: entry.sharpness_score,
+      avg_luma: entry.avg_luma,
+      is_packaging_hero: entry.is_packaging_hero,
+      brand_visibility_score: entry.brand_visibility_score,
+      visible_text_ocr: entry.visible_text_ocr,
+      visual_summary: entry.visual_summary,
+      unusable_reason: entry.unusable_reason,
+    }).usable;
+
+  const hasAnyUsableSource = (rencana.video_sumber || []).some((src) => {
+    const e = entryBySrcPath.get(src.path) || entryByFilename.get(src.file.toLowerCase());
+    return usableEntryCheck(e);
+  });
+
+  for (const src of rencana.video_sumber || []) {
+    const srcDur = Math.max(1.5, Number(src.durasi || 6));
+    const step = Math.max(1.0, Math.min(2.2, srcDur / 4));
+    const role = (src.role || 'umum').toLowerCase();
+    const entry = entryBySrcPath.get(src.path) || entryByFilename.get(src.file.toLowerCase());
+    const clipIsUnusable = hasAnyUsableSource && !usableEntryCheck(entry);
+    const fileTokens = expandSharedSemanticTokens([
+      ...tokenizeLocalText(src.file),
+      ...tokenizeLocalText(entry?.visual_summary),
+    ]);
+    let tokenHits = 0;
+    fileTokens.forEach((t) => {
+      if (slotTokens.has(t)) tokenHits++;
+    });
+
+    const unitCat = role === 'detail' ? 'detail_produk' : role === 'demo' ? 'demo_pemakaian' : 'broll';
+    const contra = computeIllustrationContradictionPenalty({
+      clauseProfile,
+      unitCategory: unitCat,
+      unitSummary: entry?.visual_summary || src.file,
+      motionLevel: role === 'demo' ? 0.5 : 0.35,
+    });
+
+    for (let t = 0; t < Math.max(0.5, srcDur - 0.5); t += step) {
+      const clipDur = Math.min(targetDur, Math.max(0.6, srcDur - t));
+      const startFixed = Number(t.toFixed(2));
+
+      // Exclude current active position
+      if (slot && Number(slot.video_id) === Number(src.id) && Math.abs(slot.sumber_mulai - startFixed) < 0.5) {
+        continue;
+      }
+
+      const midFrac = (t + clipDur * 0.5) / Math.max(0.5, srcDur);
+      const matchedEv = entry?.visual_events?.find(
+        (ev) => midFrac >= ev.start_frac - 0.05 && midFrac <= ev.end_frac + 0.05
+      );
+      const matchedVerdict = matchedEv ? evaluateVisualMomentUsability(matchedEv) : null;
+      const isBadCand = clipIsUnusable || Boolean(matchedVerdict && !matchedVerdict.usable);
+
+      let score = isBadCand ? -500 : 52;
+      if (!isBadCand) {
+        if (preferDetail && role === 'detail') score += 22;
+        else if (preferDemo && (role === 'demo' || role === 'hybrid')) score += 24;
+        else if (!preferDetail && (role === 'demo' || role === 'hybrid')) score += 18;
+        else if (role === 'hybrid') score += 16;
+      }
+
+      if (!isBadCand && isHookSlot && (matchedEv?.is_scroll_stopper || entry?.is_scroll_stopper)) score += 48;
+      const candPkgHero = Boolean(matchedEv?.is_packaging_hero || entry?.is_packaging_hero);
+      const candBrandVis = Math.max(
+        Number(matchedEv?.brand_visibility_score ?? 0),
+        Number(entry?.brand_visibility_score ?? 0)
+      );
+      const candOcr = Array.from(
+        new Set([...(matchedEv?.visible_text_ocr || []), ...(entry?.visible_text_ocr || [])])
+      );
+      const candOcrLow = candOcr.join(' ').toLowerCase();
+      const candBrandHits = Array.from(productBrandTokens).filter((tok) => candOcrLow.includes(tok)).length;
+
+      if (!isBadCand) {
+        if (isSolusiSlot || clauseProfile.requiresReadableBrand) {
+          if (candPkgHero) score += 48;
+          if (matchedEv?.is_unboxing_reveal || entry?.is_unboxing_reveal) score += 32;
+          if (candBrandVis > 0) score += Math.round(candBrandVis * 36);
+          if (candBrandHits > 0) score += Math.min(54, candBrandHits * 27);
+        } else if (slot?.affiliate_pillar === 'penutup') {
+          if (matchedEv?.is_packing_hero || entry?.is_packing_hero) score += 42;
+          if (candPkgHero) score += 24;
+        } else if (slot?.affiliate_pillar === 'penjelasan_produk' && preferDetail) {
+          if ((matchedEv?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.58) score += 28;
+        }
+
+        if (matchedEv) {
+          const evTokens = expandSharedSemanticTokens(tokenizeLocalText(`${matchedEv.event_label} ${matchedEv.shot_type}`));
+          let evHits = 0;
+          evTokens.forEach((tok) => {
+            if (slotTokens.has(tok)) evHits++;
+          });
+          score += Math.min(24, evHits * 8);
+          if (matchedEv.polarity === clauseProfile.polarity) score += 18;
+        }
+
+        if (tokenHits > 0) score += Math.min(20, tokenHits * 7);
+        if (contra.penaltyNorm > 0) score -= Math.round(contra.penaltyNorm * 35);
+      }
+
+      const candManualRules = loadLocalManualSwapFeedback();
+      if (!isBadCand && candManualRules.length > 0) {
+        const fbCand = scoreCandidateWithManualFeedback({
+          rules: candManualRules,
+          clauseText: slot?.teks_asli || '',
+          peranAlur: slot?.peran_alur || slotRole,
+          candidateVideoId: src.id,
+          candidateVideoFile: src.file,
+          candidateText: `${matchedEv?.event_label || ''} ${entry?.visual_summary || ''}`,
+          candidateTags: Array.from(new Set([...(matchedEv?.visual_tags || []), ...(entry?.visual_tags || [])])),
+          candidateShotType: matchedEv?.shot_type || entry?.shot_type || null,
+        });
+        if (fbCand.delta !== 0) {
+          score += Math.round(fbCand.delta * 60);
+        }
+      }
+
+      // Full-timeline Interval-IoU anti-repetition penalty across all timeline slots + strong neighbor avoidance
+      let maxTimelineIoU = 0;
+      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+        if (sIdx === slotIdx) continue;
+        const other = slots[sIdx];
+        if (Number(other.video_id) !== Number(src.id)) continue;
+        const otherStart = Number(other.sumber_mulai || 0);
+        const otherDur = Number(other.sumber_durasi || 1.5);
+        const iou = calcLocalIntervalIoU(startFixed, startFixed + clipDur, otherStart, otherStart + otherDur);
+        if (iou > maxTimelineIoU) maxTimelineIoU = iou;
+      }
+      if (maxTimelineIoU >= 0.22) {
+        score -= Math.round(14 + maxTimelineIoU * 18);
+      }
+
+      if (prevSlot && Number(prevSlot.video_id) === Number(src.id)) {
+        const ov = overlapSec(startFixed, clipDur, Number(prevSlot.sumber_mulai || 0), Number(prevSlot.sumber_durasi || 1.5));
+        score -= ov > 0.3 ? 28 : 8;
+      }
+      if (nextSlot && Number(nextSlot.video_id) === Number(src.id)) {
+        const ov = overlapSec(startFixed, clipDur, Number(nextSlot.sumber_mulai || 0), Number(nextSlot.sumber_durasi || 1.5));
+        score -= ov > 0.3 ? 22 : 6;
+      }
+
+      if (!isBadCand) {
+        if (t > 0.3 && t < srcDur * 0.78) score += 8;
+        if (slot && Number(slot.video_id) !== Number(src.id)) score += 6;
+      }
+
+      const shotType =
+        matchedEv?.shot_type || (role === 'detail' ? 'close-up' : t > srcDur * 0.45 ? 'action' : 'medium');
+      const summaryDesc = matchedEv?.event_label || entry?.visual_summary || `${src.file} (${t.toFixed(1)}s - ${(t + clipDur).toFixed(1)}s)`;
+      const angleLabel =
+        isBadCand
+          ? 'Tidak layak / kosong'
+          : candPkgHero
+            ? 'Kemasan/Brand fokus'
+            : matchedEv?.is_scroll_stopper
+              ? 'Hook scroll-stopper'
+              : slot && Number(slot.video_id) !== Number(src.id)
+                ? 'Video lain'
+                : shotType === 'close-up'
+                  ? 'Sudut detail'
+                  : 'Momen alternatif';
+
+      scored.push({
+        score,
+        item: {
+          video_id: src.id,
+          video_file: src.file,
+          sumber_mulai: startFixed,
+          sumber_durasi: Number(clipDur.toFixed(2)),
+          jenis_bidikan: shotType,
+          isi_utama: summaryDesc,
+          kategori_media: (src.role as MediaRole) || 'umum',
+          asal: 'perangkat_lokal',
+          skor_kecocokan: isBadCand ? 5 : Math.max(25, Math.min(98, Math.round(score))),
+          alasan:
+            isBadCand
+              ? `${matchedVerdict?.reason || entry?.unusable_reason || 'Momen kosong / tanpa aktivitas'} — ${src.file}`
+              : candPkgHero && isSolusiSlot
+                ? `Kemasan & merek jelas (${candOcr.slice(0, 2).join(' ') || src.file})`
+                : preferDetail && role === 'detail'
+                  ? `Cocok untuk ${slotRole || 'sorotan'} · ${angleLabel} (${shotType}) dtk ${t.toFixed(1)}`
+                  : `${angleLabel} · ${summaryDesc}`,
+          ...(candOcr.length ? { visible_text_ocr: candOcr } : {}),
+          ...(candPkgHero ? { is_packaging_hero: true } : {}),
+          ...(candBrandVis > 0 ? { brand_visibility_score: Number(candBrandVis.toFixed(3)) } : {}),
+        } as KandidatItem,
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const semua_kandidat = scored.slice(0, 24).map((x) => x.item);
+
+  // MMR Top-5 Curated Selection for Swap Modal (exclude unusable/empty moments when clean alternatives exist)
+  const cleanScored = scored.filter((x) => x.score > -200);
+  const altSource = cleanScored.length > 0 ? cleanScored : scored;
+  const targetAlt = Math.min(5, altSource.length);
+  const remaining = [...altSource];
+  const alternatif: KandidatItem[] = [];
+
+  while (alternatif.length < targetAlt && remaining.length > 0) {
+    let bestIdx = 0;
+    let bestMmr = -Infinity;
+
+    for (let i = 0; i < remaining.length; i++) {
+      const cand = remaining[i];
+      const relNorm = cand.score / 100;
+      let maxSim = 0;
+      for (const picked of alternatif) {
+        let sim = 0;
+        if (picked.video_id === cand.item.video_id) {
+          sim += 0.45;
+          const dt = Math.abs(picked.sumber_mulai - cand.item.sumber_mulai);
+          if (dt < 1.2) sim += 0.45;
+          else if (dt < 2.5) sim += 0.25;
+        }
+        if (picked.jenis_bidikan === cand.item.jenis_bidikan) sim += 0.15;
+        if (sim > maxSim) maxSim = sim;
+      }
+      const mmr = 0.72 * relNorm - 0.28 * maxSim;
+      if (mmr > bestMmr) {
+        bestMmr = mmr;
+        bestIdx = i;
+      }
+    }
+
+    const [chosen] = remaining.splice(bestIdx, 1);
+    if (chosen) {
+      alternatif.push(chosen.item);
+    }
+  }
+
+  return { alternatif, semua_kandidat };
+}
+
+export function generateLocalKandidat(rencana: Rencana, slotIdx: number): KandidatItem[] {
+  return generateLocalKandidatRanked(rencana, slotIdx).semua_kandidat;
+}
+
+export async function classifyLocalSmartFile(params: {
+  file: File;
+  relPath: string;
+  forcedBucket?: ForcedFootageBucket | null;
+  videoOnly?: boolean;
+  existingShas: Set<string>;
+  existingVoNames: string[];
+}): Promise<SmartClassifiedItem> {
+  const { file, relPath, forcedBucket, videoOnly, existingShas } = params;
+  const lower = file.name.toLowerCase();
+  const isVideo = /\.(mp4|mov|m4v|webm)$/i.test(lower) || file.type.startsWith('video/');
+  const isAudio = /\.(mp3|wav|m4a|aac|ogg)$/i.test(lower) || file.type.startsWith('audio/');
+  const isScript = /\.(txt|srt)$/i.test(lower);
+
+  const sha = await computeBlobSha256(file);
+  const isDuplicate = existingShas.has(sha);
+
+  let detectedBucket: SmartClassifiedItem['detected_bucket'] = 'ignore';
+  let mediaKind: SmartClassifiedItem['media_kind'] = 'unsupported';
+  let mediaRole: MediaRole | undefined;
+  const reasons: string[] = [];
+
+  if (isVideo) {
+    mediaKind = 'video';
+    if (forcedBucket) {
+      detectedBucket = forcedBucket === 'hybrid' ? 'demo' : forcedBucket;
+      mediaRole = forcedBucket;
+      reasons.push(`Bucket ditetapkan pengguna (${forcedBucket})`);
+    } else if (/detail|close|macro|tekstur|pack|kemasan|unbox|broll|tile|keramik|ubin|granit|marmer|motif|permukaan|finishing|serat|bahan|jahitan/.test(lower)) {
+      detectedBucket = 'detail';
+      mediaRole = 'detail';
+      reasons.push('Nama file mengandung kata kunci detail produk / tekstur');
+    } else if (/demo|pakai|cara|test|coba|review|before|after|aplikasi/.test(lower)) {
+      detectedBucket = 'demo';
+      mediaRole = 'demo';
+      reasons.push('Nama file mengandung kata kunci demo pemakaian');
+    } else {
+      detectedBucket = 'demo';
+      mediaRole = 'hybrid';
+      reasons.push('Video diklasifikasikan otomatis sebagai klip demo/hybrid');
+    }
+  } else if (isAudio && !videoOnly) {
+    mediaKind = 'audio';
+    if (/bgm|music|musik|backsound|instrumental|lofi|beat/.test(lower)) {
+      detectedBucket = 'bgm';
+      reasons.push('Terdeteksi sebagai musik latar (BGM)');
+    } else {
+      detectedBucket = 'vo';
+      reasons.push('Terdeteksi sebagai rekaman Voice Over');
+    }
+  } else if (isScript && !videoOnly) {
+    mediaKind = 'script';
+    detectedBucket = 'script';
+    reasons.push('File teks/subtitle (.txt/.srt)');
+  }
+
+  return {
+    item_id: `smart_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    original_name: file.name,
+    relative_path: relPath || file.name,
+    media_kind: mediaKind,
+    detected_bucket: detectedBucket,
+    media_role: mediaRole,
+    forced_bucket: forcedBucket || null,
+    confidence: mediaKind === 'unsupported' ? 0 : 0.85,
+    needs_review: false,
+    reasons,
+    durasi: null,
+    size_bytes: file.size,
+    sha256: sha,
+    duplicate_of: isDuplicate ? file.name : null,
+    preview_thumb_ready: isVideo,
+    preview_audio_ready: isAudio,
+  };
+}

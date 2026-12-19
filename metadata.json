@@ -1,0 +1,6 @@
+{
+  "name": "KataKlip",
+  "description": "Studio terpadu untuk merancang ide, menulis skrip, membuat voice over, teleprompter melayang, dan edit video otomatis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

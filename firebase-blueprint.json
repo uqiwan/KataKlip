@@ -1,0 +1,219 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "User profile data stored for each authenticated user",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User specific configuration such as custom Gemini API key and Voice Over preferences",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "apiKey": { "type": "string", "maxLength": 512 },
+        "settings": { "type": "object" },
+        "profiles": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId"]
+    },
+    "HistoryItem": {
+      "title": "HistoryItem",
+      "description": "Script generation session saved for the user",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "number" },
+        "productName": { "type": "string", "maxLength": 256 },
+        "category": { "type": "string", "maxLength": 128 },
+        "scriptCount": { "type": "number" },
+        "durationSeconds": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "userId", "timestamp", "productName"]
+    },
+    "ProductLibraryItem": {
+      "title": "ProductLibraryItem",
+      "description": "Saved Master Product profile with verified brief and compressed WebP photos for multi-day daily batch production",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 256 },
+        "category": { "type": "string", "maxLength": 128 },
+        "sourceUrl": { "type": "string", "maxLength": 1024 },
+        "productBrief": { "type": "object" },
+        "defaultSettings": { "type": "object" },
+        "photos": { "type": "array" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["productId", "userId", "name", "updatedAt"]
+    },
+    "UserLicense": {
+      "title": "UserLicense",
+      "description": "Authoritative commercial license state for a verified user (Active, Pending, Blocked) and expiry settings",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "phoneNumber": { "type": "string", "maxLength": 32 },
+        "displayName": { "type": "string", "maxLength": 128 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "authProvider": { "type": "string", "enum": ["google", "phone"] },
+        "status": { "type": "string", "enum": ["Active", "Pending", "Blocked"] },
+        "plan": { "type": "string", "enum": ["trial", "monthly", "yearly", "lifetime", "custom"] },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "expiresAt": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "activatedBy": { "type": "string", "maxLength": 256 },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "authProvider", "status", "plan", "role", "createdAt", "updatedAt"]
+    },
+    "PreRegistration": {
+      "title": "PreRegistration",
+      "description": "Admin pre-registered customer email or phone number activated prior to first login",
+      "type": "object",
+      "properties": {
+        "lookupKey": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "identifier": { "type": "string", "maxLength": 256 },
+        "identifierType": { "type": "string", "enum": ["email", "phone"] },
+        "customerName": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["Active", "Pending", "Blocked"] },
+        "plan": { "type": "string", "enum": ["monthly", "yearly", "lifetime", "custom"] },
+        "expiresAt": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdBy": { "type": "string", "maxLength": 256 },
+        "claimedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["lookupKey", "identifier", "identifierType", "status", "plan", "createdBy", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Optional delegated administrator UID list managed by super admin",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "addedBy": { "type": "string", "maxLength": 256 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["userId", "email", "addedBy", "updatedAt"]
+    },
+    "FocusScheduleTask": {
+      "title": "FocusScheduleTask",
+      "description": "Strict 1-hour time-blocked production task linked to an existing Gagaswara script, Kanban state, Focus Vault session outcome, and external analytics metrics",
+      "type": "object",
+      "properties": {
+        "schedule_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "content_id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "content_mode": { "type": "string", "enum": ["affiliate", "creator"] },
+        "product_title": { "type": "string", "maxLength": 256 },
+        "task_category": { "type": "string", "enum": ["riset", "produksi_batch", "rekam_teleprompter", "edit_publish"] },
+        "scheduled_date": { "type": "string", "maxLength": 16, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "time_block": { "type": "string", "maxLength": 32, "pattern": "^\\d{2}:\\d{2} - \\d{2}:\\d{2}$" },
+        "kanban_status": { "type": "string", "enum": ["todo", "in_progress", "done"] },
+        "focus_session_status": { "type": "string", "enum": ["idle", "active", "completed", "interrupted"] },
+        "habit_streak_count": { "type": "number" },
+        "focus_duration_minutes": { "type": "number" },
+        "analytics_integration": { "type": "object" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["schedule_id", "userId", "content_id", "product_title", "scheduled_date", "time_block", "kanban_status", "focus_session_status", "habit_streak_count", "createdAt", "updatedAt"]
+    },
+    "FocusHabitSummary": {
+      "title": "FocusHabitSummary",
+      "description": "Daily habit consistency and streak log for FocusFlow OS",
+      "type": "object",
+      "properties": {
+        "dateKey": { "type": "string", "maxLength": 16, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "completed_blocks": { "type": "number" },
+        "completed_focus_minutes": { "type": "number" },
+        "habit_streak_count": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["dateKey", "userId", "completed_blocks", "completed_focus_minutes", "habit_streak_count", "updatedAt"]
+    },
+    "FocusPlatformConnector": {
+      "title": "FocusPlatformConnector",
+      "description": "Zero-code external platform analytics connector configuration (TikTok, Instagram, YouTube, Make/Zapier webhook) stored privately for the owner",
+      "type": "object",
+      "properties": {
+        "platform": { "type": "string", "enum": ["tiktok", "instagram", "youtube", "webhook"] },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enabled": { "type": "boolean" },
+        "accountHandle": { "type": "string", "maxLength": 128 },
+        "targetId": { "type": "string", "maxLength": 256 },
+        "webhookUrl": { "type": "string", "maxLength": 512 },
+        "hasToken": { "type": "boolean" },
+        "tokenHint": { "type": "string", "maxLength": 32 },
+        "autoSyncEnabled": { "type": "boolean" },
+        "syncIntervalMinutes": { "type": "number" },
+        "lastSynced": { "type": "string", "maxLength": 64 },
+        "lastStatus": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["platform", "userId", "enabled", "hasToken", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private profile info for authenticated user"
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Private settings including Gemini API Key and Voice Over config"
+    },
+    "/users/{userId}/history/{sessionId}": {
+      "schema": { "$ref": "#/entities/HistoryItem" },
+      "description": "Saved script generation sessions"
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/ProductLibraryItem" },
+      "description": "Saved Master Product profiles with compressed WebP photos"
+    },
+    "/users/{userId}/focus_tasks/{scheduleId}": {
+      "schema": { "$ref": "#/entities/FocusScheduleTask" },
+      "description": "Time-blocked production tasks, Kanban status, Focus Vault outcomes, and synced social metrics"
+    },
+    "/users/{userId}/focus_habits/{dateKey}": {
+      "schema": { "$ref": "#/entities/FocusHabitSummary" },
+      "description": "Daily FocusFlow habit streak and focus completion logs"
+    },
+    "/users/{userId}/focus_connectors/{platformId}": {
+      "schema": { "$ref": "#/entities/FocusPlatformConnector" },
+      "description": "Private connector configuration metadata for TikTok, Instagram, YouTube, and automation webhooks"
+    },
+    "/licenses/{userId}": {
+      "schema": { "$ref": "#/entities/UserLicense" },
+      "description": "Commercial license status (Active, Pending, Blocked), plan, and expiry for each user"
+    },
+    "/pre_registrations/{lookupKey}": {
+      "schema": { "$ref": "#/entities/PreRegistration" },
+      "description": "Admin pre-approved customer email or phone number records"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Delegated admin UIDs"
+    }
+  }
+}

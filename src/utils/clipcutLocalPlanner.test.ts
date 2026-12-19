@@ -1,0 +1,355 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { LocalLedgerRecord, LocalVideoRecord } from '../services/clipcutLocalDb';
+import type { CampaignConfig } from '../types/clipcut';
+import { buildLocalRencanaForVideo, generateLocalKandidatRanked } from './clipcutLocalPlanner';
+
+function makeCampaign(): CampaignConfig {
+  return {
+    id: 'camp_1',
+    title: 'Kampanye Glowvita',
+    nama_produk: 'Serum Glowvita',
+    preset: 'ugc_natural',
+    platform_target: 'tiktok',
+    ritme_editing: 'cepat',
+    mode_bingkai: 'crop',
+    profil_warna: 'natural_crisp',
+    font_gaya: 'tebal_modern',
+    hook_text_default: 'Jangan skip!',
+    hook_warna_tekanan: 'kuning',
+    hook_gaya_teks: 'box_kontras',
+    cta_text_default: 'Checkout sekarang',
+    cta_jenis: 'keranjang',
+    cta_alasan_default: '',
+    variasi_strategi_cta: true,
+    subtitle_aktif: true,
+    bgm_aktif: false,
+    bgm_volume: 0.15,
+    transisi_gaya: 'none',
+    efek_vignette: false,
+    larang_pakai_ulang_ketat: false,
+    order: 1,
+    archived: false,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+function makeEntry(overrides: Partial<LocalLedgerRecord>): LocalLedgerRecord {
+  return {
+    id: `entry_${Math.random().toString(36).slice(2, 8)}`,
+    campaign_id: 'camp_1',
+    sha256: 'sha_test',
+    bucket: 'detail',
+    filename: 'clip.mp4',
+    media_key: 'media_clip',
+    status: 'available',
+    durasi: 4.5,
+    size_bytes: 2048,
+    added_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+test('buildLocalRencanaForVideo prioritizes scroll-stopper Hook clip and packaging/OCR brand hero for Solusi', () => {
+  const campaign = makeCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,200',
+    'Stop scroll! Jangan sampai kulit kusam bikin nggak percaya diri.',
+    '',
+    '2',
+    '00:00:02,200 --> 00:00:06,200',
+    'Solusinya pakai Serum Glowvita dengan kemasan botol resmi ini.',
+    '',
+    '3',
+    '00:00:06,200 --> 00:00:09,000',
+    'Klik keranjang kuning sekarang mumpung promo.',
+  ].join('\n');
+
+  const scriptText =
+    'Jangan sampai kulit kusam! Kenalin Serum Glowvita kemasan baru. Langsung checkout sekarang.';
+
+  const video: LocalVideoRecord = {
+    id: 'vid_1',
+    campaign_id: 'camp_1',
+    proyek_key: 'camp_1__vid_1',
+    title: 'Skrip Uji Akurasi',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'vo.srt',
+    vo_entry_id: 'vo_1',
+    detail_files: ['hook_kaget_tutup_botol.mp4', 'botol_serum_glowvita_label.mp4'],
+    demo_files: ['meja_kosong.mp4'],
+    umum_files: [],
+    detail_entry_ids: ['clip_hook', 'clip_solusi_brand'],
+    demo_entry_ids: ['clip_passive'],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: true,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: 9.0,
+    footage_durasi_total: 14.6,
+    peringatan: [],
+    slot_count: 0,
+    script_text: scriptText,
+    srt_text: srtText,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+
+  // Clip A: passive background shot (no scroll stopper, no brand visibility)
+  const passiveClip = makeEntry({
+    id: 'clip_passive',
+    filename: 'meja_kosong.mp4',
+    media_key: 'm_passive',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 6.0,
+    motion_score: 0.12,
+    sharpness_score: 0.5,
+    is_scroll_stopper: false,
+    is_packaging_hero: false,
+    brand_visibility_score: 0,
+    ai_vision_done: true,
+    visual_summary: 'Meja kosong dan tirai ruangan',
+    usable: true,
+  });
+
+  // Clip B: short dramatic scroll-stopper clip (<= 3.5s) for Hook
+  const hookStopperClip = makeEntry({
+    id: 'clip_hook',
+    filename: 'hook_kaget_tutup_botol.mp4',
+    media_key: 'm_hook',
+    bucket: 'detail',
+    media_role: 'detail',
+    durasi: 3.1,
+    motion_score: 0.88,
+    sharpness_score: 0.9,
+    is_scroll_stopper: true,
+    scroll_stop_reason: 'Gerakan cepat membuka botol di depan kamera',
+    is_packaging_hero: false,
+    brand_visibility_score: 0.25,
+    ai_vision_done: true,
+    visual_summary: 'Ekspresi kaget dan gerakan cepat memegang botol skincare di depan wajah',
+    fit_roles: ['hook', 'masalah'],
+    usable: true,
+  });
+
+  // Clip C: packaging hero with brand OCR & brand_focus_box for Solusi
+  const packagingHeroClip = makeEntry({
+    id: 'clip_solusi_brand',
+    filename: 'botol_serum_glowvita_label.mp4',
+    media_key: 'm_solusi',
+    bucket: 'detail',
+    media_role: 'detail',
+    durasi: 5.5,
+    motion_score: 0.45,
+    sharpness_score: 0.94,
+    is_scroll_stopper: false,
+    is_packaging_hero: true,
+    brand_visibility_score: 0.95,
+    visible_text_ocr: ['GLOWVITA', 'SERUM', 'BPOM'],
+    brand_focus_box: { x: 0.52, y: 0.44, w: 0.36, h: 0.5 },
+    ai_vision_done: true,
+    visual_summary: 'Close-up botol Serum Glowvita dengan label brand sangat jelas',
+    fit_roles: ['solusi', 'produk', 'bukti'],
+    usable: true,
+    visual_events: [
+      {
+        start_frac: 0.1,
+        end_frac: 0.85,
+        event_label: 'Kemasan Serum Glowvita jelas menghadap kamera',
+        shot_type: 'close_up',
+        polarity: 'payoff',
+        motion_score: 0.45,
+        sharpness_score: 0.96,
+        visible_text_ocr: ['GLOWVITA', 'SERUM'],
+        is_packaging_hero: true,
+        brand_visibility_score: 0.96,
+        brand_focus_box: { x: 0.52, y: 0.44, w: 0.36, h: 0.5 },
+      },
+    ],
+  });
+
+  const sourceEntries = [passiveClip, hookStopperClip, packagingHeroClip];
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: {
+      id: 'vo_1',
+      campaign_id: 'camp_1',
+      sha256: 'sha_vo',
+      bucket: 'vo',
+      filename: 'vo.mp3',
+      status: 'available',
+      durasi: 9.0,
+      size_bytes: 1024,
+      added_at: '2026-01-01T00:00:00Z',
+    },
+    voDuration: 9.0,
+    scriptText,
+    srtText,
+    blueprint: {
+      version: 1,
+      source_origin: 'gagaswara_affiliate',
+      script_title: 'Serum Glowvita',
+      segments: [
+        {
+          segment_index: 0,
+          segment_name: 'Hook',
+          spoken_dialogue: 'Stop scroll! Jangan sampai kulit kusam bikin nggak percaya diri.',
+          visual_direction: 'Visual stop scroll ekspresif',
+        },
+        {
+          segment_index: 1,
+          segment_name: 'Solusi',
+          spoken_dialogue: 'Solusinya pakai Serum Glowvita dengan kemasan botol resmi ini.',
+          visual_direction: 'Tunjukkan kemasan produk dengan label merek Glowvita jelas',
+        },
+        {
+          segment_index: 2,
+          segment_name: 'CTA',
+          spoken_dialogue: 'Klik keranjang kuning sekarang mumpung promo.',
+          visual_direction: 'Ajakan checkout produk',
+        },
+      ],
+      cue_segment_map: [0, 1, 2],
+    },
+    sourceEntries,
+    bgmFiles: [],
+  });
+
+  assert.equal(rencana.slot.length, 3);
+  // Slot 0 (Hook) must pick the scroll-stopper clip
+  assert.equal(rencana.slot[0].video_file, 'hook_kaget_tutup_botol.mp4');
+  // Slot 1 (Solusi) must lock onto the packaging/OCR hero clip and propagate brand_focus_box
+  assert.equal(rencana.slot[1].video_file, 'botol_serum_glowvita_label.mp4');
+  assert.ok(rencana.slot[1].brand_focus_box || rencana.slot[1].roi_box);
+
+  // Swap candidate ranking with sourceEntries must rank packagingHeroClip above passiveClip for Solusi slot
+  const ranked = generateLocalKandidatRanked(rencana, 1, sourceEntries);
+  const pkgIdx = ranked.semua_kandidat.findIndex((k) => k.video_file === 'botol_serum_glowvita_label.mp4');
+  const passiveIdx = ranked.semua_kandidat.findIndex((k) => k.video_file === 'meja_kosong.mp4');
+  assert.ok(pkgIdx >= 0 && passiveIdx >= 0);
+  assert.ok(pkgIdx < passiveIdx);
+});
+
+test('buildLocalRencanaForVideo excludes usable=false clips, aligns Hook opening to apex_start_frac, and emits missing_clip_hints', () => {
+  const campaign = makeCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,000',
+    'Stop scroll dulu! Lihat reaksi cepat ini.',
+    '',
+    '2',
+    '00:00:02,000 --> 00:00:05,000',
+    'Pakai setiap pagi biar makin glowing.',
+  ].join('\n');
+
+  const unusableClip = makeEntry({
+    id: 'clip_blur',
+    filename: 'blur_gelap.mp4',
+    media_key: 'm_blur',
+    bucket: 'detail',
+    durasi: 5.0,
+    usable: false,
+    is_scroll_stopper: true,
+    is_packaging_hero: true,
+    brand_visibility_score: 0.99,
+  });
+
+  const apexHookClip = makeEntry({
+    id: 'clip_apex',
+    filename: 'reaksi_natural.mp4',
+    media_key: 'm_apex',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 6.0,
+    motion_score: 0.55,
+    sharpness_score: 0.85,
+    is_scroll_stopper: false,
+    is_packaging_hero: false,
+    brand_visibility_score: 0,
+    usable: true,
+    visual_events: [
+      {
+        start_frac: 0.35,
+        end_frac: 0.9,
+        apex_start_frac: 0.5, // 3.0s inside a 6s clip -> pre-roll should land near 2.88s
+        apex_end_frac: 0.85,
+        event_label: 'Gerakan puncak di tengah klip',
+        shot_type: 'action',
+        polarity: 'problem',
+        motion_score: 0.72,
+        sharpness_score: 0.88,
+        usable: true,
+      },
+    ],
+  });
+
+  const scriptText = 'Stop scroll dulu! Pakai setiap pagi biar makin glowing.';
+  const video: LocalVideoRecord = {
+    id: 'vid_2',
+    campaign_id: 'camp_1',
+    proyek_key: 'camp_1__vid_2',
+    title: 'Uji Apex & Missing Hints',
+    order: 2,
+    vo_file: 'vo2.mp3',
+    skrip_file: 'vo2.srt',
+    vo_entry_id: 'vo_2',
+    detail_files: ['blur_gelap.mp4'],
+    demo_files: ['reaksi_natural.mp4'],
+    umum_files: [],
+    detail_entry_ids: ['clip_blur'],
+    demo_entry_ids: ['clip_apex'],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: true,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: 5.0,
+    footage_durasi_total: 11.0,
+    peringatan: [],
+    slot_count: 0,
+    script_text: scriptText,
+    srt_text: srtText,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 5.0,
+    scriptText,
+    srtText,
+    sourceEntries: [unusableClip, apexHookClip],
+    bgmFiles: [],
+  });
+
+  assert.ok(rencana.slot.length >= 2);
+  // Unusable clip should never be chosen when a usable clip exists
+  assert.ok(rencana.slot.every((s) => s.video_file !== 'blur_gelap.mp4'));
+  // Opening Hook slot should start near apex_start_frac (3.0 - 0.12 = 2.88s)
+  assert.ok(rencana.slot[0].sumber_mulai >= 2.5 && rencana.slot[0].sumber_mulai <= 3.1);
+  // Missing Scroll-Stopper & Packaging Hero hints should be surfaced
+  const hints = Array.isArray(rencana.ringkasan?.missing_clip_hints)
+    ? (rencana.ringkasan?.missing_clip_hints as string[])
+    : [];
+  assert.ok(hints.length >= 1);
+});
+

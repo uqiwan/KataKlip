@@ -1,0 +1,1542 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildFourAnchorsAuditSummary,
+  computeAlignedSlotClipOffset,
+  evaluateContractVisualMatch,
+  evaluateNarrationVisualModalityMatch,
+  evaluatePillarVisualAlignment,
+  evaluateTrueFootageShortage,
+  evaluateVisualMomentUsability,
+  extractVocalStressTimeFromTextAndTimings,
+  resolveFourAnchorType,
+  resolvePreferredUnitFocus,
+  runUnifiedEditorialBeamSearch,
+  snapCutTimeToBgmBeats,
+} from './clipcutEditorialBrain.ts';
+import { classifyAffiliateStoryPillar } from '../src/utils/clipcutProEditorRules.ts';
+import { generateTimelineSlotsContactStrip } from '../server/clipcut/ffmpeg.ts';
+import {
+  buildLocalRencanaForVideo,
+  generateLocalKandidatRanked,
+  validateLocalRencana,
+} from '../src/utils/clipcutLocalPlanner.ts';
+import { auditAndAutoFixLocalRencana } from '../src/utils/clipcutQualityAudit.ts';
+import type { LocalLedgerRecord, LocalVideoRecord } from '../src/services/clipcutLocalDb.ts';
+import type { CampaignConfig, Rencana } from '../src/types/clipcut.ts';
+import { buatKonfigurasiDefault } from '../server/clipcut/config.ts';
+import { pilihKlipGlobalOptimal } from '../server/clipcut/pipeline.ts';
+import { validasiSinkronDanAlur } from '../server/clipcut/edl.ts';
+import { susunRencana } from '../server/clipcut/project.ts';
+import type { InfoProyek, VisualUnitAnalysis } from '../server/clipcut/types.ts';
+
+function makeLocalCampaign(): CampaignConfig {
+  return {
+    id: 'camp_brain',
+    title: 'Kampanye Brain Test',
+    nama_produk: 'Serum Lumina',
+    preset: 'ugc_natural',
+    platform_target: 'tiktok',
+    ritme_editing: 'cepat',
+    mode_bingkai: 'crop',
+    profil_warna: 'natural_crisp',
+    font_gaya: 'tebal_modern',
+    hook_text_default: 'Jangan skip!',
+    hook_warna_tekanan: 'kuning',
+    hook_gaya_teks: 'box_kontras',
+    cta_text_default: 'Checkout sekarang',
+    cta_jenis: 'keranjang',
+    cta_alasan_default: '',
+    variasi_strategi_cta: true,
+    subtitle_aktif: true,
+    bgm_aktif: false,
+    bgm_volume: 0.15,
+    transisi_gaya: 'none',
+    efek_vignette: false,
+    larang_pakai_ulang_ketat: false,
+    order: 1,
+    archived: false,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+function makeLocalEntry(overrides: Partial<LocalLedgerRecord>): LocalLedgerRecord {
+  return {
+    id: `entry_${Math.random().toString(36).slice(2, 8)}`,
+    filename: 'clip_brain.mp4',
+    campaign_id: 'camp_brain',
+    sha256: 'sha_brain',
+    bucket: 'demo',
+    media_role: 'hybrid',
+    status: 'available',
+    durasi: 6.0,
+    size_bytes: 2048,
+    added_at: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+test('evaluateVisualMomentUsability strictly blocks empty rooms, idle waiting, camera walks, and no-product scenes', () => {
+  assert.equal(
+    evaluateVisualMomentUsability({ empty_moment_type: 'empty_background', usable: true }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({ empty_moment_type: 'camera_setup_walk', usable: true }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({ empty_moment_type: 'idle_waiting', usable: true }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({
+      has_product_visible: false,
+      has_meaningful_activity: false,
+      usable: true,
+    }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({
+      human_presence: 'none',
+      has_product_visible: false,
+      usable: true,
+    }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({
+      visual_summary: 'Orang baru berjalan menyalakan kamera dan merapikan tripod',
+      usable: true,
+    }).usable,
+    false
+  );
+  assert.equal(
+    evaluateVisualMomentUsability({
+      visual_summary: 'Kamar kosong tanpa aktivitas atau produk',
+      usable: true,
+    }).usable,
+    false
+  );
+
+  // Clean product closeup (no model face, product clearly shown) must pass
+  assert.equal(
+    evaluateVisualMomentUsability({
+      human_presence: 'none',
+      has_product_visible: true,
+      has_meaningful_activity: true,
+      empty_moment_type: 'none',
+      visual_summary: 'Close-up botol Serum Lumina berkilau di meja',
+      usable: true,
+    }).usable,
+    true
+  );
+});
+
+test('local planner excludes empty/idle sub-moments inside mixed footage, never emits false footage shortage for long file, and keeps swap alternatif clean', () => {
+  const campaign = makeLocalCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:03,800',
+    'Jangan sampai kulit kusam bikin penampilan kurang maksimal.',
+    '',
+    '2',
+    '00:00:03,800 --> 00:00:08,000',
+    'Kenalin Serum Lumina dengan kemasan resmi yang praktis dibawa.',
+    '',
+    '3',
+    '00:00:08,000 --> 00:00:12,200',
+    'Cukup oles merata setiap pagi supaya wajah tampak cerah alami.',
+    '',
+    '4',
+    '00:00:12,200 --> 00:00:16,000',
+    'Langsung cek keranjang kuning sekarang sebelum stoknya habis.',
+  ].join('\n');
+
+  // Empty room clip (should NEVER appear on timeline or top-5 swap recommendations)
+  const emptyRoomClip = makeLocalEntry({
+    id: 'clip_empty',
+    filename: 'kamar_kosong.mp4',
+    media_key: 'm_empty',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 8.0,
+    has_product_visible: false,
+    has_meaningful_activity: false,
+    empty_moment_type: 'empty_background',
+    visual_summary: 'Ruangan kosong sebelum ada model atau produk',
+    usable: true, // even if an older caller forgot usable=false, brain catches it!
+  });
+
+  // Single 28s long video covering 16s VO cleanly across multiple usable product/demo moments,
+  // while its 0..4.2s intro is a camera_setup_walk that must be skipped.
+  const longMasterClip = makeLocalEntry({
+    id: 'clip_long_master',
+    filename: 'master_review_serum_lumina.mp4',
+    media_key: 'm_long',
+    bucket: 'demo',
+    media_role: 'hybrid',
+    durasi: 28.0,
+    has_product_visible: true,
+    has_meaningful_activity: true,
+    visual_summary: 'Review dan demo lengkap Serum Lumina dari kemasan sampai pemakaian',
+    is_scroll_stopper: true,
+    is_packaging_hero: true,
+    brand_visibility_score: 0.9,
+    visible_text_ocr: ['LUMINA', 'SERUM'],
+    usable: true,
+    visual_events: [
+      {
+        start_frac: 0.0,
+        end_frac: 0.15, // 0..4.2s: walking to camera -> MUST BE BLOCKED!
+        event_label: 'Kreator berjalan mendekati kamera dan atur tripod',
+        shot_type: 'wide',
+        polarity: 'neutral',
+        motion_score: 0.7,
+        sharpness_score: 0.5,
+        has_product_visible: false,
+        has_meaningful_activity: false,
+        empty_moment_type: 'camera_setup_walk',
+        usable: false,
+      },
+      {
+        start_frac: 0.18,
+        end_frac: 0.42, // 5.04..11.76s
+        apex_start_frac: 0.22,
+        apex_end_frac: 0.4,
+        event_label: 'Ekspresi kaget menunjukkan keluhan kulit kusam ke kamera',
+        shot_type: 'medium',
+        polarity: 'problem',
+        affiliate_pillar: 'hook',
+        is_scroll_stopper: true,
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        empty_moment_type: 'none',
+        motion_score: 0.85,
+        sharpness_score: 0.9,
+        usable: true,
+        dhash: '1111222233334444',
+      },
+      {
+        start_frac: 0.44,
+        end_frac: 0.7, // 12.32..19.6s
+        apex_start_frac: 0.48,
+        apex_end_frac: 0.68,
+        event_label: 'Menampilkan kemasan botol Serum Lumina dengan label resmi',
+        shot_type: 'close_up',
+        polarity: 'payoff',
+        affiliate_pillar: 'solusi_produk',
+        is_packaging_hero: true,
+        brand_visibility_score: 0.95,
+        visible_text_ocr: ['LUMINA', 'SERUM'],
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        empty_moment_type: 'none',
+        motion_score: 0.45,
+        sharpness_score: 0.94,
+        usable: true,
+        dhash: 'aaaa5555bbbb6666',
+      },
+      {
+        start_frac: 0.72,
+        end_frac: 0.98, // 20.16..27.44s
+        apex_start_frac: 0.75,
+        apex_end_frac: 0.95,
+        event_label: 'Mengoleskan tetesan serum ke pipi hingga wajah tampak cerah',
+        shot_type: 'action',
+        polarity: 'process',
+        affiliate_pillar: 'penjelasan_produk',
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        empty_moment_type: 'none',
+        motion_score: 0.76,
+        sharpness_score: 0.92,
+        usable: true,
+        dhash: 'ffff0000eeee1111',
+      },
+    ],
+  });
+
+  const video: LocalVideoRecord = {
+    id: 'vid_long_1',
+    campaign_id: 'camp_brain',
+    proyek_key: 'camp_brain__vid_long_1',
+    title: 'Master Panjang 28 Detik',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'vo.srt',
+    vo_entry_id: 'vo_1',
+    detail_files: [],
+    demo_files: ['kamar_kosong.mp4', 'master_review_serum_lumina.mp4'],
+    umum_files: [],
+    detail_entry_ids: [],
+    demo_entry_ids: ['clip_empty', 'clip_long_master'],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: false,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: 16.0,
+    footage_durasi_total: 28.0,
+    peringatan: [],
+    slot_count: 0,
+    script_text:
+      'Jangan sampai kulit kusam bikin penampilan kurang maksimal. Kenalin Serum Lumina dengan kemasan resmi yang praktis dibawa. Cukup oles merata setiap pagi supaya wajah tampak cerah alami. Langsung cek keranjang kuning sekarang sebelum stoknya habis.',
+    srt_text: srtText,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+
+  const sourceEntries = [emptyRoomClip, longMasterClip];
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 16.0,
+    scriptText: video.script_text!,
+    srtText,
+    sourceEntries,
+    bgmFiles: [],
+  });
+
+  // 1. Empty room clip must NEVER appear on timeline
+  assert.ok(rencana.slot.length >= 4);
+  assert.ok(
+    rencana.slot.every((s) => s.video_file !== 'kamar_kosong.mp4'),
+    'Empty room clip must never be scheduled'
+  );
+
+  // 2. Camera setup walk segment (0..4.2s) inside master_review_serum_lumina.mp4 must NEVER be used
+  for (const s of rencana.slot) {
+    assert.ok(
+      s.sumber_mulai >= 4.2,
+      `Expected slot #${s.indeks} to skip camera-setup 0..4.2s segment, got ${s.sumber_mulai}s`
+    );
+  }
+
+  // 3. NO false "Stok footage lebih pendek dari durasi VO" warning on 28s master video!
+  assert.equal(Boolean(rencana.ringkasan?.footage_lebih_pendek_dari_vo), false);
+  const val = validateLocalRencana(rencana);
+  assert.ok(
+    !val.peringatan_alur.some((p) => /lebih pendek/i.test(p)),
+    `Unexpected false footage shortage warning: ${JSON.stringify(val.peringatan_alur)}`
+  );
+
+  // 4. Swap modal top-5 recommendations exclude empty room clip, and semua_kandidat ranks it at the bottom
+  const ranked = generateLocalKandidatRanked(rencana, 1, sourceEntries);
+  assert.ok(
+    ranked.alternatif.every((c) => c.video_file !== 'kamar_kosong.mp4'),
+    'Curated swap alternatif must exclude empty room clip'
+  );
+  const emptyItems = ranked.semua_kandidat.filter((c) => c.video_file === 'kamar_kosong.mp4');
+  assert.ok(emptyItems.every((c) => (c.skor_kecocokan ?? 0) <= 10));
+});
+
+test('auditAndAutoFixLocalRencana detects and replaces slot pointing to empty/no-product moment', () => {
+  const dirtyRencana: Rencana = {
+    proyek: 'p_empty_fix',
+    audio: 'vo.wav',
+    durasi_audio: 6.0,
+    produk: {
+      nama_produk: 'Serum Lumina',
+      kategori_produk: 'skincare',
+      daftar_bukti: [],
+      hook_text: 'Stop!',
+      cta_text: 'Checkout!',
+      preset: 'ugc_natural',
+    },
+    pengaturan: { trim_hening_vo: false },
+    video_sumber: [
+      { id: 1, file: 'tembok_kosong.mp4', path: 'm_bad', durasi: 5.0, role: 'demo' },
+      { id: 2, file: 'demo_bagus.mp4', path: 'm_good', durasi: 6.0, role: 'demo' },
+    ],
+    slot: [
+      {
+        indeks: 0,
+        mulai: 0,
+        akhir: 3.0,
+        durasi: 3.0,
+        teks_asli: 'Coba pakai serum ini setiap pagi.',
+        teks_terjemahan: 'Coba pakai serum ini setiap pagi.',
+        padat: false,
+        video_id: 1,
+        video_file: 'tembok_kosong.mp4',
+        video_path: 'm_bad',
+        sumber_mulai: 0,
+        sumber_durasi: 3.0,
+        faktor_slowmo: 1,
+        arah_zoom: 'in',
+        kekuatan_zoom: 0.03,
+        jenis_bidikan: 'wide',
+        isi_utama: null,
+        peran_alur: 'hook',
+        alasan: '',
+        label_bukti: [],
+        terkunci: false,
+        kategori_media: 'demo',
+      },
+      {
+        indeks: 1,
+        mulai: 3.0,
+        akhir: 6.0,
+        durasi: 3.0,
+        teks_asli: 'Klik keranjang kuning sekarang juga.',
+        teks_terjemahan: 'Klik keranjang kuning sekarang juga.',
+        padat: false,
+        video_id: 2,
+        video_file: 'demo_bagus.mp4',
+        video_path: 'm_good',
+        sumber_mulai: 1.0,
+        sumber_durasi: 3.0,
+        faktor_slowmo: 1,
+        arah_zoom: 'out',
+        kekuatan_zoom: 0.03,
+        jenis_bidikan: 'medium',
+        isi_utama: null,
+        peran_alur: 'cta',
+        alasan: '',
+        label_bukti: [],
+        terkunci: false,
+        kategori_media: 'demo',
+      },
+    ],
+  };
+
+  const sources: LocalLedgerRecord[] = [
+    makeLocalEntry({
+      id: 'm_bad',
+      filename: 'tembok_kosong.mp4',
+      media_key: 'm_bad',
+      durasi: 5.0,
+      has_product_visible: false,
+      has_meaningful_activity: false,
+      empty_moment_type: 'empty_background',
+      visual_summary: 'Dinding kamar kosong tanpa produk',
+      usable: false,
+    }),
+    makeLocalEntry({
+      id: 'm_good',
+      filename: 'demo_bagus.mp4',
+      media_key: 'm_good',
+      durasi: 6.0,
+      has_product_visible: true,
+      has_meaningful_activity: true,
+      empty_moment_type: 'none',
+      visual_summary: 'Model mengoleskan serum sambil menunjukkan botol produk',
+      usable: true,
+      best_moments: [
+        {
+          start_sec: 1.2,
+          end_sec: 4.5,
+          start_frac: 0.2,
+          end_frac: 0.75,
+          score: 94,
+          sharpness: 0.9,
+          motion: 0.7,
+          avg_luma: 0.55,
+          recommended_mode: 'demo',
+          label: 'Demo produk jelas',
+        },
+      ],
+    }),
+  ];
+
+  const fixed = auditAndAutoFixLocalRencana({
+    rencana: dirtyRencana,
+    sourceEntries: sources,
+    voDuration: 6.0,
+    applyFix: true,
+  });
+
+  assert.equal(fixed.rencana.slot[0].video_file, 'demo_bagus.mp4');
+  assert.ok(fixed.fixedCount >= 1);
+});
+
+test('server pilihKlipGlobalOptimal and validasiSinkronDanAlur avoid empty units and suppress false shortage warnings on sliced 28s footage', () => {
+  const cfg = buatKonfigurasiDefault();
+  const durAudio = 14.0;
+  const durasiVideo = [28.0, 5.0];
+
+  const analyzedUnits: VisualUnitAnalysis[] = [
+    {
+      unit: 0,
+      video: 1, // empty idle clip -> marked is_unusable
+      a: 0,
+      b: 5.0,
+      durasi: 5.0,
+      gerak: 0.1,
+      kecemerlangan: 0.6,
+      kontras_ketajaman: 0.5,
+      focus_x: 0.5,
+      focus_y: 0.5,
+      jenis_bidikan: 'wide',
+      is_unusable: true,
+      empty_moment_type: 'empty_background',
+      has_product_visible: false,
+      has_meaningful_activity: false,
+      vision_score: 95, // high bait score, must still be excluded!
+      visual_summary: 'Latar belakang kamar kosong',
+    },
+    {
+      unit: 1,
+      video: 0, // clean long unit 0..28s sliced into multiple non-overlapping slots
+      a: 2.0,
+      b: 28.0,
+      durasi: 26.0,
+      gerak: 0.68,
+      kecemerlangan: 0.85,
+      kontras_ketajaman: 0.88,
+      focus_x: 0.5,
+      focus_y: 0.5,
+      jenis_bidikan: 'action',
+      is_unusable: false,
+      has_product_visible: true,
+      has_meaningful_activity: true,
+      empty_moment_type: 'none',
+      vision_score: 86,
+      visual_summary: 'Demo produk lengkap dari kemasan sampai pemakaian',
+    },
+  ];
+
+  const slots = [
+    { mulai: 0, akhir: 3.5, teks_asli: 'Stop scroll kulit kusam.', peran_alur: 'Hook', fase_pacing: 'opening' },
+    { mulai: 3.5, akhir: 7.0, teks_asli: 'Kenalin serum lumina baru.', peran_alur: 'Solusi', fase_pacing: 'body' },
+    { mulai: 7.0, akhir: 10.5, teks_asli: 'Oles merata ke seluruh wajah.', peran_alur: 'Demo', fase_pacing: 'body' },
+    { mulai: 10.5, akhir: 14.0, teks_asli: 'Cek keranjang sekarang.', peran_alur: 'CTA', fase_pacing: 'closing' },
+  ];
+
+  const { chosenPerSlot, footageShortageReuse } = pilihKlipGlobalOptimal({
+    slots,
+    analyzedUnits,
+    durasiVideo,
+    cfg,
+    videoRoles: ['hybrid', 'demo'],
+    strictNoReuse: false,
+    durAudio,
+  });
+
+  // 1. Unusable unit 0 must NEVER be picked
+  assert.ok(
+    chosenPerSlot.every((c) => c.video === 0 && c.unit === 1),
+    'Server optimizer must exclude is_unusable unit'
+  );
+  // 2. Footage is 33s total (> 14s VO) sliced without overlapping -> no false shortage!
+  assert.equal(footageShortageReuse, false);
+
+  const infoProyek: InfoProyek = {
+    folder: '/tmp/test_brain',
+    nama: 'test_brain',
+    nama_produk: 'Serum Lumina',
+    kategori_produk: 'skincare',
+    bahasa: 'id',
+    daftar_bukti: [],
+    hook_text: 'Stop!',
+    cta_text: 'Checkout!',
+    preset: 'ugc_natural',
+    hook_varian: [],
+    pengaturan: cfg,
+    sumber_config: 'default',
+  };
+
+  const rencana = susunRencana({
+    infoProyek,
+    cfg,
+    fileAudio: '/tmp/test_brain/vo.mp3',
+    durAudio,
+    videoSah: ['/tmp/test_brain/master_28s.mp4', '/tmp/test_brain/empty_5s.mp4'],
+    durasiVideo,
+    slots,
+    pilihan: chosenPerSlot,
+    pakaiUlang: chosenPerSlot.filter((c) => c.pakai_ulang_slot).length,
+    catatanTambahan: { footage_lebih_pendek_dari_vo: footageShortageReuse },
+  });
+
+  const valServer = validasiSinkronDanAlur(rencana);
+  assert.ok(
+    !valServer.peringatan_alur.some((w) => /lebih pendek/i.test(w)),
+    `Unexpected server shortage warning: ${JSON.stringify(valServer.peringatan_alur)}`
+  );
+});
+
+test('evaluateTrueFootageShortage accurately differentiates sliced sufficient footage vs genuine overlap shortage', () => {
+  // 1 video of 25s sliced cleanly across 15s VO -> NOT a shortage
+  assert.equal(
+    evaluateTrueFootageShortage({
+      totalUniqueSourceDuration: 25.0,
+      durAudio: 15.0,
+      slots: [
+        { video_id: 0, sumber_mulai: 1.0, sumber_durasi: 4.0 },
+        { video_id: 0, sumber_mulai: 6.0, sumber_durasi: 4.0 },
+        { video_id: 0, sumber_mulai: 11.0, sumber_durasi: 4.0 },
+        { video_id: 0, sumber_mulai: 16.0, sumber_durasi: 3.0 },
+      ],
+      videoDurationsById: new Map([[0, 25.0]]),
+    }),
+    false
+  );
+
+  // Total 5s video looped across 14s VO with overlapping slots -> GENUINE shortage
+  assert.equal(
+    evaluateTrueFootageShortage({
+      totalUniqueSourceDuration: 5.0,
+      durAudio: 14.0,
+      slots: [
+        { video_id: 0, sumber_mulai: 0.0, sumber_durasi: 3.5 },
+        { video_id: 0, sumber_mulai: 1.5, sumber_durasi: 3.5 },
+        { video_id: 0, sumber_mulai: 0.2, sumber_durasi: 3.5 },
+      ],
+      videoDurationsById: new Map([[0, 5.0]]),
+    }),
+    true
+  );
+
+  // Beam search smoke check: unusable candidate is never selected when usable candidates exist
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [{ isPriorityHeroSlot: true }, { isPriorityHeroSlot: false }],
+    scoredMatrix: [
+      [
+        { unitId: 1, videoId: 1, binKey: 'b1', startSec: 0, durationSec: 2, score: 9.9, shotType: 'wide', isUnusable: true },
+        { unitId: 2, videoId: 2, binKey: 'b2', startSec: 0, durationSec: 2, score: 1.5, shotType: 'action', isUnusable: false },
+      ],
+      [
+        { unitId: 3, videoId: 2, binKey: 'b3', startSec: 3, durationSec: 2, score: 1.4, shotType: 'close-up', isUnusable: false },
+      ],
+    ],
+    videoCount: 2,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 2);
+  assert.equal(beam.chosenPerSlot[1].candidate.unitId, 3);
+  assert.equal(beam.overlapReuseCount, 0);
+});
+
+test('Fase 1: shared computeAlignedSlotClipOffset, extractVocalStressTime, and resolvePreferredUnitFocus sync apex to vocal stress', () => {
+  const stress = extractVocalStressTimeFromTextAndTimings({
+    text: 'Lihat hasil glowing langsung saat dioles ke kulit',
+    slotStart: 2.0,
+    slotEnd: 4.5,
+    prosody200ms: [
+      { t: 2.2, rms: 0.08 },
+      { t: 2.6, rms: 0.1 },
+      { t: 3.1, rms: 0.29 },
+      { t: 3.8, rms: 0.09 },
+    ],
+    productName: 'Serum Glowvita',
+  });
+  assert.ok(stress.vocalStressTime > 2.0 && stress.vocalStressTime < 4.5);
+  assert.ok(stress.vocalStressWord);
+
+  // Align apex_peak_t (4.2s) inside unit [1.0..7.0] to vocalStressRel=1.1s -> startOffset ~ 3.1s
+  const aligned = computeAlignedSlotClipOffset({
+    unitStart: 1.0,
+    unitEnd: 7.0,
+    slotDuration: 2.5,
+    isOpeningHook: false,
+    vocalStressRel: 1.1,
+    isActionPeak: true,
+    apexStart: 3.8,
+    apexEnd: 4.6,
+    apexPeakT: 4.2,
+    preRollStart: 1.2,
+  });
+  assert.ok(Math.abs(aligned.startOffset - 3.1) <= 0.05);
+  assert.ok(aligned.apexSyncOffsetMs != null && Math.abs(aligned.apexSyncOffsetMs) <= 60);
+
+  // Classic pre_roll_start preserved when vocalStressRel is absent
+  const noStress = computeAlignedSlotClipOffset({
+    unitStart: 0,
+    unitEnd: 5.0,
+    slotDuration: 2.0,
+    isOpeningHook: false,
+    isActionPeak: true,
+    apexStart: 1.8,
+    apexEnd: 2.5,
+    preRollStart: 1.48,
+  });
+  assert.equal(noStress.startOffset, 1.48);
+
+  const focus = resolvePreferredUnitFocus({
+    brandFocusBox: { x: 0.6, y: 0.2, w: 0.2, h: 0.4 },
+    focusX: 0.5,
+    focusY: 0.5,
+  });
+  assert.equal(focus.focusX, 0.7);
+  assert.equal(focus.focusY, 0.4);
+  assert.deepEqual(focus.effectiveRoiBox, { x: 0.6, y: 0.2, w: 0.2, h: 0.4 });
+});
+
+test('Fase 1: local planner differentiates sub-events within the same clip via cueSemanticSimByKey and syncs apex to vocal stress', async () => {
+  const campaign = makeLocalCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,200',
+    'Perhatikan baik-baik momen pertama ini.',
+    '',
+    '2',
+    '00:00:02,200 --> 00:00:5,000',
+    'Sekarang fokus ke bagian kedua yang jauh lebih detail.',
+  ].join('\n');
+
+  const multiEventEntry = makeLocalEntry({
+    id: 'clip_multi_sub',
+    filename: 'klip_panjang.mp4',
+    media_key: 'm_multi_sub',
+    bucket: 'demo',
+    media_role: 'hybrid',
+    durasi: 18.0,
+    usable: true,
+    visual_summary: 'Dua bagian produk',
+    visual_events: [
+      {
+        start_frac: 0.05,
+        end_frac: 0.45, // 0.9s .. 8.1s
+        apex_start_frac: 0.15,
+        apex_end_frac: 0.3,
+        event_label: 'Bagian awal netral',
+        shot_type: 'medium',
+        polarity: 'neutral',
+        motion_score: 0.6,
+        sharpness_score: 0.85,
+        usable: true,
+      },
+      {
+        start_frac: 0.55,
+        end_frac: 0.95, // 9.9s .. 17.1s
+        apex_start_frac: 0.68, // 12.24s
+        apex_end_frac: 0.82, // 14.76s -> apexPeak = 13.5s
+        event_label: 'Bagian akhir fokus detail',
+        shot_type: 'close-up',
+        polarity: 'neutral',
+        motion_score: 0.62,
+        sharpness_score: 0.9,
+        brand_focus_box: { x: 0.25, y: 0.35, w: 0.3, h: 0.3 },
+        usable: true,
+      },
+    ],
+  });
+
+  const video: LocalVideoRecord = {
+    id: 'vid_sub_emb',
+    campaign_id: 'camp_brain',
+    proyek_key: 'camp_brain__vid_sub_emb',
+    title: 'Uji Sub-Event Semantic & Apex Sync',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'vo.srt',
+    vo_entry_id: 'vo_1',
+    detail_files: [],
+    demo_files: ['klip_panjang.mp4'],
+    umum_files: [],
+    detail_entry_ids: [],
+    demo_entry_ids: ['clip_multi_sub'],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: false,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: 5.0,
+    footage_durasi_total: 18.0,
+    peringatan: [],
+    slot_count: 0,
+    script_text: 'Perhatikan baik-baik momen pertama ini. Sekarang fokus ke bagian kedua yang jauh lebih detail.',
+    srt_text: srtText,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+
+  // Semantic similarity explicitly favors ev:1 for cue 0 and ev:0 for cue 1
+  const cueSemanticSimByKey: Array<Record<string, number>> = [
+    { 'clip_multi_sub::ev:0': 0.25, 'clip_multi_sub::ev:1': 0.92, 'clip_multi_sub::clip': 0.5 },
+    { 'clip_multi_sub::ev:0': 0.91, 'clip_multi_sub::ev:1': 0.22, 'clip_multi_sub::clip': 0.5 },
+  ];
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 5.0,
+    scriptText: video.script_text!,
+    srtText,
+    sourceEntries: [multiEventEntry],
+    bgmFiles: [],
+    cueSemanticSimByKey,
+  });
+
+  assert.equal(rencana.slot.length, 2);
+  // Slot 0 should lock onto sub-event 1 (9.9..17.1s) thanks to ev:1 semantic score 0.92
+  assert.ok(rencana.slot[0].sumber_mulai >= 9.5, `Expected Slot 0 inside ev:1 (>=9.5s), got ${rencana.slot[0].sumber_mulai}`);
+  // Slot 1 should lock onto sub-event 0 (0.9..8.1s) thanks to ev:0 semantic score 0.91
+  assert.ok(rencana.slot[1].sumber_mulai <= 8.2, `Expected Slot 1 inside ev:0 (<=8.2s), got ${rencana.slot[1].sumber_mulai}`);
+  assert.ok(rencana.slot[0].vocal_stress_time != null);
+  assert.ok(rencana.slot[0].focus_x === 0.4 && rencana.slot[0].focus_y === 0.5);
+
+  // Contact strip graceful fallback on missing video paths
+  const emptyStrip = await generateTimelineSlotsContactStrip({
+    slots: [{ slotIdx: 0, videoPath: '/nonexistent/path/video.mp4', timestampSec: 1.0 }],
+    outJpgPath: '/tmp/clipcut_nonexistent_strip.jpg',
+  });
+  assert.equal(emptyStrip, null);
+});
+
+test('Fase 2: evaluateNarrationVisualModalityMatch scores human presence, shot scale, macro texture, and action/object overlap', () => {
+  // 1. Face/skin narration penalizes none vs half_body
+  const faceNoPerson = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Lihat wajah glowing bebas flek hitam di pipi',
+    humanPresence: 'none',
+    shotType: 'close-up',
+  });
+  const faceWithPerson = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Lihat wajah glowing bebas flek hitam di pipi',
+    humanPresence: 'half_body',
+    shotType: 'medium',
+  });
+  assert.ok(faceNoPerson.deltaNorm < 0);
+  assert.ok(faceWithPerson.deltaNorm > faceNoPerson.deltaNorm);
+
+  // 2. Wearable fit narration needs body framing
+  const fitHandsOnly = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Potongan nyaman dipakai dan cutting rapi seharian',
+    humanPresence: 'hands_or_fingers_only',
+  });
+  const fitFullBody = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Potongan nyaman dipakai dan cutting rapi seharian',
+    humanPresence: 'full_body',
+  });
+  assert.ok(fitHandsOnly.deltaNorm < 0);
+  assert.ok(fitFullBody.deltaNorm > 0);
+
+  // 3. Macro texture + visible actions/objects boost
+  const macroWide = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Lihat tekstur serat lembut dan oles merata di tangan',
+    humanPresence: 'none',
+    shotType: 'wide',
+    macroDetailQuality: 0.2,
+  });
+  const macroCloseupMatch = evaluateNarrationVisualModalityMatch({
+    spokenText: 'Lihat tekstur serat lembut dan oles merata di tangan',
+    humanPresence: 'hands_or_fingers_only',
+    shotType: 'close-up',
+    macroDetailQuality: 0.85,
+    visibleActions: ['oles', 'usap'],
+    visibleObjects: ['tekstur', 'serat'],
+  });
+  assert.ok(macroWide.deltaNorm < 0);
+  assert.ok(macroCloseupMatch.deltaNorm >= 0.18);
+  assert.ok(macroCloseupMatch.matchedTokens.includes('oles'));
+  assert.ok(macroCloseupMatch.matchedTokens.includes('tekstur'));
+});
+
+test('Fase 2: snapCutTimeToBgmBeats snaps flexible cut boundaries within tolerance and respects speech valleys', () => {
+  const snapped = snapCutTimeToBgmBeats({
+    cutTime: 2.84,
+    minTime: 1.5,
+    maxTime: 4.5,
+    beatsBgm: [1.0, 2.0, 2.95, 4.0],
+    silences: [{ start: 2.75, end: 3.05 }],
+    maxShiftSec: 0.22,
+  });
+  assert.equal(snapped.snapped, true);
+  assert.equal(snapped.time, 2.95);
+
+  // Beat outside pause valley and > 0.09s away must NOT break active speech pause
+  const preservedPause = snapCutTimeToBgmBeats({
+    cutTime: 2.82,
+    minTime: 1.5,
+    maxTime: 4.5,
+    beatsBgm: [2.64],
+    silences: [{ start: 2.78, end: 2.92 }],
+    maxShiftSec: 0.22,
+  });
+  assert.equal(preservedPause.snapped, false);
+});
+
+test('Fase 2: local planner applies storyBeats, bgmBeats cut snapping, and full anti_match/modality guards', () => {
+  const campaign = makeLocalCampaign();
+  campaign.bgm_aktif = true;
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,850',
+    'Jangan biarkan pakaian kusut merusak penampilan saat meeting.',
+    '',
+    '2',
+    '00:00:02,850 --> 00:00:06,000',
+    'Bahan ini nyaman dipakai seharian dengan cutting rapi di badan.',
+  ].join('\n');
+
+  const wrongModalClip = makeLocalEntry({
+    id: 'clip_wrong_modal',
+    filename: 'kemeja_kusut_meja.mp4',
+    media_key: 'm_wrong',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 8.0,
+    usable: true,
+    human_presence: 'none',
+    shot_type: 'wide',
+    anti_match_tags: ['nyaman', 'dipakai', 'cutting'],
+    visual_summary: 'Kemasan kotak di atas meja',
+    visual_events: [
+      {
+        start_frac: 0.1,
+        end_frac: 0.9,
+        event_label: 'Kemasan kotak di atas meja tanpa model',
+        shot_type: 'wide',
+        human_presence: 'none',
+        anti_match_tags: ['nyaman', 'dipakai', 'cutting'],
+        polarity: 'neutral',
+        motion_score: 0.3,
+        sharpness_score: 0.85,
+        usable: true,
+      },
+    ],
+  });
+
+  const rightBodyClip = makeLocalEntry({
+    id: 'clip_right_body',
+    filename: 'fitting_model_ootd.mp4',
+    media_key: 'm_right',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 10.0,
+    usable: true,
+    human_presence: 'full_body',
+    shot_type: 'medium',
+    visual_summary: 'Model memakai pakaian rapi saat fitting',
+    visual_events: [
+      {
+        start_frac: 0.1,
+        end_frac: 0.9,
+        event_label: 'Model mengenakan pakaian dengan cutting rapi di badan',
+        shot_type: 'medium',
+        human_presence: 'full_body',
+        visible_actions: ['dipakai', 'fitting'],
+        visible_objects: ['cutting', 'pakaian'],
+        polarity: 'payoff',
+        motion_score: 0.65,
+        sharpness_score: 0.9,
+        usable: true,
+      },
+    ],
+  });
+
+  const video: LocalVideoRecord = {
+    id: 'vid_f2',
+    campaign_id: 'camp_brain',
+    proyek_key: 'camp_brain__vid_f2',
+    title: 'Uji Modality & Beat Sync',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'vo.srt',
+    vo_entry_id: 'vo_1',
+    detail_files: [],
+    demo_files: ['kemeja_kusut_meja.mp4', 'fitting_model_ootd.mp4'],
+    umum_files: [],
+    detail_entry_ids: [],
+    demo_entry_ids: ['clip_wrong_modal', 'clip_right_body'],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: false,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: 6.0,
+    footage_durasi_total: 18.0,
+    peringatan: [],
+    slot_count: 0,
+    script_text:
+      'Jangan biarkan pakaian kusut merusak penampilan saat meeting. Bahan ini nyaman dipakai seharian dengan cutting rapi di badan.',
+    srt_text: srtText,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 6.0,
+    scriptText: video.script_text!,
+    srtText,
+    sourceEntries: [wrongModalClip, rightBodyClip],
+    bgmFiles: ['bgm_upbeat.mp3'],
+    bgmBeats: { beats: [0.5, 1.5, 2.98, 4.5, 5.5], bpm: 120 },
+    storyBeats: [
+      {
+        slot_idx: 0,
+        target_mood: 'tegang',
+        target_energy: 9,
+        visual_metaphor: 'ekspresi terganggu pakaian kusut',
+        contrast_role: 'setup',
+        transition_hint: 'hard_cut',
+      },
+      {
+        slot_idx: 1,
+        target_mood: 'triumphant',
+        target_energy: 8,
+        visual_metaphor: 'model percaya diri memakai fitting rapi',
+        contrast_role: 'climax_payoff',
+        transition_hint: 'beat_drop',
+      },
+    ],
+    narrativeGenre: 'affiliate_persuasion',
+  });
+
+  assert.equal(rencana.slot.length, 2);
+  // Slot 1 must pick fitting_model_ootd.mp4 due to modality + anti_match guard
+  assert.equal(rencana.slot[1].video_file, 'fitting_model_ootd.mp4');
+  // Beat snap pulled cut boundary ~2.85s onto BGM beat 2.98s
+  assert.ok(Math.abs(rencana.slot[0].akhir - 2.98) <= 0.05, `Expected beat-snapped boundary ~2.98, got ${rencana.slot[0].akhir}`);
+  assert.equal(rencana.slot[1].transition_in, 'beat_drop');
+  assert.equal(rencana.slot[1].emotion_tone, 'triumphant');
+  assert.equal(rencana.slot[1].visual_metaphor, 'model percaya diri memakai fitting rapi');
+  assert.equal(rencana.ringkasan?.beat_sync_aktif, true);
+  assert.equal(rencana.ringkasan?.bgm_bpm, 120);
+});
+
+test('Fase 3: empty_transition gate, 4-stage story-arc pillar alignment, and core-pillar beam continuity', () => {
+  // 1. Empty transition moments (whip pan, camera shift, empty panning) are strictly blocked
+  const transVerdict = evaluateVisualMomentUsability({
+    empty_moment_type: 'empty_transition',
+    has_product_visible: false,
+    has_meaningful_activity: false,
+  });
+  assert.equal(transVerdict.usable, false);
+  assert.equal(transVerdict.emptyType, 'empty_transition');
+
+  const textTransVerdict = evaluateVisualMomentUsability({
+    event_label: 'transisi kosong panning kamera bergeser antar pose',
+    has_product_visible: false,
+    has_meaningful_activity: false,
+  });
+  assert.equal(textTransVerdict.usable, false);
+  assert.equal(textTransVerdict.emptyType, 'empty_transition');
+
+  // 2. 4-Stage Story-Arc Classification & Visual Alignment:
+  // Hook -> Pengenalan Produk & Brand -> Detail Close-Up -> Closing (Pemakaian / Pilihan Warna)
+  const pIntro = classifyAffiliateStoryPillar({
+    text: 'Ini dia Lumina Serum, solusi praktis untuk kulit kusam',
+    roleOrSegment: 'Solusi',
+    fasePacing: 'body',
+    productName: 'Lumina Serum',
+    indexRatio: 0.25,
+  });
+  assert.equal(pIntro.pillar, 'solusi_produk');
+
+  const pDetail = classifyAffiliateStoryPillar({
+    text: 'Lihat tekstur bahan lembut dan jahitan rapi di bagian kerah',
+    roleOrSegment: 'Bukti',
+    fasePacing: 'body',
+    indexRatio: 0.55,
+  });
+  assert.equal(pDetail.pillar, 'penjelasan_produk');
+  assert.equal(pDetail.prefersMode, 'detail');
+
+  const pClosingColor = classifyAffiliateStoryPillar({
+    text: 'Tersedia banyak pilihan warna menarik, buruan checkout di keranjang',
+    roleOrSegment: 'CTA',
+    fasePacing: 'closing',
+    isLastSlot: true,
+    indexRatio: 1.0,
+  });
+  assert.equal(pClosingColor.pillar, 'penutup');
+
+  const alignBrand = evaluatePillarVisualAlignment({
+    slotPillar: 'solusi_produk',
+    isPackagingHero: true,
+    brandVisibilityScore: 0.85,
+    contentCategory: 'kemasan',
+  });
+  const alignGenericBroll = evaluatePillarVisualAlignment({
+    slotPillar: 'solusi_produk',
+    isPackagingHero: false,
+    brandVisibilityScore: 0,
+    contentCategory: 'broll',
+  });
+  assert.ok(alignBrand.score > alignGenericBroll.score + 0.4);
+
+  const alignClosingVariant = evaluatePillarVisualAlignment({
+    slotPillar: 'penutup',
+    hasColorVariants: true,
+    textBlob: 'showcase pilihan warna lengkap',
+  });
+  const alignClosingInUse = evaluatePillarVisualAlignment({
+    slotPillar: 'penutup',
+    isProductInUse: true,
+    contentCategory: 'demo_pemakaian',
+  });
+  assert.ok(alignClosingVariant.isStrongMatch);
+  assert.ok(alignClosingInUse.isStrongMatch);
+
+  // 3. Core pillar beam search allows consecutive detail close-ups when narration explains multiple product details
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [
+      { isPriorityHeroSlot: true, pillar: 'penjelasan_produk', isCorePillar: true, preferDetail: true },
+      { isPriorityHeroSlot: true, pillar: 'penjelasan_produk', isCorePillar: true, preferDetail: true },
+    ],
+    scoredMatrix: [
+      [
+        { unitId: 10, videoId: 1, binKey: '1_b0', startSec: 0, durationSec: 2, score: 2.8, shotType: 'close-up', role: 'detail', pillarFitScore: 0.45 },
+        { unitId: 11, videoId: 2, binKey: '2_b0', startSec: 0, durationSec: 2, score: 2.1, shotType: 'wide', role: 'demo', pillarFitScore: -0.1 },
+      ],
+      [
+        { unitId: 12, videoId: 3, binKey: '3_b0', startSec: 0, durationSec: 2, score: 2.75, shotType: 'close-up', role: 'detail', pillarFitScore: 0.45 },
+        { unitId: 13, videoId: 2, binKey: '2_b1', startSec: 3, durationSec: 2, score: 2.2, shotType: 'wide', role: 'demo', pillarFitScore: -0.1 },
+      ],
+    ],
+    videoCount: 3,
+    hasDetailAndDemo: true,
+    enforceRoleQuota: true,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 10);
+  assert.equal(beam.chosenPerSlot[1].candidate.unitId, 12);
+});
+
+test('Fase 4: temporal activity direction (entry_approach vs exit_winddown) and unboxing reveal sequence', () => {
+  // 1. Model leaving frame / ending activity to turn off camera MUST be blocked even with high motion
+  const exitVerdict = evaluateVisualMomentUsability({
+    activity_phase: 'exit_winddown',
+    motion_score: 0.85,
+    sharpness_score: 0.72,
+    has_product_visible: true,
+    has_meaningful_activity: true,
+    event_label: 'model berjalan menjauh meninggalkan frame untuk mematikan kamera',
+  });
+  assert.equal(exitVerdict.usable, false);
+
+  const exitTextVerdict = evaluateVisualMomentUsability({
+    motion_score: 0.75,
+    event_label: 'menaruh kembali produk dan berjalan pergi meninggalkan frame',
+  });
+  assert.equal(exitTextVerdict.usable, false);
+
+  // 2. Model entering frame / approaching camera with product MUST be usable
+  const entryVerdict = evaluateVisualMomentUsability({
+    activity_phase: 'entry_approach',
+    motion_score: 0.68,
+    sharpness_score: 0.74,
+    has_product_visible: true,
+    has_meaningful_activity: true,
+    event_label: 'model masuk frame mendekati kamera sambil mengangkat produk',
+  });
+  assert.equal(entryVerdict.usable, true);
+
+  // 3. Unboxing sequence (sealed -> opening -> product + brand reveal) outscores random product shot for solusi_produk
+  const fullUnboxing = evaluatePillarVisualAlignment({
+    slotPillar: 'solusi_produk',
+    unboxingStage: 'full_unboxing_sequence',
+    isPackagingHero: true,
+    brandVisibilityScore: 0.88,
+    contentCategory: 'kemasan',
+  });
+  const randomShot = evaluatePillarVisualAlignment({
+    slotPillar: 'solusi_produk',
+    unboxingStage: 'none',
+    isPackagingHero: false,
+    brandVisibilityScore: 0.1,
+    contentCategory: 'broll',
+  });
+  assert.ok(fullUnboxing.isStrongMatch);
+  assert.ok(fullUnboxing.score > randomShot.score + 0.5);
+  assert.ok(randomShot.missingRequirementHint && randomShot.missingRequirementHint.length > 10);
+
+  // 4. End-to-end local planner test with mixed temporal phases & unboxing reveal
+  const campaign = makeLocalCampaign();
+  const video = {
+    id: 'vid_f4',
+    title: 'Lumina Serum',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'skrip.txt',
+    detail_files: ['detail_tekstur.mp4'],
+    demo_files: ['hook_dan_exit.mp4', 'unboxing_lumina.mp4', 'closing_pemakaian.mp4'],
+    umum_files: [],
+    detail_entry_ids: ['e_detail'],
+    demo_entry_ids: ['e_hook_exit', 'e_unbox', 'e_close'],
+    umum_entry_ids: [],
+    script_text:
+      'Kusam bikin gak pede? Kenalin Lumina Serum dengan kemasan segel resmi. Tekstur cairannya ringan cepat meresap. Pakai rutin setiap pagi untuk hasil glowing!',
+  } as unknown as LocalVideoRecord;
+
+  const entryHookExit = makeLocalEntry({
+    id: 'e_hook_exit',
+    campaign_id: campaign.id,
+    filename: 'hook_dan_exit.mp4',
+    bucket: 'demo',
+    durasi: 6.0,
+    usable: true,
+    visual_summary: 'model masuk frame lalu di akhir meninggalkan frame',
+    visual_events: [
+      {
+        start_frac: 0.0,
+        end_frac: 0.5,
+        apex_start_frac: 0.08,
+        apex_end_frac: 0.45,
+        event_label: 'model masuk frame mendekati kamera memegang serum',
+        shot_type: 'action',
+        polarity: 'problem',
+        motion_score: 0.72,
+        sharpness_score: 0.78,
+        activity_phase: 'entry_approach',
+        affiliate_pillar: 'hook',
+        is_scroll_stopper: true,
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+      {
+        start_frac: 0.52,
+        end_frac: 1.0,
+        event_label: 'model meninggalkan frame hendak mematikan kamera',
+        shot_type: 'wide',
+        polarity: 'neutral',
+        motion_score: 0.88,
+        sharpness_score: 0.7,
+        activity_phase: 'exit_winddown',
+        has_product_visible: true,
+        has_meaningful_activity: false,
+        usable: false,
+      },
+    ],
+  });
+
+  const entryUnbox = makeLocalEntry({
+    id: 'e_unbox',
+    campaign_id: campaign.id,
+    filename: 'unboxing_lumina.mp4',
+    bucket: 'demo',
+    durasi: 5.0,
+    usable: true,
+    is_packaging_hero: true,
+    is_unboxing_reveal: true,
+    brand_visibility_score: 0.9,
+    visible_text_ocr: ['Lumina', 'Serum'],
+    visual_summary: 'buka kemasan kotak tersegel hingga botol Lumina Serum terlihat',
+    visual_events: [
+      {
+        start_frac: 0.0,
+        end_frac: 1.0,
+        apex_start_frac: 0.15,
+        apex_end_frac: 0.9,
+        event_label: 'proses unboxing buka segel kotak hingga merek Lumina terlihat',
+        shot_type: 'medium',
+        polarity: 'process',
+        motion_score: 0.58,
+        sharpness_score: 0.82,
+        activity_phase: 'active_process',
+        unboxing_stage: 'full_unboxing_sequence',
+        affiliate_pillar: 'solusi_produk',
+        is_unboxing_reveal: true,
+        is_packaging_hero: true,
+        brand_visibility_score: 0.9,
+        visible_text_ocr: ['Lumina', 'Serum'],
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+    ],
+  });
+
+  const entryDetail = makeLocalEntry({
+    id: 'e_detail',
+    campaign_id: campaign.id,
+    filename: 'detail_tekstur.mp4',
+    bucket: 'detail',
+    durasi: 4.0,
+    usable: true,
+    macro_detail_quality: 0.88,
+    visual_summary: 'close-up tekstur cairan serum ringan di pipet',
+    visual_events: [
+      {
+        start_frac: 0.0,
+        end_frac: 1.0,
+        event_label: 'close up tekstur cairan serum ringan dan pipet',
+        shot_type: 'close-up',
+        polarity: 'process',
+        motion_score: 0.3,
+        sharpness_score: 0.88,
+        macro_detail_quality: 0.88,
+        content_category: 'detail_produk',
+        affiliate_pillar: 'penjelasan_produk',
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+    ],
+  });
+
+  const entryClosing = makeLocalEntry({
+    id: 'e_close',
+    campaign_id: campaign.id,
+    filename: 'closing_pemakaian.mp4',
+    bucket: 'demo',
+    durasi: 4.0,
+    usable: true,
+    visual_summary: 'model mengoleskan serum ke wajah tersenyum puas',
+    visual_events: [
+      {
+        start_frac: 0.0,
+        end_frac: 1.0,
+        event_label: 'model memakai serum di wajah hasil glowing',
+        shot_type: 'medium',
+        polarity: 'payoff',
+        motion_score: 0.52,
+        sharpness_score: 0.82,
+        activity_phase: 'climax_peak',
+        is_product_in_use: true,
+        content_category: 'demo_pemakaian',
+        affiliate_pillar: 'penutup',
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+    ],
+  });
+
+  const srtText = [
+    '1\n00:00:00,000 --> 00:00:02,200\nKusam bikin gak pede?',
+    '2\n00:00:02,200 --> 00:00:05,200\nKenalin Lumina Serum dengan kemasan segel resmi.',
+    '3\n00:00:05,200 --> 00:00:08,200\nTekstur cairannya ringan cepat meresap.',
+    '4\n00:00:08,200 --> 00:00:11,500\nPakai rutin setiap pagi untuk hasil glowing!',
+  ].join('\n\n');
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 11.5,
+    scriptText: video.script_text!,
+    srtText,
+    sourceEntries: [entryHookExit, entryUnbox, entryDetail, entryClosing],
+    bgmFiles: [],
+  });
+
+  assert.equal(rencana.slot.length, 4);
+  // Hook selects entry_approach window (< 3.0s) and NEVER enters exit_winddown (>= 3.12s)
+  assert.equal(rencana.slot[0].video_file, 'hook_dan_exit.mp4');
+  assert.ok(rencana.slot[0].sumber_mulai < 2.5, `Hook must not pick exit_winddown, got ${rencana.slot[0].sumber_mulai}`);
+  // Solusi selects unboxing_lumina.mp4
+  assert.equal(rencana.slot[1].video_file, 'unboxing_lumina.mp4');
+  // Detail selects detail_tekstur.mp4
+  assert.equal(rencana.slot[2].video_file, 'detail_tekstur.mp4');
+  // Closing selects closing_pemakaian.mp4
+  assert.equal(rencana.slot[3].video_file, 'closing_pemakaian.mp4');
+});
+
+test('Fase 5: VisualRequirementContract enforces Hook scroll-stoppers, exact part close-ups, and Honest Gap reporting', () => {
+  // 1. Hook scroll-stopper contract prioritizes high scroll_stop_score + entry_approach over calm static clip
+  const hookContract = {
+    pillar: 'hook',
+    strictness: 'strict' as const,
+    required_visual_proof: 'Model masuk frame langsung memperlihatkan kontras masalah',
+    hook_scroll_stop_criteria: ['entry_approach', 'gerakan_dinamis_cepat'],
+  };
+  const strongHook = evaluateContractVisualMatch(hookContract, {
+    isScrollStopper: true,
+    scrollStopScore: 0.92,
+    activityPhase: 'entry_approach',
+    motionScore: 0.78,
+    shotType: 'action',
+  });
+  const weakHook = evaluateContractVisualMatch(hookContract, {
+    isScrollStopper: false,
+    scrollStopScore: 0.15,
+    activityPhase: 'active_process',
+    motionScore: 0.12,
+    shotType: 'medium',
+  });
+  assert.equal(strongHook.meetsContract, true);
+  assert.equal(weakHook.meetsContract, false);
+  assert.ok(weakHook.gapHint && weakHook.gapHint.includes('Hook scroll-stopper'));
+  assert.ok(strongHook.score > weakHook.score + 0.5);
+
+  // 2. Specific part matching ("jahitan", "kerah") beats generic detail clip
+  const partContract = {
+    pillar: 'penjelasan_produk',
+    strictness: 'strict' as const,
+    required_visual_proof: 'Close-up jahitan rapi di bagian kerah baju',
+    required_parts: ['jahitan', 'kerah'],
+    preferred_shot_scale: 'close-up',
+  };
+  const exactPart = evaluateContractVisualMatch(partContract, {
+    shotType: 'close-up',
+    role: 'detail',
+    macroDetailQuality: 0.86,
+    visibleParts: ['jahitan', 'kerah', 'kancing'],
+    eventLabel: 'close-up jahitan rapi pada bagian kerah',
+  });
+  const wrongPart = evaluateContractVisualMatch(partContract, {
+    shotType: 'wide',
+    role: 'demo',
+    macroDetailQuality: 0.2,
+    visibleParts: ['lengan'],
+    eventLabel: 'model berdiri jauh memperlihatkan lengan',
+  });
+  assert.equal(exactPart.meetsContract, true);
+  assert.deepEqual(exactPart.matchedParts, ['jahitan', 'kerah']);
+  assert.equal(wrongPart.meetsContract, false);
+  assert.ok(wrongPart.gapHint && wrongPart.gapHint.includes('jahitan'));
+
+  // 3. Honest Gap in local planner when footage lacks unboxing & scroll-stopper Hook
+  const campaign = makeLocalCampaign();
+  const video = {
+    id: 'vid_gap',
+    title: 'Kemeja Linen',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'skrip.txt',
+    detail_files: ['generic_kain.mp4'],
+    demo_files: ['static_berdiri.mp4'],
+    umum_files: [],
+    detail_entry_ids: ['e_gen_kain'],
+    demo_entry_ids: ['e_stat'],
+    umum_entry_ids: [],
+    script_text:
+      'Baju gampang kusut? Kenalin Kemeja Linen dari kemasan segel resmi. Lihat jahitan kerah yang super rapi.',
+  } as unknown as LocalVideoRecord;
+
+  const entryStatic = makeLocalEntry({
+    id: 'e_stat',
+    filename: 'static_berdiri.mp4',
+    bucket: 'demo',
+    durasi: 5.0,
+    usable: true,
+    visual_events: [
+      {
+        start_frac: 0,
+        end_frac: 1,
+        event_label: 'model berdiri diam memegang baju tanpa aksi',
+        shot_type: 'medium',
+        polarity: 'neutral',
+        motion_score: 0.14,
+        is_scroll_stopper: false,
+        scroll_stop_score: 0.1,
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+    ],
+  });
+
+  const entryGenericKain = makeLocalEntry({
+    id: 'e_gen_kain',
+    filename: 'generic_kain.mp4',
+    bucket: 'detail',
+    durasi: 5.0,
+    usable: true,
+    visual_events: [
+      {
+        start_frac: 0,
+        end_frac: 1,
+        event_label: 'permukaan kain polos tanpa detail khusus',
+        shot_type: 'medium',
+        polarity: 'process',
+        motion_score: 0.25,
+        macro_detail_quality: 0.3,
+        visible_parts: ['permukaan_kain'],
+        has_product_visible: true,
+        has_meaningful_activity: true,
+        usable: true,
+      },
+    ],
+  });
+
+  const srt = [
+    '1\n00:00:00,000 --> 00:00:02,500\nBaju gampang kusut?',
+    '2\n00:00:02,500 --> 00:00:05,500\nKenalin Kemeja Linen dari kemasan segel resmi.',
+    '3\n00:00:05,500 --> 00:00:08,500\nLihat jahitan kerah yang super rapi.',
+  ].join('\n\n');
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 8.5,
+    scriptText: video.script_text!,
+    srtText: srt,
+    sourceEntries: [entryStatic, entryGenericKain],
+    bgmFiles: [],
+  });
+
+  // Honest gap flags and hints must be emitted instead of silently claiming a valid match
+  assert.ok(rencana.slot.some((s) => s.unmatched_visual_gap === true));
+  assert.ok(
+    Array.isArray(rencana.ringkasan?.missing_clip_hints) &&
+      rencana.ringkasan!.missing_clip_hints!.length > 0
+  );
+});
+
+test('Fase 6: Four Critical Visual Anchors (HOOK, SOLUSI_PRODUK, DETAIL_PRODUK, CTA) strict validation & audit summary', () => {
+  assert.equal(resolveFourAnchorType({ slotIdx: 0, totalSlots: 5, pillar: 'hook' }), 'HOOK');
+  assert.equal(resolveFourAnchorType({ slotIdx: 1, totalSlots: 5, pillar: 'solusi_produk' }), 'SOLUSI_PRODUK');
+  assert.equal(resolveFourAnchorType({ slotIdx: 2, totalSlots: 5, pillar: 'penjelasan_produk' }), 'DETAIL_PRODUK');
+  assert.equal(resolveFourAnchorType({ slotIdx: 3, totalSlots: 5, pillar: 'broll', peranAlur: 'Transisi' }), 'PENDUKUNG');
+  assert.equal(resolveFourAnchorType({ slotIdx: 4, totalSlots: 5, pillar: 'penutup' }), 'CTA');
+
+  // Strict DETAIL_PRODUK allows demo footage ONLY when it supports the feature/detail, rejects generic broll
+  const detailDemoOk = evaluateContractVisualMatch(
+    { pillar: 'penjelasan_produk', strictness: 'strict', required_parts: ['jahitan'] },
+    { role: 'demo', isProductInUse: true, visibleParts: ['jahitan'], shotType: 'close-up' }
+  );
+  assert.equal(detailDemoOk.meetsContract, true);
+
+  const detailGenericBad = evaluateContractVisualMatch(
+    { pillar: 'penjelasan_produk', strictness: 'strict' },
+    { role: 'umum', shotType: 'wide', macroDetailQuality: 0.15, contentCategory: 'broll' }
+  );
+  assert.equal(detailGenericBad.meetsContract, false);
+
+  // Strict CTA rejects problem clips and accepts color/size variants or product in use
+  const ctaProblemBad = evaluateContractVisualMatch(
+    { pillar: 'penutup', strictness: 'strict' },
+    { contentCategory: 'masalah', role: 'demo' }
+  );
+  assert.equal(ctaProblemBad.meetsContract, false);
+
+  const ctaSizeColorOk = evaluateContractVisualMatch(
+    { pillar: 'penutup', strictness: 'strict' },
+    { hasColorVariants: true, eventLabel: 'pilihan warna dan ukuran lengkap tersedia', role: 'detail' }
+  );
+  assert.equal(ctaSizeColorOk.meetsContract, true);
+
+  // Audit summary reports all 4 anchors clearly and leaves PENDUKUNG flexible
+  const auditPass = buildFourAnchorsAuditSummary([
+    { indeks: 0, anchor_type: 'HOOK', anchor_status: 'valid' },
+    { indeks: 1, anchor_type: 'SOLUSI_PRODUK', anchor_status: 'valid' },
+    { indeks: 2, anchor_type: 'DETAIL_PRODUK', anchor_status: 'valid' },
+    { indeks: 3, anchor_type: 'PENDUKUNG', anchor_status: 'fleksibel' },
+    { indeks: 4, anchor_type: 'CTA', anchor_status: 'valid' },
+  ]);
+  assert.equal(auditPass.semua_anchor_valid, true);
+  assert.equal(auditPass.skor, 100);
+
+  const auditFail = buildFourAnchorsAuditSummary([
+    { indeks: 0, anchor_type: 'HOOK', anchor_status: 'valid' },
+    { indeks: 1, anchor_type: 'SOLUSI_PRODUK', anchor_status: 'perlu_perbaikan', unmatched_visual_gap: true, gap_hint: 'Butuh klip unboxing & merek' },
+    { indeks: 2, anchor_type: 'DETAIL_PRODUK', anchor_status: 'valid' },
+    { indeks: 3, anchor_type: 'CTA', anchor_status: 'valid' },
+  ]);
+  assert.equal(auditFail.semua_anchor_valid, false);
+  assert.equal(auditFail.skor, 75);
+  assert.equal(auditFail.ringkasan.SOLUSI_PRODUK, 'perlu_perbaikan');
+  assert.deepEqual(auditFail.slot_bermasalah, [1]);
+});
+
+
+
+
+
+

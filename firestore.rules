@@ -1,0 +1,479 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateKey(dateStr) {
+      return dateStr is string && dateStr.size() == 10 && dateStr.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidTimeBlock(blockStr) {
+      return blockStr is string && blockStr.size() == 13 && blockStr.matches('^\\d{2}:\\d{2} - \\d{2}:\\d{2}$');
+    }
+
+    function isVerifiedEmailUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0;
+    }
+
+    function isVerifiedPhoneUser() {
+      return isSignedIn()
+        && request.auth.token.firebase.sign_in_provider == 'phone'
+        && request.auth.token.phone_number is string
+        && request.auth.token.phone_number.size() > 0;
+    }
+
+    function isVerifiedAuth() {
+      return isVerifiedEmailUser() || isVerifiedPhoneUser();
+    }
+
+    function isSuperAdminEmail() {
+      return isVerifiedEmailUser()
+        && request.auth.token.email.lower() == 'multigunafurniture@gmail.com';
+    }
+
+    function isAdmin() {
+      return isSuperAdminEmail()
+        || (isVerifiedAuth() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptNumberRange(data, field, minVal, maxVal) {
+      return !(field in data) || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptNullableNumber(data, field) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= 0);
+    }
+
+    function isOptNullableString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function matchesCallerIdentifier(preData) {
+      return (preData.identifierType == 'email' && isVerifiedEmailUser() && preData.identifier == request.auth.token.email.lower())
+        || (preData.identifierType == 'phone' && isVerifiedPhoneUser() && preData.identifier == request.auth.token.phone_number);
+    }
+
+    function hasActiveLicense(userId) {
+      return isAdmin()
+        || (
+          exists(/databases/$(database)/documents/licenses/$(userId))
+          && get(/databases/$(database)/documents/licenses/$(userId)).data.status == 'Active'
+          && (
+            get(/databases/$(database)/documents/licenses/$(userId)).data.plan == 'lifetime'
+            || !('expiresAt' in get(/databases/$(database)/documents/licenses/$(userId)).data)
+            || get(/databases/$(database)/documents/licenses/$(userId)).data.expiresAt == null
+            || get(/databases/$(database)/documents/licenses/$(userId)).data.expiresAt > request.time.toMillis()
+          )
+        );
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId'])
+        && data.keys().hasOnly(['userId', 'email', 'phoneNumber', 'displayName', 'photoURL', 'updatedAt'])
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isOptString(data, 'email', 256)
+        && isOptString(data, 'phoneNumber', 32)
+        && isOptString(data, 'displayName', 128)
+        && isOptString(data, 'photoURL', 512)
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    function isValidUserSetting(data, userId) {
+      return data.keys().hasAll(['userId'])
+        && data.keys().hasOnly(['userId', 'apiKey', 'settings', 'profiles', 'updatedAt'])
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isOptString(data, 'apiKey', 512)
+        && (!('settings' in data) || data.settings is map)
+        && (!('profiles' in data) || (data.profiles is list && data.profiles.size() <= 10))
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    function isValidHistoryItem(data, userId, sessionId) {
+      return data.keys().hasAll(['id', 'userId', 'timestamp', 'productName'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'productId', 'timestamp', 'productName', 'category',
+          'scriptCount', 'durationSeconds', 'config', 'productBrief', 'scripts', 'updatedAt'
+        ])
+        && data.id == sessionId
+        && data.userId == userId
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && isOptString(data, 'productId', 128)
+        && data.timestamp is number
+        && data.productName is string && data.productName.size() <= 256
+        && isOptString(data, 'category', 128)
+        && (!('scriptCount' in data) || data.scriptCount is number)
+        && (!('durationSeconds' in data) || data.durationSeconds is number)
+        && (!('config' in data) || data.config is map)
+        && (!('productBrief' in data) || data.productBrief is map)
+        && (!('scripts' in data) || (data.scripts is list && data.scripts.size() <= 35))
+        && isOptString(data, 'updatedAt', 64);
+    }
+
+    function isValidProductLibraryItem(data, userId, productId) {
+      return data.keys().hasAll(['productId', 'userId', 'name', 'updatedAt'])
+        && data.keys().hasOnly([
+          'productId', 'userId', 'name', 'category', 'sourceUrl',
+          'productBrief', 'defaultSettings', 'photos', 'createdAt', 'updatedAt'
+        ])
+        && data.productId == productId
+        && data.userId == userId
+        && isValidId(data.productId)
+        && isValidId(data.userId)
+        && data.name is string && data.name.size() > 0 && data.name.size() <= 256
+        && isOptString(data, 'category', 128)
+        && isOptString(data, 'sourceUrl', 1024)
+        && (!('productBrief' in data) || data.productBrief is map)
+        && (!('defaultSettings' in data) || data.defaultSettings is map)
+        && (!('photos' in data) || (data.photos is list && data.photos.size() <= 6))
+        && isOptNumberRange(data, 'createdAt', 0, 9999999999999)
+        && data.updatedAt is number && data.updatedAt >= 0;
+    }
+
+    function isValidAnalyticsIntegration(ana) {
+      return ana is map
+        && ana.keys().hasAll(['platform', 'last_synced', 'metrics'])
+        && ana.keys().hasOnly(['platform', 'last_synced', 'metrics', 'external_id', 'post_url'])
+        && ana.platform in ['tiktok', 'instagram', 'youtube']
+        && ana.last_synced is string && ana.last_synced.size() <= 64
+        && isOptString(ana, 'external_id', 256)
+        && isOptString(ana, 'post_url', 512)
+        && ana.metrics is map
+        && ana.metrics.keys().hasAll(['views', 'engagement_rate', 'conversion_clicks'])
+        && ana.metrics.keys().hasOnly(['views', 'engagement_rate', 'conversion_clicks'])
+        && ana.metrics.views is number && ana.metrics.views >= 0 && ana.metrics.views <= 1000000000
+        && ana.metrics.engagement_rate is number && ana.metrics.engagement_rate >= 0 && ana.metrics.engagement_rate <= 100
+        && ana.metrics.conversion_clicks is number && ana.metrics.conversion_clicks >= 0 && ana.metrics.conversion_clicks <= 1000000000;
+    }
+
+    function isValidFocusScheduleTask(data, userId, scheduleId) {
+      return data.keys().hasAll([
+          'schedule_id', 'userId', 'content_id', 'product_title',
+          'scheduled_date', 'time_block', 'kanban_status',
+          'focus_session_status', 'habit_streak_count', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'schedule_id', 'userId', 'content_id', 'content_mode', 'product_title',
+          'task_category', 'scheduled_date', 'time_block', 'kanban_status',
+          'focus_session_status', 'habit_streak_count', 'focus_duration_minutes',
+          'analytics_integration', 'createdAt', 'updatedAt'
+        ])
+        && data.schedule_id == scheduleId
+        && data.userId == userId
+        && isValidId(data.schedule_id)
+        && isValidId(data.userId)
+        && isValidId(data.content_id)
+        && (!('content_mode' in data) || data.content_mode in ['affiliate', 'creator'])
+        && data.product_title is string && data.product_title.size() > 0 && data.product_title.size() <= 256
+        && (!('task_category' in data) || data.task_category in ['riset', 'produksi_batch', 'rekam_teleprompter', 'edit_publish'])
+        && isValidDateKey(data.scheduled_date)
+        && isValidTimeBlock(data.time_block)
+        && data.kanban_status in ['todo', 'in_progress', 'done']
+        && data.focus_session_status in ['idle', 'active', 'completed', 'interrupted']
+        && data.habit_streak_count is number && data.habit_streak_count >= 0 && data.habit_streak_count <= 36500
+        && isOptNumberRange(data, 'focus_duration_minutes', 1, 240)
+        && (!('analytics_integration' in data) || data.analytics_integration == null || isValidAnalyticsIntegration(data.analytics_integration))
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidFocusHabitSummary(data, userId, dateKey) {
+      return data.keys().hasAll([
+          'dateKey', 'userId', 'completed_blocks', 'completed_focus_minutes',
+          'habit_streak_count', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'dateKey', 'userId', 'completed_blocks', 'completed_focus_minutes',
+          'habit_streak_count', 'updatedAt'
+        ])
+        && data.dateKey == dateKey
+        && data.userId == userId
+        && isValidDateKey(data.dateKey)
+        && isValidId(data.userId)
+        && data.completed_blocks is number && data.completed_blocks >= 0 && data.completed_blocks <= 48
+        && data.completed_focus_minutes is number && data.completed_focus_minutes >= 0 && data.completed_focus_minutes <= 1440
+        && data.habit_streak_count is number && data.habit_streak_count >= 0 && data.habit_streak_count <= 36500
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidFocusPlatformConnector(data, userId, platformId) {
+      return data.keys().hasAll(['platform', 'userId', 'enabled', 'hasToken', 'updatedAt'])
+        && data.keys().hasOnly([
+          'platform', 'userId', 'enabled', 'accountHandle', 'targetId',
+          'webhookUrl', 'hasToken', 'tokenHint', 'autoSyncEnabled',
+          'syncIntervalMinutes', 'lastSynced', 'lastStatus', 'updatedAt'
+        ])
+        && data.platform == platformId
+        && data.platform in ['tiktok', 'instagram', 'youtube', 'webhook']
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.enabled is bool
+        && data.hasToken is bool
+        && isOptString(data, 'accountHandle', 128)
+        && isOptString(data, 'targetId', 256)
+        && isOptString(data, 'webhookUrl', 512)
+        && isOptString(data, 'tokenHint', 32)
+        && isOptBool(data, 'autoSyncEnabled')
+        && isOptNumberRange(data, 'syncIntervalMinutes', 5, 1440)
+        && isOptString(data, 'lastSynced', 64)
+        && isOptString(data, 'lastStatus', 128)
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidUserLicense(data, userId) {
+      return data.keys().hasAll(['userId', 'authProvider', 'status', 'plan', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'email', 'phoneNumber', 'displayName', 'photoURL',
+          'authProvider', 'status', 'plan', 'role', 'expiresAt',
+          'notes', 'activatedBy', 'preRegKey', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.authProvider in ['google', 'phone']
+        && data.status in ['Active', 'Pending', 'Blocked']
+        && data.plan in ['trial', 'monthly', 'yearly', 'lifetime', 'custom']
+        && data.role in ['user', 'admin']
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && isOptString(data, 'email', 256)
+        && isOptString(data, 'phoneNumber', 32)
+        && isOptString(data, 'displayName', 128)
+        && isOptString(data, 'photoURL', 512)
+        && isOptNullableNumber(data, 'expiresAt')
+        && isOptString(data, 'notes', 500)
+        && isOptString(data, 'activatedBy', 256)
+        && isOptNullableString(data, 'preRegKey', 128);
+    }
+
+    function isValidPreRegistration(data, lookupKey) {
+      return data.keys().hasAll(['lookupKey', 'identifier', 'identifierType', 'status', 'plan', 'createdBy', 'updatedAt'])
+        && data.keys().hasOnly([
+          'lookupKey', 'identifier', 'identifierType', 'customerName',
+          'status', 'plan', 'expiresAt', 'notes', 'createdBy', 'claimedByUid', 'updatedAt'
+        ])
+        && data.lookupKey == lookupKey
+        && isValidId(data.lookupKey)
+        && data.identifier is string && data.identifier.size() > 0 && data.identifier.size() <= 256
+        && data.identifierType in ['email', 'phone']
+        && data.status in ['Active', 'Pending', 'Blocked']
+        && data.plan in ['monthly', 'yearly', 'lifetime', 'custom']
+        && data.createdBy is string && data.createdBy.size() > 0 && data.createdBy.size() <= 256
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && isOptString(data, 'customerName', 128)
+        && isOptNullableNumber(data, 'expiresAt')
+        && isOptString(data, 'notes', 500)
+        && isOptNullableString(data, 'claimedByUid', 128);
+    }
+
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['userId', 'email', 'addedBy', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'email', 'addedBy', 'updatedAt'])
+        && data.userId == adminUid
+        && isValidId(data.userId)
+        && data.email is string && data.email.size() > 0 && data.email.size() <= 256
+        && data.addedBy is string && data.addedBy.size() > 0 && data.addedBy.size() <= 256
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function canClaimPreRegistration(userId, data) {
+      return ('preRegKey' in data)
+        && data.preRegKey is string
+        && isValidId(data.preRegKey)
+        && exists(/databases/$(database)/documents/pre_registrations/$(data.preRegKey))
+        && get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data.claimedByUid == null
+        && matchesCallerIdentifier(get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data)
+        && data.status == get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data.status
+        && data.plan == get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data.plan
+        && (
+          (!('expiresAt' in data) && !('expiresAt' in get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data))
+          || (data.expiresAt == get(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data.expiresAt)
+        )
+        && getAfter(/databases/$(database)/documents/pre_registrations/$(data.preRegKey)).data.claimedByUid == userId;
+    }
+
+    // Connection testing endpoint
+    match /test/{docId} {
+      allow get: if isValidId(docId);
+    }
+
+    // Delegated admins registry
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isSuperAdminEmail();
+      allow create, update: if isValidId(adminUid) && isAdmin() && isValidAdminRecord(incoming(), adminUid);
+      allow delete: if isValidId(adminUid) && isSuperAdminEmail();
+    }
+
+    // Commercial User Licenses (Authoritative status, plan, expiry)
+    match /licenses/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      allow list: if isSuperAdminEmail();
+
+      allow create: if isValidId(userId) && isValidUserLicense(incoming(), userId) && (
+        isAdmin()
+        || (
+          isOwner(userId) && isVerifiedAuth() && (
+            (isSuperAdminEmail() && incoming().status == 'Active' && incoming().plan == 'lifetime' && incoming().role == 'admin')
+            || (
+              incoming().role == 'user' && (
+                (incoming().status == 'Pending' && incoming().plan == 'trial' && (!('expiresAt' in incoming()) || incoming().expiresAt == null))
+                || canClaimPreRegistration(userId, incoming())
+              )
+            )
+          )
+        )
+      );
+
+      allow update: if isValidId(userId) && isValidUserLicense(incoming(), userId) && (
+        isAdmin()
+        || (
+          isOwner(userId)
+          && isVerifiedAuth()
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().status == existing().status
+          && incoming().plan == existing().plan
+          && incoming().role == existing().role
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'email', 'phoneNumber', 'updatedAt'])
+        )
+      );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // Admin Pre-Registrations
+    match /pre_registrations/{lookupKey} {
+      allow get: if isValidId(lookupKey) && (
+        isAdmin()
+        || (isVerifiedAuth() && matchesCallerIdentifier(existing()))
+      );
+      allow list: if isSuperAdminEmail();
+      allow create: if isValidId(lookupKey) && isAdmin() && isValidPreRegistration(incoming(), lookupKey);
+      allow update: if isValidId(lookupKey) && isValidPreRegistration(incoming(), lookupKey) && (
+        isAdmin()
+        || (
+          isVerifiedAuth()
+          && existing().claimedByUid == null
+          && matchesCallerIdentifier(existing())
+          && incoming().claimedByUid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['claimedByUid', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(lookupKey) && isAdmin();
+    }
+
+    // User Profiles, Private Settings, Script History & FocusFlow Expansion Suite
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      allow list: if isSuperAdminEmail() || (isVerifiedAuth() && existing().userId == request.auth.uid);
+      allow create: if isValidId(userId) && isValidUserProfile(incoming(), userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      allow update: if isValidId(userId) && isValidUserProfile(incoming(), userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && incoming().userId == existing().userId));
+      allow delete: if isValidId(userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+
+      match /settings/{settingId} {
+        allow get: if isValidId(userId) && isValidId(settingId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create, update: if isValidId(userId) && isValidId(settingId) && isValidUserSetting(incoming(), userId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow delete: if isValidId(userId) && isValidId(settingId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+      }
+
+      match /history/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create, update: if isValidId(userId) && isValidId(sessionId) && isValidHistoryItem(incoming(), userId, sessionId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow delete: if isValidId(userId) && isValidId(sessionId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(userId) && isValidId(productId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create, update: if isValidId(userId) && isValidId(productId) && isValidProductLibraryItem(incoming(), userId, productId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+        allow delete: if isValidId(userId) && isValidId(productId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth() && hasActiveLicense(userId)));
+      }
+
+      // FocusFlow Module 1 & 2 & 3: Time-Blocked Production Tasks + Analytics Sync
+      match /focus_tasks/{scheduleId} {
+        allow get: if isValidId(userId) && isValidId(scheduleId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create: if isValidId(userId) && isValidId(scheduleId)
+          && isValidFocusScheduleTask(incoming(), userId, scheduleId)
+          && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow update: if isValidId(userId) && isValidId(scheduleId)
+          && isValidFocusScheduleTask(incoming(), userId, scheduleId)
+          && incoming().userId == existing().userId
+          && incoming().schedule_id == existing().schedule_id
+          && incoming().createdAt == existing().createdAt
+          && (
+            isAdmin()
+            || (
+              isOwner(userId)
+              && isVerifiedAuth()
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'content_id', 'content_mode', 'product_title', 'task_category',
+                'scheduled_date', 'time_block', 'kanban_status', 'focus_session_status',
+                'habit_streak_count', 'focus_duration_minutes', 'analytics_integration', 'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(scheduleId) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      }
+
+      // FocusFlow Module 1: Daily Habit Streaks
+      match /focus_habits/{dateKey} {
+        allow get: if isValidId(userId) && isValidDateKey(dateKey) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create, update: if isValidId(userId) && isValidDateKey(dateKey)
+          && isValidFocusHabitSummary(incoming(), userId, dateKey)
+          && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow delete: if isValidId(userId) && isValidDateKey(dateKey) && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      }
+
+      // FocusFlow Module 3: Zero-Code Platform Connectors (Metadata only, owner-isolated)
+      match /focus_connectors/{platformId} {
+        allow get: if isValidId(userId) && platformId in ['tiktok', 'instagram', 'youtube', 'webhook'] && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow list: if isValidId(userId) && (isSuperAdminEmail() || (isOwner(userId) && isVerifiedAuth() && existing().userId == request.auth.uid));
+        allow create, update: if isValidId(userId) && platformId in ['tiktok', 'instagram', 'youtube', 'webhook']
+          && isValidFocusPlatformConnector(incoming(), userId, platformId)
+          && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+        allow delete: if isValidId(userId) && platformId in ['tiktok', 'instagram', 'youtube', 'webhook'] && (isAdmin() || (isOwner(userId) && isVerifiedAuth()));
+      }
+    }
+  }
+}

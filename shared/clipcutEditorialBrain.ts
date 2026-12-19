@@ -1,0 +1,2279 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Unified Pro Editorial Brain shared across Local Mode (Web / Capacitor Android)
+ * and Server Mode (Express / FFmpeg).
+ *
+ * Covers:
+ * 1. Hard Empty / Idle / No-Product / Camera-Setup Moment Gate
+ * 2. True Footage Shortage Evaluator (eliminates false "Stok footage lebih pendek" warnings on sliced long footage)
+ * 3. Unified Global Beam Search Selection (collision-free slicing, dHash dedup, hero reservation, Demo/Detail balance, shot continuity)
+ * 4. Unified Pro Vision & Director Critique Prompt Builders
+ */
+
+export const CURRENT_EDITORIAL_VISION_VERSION = 6;
+
+export type EmptyMomentType =
+  | 'empty_background'
+  | 'empty_transition'
+  | 'camera_setup_walk'
+  | 'idle_waiting'
+  | 'blur_black_blocked'
+  | 'none';
+
+export type ActivityTemporalPhase =
+  | 'entry_approach'
+  | 'active_process'
+  | 'climax_peak'
+  | 'exit_winddown'
+  | 'unknown';
+
+export type UnboxingStage =
+  | 'sealed_package'
+  | 'opening_process'
+  | 'product_reveal'
+  | 'full_unboxing_sequence'
+  | 'none';
+
+export interface MomentUsabilityInput {
+  usable?: boolean | null;
+  manual_usable_override?: boolean | null;
+  bucket?: string | null;
+  is_black?: boolean | null;
+  is_blurry?: boolean | null;
+  is_frozen?: boolean | null;
+  freeze_ratio?: number | null;
+  motion_score?: number | null;
+  sharpness_score?: number | null;
+  sharpness_center?: number | null;
+  edge_density?: number | null;
+  macro_detail_quality?: number | null;
+  avg_luma?: number | null;
+  empty_moment_type?: EmptyMomentType | string | null;
+  has_product_visible?: boolean | null;
+  has_meaningful_activity?: boolean | null;
+  human_presence?: string | null;
+  is_packaging_hero?: boolean | null;
+  brand_visibility_score?: number | null;
+  visible_text_ocr?: string[] | null;
+  event_label?: string | null;
+  visual_summary?: string | null;
+  unusable_reason?: string | null;
+  activity_phase?: ActivityTemporalPhase | string | null;
+}
+
+export interface MomentUsabilityVerdict {
+  usable: boolean;
+  reason: string | null;
+  emptyType: EmptyMomentType;
+}
+
+const EMPTY_SCENE_TEXT_RE =
+  /\b(kamar\s*kosong|ruangan\s*kosong|latar\s*kosong|background\s*kosong|meja\s*kosong|tembok\s*kosong|dinding\s*kosong|kursi\s*kosong|tidak\s*ada\s*(aktivitas|orang|produk|objek|kegiatan|subjek)|tanpa\s*(aktivitas|produk|orang|subjek|isi)|belum\s*ada\s*(orang|aktivitas|produk)|menyalakan\s*kamera|mematikan\s*kamera|nyalakan\s*kamera|matikan\s*kamera|pencet\s*(?:tombol\s*)?rekam|menaruh\s*tripod|mengatur\s*tripod|jalan\s*(?:mendekat|menjauh)(?:i)?\s*kamera|keluar\s*frame|masuk\s*frame\s*kosong|frame\s*kosong|layar\s*kosong|blank\s*screen|blur\s*parah|gelap\s*total|menutup\s*lensa|lantai\s*kosong|transisi\s*kosong|panning\s*kosong|whip\s*pan|kamera\s*bergeser|menggeser\s*kamera|ganti\s*posisi|ganti\s*angle|berjalan\s*antar|menyiapkan\s*produk|tangan\s*lewat|menata\s*kamera|jeda\s*kosong|layar\s*transisi|out\s*of\s*focus|kabur\s*bergerak)\b/i;
+
+const EXIT_WINDDOWN_TEXT_RE =
+  /\b(meninggalkan\s*frame|keluar\s*dari\s*frame|berjalan\s*pergi|jalan\s*menjauh|membalikkan\s*badan\s*pergi|mengakhiri\s*aktivitas|selesai\s*rekam|hendak\s*mematikan\s*kamera|mau\s*matikan\s*kamera|menutup\s*rekaman|meletakkan\s*kembali\s*produk|menaruh\s*kembali\s*produk|membereskan\s*barang|mengemasi\s*alat)\b/i;
+
+export function normalizeActivityTemporalPhase(raw: unknown): ActivityTemporalPhase {
+  const s = String(raw || '').trim().toLowerCase();
+  if (
+    s === 'entry_approach' ||
+    s === 'active_process' ||
+    s === 'climax_peak' ||
+    s === 'exit_winddown'
+  ) {
+    return s;
+  }
+  return 'unknown';
+}
+
+export function normalizeUnboxingStage(raw: unknown): UnboxingStage {
+  const s = String(raw || '').trim().toLowerCase();
+  if (
+    s === 'sealed_package' ||
+    s === 'opening_process' ||
+    s === 'product_reveal' ||
+    s === 'full_unboxing_sequence'
+  ) {
+    return s;
+  }
+  return 'none';
+}
+
+export function normalizeEmptyMomentType(raw: unknown): EmptyMomentType {
+  const s = String(raw || '').trim().toLowerCase();
+  if (
+    s === 'empty_background' ||
+    s === 'empty_transition' ||
+    s === 'camera_setup_walk' ||
+    s === 'idle_waiting' ||
+    s === 'blur_black_blocked'
+  ) {
+    return s;
+  }
+  return 'none';
+}
+
+/**
+ * Evaluates whether a video clip or sub-moment is strictly fit for broadcast.
+ * Rejects empty rooms/backgrounds, idle waiting, camera setup walks, blurred/black/frozen clips,
+ * and frames confirmed to have neither product visibility nor meaningful human/product activity.
+ */
+export function evaluateVisualMomentUsability(input: MomentUsabilityInput): MomentUsabilityVerdict {
+  if (input.manual_usable_override === true && !input.is_black) {
+    return { usable: true, reason: null, emptyType: 'none' };
+  }
+
+  const explicitEmpty = normalizeEmptyMomentType(input.empty_moment_type);
+  const textBlob = [input.unusable_reason, input.event_label, input.visual_summary]
+    .filter(Boolean)
+    .join(' ');
+  const hasBrandEvidence =
+    Boolean(input.is_packaging_hero) ||
+    Number(input.brand_visibility_score || 0) >= 0.45 ||
+    (Array.isArray(input.visible_text_ocr) && input.visible_text_ocr.length > 0);
+  const hasCrispMacroDetail =
+    (typeof input.macro_detail_quality === 'number' && input.macro_detail_quality >= 0.35) ||
+    (typeof input.sharpness_center === 'number' && input.sharpness_center >= 0.22) ||
+    (typeof input.edge_density === 'number' && input.edge_density >= 0.08) ||
+    (input.bucket === 'detail' &&
+      typeof input.sharpness_score === 'number' &&
+      input.sharpness_score >= 0.16) ||
+    (typeof input.sharpness_score === 'number' && input.sharpness_score >= 0.34);
+
+  if (input.usable === false) {
+    return {
+      usable: false,
+      reason: String(input.unusable_reason || 'Momen tidak layak tayang (tertandai unusable)').trim(),
+      emptyType: explicitEmpty !== 'none' ? explicitEmpty : 'empty_background',
+    };
+  }
+
+  if (explicitEmpty !== 'none') {
+    const labelMap: Record<Exclude<EmptyMomentType, 'none'>, string> = {
+      empty_background: 'Latar kosong tanpa produk atau aktivitas',
+      empty_transition: 'Momen transisi kosong / pergeseran kamera tanpa subjek',
+      camera_setup_walk: 'Gerakan menyalakan/mematikan kamera atau mengatur tripod',
+      idle_waiting: 'Momen diam/menunggu tanpa aktivitas berarti',
+      blur_black_blocked: 'Gambar blur parah, gelap, atau lensa tertutup',
+    };
+    return {
+      usable: false,
+      reason: String(input.unusable_reason || labelMap[explicitEmpty]).trim(),
+      emptyType: explicitEmpty,
+    };
+  }
+
+  if (input.is_black) {
+    return { usable: false, reason: 'Frame terlalu gelap atau overexposed putih', emptyType: 'blur_black_blocked' };
+  }
+  if (input.is_blurry && !hasCrispMacroDetail) {
+    return { usable: false, reason: 'Gambar blur parah / tidak fokus', emptyType: 'blur_black_blocked' };
+  }
+  if (
+    (input.is_frozen || (typeof input.freeze_ratio === 'number' && input.freeze_ratio >= 0.88)) &&
+    !hasCrispMacroDetail &&
+    !hasBrandEvidence &&
+    input.has_product_visible !== true
+  ) {
+    return { usable: false, reason: 'Video statis/membeku hampir tanpa aktivitas produk', emptyType: 'idle_waiting' };
+  }
+
+  if (
+    typeof input.avg_luma === 'number' &&
+    (input.avg_luma < 0.075 || input.avg_luma > 0.96)
+  ) {
+    return { usable: false, reason: 'Pencahayaan gelap total atau putih berlebih', emptyType: 'blur_black_blocked' };
+  }
+
+  // Confirmed no product & no meaningful activity
+  if (
+    input.has_product_visible === false &&
+    input.has_meaningful_activity === false &&
+    !hasBrandEvidence
+  ) {
+    const isTrans = /transisi|panning|whip|bergeser|ganti\s*posisi|ganti\s*angle|tangan\s*lewat|jeda\s*kosong/i.test(
+      textBlob
+    );
+    const isCamWalk = /kamera|rekam|tripod|frame/i.test(textBlob);
+    return {
+      usable: false,
+      reason: isTrans
+        ? 'Momen transisi kosong / pergeseran kamera tanpa subjek'
+        : 'Tidak menampakkan produk maupun aktivitas berarti',
+      emptyType: isTrans ? 'empty_transition' : isCamWalk ? 'camera_setup_walk' : 'empty_background',
+    };
+  }
+
+  // Confirmed no person AND explicitly confirmed no product
+  if (
+    input.human_presence === 'none' &&
+    input.has_product_visible === false &&
+    !hasBrandEvidence
+  ) {
+    return {
+      usable: false,
+      reason: 'Tanpa model dan tanpa produk terlihat di frame',
+      emptyType: 'empty_background',
+    };
+  }
+
+  const explicitPhase = normalizeActivityTemporalPhase(input.activity_phase);
+  if (explicitPhase === 'exit_winddown') {
+    return {
+      usable: false,
+      reason: String(
+        input.unusable_reason || 'Model meninggalkan frame / mengakhiri aktivitas untuk mematikan kamera'
+      ).trim(),
+      emptyType: 'camera_setup_walk',
+    };
+  }
+  if (textBlob && EXIT_WINDDOWN_TEXT_RE.test(textBlob)) {
+    return {
+      usable: false,
+      reason: textBlob.slice(0, 100),
+      emptyType: 'camera_setup_walk',
+    };
+  }
+
+  if (textBlob && EMPTY_SCENE_TEXT_RE.test(textBlob) && !hasBrandEvidence) {
+    const isCamWalk = /kamera|rekam|tripod|frame/i.test(textBlob);
+    const isTrans = /transisi|panning|whip|bergeser|ganti\s*posisi|ganti\s*angle|tangan\s*lewat|jeda\s*kosong/i.test(
+      textBlob
+    );
+    return {
+      usable: false,
+      reason: textBlob.slice(0, 100),
+      emptyType: isTrans ? 'empty_transition' : isCamWalk ? 'camera_setup_walk' : 'empty_background',
+    };
+  }
+
+  if (
+    typeof input.motion_score === 'number' &&
+    typeof input.sharpness_score === 'number' &&
+    input.motion_score <= 0.03 &&
+    input.sharpness_score <= 0.16 &&
+    !hasCrispMacroDetail &&
+    !hasBrandEvidence
+  ) {
+    return {
+      usable: false,
+      reason: 'Adegan blur dan tidak ada aktivitas',
+      emptyType: 'blur_black_blocked',
+    };
+  }
+
+  return { usable: true, reason: null, emptyType: 'none' };
+}
+
+/**
+ * Computes true footage shortage status.
+ * NEVER triggers a shortage warning merely because one long source file (> durAudio)
+ * was sliced into multiple clean non-overlapping temporal segments across slots!
+ */
+export function evaluateTrueFootageShortage(params: {
+  totalUniqueSourceDuration: number;
+  durAudio: number;
+  overlapReuseCount?: number;
+  hasExplicitShortageFlag?: boolean;
+  slots?: Array<{
+    video_id?: number | string;
+    sumber_mulai?: number;
+    sumber_durasi?: number;
+    durasi?: number;
+    pakai_ulang_slot?: boolean;
+  }>;
+  videoDurationsById?: Map<number, number>;
+}): boolean {
+  const { totalUniqueSourceDuration, durAudio, overlapReuseCount = 0, slots = [], videoDurationsById } = params;
+  if (durAudio <= 0.5) return false;
+
+  // Compute actual overlapping source timestamp collisions between non-adjacent or adjacent slots
+  let detectedOverlapCount = overlapReuseCount;
+  if (slots.length > 1) {
+    for (let i = 0; i < slots.length; i++) {
+      for (let j = i + 1; j < slots.length; j++) {
+        const a = slots[i];
+        const b = slots[j];
+        if (Number(a.video_id) !== Number(b.video_id)) continue;
+        const aStart = Number(a.sumber_mulai || 0);
+        const aDur = Math.max(0.25, Number(a.sumber_durasi || a.durasi || 0.6));
+        const bStart = Number(b.sumber_mulai || 0);
+        const bDur = Math.max(0.25, Number(b.sumber_durasi || b.durasi || 0.6));
+        const ov = Math.max(0, Math.min(aStart + aDur, bStart + bDur) - Math.max(aStart, bStart));
+        const srcDur = videoDurationsById?.get(Number(a.video_id)) ?? 99;
+        // Same timestamp window reused (> 0.25s overlap) or identical short clip looped
+        if (ov > 0.25 || srcDur < 2.6) {
+          detectedOverlapCount++;
+        }
+      }
+    }
+  }
+
+  // If total unique footage >= VO audio (even from 1 or 2 long videos) and there are NO timestamp overlaps,
+  // stock is sufficient! Do NOT show false "Stok footage lebih pendek dari durasi VO".
+  if (totalUniqueSourceDuration > 0 && totalUniqueSourceDuration + 0.15 >= durAudio) {
+    return false;
+  }
+
+  // Genuine shortage: total unique footage is meaningfully shorter than VO AND slots collide/overlap
+  if (totalUniqueSourceDuration > 0 && totalUniqueSourceDuration + 0.35 < durAudio) {
+    if (detectedOverlapCount > 0 || slots.some((s) => Boolean(s.pakai_ulang_slot)) || params.hasExplicitShortageFlag) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function dHashHammingDistanceHex(a?: string | null, b?: string | null): number | null {
+  if (!a || !b || a.length < 8 || b.length < 8 || a.length !== b.length) return null;
+  let dist = 0;
+  for (let i = 0; i < a.length; i++) {
+    const na = parseInt(a[i], 16);
+    const nb = parseInt(b[i], 16);
+    if (Number.isNaN(na) || Number.isNaN(nb)) return null;
+    let x = na ^ nb;
+    while (x > 0) {
+      dist += x & 1;
+      x >>= 1;
+    }
+  }
+  return dist;
+}
+
+export interface UnifiedBeamCandidate {
+  unitId: number;
+  videoId: number;
+  binKey: string;
+  startSec: number;
+  durationSec: number;
+  score: number;
+  shotType: string;
+  role?: string | null;
+  dhash?: string | null;
+  lumaAvg?: number | null;
+  warmthScore?: number | null;
+  motionDirection?: string | null;
+  proofScore?: number | null;
+  isUnusable?: boolean;
+  isActionPeak?: boolean;
+  /** Structural story-arc metadata for core pillar prioritization */
+  unitPillar?: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup' | string | null;
+  pillarFitScore?: number | null;
+  isBrandHero?: boolean;
+  isMacroDetail?: boolean;
+  isClosingHero?: boolean;
+}
+
+export interface UnifiedBeamSlotMeta {
+  isPriorityHeroSlot: boolean;
+  isOpeningMicroCut?: boolean;
+  isSegmentSwitch?: boolean;
+  preferDetail?: boolean;
+  preferDemo?: boolean;
+  /** Story-arc pillar & priority flag (true = Hook / Pengenalan Brand / Detail Close-up / Closing) */
+  pillar?: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup' | string | null;
+  isCorePillar?: boolean;
+}
+
+export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
+  chosenPerSlot: Array<{
+    candidate: T;
+    candidateIndex: number;
+    overlapReuse: boolean;
+    sliceCountForUnit: number;
+  }>;
+  overlapReuseCount: number;
+  nonOverlappingSliceReuseCount: number;
+}
+
+/**
+ * Shared Global Beam Search used by Local & Server editorial planners.
+ * Optimizes across the entire VO timeline simultaneously instead of greedy per-slot selection:
+ * - Hard-filters unusable/empty/idle candidates whenever clean candidates exist
+ * - Enforces non-overlapping window slicing across long videos (`safetyBufferSec = 0.42`)
+ * - Reserves Hero/Scroll-Stopper moments for priority narrative slots
+ * - Maintains shot scale contrast, Demo/Detail balance, exposure/motion continuity & dHash dedup
+ */
+export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(params: {
+  slots: UnifiedBeamSlotMeta[];
+  scoredMatrix: T[][];
+  videoCount: number;
+  heroUnitIds?: Set<number>;
+  hasDetailAndDemo?: boolean;
+  enforceRoleQuota?: boolean;
+  strictNoReuse?: boolean;
+  safetyBufferSec?: number;
+  beamWidth?: number;
+  topBranch?: number;
+}): UnifiedBeamSelection<T> {
+  const {
+    slots,
+    scoredMatrix,
+    videoCount,
+    heroUnitIds = new Set<number>(),
+    hasDetailAndDemo = false,
+    enforceRoleQuota = false,
+    strictNoReuse = false,
+    safetyBufferSec = 0.42,
+    beamWidth = 10,
+    topBranch = 8,
+  } = params;
+
+  const nSlots = slots.length;
+  if (nSlots === 0) {
+    return { chosenPerSlot: [], overlapReuseCount: 0, nonOverlappingSliceReuseCount: 0 };
+  }
+
+  const targetRoleFloor = enforceRoleQuota ? Math.max(1, Math.floor(nSlots * 0.4)) : 0;
+  const softRoleCap = enforceRoleQuota ? Math.max(1, Math.ceil(nSlots * 0.58)) : nSlots;
+
+  interface PlacedInterval {
+    videoId: number;
+    startSec: number;
+    endSec: number;
+    unitId: number;
+    dhash?: string | null;
+  }
+
+  interface BeamState {
+    score: number;
+    indices: number[];
+    usedUnits: Map<number, number>;
+    usedIntervals: PlacedInterval[];
+    lastShot: string | null;
+    lastVideoId: number | null;
+    lastRole: string | null;
+    demoUsed: number;
+    detailUsed: number;
+    lastLuma: number | null;
+    lastWarmth: number | null;
+    lastMotionDir: string | null;
+    recentVideos: number[];
+    recentBins: string[];
+  }
+
+  let beams: BeamState[] = [
+    {
+      score: 0,
+      indices: [],
+      usedUnits: new Map(),
+      usedIntervals: [],
+      lastShot: null,
+      lastVideoId: null,
+      lastRole: null,
+      demoUsed: 0,
+      detailUsed: 0,
+      lastLuma: null,
+      lastWarmth: null,
+      lastMotionDir: null,
+      recentVideos: [],
+      recentBins: [],
+    },
+  ];
+
+  const checkCollision = (
+    cand: T,
+    beam: BeamState
+  ): { collides: boolean; overlapAmount: number; nearTimeDist: number; adjacentDup: boolean } => {
+    const useCnt = beam.usedUnits.get(cand.unitId) || 0;
+    const candEnd = cand.startSec + cand.durationSec;
+    let collides = useCnt > 0;
+    let overlapAmount = 0;
+    let adjacentDup = false;
+    let minTimeDist = Infinity;
+    const lastIdx = beam.usedIntervals.length - 1;
+
+    for (let k = 0; k < beam.usedIntervals.length; k++) {
+      const prev = beam.usedIntervals[k];
+      if (cand.videoId === prev.videoId) {
+        const rawOv = Math.max(0, Math.min(candEnd, prev.endSec) - Math.max(cand.startSec, prev.startSec));
+        overlapAmount += rawOv;
+        const ovBuf =
+          Math.min(candEnd + safetyBufferSec, prev.endSec) -
+          Math.max(cand.startSec - safetyBufferSec, prev.startSec);
+        if (ovBuf > 0.02) {
+          collides = true;
+          if (k === lastIdx) adjacentDup = true;
+        }
+        const dist =
+          cand.startSec >= prev.endSec
+            ? cand.startSec - prev.endSec
+            : prev.startSec >= candEnd
+              ? prev.startSec - candEnd
+              : 0;
+        if (dist < minTimeDist) minTimeDist = dist;
+      }
+      if (cand.dhash && prev.dhash) {
+        const hd = dHashHammingDistanceHex(cand.dhash, prev.dhash);
+        if (hd !== null && hd <= 8) {
+          collides = true;
+          if (k === lastIdx) adjacentDup = true;
+        }
+      }
+    }
+    return { collides, overlapAmount, nearTimeDist: minTimeDist, adjacentDup };
+  };
+
+  for (let i = 0; i < nSlots; i++) {
+    const rawCands = scoredMatrix[i] || [];
+    if (rawCands.length === 0) continue;
+    const usableCands = rawCands.filter((c) => !c.isUnusable);
+    const allMatrixCands = usableCands.length > 0 ? usableCands : rawCands;
+    const slotMeta = slots[i];
+    let futureHeroSlots = 0;
+    for (let j = i + 1; j < nSlots; j++) {
+      if (slots[j].isPriorityHeroSlot) futureHeroSlots++;
+    }
+
+    const nextBeams: BeamState[] = [];
+    for (const beam of beams) {
+      const cleanEntries: Array<{ cand: T; candIdx: number }> = [];
+      for (let cIdx = 0; cIdx < allMatrixCands.length; cIdx++) {
+        const cand = allMatrixCands[cIdx];
+        const col = checkCollision(cand, beam);
+        if (!col.collides) {
+          cleanEntries.push({ cand, candIdx: rawCands.indexOf(cand) });
+          if (cleanEntries.length >= topBranch) break;
+        }
+      }
+
+      const branchPool: Array<{ cand: T; candIdx: number; emergency: boolean; overlapAmount: number }> =
+        cleanEntries.length > 0
+          ? cleanEntries.map((e) => ({ ...e, emergency: false, overlapAmount: 0 }))
+          : allMatrixCands
+              .map((cand) => {
+                const col = checkCollision(cand, beam);
+                return { cand, candIdx: rawCands.indexOf(cand), col };
+              })
+              .sort((a, b) => {
+                if (a.col.adjacentDup !== b.col.adjacentDup) return a.col.adjacentDup ? 1 : -1;
+                if (Math.abs(a.col.overlapAmount - b.col.overlapAmount) > 0.12) {
+                  return a.col.overlapAmount - b.col.overlapAmount;
+                }
+                const aUse = beam.usedUnits.get(a.cand.unitId) || 0;
+                const bUse = beam.usedUnits.get(b.cand.unitId) || 0;
+                if (aUse !== bUse) return aUse - bUse;
+                return b.cand.score - a.cand.score;
+              })
+              .slice(0, Math.min(topBranch, allMatrixCands.length))
+              .map((e) => ({
+                cand: e.cand,
+                candIdx: e.candIdx,
+                emergency: true,
+                overlapAmount: e.col.overlapAmount,
+              }));
+
+      for (const { cand, candIdx, emergency, overlapAmount } of branchPool) {
+        const useCnt = beam.usedUnits.get(cand.unitId) || 0;
+        let adj = cand.score;
+        const candEnd = cand.startSec + cand.durationSec;
+
+        if (emergency) {
+          const col = checkCollision(cand, beam);
+          const ovPen = overlapAmount > 0.08 ? (strictNoReuse ? 0.95 : 0.65) : 0.15;
+          adj -= ovPen * Math.max(1, useCnt);
+          if (col.adjacentDup) adj -= 0.72;
+          if (Number.isFinite(col.nearTimeDist) && col.nearTimeDist > 0) {
+            adj += Math.min(0.18, col.nearTimeDist * 0.03);
+          }
+        }
+
+        if (heroUnitIds.has(cand.unitId) && useCnt === 0) {
+          if (slotMeta.isPriorityHeroSlot) {
+            adj += 0.16;
+          } else if (futureHeroSlots > 0 && (cand.proofScore ?? 60) < 74) {
+            adj -= 0.24;
+          }
+        }
+
+        // Story-arc pillar protection: reserve brand-hero / closing-hero / macro-detail assets for their core slots
+        if (slotMeta.isCorePillar && typeof cand.pillarFitScore === 'number') {
+          adj += cand.pillarFitScore * 0.24;
+        } else if (!slotMeta.isCorePillar && futureHeroSlots > 0 && useCnt === 0) {
+          if (cand.isBrandHero || cand.isClosingHero) {
+            adj -= 0.14;
+          }
+        }
+
+        const isStrictDetailRun =
+          slotMeta.pillar === 'penjelasan_produk' && Boolean(slotMeta.preferDetail);
+        const isCoreNarrationSlot = Boolean(slotMeta.isCorePillar);
+
+        if (beam.lastShot && beam.lastShot === cand.shotType) {
+          // Allow consecutive close-ups during detail explanation if visual score is high, only light penalty
+          const sameShotPen = isStrictDetailRun
+            ? 0.04
+            : cand.shotType === 'close-up'
+              ? 0.12
+              : 0.08;
+          adj -= sameShotPen;
+        } else if (beam.lastShot && beam.lastShot !== cand.shotType) {
+          const tightVsWide =
+            (beam.lastShot === 'close-up' && cand.shotType !== 'close-up') ||
+            (beam.lastShot !== 'close-up' && cand.shotType === 'close-up');
+          adj += (slotMeta.isOpeningMicroCut ? 0.18 : 0.07) + (tightVsWide ? 0.07 : 0);
+        }
+
+        if (beam.lastLuma != null && cand.lumaAvg != null && Math.abs(beam.lastLuma - cand.lumaAvg) > 0.3) {
+          adj -= 0.11;
+        }
+        if (beam.lastWarmth != null && cand.warmthScore != null && Math.abs(beam.lastWarmth - cand.warmthScore) > 0.48) {
+          adj -= 0.08;
+        }
+        if (beam.lastMotionDir && cand.motionDirection) {
+          if (
+            (beam.lastMotionDir === 'left' && cand.motionDirection === 'right') ||
+            (beam.lastMotionDir === 'right' && cand.motionDirection === 'left') ||
+            (beam.lastMotionDir === 'push_in' && cand.motionDirection === 'pull_out')
+          ) {
+            adj -= 0.1;
+          } else if (
+            beam.lastMotionDir === cand.motionDirection &&
+            beam.lastMotionDir !== 'static' &&
+            beam.lastMotionDir !== 'erratic'
+          ) {
+            adj += 0.04;
+          }
+        }
+
+        // Video rotation penalty must never override strong narration/pillar relevance on core slots
+        const sameVideoPen = isCoreNarrationSlot
+          ? slotMeta.isOpeningMicroCut
+            ? 0.34
+            : 0.12
+          : slotMeta.isOpeningMicroCut
+            ? 0.56
+            : 0.24;
+        if (beam.lastVideoId !== null && beam.lastVideoId === cand.videoId && videoCount > 1) {
+          adj -= sameVideoPen;
+        } else if (videoCount > 2 && beam.recentVideos.slice(-2).includes(cand.videoId)) {
+          adj -= isCoreNarrationSlot ? 0.07 : 0.14;
+        }
+        if (beam.recentBins.slice(-3).includes(cand.binKey)) {
+          adj -= isCoreNarrationSlot ? 0.08 : 0.15;
+        }
+        if (hasDetailAndDemo && beam.lastRole && cand.role && beam.lastRole === cand.role) {
+          // Do not force mechanical demo<->detail alternation when consecutive narration slots genuinely need the same mode
+          const alignsWithSlotMode =
+            (slotMeta.preferDetail && cand.role === 'detail') ||
+            (slotMeta.preferDemo && cand.role === 'demo');
+          if (!alignsWithSlotMode) {
+            adj -= slotMeta.isOpeningMicroCut ? 0.38 : 0.16;
+          } else if (!isCoreNarrationSlot) {
+            adj -= 0.05;
+          }
+        }
+        if (enforceRoleQuota) {
+          const boost = isCoreNarrationSlot ? 0.09 : 0.24;
+          const pen = isCoreNarrationSlot ? 0.09 : 0.22;
+          if (cand.role === 'demo') {
+            if (beam.demoUsed < targetRoleFloor) adj += beam.detailUsed > beam.demoUsed ? boost : boost * 0.75;
+            else if (beam.demoUsed >= softRoleCap) adj -= pen;
+          } else if (cand.role === 'detail') {
+            if (beam.detailUsed < targetRoleFloor) adj += beam.demoUsed > beam.detailUsed ? boost : boost * 0.75;
+            else if (beam.detailUsed >= softRoleCap) adj -= pen;
+          }
+        }
+        if (slotMeta.isSegmentSwitch && beam.lastVideoId !== null && beam.lastVideoId !== cand.videoId) {
+          adj += 0.1;
+        }
+
+        const nextUsed = new Map(beam.usedUnits);
+        nextUsed.set(cand.unitId, useCnt + 1);
+        nextBeams.push({
+          score: beam.score + adj,
+          indices: [...beam.indices, candIdx],
+          usedUnits: nextUsed,
+          usedIntervals: [
+            ...beam.usedIntervals,
+            {
+              videoId: cand.videoId,
+              startSec: cand.startSec,
+              endSec: candEnd,
+              unitId: cand.unitId,
+              dhash: cand.dhash,
+            },
+          ],
+          lastShot: cand.shotType,
+          lastVideoId: cand.videoId,
+          lastRole: cand.role || null,
+          demoUsed: beam.demoUsed + (cand.role === 'demo' ? 1 : 0),
+          detailUsed: beam.detailUsed + (cand.role === 'detail' ? 1 : 0),
+          lastLuma: cand.lumaAvg ?? null,
+          lastWarmth: cand.warmthScore ?? null,
+          lastMotionDir: cand.motionDirection ?? null,
+          recentVideos: [...beam.recentVideos, cand.videoId].slice(-3),
+          recentBins: [...beam.recentBins, cand.binKey].slice(-3),
+        });
+      }
+    }
+
+    nextBeams.sort((a, b) => b.score - a.score);
+    beams = nextBeams.slice(0, beamWidth);
+  }
+
+  const bestBeam = beams[0];
+  const seenUnit = new Map<number, number>();
+  const placedByVideo = new Map<number, Array<[number, number]>>();
+  let overlapReuseCount = 0;
+  let nonOverlappingSliceReuseCount = 0;
+
+  const chosenPerSlot = slots.map((_, i) => {
+    const rawCands = scoredMatrix[i] || [];
+    const candIdx = Math.max(0, Math.min(rawCands.length - 1, bestBeam?.indices[i] ?? 0));
+    const candidate = rawCands[candIdx];
+    const sliceCountForUnit = (seenUnit.get(candidate.unitId) || 0) + 1;
+    seenUnit.set(candidate.unitId, sliceCountForUnit);
+
+    const existingIntervals = placedByVideo.get(candidate.videoId) || [];
+    const ovSec = existingIntervals.reduce(
+      (acc, [ra, rb]) =>
+        acc +
+        Math.max(
+          0,
+          Math.min(candidate.startSec + candidate.durationSec, rb) -
+            Math.max(candidate.startSec, ra)
+        ),
+      0
+    );
+    const overlapReuse = ovSec > 0.2;
+    if (overlapReuse) {
+      overlapReuseCount++;
+    } else if (existingIntervals.length > 0) {
+      nonOverlappingSliceReuseCount++;
+    }
+    placedByVideo.set(candidate.videoId, [
+      ...existingIntervals,
+      [candidate.startSec, candidate.startSec + candidate.durationSec],
+    ]);
+
+    return {
+      candidate,
+      candidateIndex: candIdx,
+      overlapReuse,
+      sliceCountForUnit,
+    };
+  });
+
+  return {
+    chosenPerSlot,
+    overlapReuseCount,
+    nonOverlappingSliceReuseCount,
+  };
+}
+
+/**
+ * Shared Pro Vision prompt for Local Contact-Sheet / Video inspection so Local Mode
+ * reaches editorial parity with Server Mode (strict rejection of empty/idle/no-product moments).
+ */
+export function buildUnifiedLocalVisionPrompt(params: {
+  productName?: string | null;
+  filename: string;
+  durationSec: number;
+  briefContext?: string | null;
+  tileMappingText?: string | null;
+}): string {
+  const { productName, filename, durationSec, briefContext, tileMappingText } = params;
+  const contextLine = briefContext ? `\nKonteks Brief & Hook/Bukti Kampanye: ${briefContext.slice(0, 240)}` : '';
+  const mapLine = tileMappingText
+    ? `\nGambar contact sheet adaptif ini menyusun momen klip "${filename}" (durasi ${durationSec.toFixed(1)}s) secara kronologis.\nPemetaan waktu tiap kotak: ${tileMappingText}`
+    : `\nBerikut frame kronologis dari klip "${filename}" (durasi ${durationSec.toFixed(1)}s).`;
+
+  return `Kamu adalah Kepala Sutradara & Analis Visual Affiliate profesional untuk produk "${productName || 'produk affiliate'}".${contextLine}${mapLine}
+
+Evaluasi visual klip dan SETIAP rentang waktu kronologisnya secara ketat agar ZERO adegan kosong / tanpa produk / tanpa aktivitas masuk ke video hasil edit:
+1. Tingkat klip keseluruhan:
+- media_role: "detail" (close-up produk/kemasan/tekstur/tangan), "demo" (orang memakai/memperagakan produk, before/after, talking head), atau "hybrid" (keduanya).
+- shot_type: "close-up" | "medium" | "wide" | "action".
+- visual_summary: deskripsi padat akurat Bahasa Indonesia maks 12 kata tentang apa yang terjadi.
+- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di klip, false jika tidak ada produk.
+- has_meaningful_activity: boolean true jika ada demonstrasi, pemakaian, ekspresi, peragaan, atau sorotan produk bermakna; false jika hanya ruangan kosong/meja kosong/diam menunggu/orang berjalan ke kamera.
+- empty_moment_type: TEPAT SATU dari "none" | "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked".
+- usable: WAJIB false jika seluruh klip berupa kamar/ruangan/meja kosong, momen transisi kosong / whip-pan / geser kamera tanpa subjek, tidak ada produk DAN tidak ada aktivitas, blur parah, gelap total, lantai, atau orang sekadar berjalan menyalakan/mematikan kamera / menaruh tripod.
+- unusable_reason: alasan singkat jika usable=false (kosongkan "" jika usable=true).
+- is_scroll_stopper: boolean true jika klip punya visual penarik perhatian kuat (ekspresi kaget/keluhan, gerakan cepat kontras, before-after mencolok, model masuk frame langsung beraksi, atau close-up dramatis) yang mampu menghentikan scroll pada 1.5 detik pertama (Hook).
+- scroll_stop_score: angka 0.0-1.0 seberapa kuat 1.5 detik pertama momen ini menghentikan scroll audiens (0.8-1.0 untuk aksi/ekspresi/kontras sangat kuat).
+- scroll_stop_reason: alasan singkat 3-7 kata jika is_scroll_stopper=true (kosongkan "" jika false).
+- visible_text_ocr: daftar 0-8 teks merek, nama produk, varian, label kemasan, atau name tag yang benar-benar terbaca jelas.
+- brand_visibility_score: angka 0.0-1.0 seberapa fokus & terbaca kemasan/label/merek (>=0.7 jika tampak jelas).
+- is_packaging_hero: boolean true jika menampakkan kemasan produk utuh, label, atau merek yang cocok untuk segmen SOLUSI / kenalin produk.
+- brand_focus_box: {x,y,w,h} rasio 0..1 kotak posisi label/kemasan/merek utama jika terlihat jelas, atau null.
+
+2. Daftar sub_events kronologis (2-6 event terpisah sesuai contact sheet):
+Setiap objek di array sub_events wajib berisi:
+- start_frac, end_frac (0.0-1.0)
+- apex_start_frac, apex_end_frac (0.0-1.0 rentang bersih momen puncak gerakan/ekspresi/produk terbaik, WAJIB bebas dari momen transisi kosong, geser kamera, atau tepi setup)
+- event_label (deskripsi konkret 3-7 kata bahasa Indonesia)
+- content_category ("detail_produk" | "demo_pemakaian" | "masalah" | "hasil" | "kemasan" | "broll")
+- shot_type ("close-up" | "medium" | "wide" | "action")
+- human_presence ("none" | "hands_or_fingers_only" | "half_body" | "full_body")
+- polarity ("problem" | "process" | "payoff" | "neutral")
+- affiliate_pillar ("hook" | "solusi_produk" | "penjelasan_produk" | "penutup")
+  * hook: visual kuat, dinamis/unik/kontras yang menghentikan scroll.
+  * solusi_produk: momen unboxing/pembukaan produk (produk masih terbungkus -> proses dibuka -> produk & identitas merek/label terlihat pertama kali).
+  * penjelasan_produk: close-up detail bagian penting (tekstur, bahan, jahitan, komponen) atau demo fungsi nyata.
+  * penutup: closing yang menampilkan produk saat sedang digunakan ATAU pilihan warna/varian yang tersedia.
+- activity_phase ("entry_approach" | "active_process" | "climax_peak" | "exit_winddown"):
+  * entry_approach: model masuk ke frame, mendekati kamera, mengambil produk, atau bersiap menunjukkannya ke audiens (PRIORITAS).
+  * active_process: demonstrasi, pemakaian, unboxing, atau penjelasan aktif berlangsung.
+  * climax_peak: puncak aksi/reaksi/reveal paling kuat.
+  * exit_winddown: model meninggalkan frame, berjalan menjauh, menaruh produk karena selesai, atau hendak mematikan kamera (WAJIB usable=false!).
+- unboxing_stage ("sealed_package" | "opening_process" | "product_reveal" | "full_unboxing_sequence" | "none"):
+  * sealed_package: produk masih terbungkus/tersegel di kotak/kemasan.
+  * opening_process: proses tangan/model sedang membuka kemasan/segel.
+  * product_reveal: produk pertama kali dikeluarkan/terlihat utuh beserta merek/labelnya.
+  * full_unboxing_sequence: rangkaian lengkap dari terbungkus -> dibuka -> produk & merek terlihat.
+  * none: bukan adegan unboxing.
+- fit_roles (array mis. ["opening", "before_problem", "demo_pemakaian", "produk_hero", "after_result", "closing"])
+- has_product_visible (boolean)
+- has_meaningful_activity (boolean)
+- empty_moment_type ("none" | "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked")
+- usable (WAJIB false untuk exit_winddown / model meninggalkan frame / mau matikan kamera / segmen transisi kosong / geser kamera / tanpa produk & tanpa aktivitas / blur / gelap!)
+- unusable_reason (string)
+- is_scroll_stopper, is_packaging_hero, is_unboxing_reveal, is_packing_hero, is_product_in_use, has_color_variants (boolean)
+- brand_visibility_score (0..1), macro_detail_quality (0..1), scroll_stop_score (0..1)
+- visible_parts (daftar 0-6 bagian spesifik produk yang tampak jelas, mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"])
+- visible_text_ocr, visible_actions, visible_objects, visual_tags, anti_match_tags (array string)
+- brand_focus_box ({x,y,w,h} | null)
+- quality_score (1-100)
+
+ATURAN KHUSUS DETAIL PRODUK & TEKSTUR (WAJIB DIPATUHI):
+- Jika klip berupa close-up/makro produk fisik, permukaan bahan, motif, pola, jahitan, serat kain, ubin/keramik/tile/granit, komponen produk, atau kemasan yang TAJAM dan fokus (meskipun kamera hampir diam/panning pelan, TANPA orang, dan TANPA teks/label merek): WAJIB klasifikasikan sebagai media_role: "detail", content_category: "detail_produk", has_product_visible: true, has_meaningful_activity: true, empty_moment_type: "none", usable: true! Jangan pernah menandainya sebagai empty_background atau idle_waiting.
+- "demo" dipakai jika terlihat orang/tangan aktif memakai, memasang, mengibas, mengoles, atau memperagakan fungsi/penggunaan produk secara nyata.
+
+ATURAN MUTLAK: Hanya tandai usable=false untuk adegan benar-benar kosong tanpa produk (dinding/meja kosong), blur parah, gelap total, atau orang baru berjalan menyalakan/mematikan kamera. Kembalikan JSON valid.`;
+}
+
+export interface SubjectBoxLike {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface AlignedSlotClipOffsetInput {
+  unitStart: number;
+  unitEnd: number;
+  slotDuration: number;
+  isOpeningHook: boolean;
+  prosodySyncEnabled?: boolean;
+  vocalStressRel?: number | null;
+  isActionPeak?: boolean;
+  apexStart?: number | null;
+  apexEnd?: number | null;
+  apexPeakT?: number | null;
+  preRollStart?: number | null;
+  peakMotionOffset?: number | null;
+  peakSharpnessOffset?: number | null;
+  gerakAwal?: number | null;
+  preferActionOrDemo?: boolean;
+}
+
+export interface AlignedSlotClipOffsetResult {
+  startOffset: number;
+  apexSyncOffsetMs?: number;
+}
+
+/**
+ * Shared Action-Apex <-> Vocal-Stress Alignment used by both Server & Local planners.
+ * Synchronizes a clip's visual peak moment (`apex_peak_t` or `apex_start..apex_end`)
+ * to land squarely on the narrator's emphasized word (`vocalStressRel`) while keeping
+ * Opening Hook 0.15s pre-roll and classic pre-roll fallbacks intact.
+ */
+export function computeAlignedSlotClipOffset(
+  input: AlignedSlotClipOffsetInput
+): AlignedSlotClipOffsetResult {
+  const unitStart = Number(input.unitStart || 0);
+  const unitEnd = Math.max(unitStart + 0.25, Number(input.unitEnd || unitStart + 1));
+  const unitDur = Math.max(0.25, unitEnd - unitStart);
+  const butuh = Math.max(0.25, Number(input.slotDuration || 1));
+  const prosodySync = input.prosodySyncEnabled !== false;
+  const vocalStressRel =
+    prosodySync &&
+    typeof input.vocalStressRel === 'number' &&
+    Number.isFinite(input.vocalStressRel) &&
+    input.vocalStressRel > 0 &&
+    input.vocalStressRel < butuh
+      ? input.vocalStressRel
+      : null;
+
+  let startOffset = unitStart;
+  let apexSyncOffsetMs: number | undefined;
+  const maxSafeStart = Math.max(
+    unitStart,
+    unitEnd - Math.max(0.7, Math.min(butuh, unitDur * 0.78))
+  );
+
+  if (input.isOpeningHook) {
+    const hookApex =
+      input.apexStart != null
+        ? input.apexStart
+        : input.peakMotionOffset != null && input.peakMotionOffset > unitStart + 0.15
+          ? input.peakMotionOffset
+          : null;
+    if (hookApex != null) {
+      const preRoll015 = Math.max(unitStart, hookApex - 0.15);
+      startOffset = Math.min(preRoll015, maxSafeStart);
+    } else if (input.gerakAwal != null && input.gerakAwal < 0.25 && unitDur >= butuh + 0.45) {
+      startOffset = Math.min(unitStart + 0.35, maxSafeStart);
+    }
+    startOffset = Number(
+      Math.max(unitStart, Math.min(startOffset, unitEnd - Math.min(butuh, 0.25))).toFixed(4)
+    );
+    return { startOffset };
+  }
+
+  if (input.isActionPeak || (input.apexStart != null && input.apexEnd != null)) {
+    const apexA = input.apexStart ?? input.peakMotionOffset ?? unitStart;
+    const apexB = Math.max(apexA + 0.35, input.apexEnd ?? Math.min(unitEnd, apexA + 0.9));
+    const apexDur = Math.max(0.25, apexB - apexA);
+    const apexMoment = input.apexPeakT ?? Number(((apexA + apexB) * 0.5).toFixed(3));
+    const preRoll =
+      input.preRollStart != null ? input.preRollStart : Math.max(unitStart, apexA - 0.15);
+
+    let choseStressAlign = false;
+    if (vocalStressRel != null) {
+      const latestAllowed = Math.max(unitStart, unitEnd - Math.min(butuh, unitDur));
+      const desiredStart = Math.max(unitStart, Math.min(latestAllowed, apexMoment - vocalStressRel));
+      const coversApex = desiredStart + butuh >= apexB - 0.14 && desiredStart <= apexA + 0.16;
+      if (coversApex) {
+        startOffset = desiredStart;
+        choseStressAlign = true;
+      }
+    }
+
+    if (!choseStressAlign) {
+      if (preRoll >= unitStart && preRoll + butuh >= apexB - 0.08) {
+        startOffset = Math.min(preRoll, maxSafeStart);
+      } else if (butuh >= apexDur) {
+        const leadMargin = Math.max(0.15, (butuh - apexDur) * 0.4);
+        const centeredStart = apexA - leadMargin;
+        const latestAllowed = Math.max(unitStart, unitEnd - Math.min(butuh, unitDur));
+        startOffset = Math.max(unitStart, Math.min(latestAllowed, centeredStart));
+      } else {
+        const latestAllowed = Math.max(unitStart, unitEnd - Math.min(butuh, unitDur));
+        startOffset = Math.max(unitStart, Math.min(latestAllowed, apexA - 0.15));
+      }
+    }
+
+    startOffset = Number(
+      Math.max(unitStart, Math.min(startOffset, unitEnd - Math.min(butuh, 0.25))).toFixed(4)
+    );
+    if (vocalStressRel != null) {
+      apexSyncOffsetMs = Math.round(((startOffset + vocalStressRel) - apexMoment) * 1000);
+    }
+    return { startOffset, apexSyncOffsetMs };
+  }
+
+  if (input.preferActionOrDemo) {
+    if (input.preRollStart != null && input.preRollStart > unitStart) {
+      startOffset = Math.min(input.preRollStart, maxSafeStart);
+    } else if (input.peakMotionOffset != null && input.peakMotionOffset > unitStart) {
+      startOffset = Math.min(Math.max(unitStart, input.peakMotionOffset - 0.15), maxSafeStart);
+    }
+  } else if (input.peakSharpnessOffset != null && input.peakSharpnessOffset > unitStart) {
+    startOffset = Math.min(input.peakSharpnessOffset, maxSafeStart);
+  }
+
+  return { startOffset: Number(startOffset.toFixed(4)) };
+}
+
+export function resolvePreferredUnitFocus(params: {
+  brandFocusBox?: SubjectBoxLike | null;
+  roiBox?: SubjectBoxLike | null;
+  focusX?: number | null;
+  focusY?: number | null;
+}): {
+  effectiveRoiBox?: SubjectBoxLike;
+  focusX: number;
+  focusY: number;
+} {
+  const { brandFocusBox, roiBox, focusX, focusY } = params;
+  const effectiveRoiBox = brandFocusBox || roiBox || undefined;
+  const anchorBox = brandFocusBox || (focusX == null || focusY == null ? roiBox : undefined);
+  const resolvedX = anchorBox
+    ? Number(Math.max(0.15, Math.min(0.85, anchorBox.x + anchorBox.w * 0.5)).toFixed(3))
+    : Number(Math.max(0.1, Math.min(0.9, focusX ?? 0.5)).toFixed(3));
+  const resolvedY = anchorBox
+    ? Number(Math.max(0.15, Math.min(0.85, anchorBox.y + anchorBox.h * 0.5)).toFixed(3))
+    : Number(Math.max(0.1, Math.min(0.9, focusY ?? 0.5)).toFixed(3));
+  return {
+    ...(effectiveRoiBox ? { effectiveRoiBox } : {}),
+    focusX: resolvedX,
+    focusY: resolvedY,
+  };
+}
+
+const STRESS_STOPWORDS = new Set([
+  'yang', 'dan', 'ini', 'itu', 'dengan', 'untuk', 'kalau', 'kalo', 'karena', 'jadi', 'bikin',
+  'buat', 'dari', 'atau', 'juga', 'lagi', 'aja', 'udah', 'sudah', 'banget', 'saja', 'bisa',
+  'pada', 'akan', 'nya', 'nih', 'tuh', 'loh', 'sih', 'dong', 'deh',
+]);
+
+const STRESS_ACTION_PROOF_RE =
+  /\b(oles|semprot|tarik|tetes|usap|gosok|cuci|pakai|lihat|liat|buktikan|bukti|hasil|hasilnya|langsung|instan|ampuh|cerah|glowing|lembut|kencang|halus|bersih|promo|diskon|gratis|checkout|keranjang|klik|cek|stop|jangan|solusi|solusinya|kenalin|kemasan|botol|merek|label|varian|tekstur)\b/i;
+
+export function extractVocalStressTimeFromTextAndTimings(params: {
+  text: string;
+  slotStart: number;
+  slotEnd: number;
+  wordTimings?: Array<{ kata: string; mulai: number; akhir: number }>;
+  prosody200ms?: Array<{ t: number; rms: number; zcr?: number }>;
+  productName?: string | null;
+}): { vocalStressTime: number; vocalStressWord: string | null } {
+  const start = Number(params.slotStart || 0);
+  const end = Math.max(start + 0.25, Number(params.slotEnd || start + 1));
+  const dur = end - start;
+  const fallbackT = Number((start + dur * 0.42).toFixed(3));
+  const words = (params.wordTimings && params.wordTimings.length > 0)
+    ? params.wordTimings
+    : String(params.text || '')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((w, idx, arr) => {
+          const step = dur / Math.max(1, arr.length);
+          return {
+            kata: w,
+            mulai: start + idx * step,
+            akhir: start + (idx + 1) * step,
+          };
+        });
+
+  if (words.length === 0) {
+    return { vocalStressTime: fallbackT, vocalStressWord: null };
+  }
+
+  const brandTokens = new Set(
+    String(params.productName || '')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3)
+  );
+  const winProsody = (params.prosody200ms || []).filter((p) => p.t >= start && p.t <= end);
+  const avgRms = winProsody.length
+    ? winProsody.reduce((a, b) => a + b.rms, 0) / winProsody.length
+    : 0;
+
+  let bestScore = -Infinity;
+  let bestTime = fallbackT;
+  let bestWord: string | null = null;
+
+  for (let i = 0; i < words.length; i++) {
+    const kw = words[i];
+    const mid = (Number(kw.mulai) + Number(kw.akhir)) * 0.5;
+    if (!Number.isFinite(mid) || mid <= start + 0.06 || mid >= end - 0.06) continue;
+    const raw = String(kw.kata || '').trim();
+    const clean = raw.toLowerCase().replace(/[^a-z0-9%]/g, '');
+    if (!clean) continue;
+
+    let score = 0;
+    if (STRESS_ACTION_PROOF_RE.test(clean)) score += 3.2;
+    if (brandTokens.has(clean)) score += 2.8;
+    if (/[!?]/.test(raw)) score += 1.6;
+    if (/\d/.test(clean)) score += 1.8;
+    if (!STRESS_STOPWORDS.has(clean)) {
+      score += Math.min(1.5, clean.length * 0.16);
+    } else {
+      score -= 1.4;
+    }
+
+    if (winProsody.length > 0 && avgRms > 0) {
+      let nearestRms = avgRms;
+      let nearestDist = Infinity;
+      for (const p of winProsody) {
+        const d = Math.abs(p.t - mid);
+        if (d < nearestDist) {
+          nearestDist = d;
+          nearestRms = p.rms;
+        }
+      }
+      score += Math.max(-0.8, Math.min(2.4, (nearestRms / avgRms - 1) * 3.0));
+    }
+
+    // Slight preference for middle clause cadence (avoid extreme very first/last 80ms)
+    const relPos = (mid - start) / Math.max(0.2, dur);
+    if (relPos >= 0.2 && relPos <= 0.78) score += 0.4;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestTime = Number(Math.max(start + 0.08, Math.min(end - 0.08, mid)).toFixed(3));
+      bestWord = raw.replace(/[.,!?;:"'()]+$/g, '') || clean;
+    }
+  }
+
+  return { vocalStressTime: bestTime, vocalStressWord: bestWord };
+}
+
+export interface NarrationVisualModalityInput {
+  spokenText: string;
+  visualCue?: string | null;
+  spokenTokens?: Iterable<string>;
+  humanPresence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string | null;
+  shotType?: string | null;
+  contentCategory?: string | null;
+  hasTalkingHead?: boolean | null;
+  macroDetailQuality?: number | null;
+  isPackagingHero?: boolean | null;
+  visibleActions?: string[] | null;
+  visibleObjects?: string[] | null;
+  visualTags?: string[] | null;
+  eventLabel?: string | null;
+  visualSummary?: string | null;
+}
+
+export interface NarrationVisualModalityResult {
+  deltaNorm: number;
+  reason: string | null;
+  matchedTokens: string[];
+}
+
+const MODALITY_FACE_SKIN_RE =
+  /\b(wajah|muka|pipi|bibir|mata|alis|jerawat|flek|komedo|kusam|bruntusan|ekspresi|senyum|kaget|talking|ngomong)\b/i;
+const MODALITY_WEARABLE_FIT_RE =
+  /\b(dipakai|dikenakan|fitting|ootd|nyaman\s+dipakai|jatuh\s+kain|potongan|cutting|ukuran|size|pinggang|lengan|bahu|jalan|dipake)\b/i;
+const MODALITY_HANDS_ACTION_RE =
+  /\b(oles|semprot|tuang|tetes|tekan|pump|usap|gosok|pakai|pegang|buka|unboxing|coba|aplikasi|swatch|shake|kocok|cuci|bilas)\b/i;
+const MODALITY_MACRO_TEXTURE_RE =
+  /\b(tekstur|serat|jahitan|benang|pori|kandungan|komposisi|ingredients|formula|cair|kental|meresap|glossy|matte|makro|detail\s+halus|close\s*-?up)\b/i;
+const MODALITY_PACKAGING_RE =
+  /\b(kemasan|botol|jar|tube|box|kotak|dus|label|merek|brand|varian|segel|bpom|halal|netto|nametag)\b/i;
+
+const ACTION_OBJECT_STOPWORDS = new Set([
+  'yang', 'dan', 'atau', 'dengan', 'untuk', 'pada', 'dari', 'ini', 'itu', 'ada', 'bisa',
+  'sudah', 'akan', 'lagi', 'sangat', 'banget', 'lebih', 'produk', 'klip', 'video', 'foto',
+]);
+
+function extractCleanTokens(text: string): string[] {
+  return String(text || '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !ACTION_OBJECT_STOPWORDS.has(t));
+}
+
+/**
+ * Shared Body-Zone / Modality & Action-Object Alignment Evaluator (Server + Local + Android).
+ * Checks whether the candidate clip's human presence, shot scale, macro detail, and
+ * observed visible_actions/visible_objects align with or contradict the spoken narration.
+ */
+export function evaluateNarrationVisualModalityMatch(
+  input: NarrationVisualModalityInput
+): NarrationVisualModalityResult {
+  const spoken = String(input.spokenText || '').trim();
+  const cue = String(input.visualCue || '').trim();
+  const contextText = `${spoken} ${cue}`.trim();
+  if (!contextText) {
+    return { deltaNorm: 0, reason: null, matchedTokens: [] };
+  }
+
+  let delta = 0;
+  const reasons: string[] = [];
+  const hp = String(input.humanPresence || '').toLowerCase();
+  const shot = String(input.shotType || '').toLowerCase();
+  const cat = String(input.contentCategory || '').toLowerCase();
+  const macroQ = Number(input.macroDetailQuality ?? 0);
+  const hasPersonBody = hp === 'half_body' || hp === 'full_body' || Boolean(input.hasTalkingHead);
+  const hasHands = hp === 'hands_or_fingers_only' || hasPersonBody;
+  const isCloseShot = shot.includes('close') || shot.includes('macro') || cat === 'detail_produk' || macroQ >= 0.56;
+  const isWideShot = shot.includes('wide') || hp === 'full_body';
+
+  // 1. Face / Skin / Expression narration vs human presence
+  if (MODALITY_FACE_SKIN_RE.test(contextText)) {
+    if (hp === 'none') {
+      delta -= 0.12;
+      reasons.push('Narasi wajah/ekspresi kurang cocok dengan klip tanpa orang');
+    } else if (hasPersonBody) {
+      delta += 0.1;
+      reasons.push('Wajah/ekspresi narator selaras');
+    }
+  }
+
+  // 2. Wearable / Body Fit / OOTD narration vs body framing
+  if (MODALITY_WEARABLE_FIT_RE.test(contextText)) {
+    if (hp === 'none' || hp === 'hands_or_fingers_only') {
+      delta -= 0.14;
+      reasons.push('Narasi pemakaian di badan butuh shot tubuh');
+    } else if (hp === 'full_body' || hp === 'half_body') {
+      delta += 0.12;
+      reasons.push('Framing tubuh selaras dengan narasi fitting/pemakaian');
+    }
+  }
+
+  // 3. Tactile hands-on application narration vs hands/demo presence
+  if (MODALITY_HANDS_ACTION_RE.test(contextText)) {
+    if (hp === 'none' && cat !== 'demo_pemakaian' && !shot.includes('action')) {
+      delta -= 0.08;
+    } else if (hasHands || cat === 'demo_pemakaian' || shot.includes('action')) {
+      delta += 0.09;
+      reasons.push('Aksi tangan/demo selaras');
+    }
+  }
+
+  // 4. Macro texture / ingredient narration vs wide vs close-up
+  if (MODALITY_MACRO_TEXTURE_RE.test(contextText)) {
+    if (isCloseShot) {
+      delta += 0.12;
+      reasons.push('Shot close-up/makro menonjolkan detail tekstur');
+    } else if (isWideShot && macroQ < 0.35) {
+      delta -= 0.11;
+      reasons.push('Narasi tekstur/detail kurang kuat pada shot lebar');
+    }
+  }
+
+  // 5. Packaging / brand readability cue
+  if (MODALITY_PACKAGING_RE.test(contextText)) {
+    if (input.isPackagingHero || cat === 'kemasan') {
+      delta += 0.1;
+    }
+  }
+
+  // 6. Direct visible_actions & visible_objects overlap with narration concept tokens
+  const clauseTokSet = new Set<string>(
+    input.spokenTokens ? Array.from(input.spokenTokens).map((t) => String(t).toLowerCase()) : extractCleanTokens(contextText)
+  );
+  if (clauseTokSet.size === 0) {
+    extractCleanTokens(contextText).forEach((t) => clauseTokSet.add(t));
+  }
+
+  const structuredVisualTokens = new Set<string>([
+    ...extractCleanTokens((input.visibleActions || []).join(' ')),
+    ...extractCleanTokens((input.visibleObjects || []).join(' ')),
+    ...extractCleanTokens((input.visualTags || []).join(' ')),
+    ...extractCleanTokens(input.eventLabel || ''),
+    ...extractCleanTokens(input.visualSummary || ''),
+  ]);
+
+  const matchedTokens: string[] = [];
+  if (clauseTokSet.size > 0 && structuredVisualTokens.size > 0) {
+    structuredVisualTokens.forEach((vTok) => {
+      if (clauseTokSet.has(vTok)) {
+        matchedTokens.push(vTok);
+      }
+    });
+    if (matchedTokens.length > 0) {
+      delta += Math.min(0.14, 0.05 + (matchedTokens.length - 1) * 0.035);
+      reasons.push(`Objek/aksi cocok (${matchedTokens.slice(0, 3).join(', ')})`);
+    }
+  }
+
+  const clamped = Number(Math.max(-0.24, Math.min(0.26, delta)).toFixed(4));
+  return {
+    deltaNorm: clamped,
+    reason: reasons.length > 0 ? reasons[0] : null,
+    matchedTokens: matchedTokens.slice(0, 6),
+  };
+}
+
+/**
+ * Snaps an editorial cut boundary to the nearest BGM beat within `maxShiftSec`
+ * without violating minimum slot duration or cutting inside spoken speech when silence windows exist.
+ */
+export function snapCutTimeToBgmBeats(params: {
+  cutTime: number;
+  minTime: number;
+  maxTime: number;
+  beatsBgm: number[];
+  silences?: Array<{ start: number; end: number }>;
+  maxShiftSec?: number;
+}): { time: number; snapped: boolean; beatTime?: number } {
+  const { cutTime, minTime, maxTime, beatsBgm, silences = [], maxShiftSec = 0.22 } = params;
+  if (!Array.isArray(beatsBgm) || beatsBgm.length === 0 || maxTime <= minTime) {
+    return { time: Number(cutTime.toFixed(3)), snapped: false };
+  }
+
+  const currentInSilence = silences.find(
+    (s) => s.end > s.start + 0.06 && cutTime >= s.start - 0.05 && cutTime <= s.end + 0.05
+  );
+
+  let bestBeat: number | null = null;
+  let bestScore = Infinity;
+
+  for (const rawBeat of beatsBgm) {
+    const b = Number(rawBeat);
+    if (!Number.isFinite(b) || b < minTime || b > maxTime) continue;
+    const dist = Math.abs(b - cutTime);
+    if (dist > maxShiftSec) continue;
+
+    // If current boundary sits neatly inside a pause valley, do not push beat out of the valley unless beat is within 0.09s
+    if (currentInSilence) {
+      const stillInPause = b >= currentInSilence.start - 0.03 && b <= currentInSilence.end + 0.03;
+      if (!stillInPause && dist > 0.09) continue;
+    }
+
+    const insideAnySilence = silences.some(
+      (s) => s.end > s.start + 0.06 && b >= s.start - 0.02 && b <= s.end + 0.02
+    );
+    const weighted = dist - (insideAnySilence ? 0.04 : 0);
+    if (weighted < bestScore) {
+      bestScore = weighted;
+      bestBeat = b;
+    }
+  }
+
+  if (bestBeat === null) {
+    return { time: Number(cutTime.toFixed(3)), snapped: false };
+  }
+  return {
+    time: Number(bestBeat.toFixed(3)),
+    snapped: true,
+    beatTime: Number(bestBeat.toFixed(3)),
+  };
+}
+
+export interface ApexOrJCutSfxTiming {
+  timeSec: number;
+  mode: 'apex_locked' | 'j_cut_anticipation';
+}
+
+/**
+ * Aligns transition/accent SFX to a slot's visual action peak (`apex_peak_t`) when present near entry,
+ * or applies an 80-120ms pre-reveal J-Cut anticipation so cuts feel crisp and intentional.
+ */
+export function resolveApexOrJCutSfxTiming(params: {
+  cutTime: number;
+  slotDur: number;
+  sumberMulai?: number;
+  sumberDurasi?: number;
+  faktorSlowmo?: number;
+  apexPeakT?: number | null;
+  apexStart?: number | null;
+  transitionIn?: string | null;
+  contrastRole?: string | null;
+  isOpeningCut?: boolean;
+  sfxAdvanceSec?: number;
+}): ApexOrJCutSfxTiming {
+  const cutTime = Math.max(0, Number(params.cutTime) || 0);
+  const slotDur = Math.max(0.25, Number(params.slotDur) || 1);
+  const sStart = Math.max(0, Number(params.sumberMulai || 0));
+  const slowmo = Math.max(1, Number(params.faktorSlowmo || 1));
+
+  let peakOutRel: number | null = null;
+  const rawPeak = params.apexPeakT ?? params.apexStart;
+  if (typeof rawPeak === 'number' && Number.isFinite(rawPeak)) {
+    const srcRel =
+      rawPeak >= sStart - 0.05 &&
+      (params.sumberDurasi == null || rawPeak <= sStart + Number(params.sumberDurasi) + 0.1)
+        ? rawPeak - sStart
+        : rawPeak;
+    if (srcRel >= 0) {
+      peakOutRel = srcRel * slowmo;
+    }
+  }
+
+  if (
+    !params.isOpeningCut &&
+    peakOutRel !== null &&
+    peakOutRel >= 0.07 &&
+    peakOutRel <= Math.min(0.62, slotDur * 0.55)
+  ) {
+    const lead = Math.min(0.03, Math.max(0, Number(params.sfxAdvanceSec ?? 0.02)));
+    return {
+      timeSec: Number(Math.max(0, cutTime + peakOutRel - lead).toFixed(3)),
+      mode: 'apex_locked',
+    };
+  }
+
+  const isHeavyCut =
+    params.isOpeningCut ||
+    params.transitionIn === 'j_cut' ||
+    params.contrastRole === 'climax_payoff' ||
+    params.contrastRole === 'reversal';
+  const anticipation = isHeavyCut ? 0.11 : 0.095; // 95-110ms pre-reveal J-Cut anticipation
+  return {
+    timeSec: Number(Math.max(0, cutTime - anticipation).toFixed(3)),
+    mode: 'j_cut_anticipation',
+  };
+}
+
+export interface TimelineInterval {
+  start: number;
+  end: number;
+}
+
+/**
+ * Extracts VO speech silence/pause valleys (>= minGapSec) from word timestamps & inter-slot gaps.
+ */
+export function extractVoSilenceWindowsFromSlots(
+  slots: Array<{
+    mulai?: number;
+    akhir?: number;
+    kata?: Array<{ kata?: string; mulai?: number; akhir?: number }>;
+  }>,
+  totalDurationSec: number,
+  minGapSec = 0.11
+): TimelineInterval[] {
+  const speechSpans: TimelineInterval[] = [];
+  for (const s of slots) {
+    const sStart = Math.max(0, Number(s.mulai) || 0);
+    const sEnd = Math.max(sStart, Number(s.akhir) || sStart);
+    if (Array.isArray(s.kata) && s.kata.length > 0) {
+      for (const w of s.kata) {
+        const ws = Number(w.mulai);
+        const we = Number(w.akhir);
+        if (Number.isFinite(ws) && Number.isFinite(we) && we > ws + 0.01) {
+          speechSpans.push({ start: Math.max(0, ws), end: Math.min(totalDurationSec, we) });
+        }
+      }
+    } else if (sEnd > sStart + 0.05) {
+      // Reserve small trailing breath window at the end of a non-tokenized slot
+      speechSpans.push({ start: sStart, end: Math.max(sStart + 0.05, sEnd - 0.12) });
+    }
+  }
+  if (!speechSpans.length) {
+    return totalDurationSec > minGapSec ? [{ start: 0, end: totalDurationSec }] : [];
+  }
+
+  speechSpans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: TimelineInterval[] = [speechSpans[0]];
+  for (let i = 1; i < speechSpans.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = speechSpans[i];
+    if (cur.start <= prev.end + 0.04) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  const silences: TimelineInterval[] = [];
+  if (merged[0].start >= minGapSec) {
+    silences.push({ start: 0, end: Number(merged[0].start.toFixed(3)) });
+  }
+  for (let i = 1; i < merged.length; i++) {
+    const gapStart = merged[i - 1].end;
+    const gapEnd = merged[i].start;
+    if (gapEnd - gapStart >= minGapSec) {
+      silences.push({
+        start: Number(gapStart.toFixed(3)),
+        end: Number(gapEnd.toFixed(3)),
+      });
+    }
+  }
+  const tailStart = merged[merged.length - 1].end;
+  if (totalDurationSec - tailStart >= minGapSec) {
+    silences.push({
+      start: Number(tailStart.toFixed(3)),
+      end: Number(totalDurationSec.toFixed(3)),
+    });
+  }
+  return silences;
+}
+
+export interface SelectiveDiegeticWindow {
+  start: number;
+  end: number;
+  gain: number;
+  kind: 'asmr_apex' | 'ambient_duck';
+}
+
+/**
+ * Computes Selective Diegetic ASMR gain windows inside a slot:
+ * elevates clean tactile audio (-16..-12 dB => 0.16..0.25) strictly during `apex_start..apex_end`
+ * when VO pauses/breathes, and ducks ambient noise everywhere else.
+ */
+export function computeSelectiveDiegeticWindows(params: {
+  slotOutStart: number;
+  slotOutEnd: number;
+  sumberMulai?: number;
+  sumberDurasi?: number;
+  faktorSlowmo?: number;
+  apexStart?: number | null;
+  apexEnd?: number | null;
+  apexPeakT?: number | null;
+  apexTerdeteksi?: boolean;
+  baseDiegeticGain?: number;
+  voSilences?: TimelineInterval[];
+  hasVo?: boolean;
+}): SelectiveDiegeticWindow[] {
+  const outStart = Math.max(0, Number(params.slotOutStart) || 0);
+  const outEnd = Math.max(outStart, Number(params.slotOutEnd) || outStart);
+  const outDur = outEnd - outStart;
+  if (outDur < 0.18) return [];
+
+  const slowmo = Math.max(1, Number(params.faktorSlowmo || 1));
+  const sStart = Math.max(0, Number(params.sumberMulai || 0));
+
+  let apexOutA: number | null = null;
+  let apexOutB: number | null = null;
+
+  if (
+    typeof params.apexStart === 'number' &&
+    typeof params.apexEnd === 'number' &&
+    Number.isFinite(params.apexStart) &&
+    Number.isFinite(params.apexEnd) &&
+    params.apexEnd > params.apexStart + 0.05
+  ) {
+    const relA =
+      params.apexStart >= sStart - 0.05 &&
+      (params.sumberDurasi == null || params.apexStart <= sStart + Number(params.sumberDurasi) + 0.2)
+        ? params.apexStart - sStart
+        : params.apexStart;
+    const relB =
+      params.apexEnd >= sStart - 0.05 &&
+      (params.sumberDurasi == null || params.apexEnd <= sStart + Number(params.sumberDurasi) + 0.4)
+        ? params.apexEnd - sStart
+        : params.apexEnd;
+    apexOutA = Math.max(outStart, outStart + Math.max(0, relA) * slowmo);
+    apexOutB = Math.min(outEnd, outStart + Math.max(0.15, relB) * slowmo);
+  } else if (typeof params.apexPeakT === 'number' && Number.isFinite(params.apexPeakT)) {
+    const relPeak =
+      params.apexPeakT >= sStart - 0.05 ? params.apexPeakT - sStart : params.apexPeakT;
+    const center = outStart + Math.max(0.15, relPeak * slowmo);
+    apexOutA = Math.max(outStart, center - 0.28);
+    apexOutB = Math.min(outEnd, center + 0.42);
+  } else if (params.apexTerdeteksi) {
+    apexOutA = outStart + outDur * 0.2;
+    apexOutB = outStart + outDur * 0.72;
+  }
+
+  // Clamp or discard tiny/invalid apex range
+  const hasApexWindow = apexOutA !== null && apexOutB !== null && apexOutB - apexOutA >= 0.14;
+  const asmrGain = Number(
+    Math.max(0.16, Math.min(0.25, Number(params.baseDiegeticGain || 0.21))).toFixed(3)
+  );
+  const ambientUnderVoGain = params.hasVo === false ? 0.09 : 0.032;
+
+  if (!hasApexWindow || apexOutA === null || apexOutB === null) {
+    return [
+      {
+        start: Number(outStart.toFixed(3)),
+        end: Number(outEnd.toFixed(3)),
+        gain: ambientUnderVoGain,
+        kind: 'ambient_duck',
+      },
+    ];
+  }
+
+  const silences = params.voSilences || [];
+  const asmrBoosts: SelectiveDiegeticWindow[] = [];
+
+  if (params.hasVo === false || silences.length === 0) {
+    asmrBoosts.push({
+      start: Number(apexOutA.toFixed(3)),
+      end: Number(apexOutB.toFixed(3)),
+      gain: asmrGain,
+      kind: 'asmr_apex',
+    });
+  } else {
+    for (const sil of silences) {
+      const ovA = Math.max(apexOutA, sil.start);
+      const ovB = Math.min(apexOutB, sil.end);
+      if (ovB - ovA >= 0.09) {
+        asmrBoosts.push({
+          start: Number(ovA.toFixed(3)),
+          end: Number(ovB.toFixed(3)),
+          gain: asmrGain,
+          kind: 'asmr_apex',
+        });
+      }
+    }
+    // Even if VO is speaking continuously across the apex peak, preserve a gentle micro tactile swell
+    if (asmrBoosts.length === 0) {
+      asmrBoosts.push({
+        start: Number(apexOutA.toFixed(3)),
+        end: Number(apexOutB.toFixed(3)),
+        gain: Number((asmrGain * 0.62).toFixed(3)), // ~0.12 - 0.15 (-18 dB)
+        kind: 'asmr_apex',
+      });
+    }
+  }
+
+  return asmrBoosts;
+}
+
+export interface ManualSwapFeedbackRule {
+  id: string;
+  proyek_key?: string;
+  created_at: string;
+  peran_alur: string | null;
+  clause_keywords: string[];
+  rejected_video_id?: number;
+  rejected_video_file?: string;
+  rejected_event_label?: string;
+  preferred_video_id?: number;
+  preferred_video_file?: string;
+  preferred_tags?: string[];
+  preferred_shot_type?: string | null;
+  weight?: number;
+}
+
+export function extractFeedbackKeywords(text?: string | null): string[] {
+  return extractCleanTokens(text || '').slice(0, 8);
+}
+
+export function scoreCandidateWithManualFeedback(params: {
+  rules: ManualSwapFeedbackRule[];
+  clauseText?: string | null;
+  peranAlur?: string | null;
+  candidateVideoId?: number | null;
+  candidateVideoFile?: string | null;
+  candidateText?: string | null;
+  candidateTags?: string[];
+  candidateShotType?: string | null;
+}): { delta: number; reason: string | null } {
+  const { rules } = params;
+  if (!Array.isArray(rules) || rules.length === 0) return { delta: 0, reason: null };
+
+  const clauseTokSet = new Set(extractCleanTokens(params.clauseText || ''));
+  const candFileLower = String(params.candidateVideoFile || '').toLowerCase();
+  const candRoleLower = String(params.peranAlur || '').toLowerCase();
+  const candTokSet = new Set([
+    ...extractCleanTokens(params.candidateText || ''),
+    ...(params.candidateTags || []).map((t) => String(t).toLowerCase().trim()).filter(Boolean),
+  ]);
+
+  let delta = 0;
+  let bestReason: string | null = null;
+
+  for (const rule of rules.slice(-40)) {
+    const ruleRole = String(rule.peran_alur || '').toLowerCase();
+    const roleMatch = !ruleRole || !candRoleLower || ruleRole === candRoleLower;
+    let kwOverlap = 0;
+    for (const kw of rule.clause_keywords || []) {
+      if (clauseTokSet.has(kw)) kwOverlap++;
+    }
+    if (!roleMatch && kwOverlap === 0) continue;
+    if (kwOverlap === 0 && (rule.clause_keywords || []).length >= 2) continue;
+
+    const strength = Math.min(1.4, Math.max(0.5, Number(rule.weight ?? 1))) *
+      (kwOverlap >= 2 ? 1.15 : kwOverlap === 1 ? 0.9 : 0.65);
+
+    const prefFileLower = String(rule.preferred_video_file || '').toLowerCase();
+    const rejFileLower = String(rule.rejected_video_file || '').toLowerCase();
+
+    const matchesPrefFile =
+      (prefFileLower && candFileLower && prefFileLower === candFileLower) ||
+      (rule.preferred_video_id != null &&
+        params.candidateVideoId != null &&
+        Number(rule.preferred_video_id) === Number(params.candidateVideoId));
+    const matchesRejFile =
+      (rejFileLower && candFileLower && rejFileLower === candFileLower) ||
+      (rule.rejected_video_id != null &&
+        params.candidateVideoId != null &&
+        Number(rule.rejected_video_id) === Number(params.candidateVideoId));
+
+    if (matchesPrefFile) {
+      delta += 0.13 * strength;
+      bestReason = bestReason || `Preferensi swap user (${rule.preferred_video_file || 'klip'})`;
+    } else if (matchesRejFile) {
+      delta -= 0.12 * strength;
+      bestReason = bestReason || `Hindari klip yang pernah diganti user`;
+    }
+
+    if (Array.isArray(rule.preferred_tags) && rule.preferred_tags.length > 0 && candTokSet.size > 0) {
+      let tagHits = 0;
+      for (const pt of rule.preferred_tags) {
+        if (candTokSet.has(String(pt).toLowerCase())) tagHits++;
+      }
+      if (tagHits > 0) {
+        delta += Math.min(0.08, tagHits * 0.035) * strength;
+      }
+    }
+
+    if (
+      rule.preferred_shot_type &&
+      params.candidateShotType &&
+      String(rule.preferred_shot_type).toLowerCase() === String(params.candidateShotType).toLowerCase()
+    ) {
+      delta += 0.03 * strength;
+    }
+  }
+
+  return {
+    delta: Number(Math.max(-0.18, Math.min(0.22, delta)).toFixed(4)),
+    reason: bestReason,
+  };
+}
+
+export interface PillarVisualAlignmentInput {
+  slotPillar: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup' | string;
+  prefersMode?: 'detail' | 'demo' | 'any' | string;
+  unitPillar?: string | null;
+  shotType?: string | null;
+  role?: string | null;
+  contentCategory?: string | null;
+  isScrollStopper?: boolean;
+  isActionPeak?: boolean;
+  isPackagingHero?: boolean;
+  isUnboxingReveal?: boolean;
+  isPackingHero?: boolean;
+  isProductInUse?: boolean;
+  hasColorVariants?: boolean;
+  brandVisibilityScore?: number | null;
+  macroDetailQuality?: number | null;
+  motionScore?: number | null;
+  sharpnessScore?: number | null;
+  textBlob?: string | null;
+  activityPhase?: ActivityTemporalPhase | string | null;
+  unboxingStage?: UnboxingStage | string | null;
+}
+
+export interface PillarVisualAlignmentResult {
+  /** Normalized alignment delta in [-0.45, +0.55] */
+  score: number;
+  isStrongMatch: boolean;
+  reason: string;
+  missingRequirementHint?: string | null;
+}
+
+const COLOR_VARIANT_TEXT_RE =
+  /\b(warna|color|colour|varian|variant|pilihan|shade|swatch|koleksi|seri|model\s+lain|beberapa\s+warna)\b/i;
+
+/**
+ * Shared 4-stage story-arc visual alignment evaluator.
+ * Enforces priority visual accuracy for:
+ * 1. Hook (scroll-stopper / dynamic action / contrast)
+ * 2. Product Intro & Brand Identity (packaging hero / readable brand / unboxing reveal)
+ * 3. Product Detail Explanation (sharp macro/close-up of key parts or clear function demo)
+ * 4. Closing (product in active use OR available color/variant showcase / hero ready-to-buy)
+ */
+export function evaluatePillarVisualAlignment(
+  input: PillarVisualAlignmentInput
+): PillarVisualAlignmentResult {
+  const pillar = String(input.slotPillar || 'penjelasan_produk');
+  const shot = String(input.shotType || '').toLowerCase();
+  const role = String(input.role || '').toLowerCase();
+  const cat = String(input.contentCategory || '').toLowerCase();
+  const brandVis = Number(input.brandVisibilityScore ?? 0);
+  const macroQ = Number(input.macroDetailQuality ?? 0);
+  const motion = Number(input.motionScore ?? 0.35);
+  const sharp = Number(input.sharpnessScore ?? 0.45);
+  const blob = String(input.textBlob || '');
+  const hasVariantText = Boolean(input.hasColorVariants) || COLOR_VARIANT_TEXT_RE.test(blob);
+  const isInUse =
+    Boolean(input.isProductInUse) ||
+    cat === 'demo_pemakaian' ||
+    role === 'demo' ||
+    /\b(dipakai|digunakan|memakai|menggunakan|pemakaian|demo|try\s*on)\b/i.test(blob);
+  const actPhase = normalizeActivityTemporalPhase(input.activityPhase);
+  const unboxStage = normalizeUnboxingStage(input.unboxingStage);
+
+  let score = 0;
+  let reason = '';
+  let missingRequirementHint: string | null = null;
+
+  if (actPhase === 'exit_winddown') {
+    return {
+      score: -0.45,
+      isStrongMatch: false,
+      reason: 'Kontradiksi: model meninggalkan frame / mengakhiri rekaman',
+      missingRequirementHint: 'Butuh rekaman model masuk frame / aktif memegang produk, bukan berjalan pergi.',
+    };
+  }
+
+  if (pillar === 'hook') {
+    if (input.isScrollStopper || input.unitPillar === 'hook') {
+      score += 0.3;
+      reason = 'Hook scroll-stopper kuat';
+    }
+    if (actPhase === 'entry_approach') {
+      score += 0.14;
+      reason = reason || 'Model masuk frame / bersiap menunjukkan produk';
+    }
+    if (input.isActionPeak || motion >= 0.48) score += 0.14;
+    if (shot === 'action' || role === 'demo') score += 0.08;
+    if (!input.isScrollStopper && !input.isActionPeak && actPhase !== 'entry_approach' && motion < 0.2 && macroQ < 0.45) {
+      score -= 0.24;
+      reason = reason || 'Hook terlalu statis';
+      missingRequirementHint = 'Butuh klip hook yang dinamis (model masuk frame, gerakan kontras, atau scroll-stopper).';
+    }
+  } else if (pillar === 'solusi_produk') {
+    const hasUnboxingSeq =
+      unboxStage === 'full_unboxing_sequence' ||
+      unboxStage === 'opening_process' ||
+      unboxStage === 'product_reveal' ||
+      unboxStage === 'sealed_package' ||
+      Boolean(input.isUnboxingReveal);
+
+    if (unboxStage === 'full_unboxing_sequence') {
+      score += 0.36;
+      reason = 'Rangkaian unboxing lengkap (terbungkus → dibuka → merek terlihat)';
+    } else if (unboxStage === 'opening_process' || unboxStage === 'product_reveal') {
+      score += 0.28;
+      reason = 'Momen membuka kemasan & reveal produk pertama kali';
+    } else if (unboxStage === 'sealed_package' || input.isUnboxingReveal) {
+      score += 0.22;
+      reason = 'Momen kemasan / unboxing reveal produk';
+    }
+
+    if (input.isPackagingHero || brandVis >= 0.65) {
+      score += 0.26;
+      reason = reason ? `${reason} + identitas merek jelas` : 'Identitas merek & kemasan terlihat jelas';
+    } else if (brandVis >= 0.4) {
+      score += 0.14;
+      reason = reason || 'Merek/kemasan cukup terlihat';
+    }
+
+    if (!hasUnboxingSeq && !input.isPackagingHero && brandVis < 0.35) {
+      score -= 0.26;
+      missingRequirementHint =
+        'Belum ada rekaman momen unboxing (terbungkus → dibuka → merek terlihat) atau kemasan bermerek yang jelas untuk segmen Solusi.';
+    }
+  } else if (pillar === 'penjelasan_produk') {
+    const wantsDetail = input.prefersMode !== 'demo';
+    if (wantsDetail) {
+      if (shot === 'close-up' || cat === 'detail_produk' || role === 'detail') {
+        score += 0.28;
+        reason = 'Close-up detail bagian penting produk';
+      } else if (role === 'demo' && !input.isProductInUse) {
+        score -= 0.14;
+        missingRequirementHint = 'Butuh close-up tajam bagian penting / tekstur produk untuk segmen penjelasan detail.';
+      }
+      if (macroQ >= 0.52) score += 0.18;
+      if (sharp >= 0.5) score += 0.06;
+    } else {
+      if (isInUse) {
+        score += 0.28;
+        reason = 'Demonstrasi fungsi produk secara nyata';
+      } else if (role === 'detail') {
+        score -= 0.12;
+      }
+      if (actPhase === 'entry_approach' || actPhase === 'active_process') score += 0.06;
+      if (input.isActionPeak) score += 0.1;
+    }
+  } else if (pillar === 'penutup') {
+    if (hasVariantText) {
+      score += 0.34;
+      reason = 'Menampilkan pilihan warna/varian produk';
+    }
+    if (isInUse) {
+      score += 0.28;
+      reason = reason ? `${reason} & produk saat digunakan` : 'Menampilkan produk saat digunakan';
+    }
+    if (input.isPackingHero || input.unitPillar === 'penutup') {
+      score += 0.2;
+      reason = reason || 'Closing hero shot siap beli';
+    }
+    if (input.isPackagingHero && !hasVariantText && !isInUse) {
+      score += 0.14;
+    }
+    if (cat === 'masalah') {
+      score -= 0.32;
+      reason = 'Kontradiksi: adegan masalah pada closing';
+      missingRequirementHint = 'Butuh rekaman produk saat digunakan atau pilihan warna untuk Closing, hindari klip masalah.';
+    } else if (!hasVariantText && !isInUse && !input.isPackingHero && !input.isPackagingHero) {
+      missingRequirementHint = 'Butuh rekaman produk saat dipakai atau showcase pilihan warna untuk memperkuat Closing.';
+    }
+  }
+
+  const clamped = Number(Math.max(-0.45, Math.min(0.55, score)).toFixed(4));
+  return {
+    score: clamped,
+    isStrongMatch: clamped >= 0.24,
+    reason: reason || `Selaras pilar ${pillar}`,
+    missingRequirementHint,
+  };
+}
+
+export interface VisualRequirementContract {
+  pillar: 'hook' | 'solusi_produk' | 'penjelasan_produk' | 'penutup' | string;
+  strictness: 'strict' | 'flexible';
+  required_visual_proof?: string | null;
+  required_parts?: string[];
+  required_actions?: string[];
+  preferred_shot_scale?: 'close-up' | 'medium' | 'wide' | 'action' | 'any' | string;
+  unboxing_stage_needed?: UnboxingStage | string;
+  hook_scroll_stop_criteria?: string[];
+  require_brand_visible?: boolean;
+  forbidden_visuals?: string[];
+}
+
+export interface ContractMatchCandidate {
+  shotType?: string | null;
+  role?: string | null;
+  contentCategory?: string | null;
+  activityPhase?: ActivityTemporalPhase | string | null;
+  unboxingStage?: UnboxingStage | string | null;
+  isScrollStopper?: boolean;
+  scrollStopScore?: number | null;
+  isActionPeak?: boolean;
+  isPackagingHero?: boolean;
+  isUnboxingReveal?: boolean;
+  isPackingHero?: boolean;
+  isProductInUse?: boolean;
+  hasColorVariants?: boolean;
+  brandVisibilityScore?: number | null;
+  macroDetailQuality?: number | null;
+  motionScore?: number | null;
+  sharpnessScore?: number | null;
+  visibleParts?: string[] | null;
+  visibleObjects?: string[] | null;
+  visibleActions?: string[] | null;
+  visualTags?: string[] | null;
+  eventLabel?: string | null;
+  visualSummary?: string | null;
+}
+
+export interface ContractMatchResult {
+  /** Normalized delta in [-0.55, +0.65] */
+  score: number;
+  meetsContract: boolean;
+  matchedParts: string[];
+  reason: string;
+  gapHint: string | null;
+}
+
+function normalizeContractToken(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Evaluates a candidate against a Narrative VisualRequirementContract.
+ * Enforces:
+ * - Hook: scroll-stopper power (dynamic action, entry_approach, high scrollStopScore, contrast)
+ * - Solusi Produk: unboxing reveal sequence & brand identity
+ * - Penjelasan Produk: exact part/feature match (e.g. jahitan, kerah, tekstur) + close-up scale
+ * - Penutup: product in use, best look, or color/variant showcase
+ * - Honest Gap: reports `meetsContract=false` + `gapHint` if strict requirements are unmet
+ */
+export function evaluateContractVisualMatch(
+  contract: VisualRequirementContract,
+  cand: ContractMatchCandidate
+): ContractMatchResult {
+  const pillar = String(contract.pillar || 'penjelasan_produk');
+  const strict = contract.strictness === 'strict';
+  const actPhase = normalizeActivityTemporalPhase(cand.activityPhase);
+  const unboxStage = normalizeUnboxingStage(cand.unboxingStage);
+  const shot = String(cand.shotType || '').toLowerCase();
+  const cat = String(cand.contentCategory || '').toLowerCase();
+  const role = String(cand.role || '').toLowerCase();
+  const motion = Number(cand.motionScore ?? 0.35);
+  const brandVis = Number(cand.brandVisibilityScore ?? 0);
+  const macroQ = Number(cand.macroDetailQuality ?? 0);
+  const stopScore = Number(cand.scrollStopScore ?? (cand.isScrollStopper ? 0.82 : 0));
+
+  if (actPhase === 'exit_winddown') {
+    return {
+      score: -0.55,
+      meetsContract: false,
+      matchedParts: [],
+      reason: 'Ditolak: model meninggalkan frame / mengakhiri aktivitas',
+      gapHint: 'Butuh rekaman model masuk frame / aktif berinteraksi, bukan berjalan pergi.',
+    };
+  }
+
+  const candCorpus = [
+    ...(cand.visibleParts || []),
+    ...(cand.visibleObjects || []),
+    ...(cand.visibleActions || []),
+    ...(cand.visualTags || []),
+    cand.eventLabel || '',
+    cand.visualSummary || '',
+  ]
+    .map(normalizeContractToken)
+    .filter(Boolean)
+    .join(' ');
+
+  const reqParts = (contract.required_parts || []).map(normalizeContractToken).filter((w) => w.length >= 2);
+  const reqActions = (contract.required_actions || []).map(normalizeContractToken).filter((w) => w.length >= 2);
+  const matchedParts: string[] = [];
+
+  for (const part of reqParts) {
+    const words = part.split(' ').filter((w) => w.length >= 3);
+    if (candCorpus.includes(part) || (words.length > 0 && words.every((w) => candCorpus.includes(w)))) {
+      matchedParts.push(part);
+    }
+  }
+  let matchedActions = 0;
+  for (const act of reqActions) {
+    const words = act.split(' ').filter((w) => w.length >= 3);
+    if (candCorpus.includes(act) || (words.length > 0 && words.some((w) => candCorpus.includes(w)))) {
+      matchedActions++;
+    }
+  }
+
+  // Forbidden visual check
+  const forbiddenHits = (contract.forbidden_visuals || [])
+    .map(normalizeContractToken)
+    .filter((f) => f.length >= 3 && (candCorpus.includes(f) || cat.includes(f)));
+  if (forbiddenHits.length > 0) {
+    return {
+      score: -0.45,
+      meetsContract: false,
+      matchedParts,
+      reason: `Kontradiksi kontrak (${forbiddenHits[0]})`,
+      gapHint: contract.required_visual_proof
+        ? `Visual terpilih bertentangan; butuh: ${contract.required_visual_proof}`
+        : `Hindari visual ${forbiddenHits[0]} pada bagian ini.`,
+    };
+  }
+
+  let score = 0;
+  let reason = '';
+  let gapHint: string | null = null;
+
+  if (pillar === 'hook') {
+    const hasStopPower =
+      Boolean(cand.isScrollStopper) ||
+      stopScore >= 0.65 ||
+      Boolean(cand.isActionPeak) ||
+      actPhase === 'entry_approach';
+    if (cand.isScrollStopper || stopScore >= 0.7) {
+      score += 0.36;
+      reason = 'Hook scroll-stopper kuat menghentikan scroll';
+    } else if (stopScore >= 0.45) {
+      score += 0.18;
+    }
+    if (actPhase === 'entry_approach') {
+      score += 0.16;
+      reason = reason || 'Model masuk frame langsung beraksi';
+    }
+    if (cand.isActionPeak || motion >= 0.5) score += 0.14;
+    if (shot === 'action' || shot === 'close-up') score += 0.06;
+
+    if (!hasStopPower && motion < 0.28) {
+      score -= 0.34;
+      gapHint =
+        'Belum ada klip Hook scroll-stopper (gerakan cepat kontras, ekspresi kuat, atau model masuk frame beraksi) untuk menghentikan scroll.';
+    }
+  } else if (pillar === 'solusi_produk') {
+    const wantsUnbox =
+      contract.unboxing_stage_needed &&
+      contract.unboxing_stage_needed !== 'none';
+    if (unboxStage === 'full_unboxing_sequence') {
+      score += 0.38;
+      reason = 'Rangkaian unboxing lengkap (terbungkus → dibuka → merek terlihat)';
+    } else if (unboxStage === 'opening_process' || unboxStage === 'product_reveal') {
+      score += 0.28;
+      reason = 'Momen membuka kemasan & reveal produk';
+    } else if (unboxStage === 'sealed_package' || cand.isUnboxingReveal) {
+      score += 0.2;
+      reason = 'Kemasan tersegel / unboxing reveal';
+    } else if (wantsUnbox) {
+      score -= 0.18;
+    }
+
+    if (contract.require_brand_visible) {
+      if (cand.isPackagingHero || brandVis >= 0.65) {
+        score += 0.26;
+        reason = reason ? `${reason} + merek terbaca jelas` : 'Identitas merek terlihat jelas';
+      } else if (brandVis >= 0.4) {
+        score += 0.12;
+      } else {
+        score -= 0.22;
+      }
+    }
+
+    if (strict && unboxStage === 'none' && !cand.isUnboxingReveal && !cand.isPackagingHero && brandVis < 0.4) {
+      gapHint =
+        contract.required_visual_proof ||
+        'Belum ada rekaman unboxing (terbungkus → dibuka → merek terlihat) yang jelas untuk segmen Solusi.';
+    }
+  } else if (pillar === 'penjelasan_produk') {
+    const hasDetailScaleOrMacro =
+      shot === 'close-up' ||
+      cat === 'detail_produk' ||
+      macroQ >= 0.45 ||
+      role === 'detail';
+    const hasSupportingDemoFeature =
+      (role === 'demo' || Boolean(cand.isProductInUse)) &&
+      (matchedParts.length > 0 || matchedActions > 0 || macroQ >= 0.4 || Boolean(cand.isActionPeak));
+
+    if (reqParts.length > 0) {
+      if (matchedParts.length > 0) {
+        const cov = Math.min(1, matchedParts.length / Math.max(1, reqParts.length));
+        score += Number((0.28 + 0.18 * cov).toFixed(3));
+        reason = `Menampilkan bagian spesifik: ${matchedParts.join(', ')}`;
+      } else {
+        score -= strict ? 0.24 : 0.1;
+        gapHint = `Belum ada close-up bagian "${reqParts.join(', ')}" yang dibahas narasi.`;
+      }
+    } else if (hasDetailScaleOrMacro) {
+      score += 0.24;
+      reason = 'Close-up detail bagian penting produk';
+    } else if (hasSupportingDemoFeature) {
+      score += 0.18;
+      reason = 'Demo mendukung fitur/detail yang dijelaskan';
+    } else if (strict) {
+      score -= 0.22;
+      gapHint = 'Butuh close-up tekstur/jahitan/material atau demo yang jelas mendukung fitur produk.';
+    }
+
+    if (reqActions.length > 0 && matchedActions > 0) {
+      score += 0.14;
+    }
+    if (contract.preferred_shot_scale && contract.preferred_shot_scale !== 'any') {
+      if (shot === contract.preferred_shot_scale) {
+        score += 0.16;
+      } else if (
+        contract.preferred_shot_scale === 'close-up' &&
+        role !== 'detail' &&
+        macroQ < 0.45 &&
+        !hasSupportingDemoFeature
+      ) {
+        score -= 0.14;
+        gapHint = gapHint || 'Butuh shot close-up tajam pada bagian produk yang dijelaskan.';
+      }
+    }
+    if (macroQ >= 0.55 && (contract.preferred_shot_scale === 'close-up' || reqParts.length > 0)) {
+      score += 0.1;
+    }
+  } else if (pillar === 'penutup') {
+    const hasVariantOrSize =
+      Boolean(cand.hasColorVariants) ||
+      COLOR_VARIANT_TEXT_RE.test(candCorpus) ||
+      /\b(ukuran|size|s\s*-\s*xxl|varian)\b/i.test(candCorpus);
+    const inUse = Boolean(cand.isProductInUse) || cat === 'demo_pemakaian' || role === 'demo';
+    if (hasVariantOrSize) {
+      score += 0.32;
+      reason = 'Menampilkan pilihan warna/ukuran produk';
+    }
+    if (inUse) {
+      score += 0.26;
+      reason = reason ? `${reason} & produk digunakan` : 'Produk saat digunakan dalam kondisi terbaik';
+    }
+    if (cand.isPackingHero) {
+      score += 0.2;
+      reason = reason || 'Produk siap dikemas / hero shot CTA';
+    } else if (cand.isPackagingHero) {
+      score += 0.12;
+    }
+    if (cat === 'masalah') {
+      score -= 0.38;
+      gapHint = 'Kontradiksi: adegan masalah tidak boleh dipakai pada CTA.';
+    } else if (!hasVariantOrSize && !inUse && !cand.isPackingHero && !cand.isPackagingHero) {
+      score -= 0.24;
+      gapHint = 'Butuh rekaman produk saat dipakai, siap dikemas, atau pilihan warna/ukuran untuk CTA.';
+    }
+  }
+
+  const clamped = Number(Math.max(-0.55, Math.min(0.65, score)).toFixed(4));
+  const meetsContract = !strict || (clamped >= 0.12 && gapHint === null);
+  return {
+    score: clamped,
+    meetsContract,
+    matchedParts,
+    reason: reason || `Evaluasi kontrak ${pillar}`,
+    gapHint: meetsContract ? null : gapHint,
+  };
+}
+
+export type FourAnchorType =
+  | 'HOOK'
+  | 'SOLUSI_PRODUK'
+  | 'DETAIL_PRODUK'
+  | 'CTA'
+  | 'PENDUKUNG';
+
+export function resolveFourAnchorType(params: {
+  slotIdx: number;
+  totalSlots: number;
+  pillar?: string | null;
+  peranAlur?: string | null;
+  segmenNama?: string | null;
+  fasePacing?: string | null;
+  teks?: string | null;
+}): FourAnchorType {
+  const pillar = String(params.pillar || '').toLowerCase();
+  const roleBlob = `${params.peranAlur || ''} ${params.segmenNama || ''}`.toLowerCase();
+  const teksLow = String(params.teks || '').toLowerCase();
+  const fase = String(params.fasePacing || '').toLowerCase();
+
+  if (params.slotIdx === 0 || pillar === 'hook' || fase === 'opening' || /\b(hook|pembuka)\b/.test(roleBlob)) {
+    return 'HOOK';
+  }
+  if (
+    params.slotIdx === params.totalSlots - 1 ||
+    pillar === 'penutup' ||
+    fase === 'closing' ||
+    /\b(cta|closing|penutup|ajakan)\b/.test(roleBlob)
+  ) {
+    return 'CTA';
+  }
+  if (pillar === 'solusi_produk' || /\b(solusi|perkenalan|unbox|merek|brand)\b/.test(roleBlob)) {
+    return 'SOLUSI_PRODUK';
+  }
+  if (
+    pillar === 'penjelasan_produk' ||
+    /\b(detail|bukti|keunggulan|fitur|spesifikasi)\b/.test(roleBlob) ||
+    /\b(tekstur|jahitan|bahan|material|fitur|spesifikasi|kerah|kancing|resleting|ukuran|komposisi)\b/.test(teksLow)
+  ) {
+    return 'DETAIL_PRODUK';
+  }
+  return 'PENDUKUNG';
+}
+
+export interface FourAnchorsAuditSummary {
+  skor: number;
+  semua_anchor_valid: boolean;
+  ringkasan: Record<'HOOK' | 'SOLUSI_PRODUK' | 'DETAIL_PRODUK' | 'CTA', 'valid' | 'perlu_perbaikan' | 'tidak_ada'>;
+  slot_bermasalah: number[];
+  pesan: string[];
+}
+
+export function buildFourAnchorsAuditSummary(
+  slots: Array<{
+    indeks?: number;
+    anchor_type?: FourAnchorType;
+    anchor_status?: 'valid' | 'perlu_perbaikan' | 'fleksibel';
+    unmatched_visual_gap?: boolean;
+    gap_hint?: string | null;
+  }>
+): FourAnchorsAuditSummary {
+  const keys: Array<'HOOK' | 'SOLUSI_PRODUK' | 'DETAIL_PRODUK' | 'CTA'> = [
+    'HOOK',
+    'SOLUSI_PRODUK',
+    'DETAIL_PRODUK',
+    'CTA',
+  ];
+  const ringkasan: FourAnchorsAuditSummary['ringkasan'] = {
+    HOOK: 'tidak_ada',
+    SOLUSI_PRODUK: 'tidak_ada',
+    DETAIL_PRODUK: 'tidak_ada',
+    CTA: 'tidak_ada',
+  };
+  const slotBermasalah: number[] = [];
+  const pesanSet = new Set<string>();
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    const at = s.anchor_type;
+    if (!at || at === 'PENDUKUNG') continue;
+    const isBad = s.anchor_status === 'perlu_perbaikan' || Boolean(s.unmatched_visual_gap);
+    if (isBad) {
+      ringkasan[at] = 'perlu_perbaikan';
+      slotBermasalah.push(s.indeks ?? i);
+      if (s.gap_hint) pesanSet.add(`[${at}] ${s.gap_hint}`);
+    } else if (ringkasan[at] === 'tidak_ada') {
+      ringkasan[at] = 'valid';
+    }
+  }
+
+  const present = keys.filter((k) => ringkasan[k] !== 'tidak_ada');
+  const validCount = present.filter((k) => ringkasan[k] === 'valid').length;
+  const skor = present.length > 0 ? Math.round((validCount / present.length) * 100) : 100;
+  return {
+    skor,
+    semua_anchor_valid: slotBermasalah.length === 0,
+    ringkasan,
+    slot_bermasalah: slotBermasalah,
+    pesan: Array.from(pesanSet),
+  };
+}
+
+export function buildUnifiedContractPromptGuidance(): string {
+  return (
+    `Sertakan field "visual_contract" pada SETIAP beat cerita agar editor tahu persis apa yang wajib terlihat:\n` +
+    `- pillar: "hook" | "solusi_produk" | "penjelasan_produk" | "penutup"\n` +
+    `- strictness: "strict" untuk 4 pilar utama (Hook, Pengenalan Produk/Unboxing, Detail Bagian Penting, Closing), "flexible" untuk transisi pendukung\n` +
+    `- required_visual_proof: kalimat singkat 4-10 kata apa yang WAJIB dilihat audiens\n` +
+    `- required_parts: array 0-4 nama bagian/fitur fisik yang disebut narasi (mis. ["jahitan", "kerah"] atau ["tekstur", "pipet"])\n` +
+    `- required_actions: array 0-3 aksi nyata yang wajib tampak (mis. ["membuka_segel", "mengoles"])\n` +
+    `- preferred_shot_scale: "close-up" | "medium" | "wide" | "action" | "any"\n` +
+    `- unboxing_stage_needed: "full_unboxing_sequence" | "opening_process" | "product_reveal" | "none"\n` +
+    `- require_brand_visible: boolean true jika identitas merek/kemasan wajib terbaca\n` +
+    `- hook_scroll_stop_criteria: array 0-3 kriteria scroll-stopper jika pillar="hook" (mis. ["gerakan_dinamis_cepat", "kontras_masalah", "entry_approach"])\n` +
+    `- forbidden_visuals: array 0-3 hal yang dilarang pada beat ini (selalu hindari "exit_winddown", "empty_transition").`
+  );
+}
+
+
+
+
+
