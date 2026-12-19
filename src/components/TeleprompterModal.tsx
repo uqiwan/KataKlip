@@ -1250,7 +1250,7 @@ export const TeleprompterModal: React.FC<TeleprompterModalProps> = ({
         const pipWin = await openDocumentPip(containerClone, {
           width: 400,
           height: 480,
-          title: 'Manuskrip Teleprompter',
+          title: 'KataKlip Teleprompter',
           backgroundColor: effectiveSurface.backgroundColor,
           onClosed: () => {
             if (pipRaf) cancelAnimationFrame(pipRaf);

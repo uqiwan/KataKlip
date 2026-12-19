@@ -9,24 +9,41 @@
  * - Strict network-only bypass for /api/*, Gemini API, and Firebase/Auth endpoints
  */
 
-const CACHE_NAME = 'kataklip-shell-v3';
+const CACHE_NAME = 'kataklip-shell-v4';
+const MAX_ASSET_CACHE_ENTRIES = 60;
 const SHELL_PRECACHE_URLS = [
   '/',
   '/manifest.json',
   '/favicon.png',
   '/icon-192.png',
-  '/icon-512.png',
   '/apple-touch-icon.png',
-  '/logo.png',
 ];
 
 function isBypassHost(hostname) {
   return (
     hostname === 'generativelanguage.googleapis.com' ||
-    hostname.endsWith('.googleapis.com') && hostname !== 'fonts.googleapis.com' ||
+    (hostname.endsWith('.googleapis.com') && hostname !== 'fonts.googleapis.com') ||
     hostname.endsWith('.firebaseapp.com') ||
     hostname.endsWith('.firebaseio.com')
   );
+}
+
+async function pruneAssetCache(cache) {
+  try {
+    const keys = await cache.keys();
+    const assetKeys = keys.filter((req) => {
+      try {
+        return new URL(req.url).pathname.startsWith('/assets/');
+      } catch {
+        return false;
+      }
+    });
+    if (assetKeys.length <= MAX_ASSET_CACHE_ENTRIES) return;
+    const overflow = assetKeys.length - MAX_ASSET_CACHE_ENTRIES;
+    await Promise.allSettled(assetKeys.slice(0, overflow).map((req) => cache.delete(req)));
+  } catch {
+    // ignore cache pruning failures
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -120,7 +137,10 @@ self.addEventListener('fetch', (event) => {
         return fetch(request).then((networkRes) => {
           if (networkRes && networkRes.ok && networkRes.status === 200) {
             const copy = networkRes.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
+            caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy).then(() => pruneAssetCache(cache)))
+              .catch(() => {});
           }
           return networkRes;
         });

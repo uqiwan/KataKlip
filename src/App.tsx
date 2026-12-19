@@ -12,7 +12,8 @@ import {
   PageOneActiveProjectBar,
   PageOneProjectGateCard,
 } from './components/PageOneProjectGate';
-import { getConceptDisplayTitle, ScriptCard } from './components/ScriptCard';
+import { toPureIndonesianTitle } from './utils/affiliateResultHelpers';
+import { cleanConceptTitle } from '../shared/scriptNaming';
 import { useRegisterProcessOverlay } from './contexts/ProcessOverlayContext';
 import { ScriptSkeletonPreview } from './components/StudioSkeletons';
 import {
@@ -41,6 +42,9 @@ import {
 
 const STARTUP_FRESH_RESET_INFO = applyStartupFreshResetIfNeeded();
 
+const ScriptCard = React.lazy(() =>
+  import('./components/ScriptCard').then((m) => ({ default: m.ScriptCard }))
+);
 const CreatorFlow = React.lazy(() =>
   import('./components/creator/CreatorFlow').then((m) => ({ default: m.CreatorFlow }))
 );
@@ -145,7 +149,6 @@ import {
 } from './services/productLibraryService';
 import { optimizeProductLibraryPhotoWebP } from './utils/imageOptimizer';
 import { DEFAULT_SCRIPT_STRUCTURE_ID } from './utils/scriptStructures';
-import { generateAllVoiceoversTxt } from './utils/exportTxt';
 import {
   AFFILIATE_PINNED_STORAGE_KEY,
   createHistorySessionId,
@@ -3601,7 +3604,8 @@ export default function App() {
   );
 
   const handleCopyAffiliateHistorySession = React.useCallback(
-    (session: HistorySession) => {
+    async (session: HistorySession) => {
+      const { generateAllVoiceoversTxt } = await import('./utils/exportTxt');
       const text = generateAllVoiceoversTxt(session.productBrief, session.scripts);
       void handleCopyText(text, `Narasi "${session.productName}"`);
     },
@@ -5591,56 +5595,63 @@ export default function App() {
                 return (
                   <div className="flex-1 flex flex-col gap-3">
                     {activeScript && (
-                      <ScriptCard
-                        key={activeScript.id || safeAffiliateIdx}
-                        script={activeScript}
-                        index={safeAffiliateIdx}
-                        productName={productBrief.name}
-                        layoutVariant="split"
-                        showVisualDetails={Boolean(visualModes[safeAffiliateIdx])}
-                        onToggleVisualDetails={handleToggleActiveVisual}
-                        onCopyText={handleCopyText}
-                        onRegenerate={handleRegenerateScript}
-                        onRefine={handleRefineScript}
-                        isRefining={isRefining}
-                        onOpenPrompter={handleOpenSingleTeleprompter}
-                        onOpenFloatingPrompter={handleOpenFloatingFromCard}
-                        voiceOverSettings={voiceOverSettings}
-                        personalVoiceProfiles={personalVoiceProfiles}
-                        onOpenVoiceOverSettings={() =>
-                          setVoiceOverModalState({
-                            isOpen: true,
-                            initialText: '',
-                            scriptId: undefined,
-                            scriptTitle: undefined,
-                            scriptNumber: undefined,
-                            productName: productBrief.name || undefined,
-                            openFromAccountMenu: true,
-                          })
-                        }
-                        apiKey={apiKey}
-                        hasApiKey={Boolean(apiKey?.trim() || serverHasKey)}
-                        onQuotaExhausted={handleOpenQuotaModal}
-                        onRequireApiKey={handleOpenApiKeyModal}
-                        onShowToast={showToast}
-                        onGenerateExtra={handleGenerateScriptExtra}
-                        onUpdateScript={handleUpdateScript}
-                        onScheduleFocus={handleScheduleAffiliateScriptToFocus}
-                        isScheduledForFocus={scheduledContentIds.has(
-                          sanitizeFirestoreDocId(activeScript.id || activeScript.title, 'scr')
-                        )}
-                        totalScriptCount={scripts.length}
-                        scriptTitles={scripts.map((s, sIdx) => getConceptDisplayTitle(sIdx, s))}
-                        onSelectScriptIndex={setActiveAffiliateScriptIdx}
-                        onSendToClipCut={(s, audioBlob) =>
-                          handleSendAffiliateScriptToClipCut(s, audioBlob, safeAffiliateIdx)
-                        }
-                        onSendAllToClipCut={() => void handleBatchExportAffiliateToClipCut()}
-                        isSendingToClipCut={isSendingToClipCut}
-                        clipCutProgress={batchClipCutProgress}
-                        onCancelClipCut={handleCancelBatchClipCut}
-                        voCacheRefreshToken={voCacheRefreshToken}
-                      />
+                      <React.Suspense fallback={<ScriptSkeletonPreview mode="affiliate" compact />}>
+                        <ScriptCard
+                          key={activeScript.id || safeAffiliateIdx}
+                          script={activeScript}
+                          index={safeAffiliateIdx}
+                          productName={productBrief.name}
+                          layoutVariant="split"
+                          showVisualDetails={Boolean(visualModes[safeAffiliateIdx])}
+                          onToggleVisualDetails={handleToggleActiveVisual}
+                          onCopyText={handleCopyText}
+                          onRegenerate={handleRegenerateScript}
+                          onRefine={handleRefineScript}
+                          isRefining={isRefining}
+                          onOpenPrompter={handleOpenSingleTeleprompter}
+                          onOpenFloatingPrompter={handleOpenFloatingFromCard}
+                          voiceOverSettings={voiceOverSettings}
+                          personalVoiceProfiles={personalVoiceProfiles}
+                          onOpenVoiceOverSettings={() =>
+                            setVoiceOverModalState({
+                              isOpen: true,
+                              initialText: '',
+                              scriptId: undefined,
+                              scriptTitle: undefined,
+                              scriptNumber: undefined,
+                              productName: productBrief.name || undefined,
+                              openFromAccountMenu: true,
+                            })
+                          }
+                          apiKey={apiKey}
+                          hasApiKey={Boolean(apiKey?.trim() || serverHasKey)}
+                          onQuotaExhausted={handleOpenQuotaModal}
+                          onRequireApiKey={handleOpenApiKeyModal}
+                          onShowToast={showToast}
+                          onGenerateExtra={handleGenerateScriptExtra}
+                          onUpdateScript={handleUpdateScript}
+                          onScheduleFocus={handleScheduleAffiliateScriptToFocus}
+                          isScheduledForFocus={scheduledContentIds.has(
+                            sanitizeFirestoreDocId(activeScript.id || activeScript.title, 'scr')
+                          )}
+                          totalScriptCount={scripts.length}
+                          scriptTitles={scripts.map((s, sIdx) =>
+                            toPureIndonesianTitle(
+                              cleanConceptTitle(s?.title || '') || s?.angle,
+                              `Konsep Skrip ${sIdx + 1}`
+                            )
+                          )}
+                          onSelectScriptIndex={setActiveAffiliateScriptIdx}
+                          onSendToClipCut={(s, audioBlob) =>
+                            handleSendAffiliateScriptToClipCut(s, audioBlob, safeAffiliateIdx)
+                          }
+                          onSendAllToClipCut={() => void handleBatchExportAffiliateToClipCut()}
+                          isSendingToClipCut={isSendingToClipCut}
+                          clipCutProgress={batchClipCutProgress}
+                          onCancelClipCut={handleCancelBatchClipCut}
+                          voCacheRefreshToken={voCacheRefreshToken}
+                        />
+                      </React.Suspense>
                     )}
                   </div>
                 );

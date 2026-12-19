@@ -12,7 +12,7 @@ export interface GoogleModelOption {
 
 /**
  * Daftar Model Keluarga Google yang didukung (Gemini, Google AI Studio)
- * dengan rekomendasi utama model v3.8 Flash.
+ * dengan rekomendasi utama Gemini 3.1 Flash Lite.
  */
 export const SUPPORTED_GOOGLE_MODELS: GoogleModelOption[] = [
   {
@@ -70,6 +70,10 @@ export const VISION_DIRECTOR_MODELS: string[] = [
   'gemini-flash-lite-latest',
   'gemini-flash-latest',
 ];
+
+export const CLIPCUT_DIRECTOR_MODEL = 'gemini-4-hydrogen';
+export const CLIPCUT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+export const CLIPCUT_EMBEDDING_MODEL = 'gemini-embedding-2';
 
 /**
  * Memetakan ID model lama/tidak valid (mis. gemini-3.8-flash) ke model aktif yang valid.

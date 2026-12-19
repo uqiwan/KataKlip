@@ -2128,7 +2128,7 @@ async function startServer() {
   initClipcutQueueWorker(clipcutAppState.folderUtama, clipcutAppState.folderOutput);
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Affiliate Script Lab] Server running on port ${PORT}`);
+    console.log(`[KataKlip] Server running on port ${PORT}`);
   });
   server.timeout = 360000;
   server.keepAliveTimeout = 65000;

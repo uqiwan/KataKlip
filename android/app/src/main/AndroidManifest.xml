@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.manuskrip.affiliatescript">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Izin Utama: Menampilkan Teleprompter di Atas Aplikasi Lain (TikTok, Kamera, CapCut, dll) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />

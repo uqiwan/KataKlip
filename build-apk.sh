@@ -3,11 +3,23 @@
 # @license
 # SPDX-License-Identifier: Apache-2.0
 #
-# Skrip Pembangun Otomatis APK Android Gagaswara Teleprompter
+# Skrip Pembangun Otomatis APK Android KataKlip
+# Penggunaan: ./build-apk.sh [debug|release]
 # Mendukung macOS, Linux, dan CI/CD tanpa error path, izin, missing GradleWrapperMain, atau SDK location not found.
 #
 
 set -e
+
+BUILD_MODE="${1:-release}"
+if [ "$BUILD_MODE" = "debug" ]; then
+    GRADLE_TASK="assembleDebug"
+    BUILD_LABEL="Debug"
+    APK_REL_PATH="debug/app-debug.apk"
+else
+    GRADLE_TASK="assembleRelease"
+    BUILD_LABEL="Release (R8 Minified)"
+    APK_REL_PATH="release/app-release.apk"
+fi
 
 # 0. Dapatkan lokasi absolut dari direktori skrip (bekerja di macOS & Linux)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +33,7 @@ LOCAL_PROPS="$ANDROID_DIR/local.properties"
 cd "$ROOT_DIR"
 
 echo "=========================================================="
-echo "🚀 Membangun Gagaswara Teleprompter Android APK"
+echo "🚀 Membangun KataKlip Android APK ($BUILD_LABEL)"
 echo "Direktori Proyek: $ROOT_DIR"
 echo "=========================================================="
 
@@ -104,17 +116,17 @@ if [ ! -f "$WRAPPER_JAR" ] || [ ! -s "$WRAPPER_JAR" ]; then
     # Opsi B: Buat wrapper resmi menggunakan 'gradle wrapper' jika gradle terpasang
     elif command -v gradle >/dev/null 2>&1; then
         echo "✅ Menjalankan 'gradle wrapper' untuk membuat struktur wrapper lengkap..."
-        (cd "$ANDROID_DIR" && gradle wrapper --gradle-version 8.7)
+        (cd "$ANDROID_DIR" && gradle wrapper --gradle-version 8.13)
 
     # Opsi C: Unduh gradle-wrapper.jar resmi via curl
     elif command -v curl >/dev/null 2>&1; then
         echo "✅ Mengunduh gradle-wrapper.jar resmi via curl..."
-        curl -fsSL https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar -o "$WRAPPER_JAR" || true
+        curl -fsSL https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradle/wrapper/gradle-wrapper.jar -o "$WRAPPER_JAR" || true
 
     # Opsi D: Unduh gradle-wrapper.jar via wget
     elif command -v wget >/dev/null 2>&1; then
         echo "✅ Mengunduh gradle-wrapper.jar via wget..."
-        wget -q https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar -O "$WRAPPER_JAR" || true
+        wget -q https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradle/wrapper/gradle-wrapper.jar -O "$WRAPPER_JAR" || true
     fi
 
     # Simpan kembali ke template jika berhasil didapatkan
@@ -125,8 +137,8 @@ if [ ! -f "$WRAPPER_JAR" ] || [ ! -s "$WRAPPER_JAR" ]; then
     fi
 fi
 
-# 6. Compile APK Release (minified & shrunk) menggunakan Gradle Wrapper atau Gradle sistem
-echo "⚙️  Langkah 4/4: Kompilasi APK Android Release (R8 Minified)..."
+# 6. Compile APK menggunakan Gradle Wrapper atau Gradle sistem
+echo "⚙️  Langkah 4/4: Kompilasi APK Android $BUILD_LABEL..."
 
 # Pastikan izin eksekusi gradlew aktif
 if [ -f "$ANDROID_DIR/gradlew" ]; then
@@ -152,11 +164,11 @@ if [ ! -f "$LOCAL_PROPS" ] && [ -z "$ANDROID_HOME" ] && [ -z "$ANDROID_SDK_ROOT"
 fi
 
 if [ -f "$ANDROID_DIR/gradlew" ] && [ -f "$WRAPPER_JAR" ] && [ -s "$WRAPPER_JAR" ]; then
-    echo "Menjalankan: ./gradlew assembleRelease di dalam direktori $ANDROID_DIR"
-    (cd "$ANDROID_DIR" && ./gradlew assembleRelease)
+    echo "Menjalankan: ./gradlew $GRADLE_TASK di dalam direktori $ANDROID_DIR"
+    (cd "$ANDROID_DIR" && ./gradlew "$GRADLE_TASK" --no-daemon)
 elif command -v gradle >/dev/null 2>&1; then
     echo "Beralih menggunakan perintah 'gradle' sistem..."
-    (cd "$ANDROID_DIR" && gradle assembleRelease)
+    (cd "$ANDROID_DIR" && gradle "$GRADLE_TASK" --no-daemon)
 else
     echo "⚠️  Catatan: gradlew atau gradle belum terpasang di path environment ini."
     echo "Semua file native Android, manifest, dan wrapper telah disiapkan dengan lengkap."
@@ -164,7 +176,7 @@ else
     exit 0
 fi
 
-APK_PATH="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+APK_PATH="$ANDROID_DIR/app/build/outputs/apk/$APK_REL_PATH"
 
 echo "=========================================================="
 echo "🎉 KOMPILASI APK SELESAI!"

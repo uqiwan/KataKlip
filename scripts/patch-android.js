@@ -225,7 +225,7 @@ if (!fs.existsSync(wrapperPropsDir)) {
 if (!fs.existsSync(wrapperPropsPath)) {
   const defaultProps = `distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
-distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip
+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip
 networkTimeout=10000
 validateDistributionUrl=true
 zipStoreBase=GRADLE_USER_HOME
@@ -243,7 +243,7 @@ if (!fs.existsSync(wrapperJarPath)) {
   } else {
     console.log('⏳ Mendownload gradle-wrapper.jar resmi...');
     try {
-      const res = await fetch('https://raw.githubusercontent.com/gradle/gradle/v8.7.0/gradle/wrapper/gradle-wrapper.jar');
+      const res = await fetch('https://raw.githubusercontent.com/gradle/gradle/v8.13.0/gradle/wrapper/gradle-wrapper.jar');
       if (res.ok) {
         const buffer = Buffer.from(await res.arrayBuffer());
         fs.writeFileSync(wrapperJarPath, buffer);

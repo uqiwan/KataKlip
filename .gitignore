@@ -1,0 +1,37 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+server.js
+
+# Local media processing & test output
+clipcut_output/
+clipcut_workspace/
+*.log
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Foreign lockfiles (project uses npm)
+bun.lock
+yarn.lock
+pnpm-lock.yaml
+
+# Android generated build artifacts
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/.idea/
+*.apk
+*.aab
+*.jks
+*.keystore

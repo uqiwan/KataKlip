@@ -122,8 +122,8 @@ osacompile -o "$APP_PATH" "$APPLESCRIPT_FILE"
 mkdir -p "$APP_PATH/Contents/Resources"
 printf "%s" "$ROOT_DIR" > "$APP_PATH/Contents/Resources/project_dir.txt"
 
-# 4. Pasang ikon aplikasi dari logo kustom public/kataklip-app-icon.png (fallback public/icon-512.png)
-ICON_SRC="$ROOT_DIR/public/kataklip-app-icon.png"
+# 4. Pasang ikon aplikasi dari logo kustom scripts/assets/kataklip-app-icon.png (fallback public/icon-512.png)
+ICON_SRC="$ROOT_DIR/scripts/assets/kataklip-app-icon.png"
 if [ ! -f "$ICON_SRC" ]; then
   ICON_SRC="$ROOT_DIR/public/icon-512.png"
 fi

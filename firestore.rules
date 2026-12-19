@@ -51,7 +51,7 @@ service cloud.firestore {
 
     function isSuperAdminEmail() {
       return isVerifiedEmailUser()
-        && request.auth.token.email.lower() == 'multigunafurniture@gmail.com';
+        && request.auth.token.email.lower() == 'uqiwan@gmail.com';
     }
 
     function isAdmin() {

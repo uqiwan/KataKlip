@@ -24,8 +24,8 @@ import { normalizeVoiceOverSettings } from '../utils/voiceOverStorage';
 const WORKSPACE_SETTINGS_DOC_ID = 'workspace';
 const MAX_CLOUD_HISTORY_SESSIONS = 25;
 const MAX_CLOUD_PRODUCTS = 60;
-const MAX_CLOUD_PRODUCT_BYTES = 750_000;
-const SUPER_ADMIN_EMAIL = 'multigunafurniture@gmail.com';
+const MAX_CLOUD_PRODUCT_BYTES = 250_000;
+const SUPER_ADMIN_EMAIL = 'uqiwan@gmail.com';
 
 export interface CloudWorkspaceSettings {
   apiKey?: string;
@@ -113,7 +113,6 @@ export async function loadUserWorkspaceSettingsFromCloud(
       updatedAt?: string;
     };
     return {
-      ...(typeof data.apiKey === 'string' ? { apiKey: data.apiKey } : {}),
       ...(data.settings?.preferredModel
         ? { preferredModel: String(data.settings.preferredModel) }
         : {}),
@@ -136,7 +135,6 @@ export async function saveUserWorkspaceSettingsToCloud(
   const path = `users/${uid}/settings/${WORKSPACE_SETTINGS_DOC_ID}`;
   const docPayload = stripUndefinedDeep({
     userId: sanitizeFirestoreDocId(uid, 'usr'),
-    ...(typeof payload.apiKey === 'string' ? { apiKey: payload.apiKey.slice(0, 512) } : {}),
     settings: {
       ...(payload.preferredModel ? { preferredModel: String(payload.preferredModel).slice(0, 128) } : {}),
       ...(payload.voiceOverSettings ? { voiceOverSettings: payload.voiceOverSettings } : {}),
@@ -317,10 +315,10 @@ export async function saveUserProductToCloud(
   const cleanProductId = sanitizeFirestoreDocId(product.productId, 'prod');
   const path = `users/${uid}/products/${cleanProductId}`;
 
-  // Cap cloud photo sync to <= 4 photos and keep total document size comfortably below Firestore's 1MB limit
+  // Cap cloud photo sync to <= 2 photos and <= 250KB to protect Firestore quota & stay well below the 1MB doc limit
   let photosForCloud = (Array.isArray(product.photos) ? product.photos : [])
     .filter((p) => p && typeof p.base64Data === 'string' && p.base64Data.length > 0)
-    .slice(0, 4);
+    .slice(0, 2);
 
   const buildPayload = (photos: SavedProductProfile['photos']) =>
     stripUndefinedDeep({

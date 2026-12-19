@@ -86,7 +86,7 @@ export async function openDocumentPip(
     pipWindow.document.body.style.padding = '0';
     pipWindow.document.body.style.overflow = 'hidden';
     pipWindow.document.body.style.backgroundColor = options.backgroundColor || '#09090B';
-    pipWindow.document.title = options.title || 'Manuskrip Teleprompter';
+    pipWindow.document.title = options.title || 'KataKlip Teleprompter';
 
     pipWindow.document.body.appendChild(contentElement);
 

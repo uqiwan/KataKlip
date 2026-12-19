@@ -4,6 +4,7 @@ import path from "node:path";
 import { ThinkingLevel, Type } from "@google/genai";
 import { deteksiJedaAudio, durasiFile, preprosesAudioUntukTranskrip } from "../ffmpeg.ts";
 import { getGeminiClient, isGeminiConfigured } from "./gemini_client.ts";
+import { CLIPCUT_DIRECTOR_MODEL } from "../../../src/utils/apiKeys.ts";
 import { isClauseStarterWord, isDanglingTailWord } from "../../../src/utils/clipcutProEditorRules.ts";
 
 export interface SrtCue {
@@ -410,7 +411,7 @@ async function alignPhrasesWithGemini(params: {
 
     const ai = getGeminiClient();
     const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: CLIPCUT_DIRECTOR_MODEL,
       contents: [
         {
           role: "user",

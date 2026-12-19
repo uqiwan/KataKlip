@@ -3,6 +3,10 @@ apply plugin: 'com.android.application'
 android {
     namespace "com.manuskrip.affiliatescript"
     compileSdkVersion rootProject.ext.compileSdkVersion
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
     defaultConfig {
         applicationId "com.manuskrip.affiliatescript"
         minSdkVersion rootProject.ext.minSdkVersion

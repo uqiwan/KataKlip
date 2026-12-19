@@ -3,7 +3,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
-import { cleanSingleKey, parseApiKeys, safeHeaderValue } from "../../../src/utils/apiKeys.ts";
+import {
+  CLIPCUT_DIRECTOR_MODEL,
+  CLIPCUT_EMBEDDING_MODEL,
+  CLIPCUT_TRANSCRIBE_MODEL,
+  cleanSingleKey,
+  parseApiKeys,
+  safeHeaderValue,
+} from "../../../src/utils/apiKeys.ts";
 import {
   buildUnifiedContractPromptGuidance,
   evaluateVisualMomentUsability,
@@ -355,7 +362,7 @@ export async function classifyVideoContactSheetsWithGemini(params: {
     try {
       const response = await withPromiseTimeout(
         ai.models.generateContent({
-          model: "gemini-4-hydrogen",
+          model: CLIPCUT_DIRECTOR_MODEL,
           contents: { parts },
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -458,7 +465,7 @@ export async function transcribeShortVoWithGemini(
       .join(". ");
 
     const response = await ai.models.generateContent({
-      model: "gemini-3.5-transcribe",
+      model: CLIPCUT_TRANSCRIBE_MODEL,
       contents: {
         parts: [
           {
@@ -686,7 +693,7 @@ export async function transcribeVoSegmentsWithGemini(params: {
       `   - "visual_metaphor": ide visual simbolis/metafora singkat jika makna kalimat bersifat emosional/abstrak (atau literal konkret).`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: CLIPCUT_DIRECTOR_MODEL,
       contents: {
         parts: [
           {
@@ -993,7 +1000,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       try {
         const response = await withPromiseTimeout(
           ai.models.generateContent({
-            model: "gemini-4-hydrogen",
+            model: CLIPCUT_DIRECTOR_MODEL,
             contents: { parts },
             config: {
               thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1381,7 +1388,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
 
     const response = await withPromiseTimeout(
       ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: CLIPCUT_DIRECTOR_MODEL,
         contents: {
           parts: [...mediaParts, { text: promptText }],
         },
@@ -1781,7 +1788,7 @@ export async function computeTextEmbeddingsWithGemini(
         const batchTexts = batchIdx.map((idx) => cleaned[idx]);
         const res = await withPromiseTimeout(
           ai.models.embedContent({
-            model: "gemini-embedding-2",
+            model: CLIPCUT_EMBEDDING_MODEL,
             contents: batchTexts,
           }),
           15_000,
@@ -1919,7 +1926,7 @@ export async function rerankStoryboardWithGemini(params: {
 
     const response = await withPromiseTimeout(
       ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: CLIPCUT_DIRECTOR_MODEL,
         contents,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -2040,7 +2047,7 @@ export async function generateStoryBeatSheetWithGemini(params: {
 
     const response = await withPromiseTimeout(
       ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: CLIPCUT_DIRECTOR_MODEL,
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -2238,7 +2245,7 @@ export async function critiqueStoryboardWithGemini(params: {
 
     const response = await withPromiseTimeout(
       ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: CLIPCUT_DIRECTOR_MODEL,
         contents,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
