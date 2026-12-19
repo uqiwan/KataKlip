@@ -488,7 +488,7 @@ public class MainActivity extends BridgeActivity {
                                 Intent treeIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                                 treeIntent.addFlags(
                                     Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                    | Intent.FLAG_GRANT_PREFIX_GRANT_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
                                 );
                                 Intent chooser = Intent.createChooser(treeIntent, "Pilih Folder Video");
                                 startActivityForResult(chooser, FOLDER_CHOOSER_REQUEST_CODE);
