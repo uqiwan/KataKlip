@@ -9,7 +9,10 @@ import {
   terapkanPresetKualitas,
 } from "./config.ts";
 import { eksporFinal } from "./edl.ts";
-import { computeBoundedFfmpegThreads } from "./ffmpeg.ts";
+import {
+  applyAdaptiveFfmpegSemaphoreLimit,
+  computeBoundedFfmpegThreads,
+} from "./ffmpeg.ts";
 import { jalankanPipeline } from "./pipeline.ts";
 import { muatRencana } from "./project.ts";
 import {
@@ -250,14 +253,34 @@ export function enqueueQueueJobs(
     const vidId = item.video_id || (parsed.isCampaign ? parsed.videoId : parsed.legacyName);
     const vidTitle = item.video_title || vidId;
 
-    if (parsed.isCampaign && !item.campaign_title) {
+    let campProjectMeta: {
+      project_id?: string;
+      project_name?: string;
+      product_id?: string;
+      product_name?: string;
+      wave_id?: string;
+      wave_number?: number;
+      wave_code?: string;
+    } = {};
+    if (parsed.isCampaign) {
       try {
-        campTitle = loadCampaignConfig(parsed.campaignId, wsRootGlobal).title;
+        const loadedCfg = loadCampaignConfig(parsed.campaignId, wsRootGlobal);
+        if (!item.campaign_title) campTitle = loadedCfg.title;
+        campProjectMeta = {
+          ...(loadedCfg.project_id ? { project_id: loadedCfg.project_id } : {}),
+          ...(loadedCfg.project_name ? { project_name: loadedCfg.project_name } : {}),
+          ...(loadedCfg.product_id ? { product_id: loadedCfg.product_id } : {}),
+          ...(loadedCfg.nama_produk ? { product_name: loadedCfg.nama_produk } : {}),
+          ...(loadedCfg.wave_id ? { wave_id: loadedCfg.wave_id } : {}),
+          ...(loadedCfg.wave_number ? { wave_number: loadedCfg.wave_number } : {}),
+          ...(loadedCfg.wave_code ? { wave_code: loadedCfg.wave_code } : {}),
+        };
       } catch {
         // fallback
       }
     }
 
+    const scriptCodeMatch = String(vidTitle || "").match(/^(S\d{2,3}(?:-[A-Z0-9]+)?)\b/i);
     const assignedOrder = prioritize ? --minQueuedOrder : ++maxOrder;
     const job: QueueJob = {
       id: `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -278,6 +301,8 @@ export function enqueueQueueJobs(
       finished_at: null,
       duration_sec: null,
       ...(item.quality_override ? { quality_override: item.quality_override } : {}),
+      ...campProjectMeta,
+      ...(scriptCodeMatch?.[1] ? { script_code: scriptCodeMatch[1].toUpperCase() } : {}),
     };
     st.jobs.push(job);
     added.push(job);
@@ -921,6 +946,7 @@ async function runQueueLoop(): Promise<void> {
 
     const initialQueuedCount = getQueueState().jobs.filter((j) => j.status === "queued").length;
     const workerCount = Math.min(maxWorkers, Math.max(1, initialQueuedCount));
+    applyAdaptiveFfmpegSemaphoreLimit(workerCount);
 
     const runSingleWorker = async () => {
       while (true) {

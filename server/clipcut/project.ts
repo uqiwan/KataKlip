@@ -802,6 +802,12 @@ export function susunRencana(params: {
       ...(p.missing_reason ? { missing_reason: p.missing_reason } : {}),
       ...(p.suggested_shot_to_record ? { suggested_shot_to_record: p.suggested_shot_to_record } : {}),
       ...(p.scene_id ? { scene_id: p.scene_id } : {}),
+      ...(p.scene_class ? { scene_class: p.scene_class } : {}),
+      ...(p.source_sha256 ? { source_sha256: p.source_sha256 } : {}),
+      ...(p.verifier_verdict ? { verifier_verdict: p.verifier_verdict } : {}),
+      ...(p.verifier_score != null ? { verifier_score: p.verifier_score } : {}),
+      ...(p.verifier_reason ? { verifier_reason: p.verifier_reason } : {}),
+      availability_status: p.footage_kurang || p.unusable_fallback ? "footage_kurang" : "tersedia",
       ...(s.visual_hold_group_id ? { visual_hold_group_id: String(s.visual_hold_group_id) } : {}),
       ...(s.hold_with_prev ? { hold_with_prev: true } : {}),
       ...(typeof p.has_product_visible === "boolean"

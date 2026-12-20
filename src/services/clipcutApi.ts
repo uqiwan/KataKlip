@@ -1525,6 +1525,23 @@ export const clipcutApi = {
       ? (await getLocalEngine()).gantiKlipSlot(payload)
       : postJson<{ ok: boolean }>('/api/clipcut/slot/ganti', payload),
 
+  saveSceneClassOverride: async (
+    proyekKey: string,
+    payload: {
+      video_path: string;
+      source_sha256?: string;
+      start_sec: number;
+      end_sec: number;
+      scene_class: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG';
+      discard_reason?: string;
+      note?: string;
+    }
+  ) =>
+    postJson<{ ok: boolean; override?: Record<string, unknown> }>(
+      `/api/clipcut/media/scene-class-override?proyek=${encodeURIComponent(proyekKey)}`,
+      payload
+    ),
+
   ubahWaktuSlot: async (payload: {
     proyek: string;
     slot_indeks: number;

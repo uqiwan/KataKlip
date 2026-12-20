@@ -34,8 +34,17 @@ import {
   durasiFile,
   ensureRenderableVideoFile,
   getSourceProxyPathIfReady,
+  jadwalkanProxyVideoProyek,
   rapikanAudioVoOtomatis,
 } from "../ffmpeg.ts";
+import {
+  computeFileContentSha256,
+  normalizeCanonicalSceneClass,
+  registerKnownFileSha256,
+  saveSceneClassOverride,
+  type SceneDiscardReason,
+} from "../utils/content_cache.ts";
+import { resolveProductSharedCacheDir } from "../pipeline.ts";
 import { analisisNarasi, type TranskripMeta } from "../narration.ts";
 import { jalankanPipeline, recordManualSwapFeedback } from "../pipeline.ts";
 import {
@@ -292,12 +301,15 @@ export function createRawMediaUploadRouter(): Router {
                 wsRoot: appState.folderUtama,
               });
               if (syncedName) finalUploadedName = syncedName;
-            } else if (jenis === "video") {
+          } else if (jenis === "video") {
+              registerKnownFileSha256(tujuan, streamed.sha256);
               const norm = await ensureRenderableVideoFile(tujuan, {
                 stripAudio: true,
                 fastUpload: true,
               });
               finalUploadedName = path.basename(norm.finalPath);
+              registerKnownFileSha256(norm.finalPath, streamed.sha256);
+              jadwalkanProxyVideoProyek([norm.finalPath], folder);
             }
           } catch (err) {
             if (fs.existsSync(tujuan)) fs.unlinkSync(tujuan);
@@ -316,6 +328,49 @@ export function createRawMediaUploadRouter(): Router {
       }
 
       kirimJson(res, 200, { ok: true, file: finalUploadedName, ukuran: streamed.sizeBytes });
+    })
+  );
+
+  router.post(
+    "/api/clipcut/media/scene-class-override",
+    asyncHandler(async (req: Request, res: Response) => {
+      const proyekQ = getQueryString(req.query.proyek);
+      const { folder } = selesaikanProyek(proyekQ);
+      const body = z
+        .object({
+          video_path: z.string().min(1),
+          source_sha256: z.string().optional(),
+          start_sec: z.number().min(0),
+          end_sec: z.number().min(0),
+          scene_class: z.string().min(1),
+          discard_reason: z.string().optional(),
+          note: z.string().optional(),
+        })
+        .parse(req.body || {});
+      const canonical = normalizeCanonicalSceneClass(body.scene_class);
+      if (!canonical) {
+        throw new AppError(`Kelas adegan tidak valid: ${body.scene_class}`, 400);
+      }
+      const cacheDir = resolveProductSharedCacheDir(folder);
+      const sha256 =
+        (body.source_sha256 && /^[0-9a-f]{64}$/i.test(body.source_sha256.trim())
+          ? body.source_sha256.trim().toLowerCase()
+          : null) ||
+        (fs.existsSync(body.video_path)
+          ? computeFileContentSha256(body.video_path, cacheDir)
+          : "");
+      if (!sha256) {
+        throw new AppError("Tidak dapat mengidentifikasi hash SHA-256 sumber video.", 400);
+      }
+      const saved = saveSceneClassOverride(cacheDir, {
+        sha256,
+        start_sec: body.start_sec,
+        end_sec: Math.max(body.start_sec + 0.2, body.end_sec),
+        scene_class: canonical,
+        discard_reason: (body.discard_reason as SceneDiscardReason | undefined) || null,
+        note: body.note,
+      });
+      kirimJson(res, 200, { ok: true, override: saved });
     })
   );
 

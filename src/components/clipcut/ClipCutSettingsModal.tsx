@@ -313,6 +313,7 @@ export const ClipCutSettingsModal: React.FC<ClipCutSettingsModalProps> = ({
                     onChange={(e) => setNaming(e.target.value as OutputNamingFormat)}
                     className={`w-full h-9 px-3 rounded-xl text-xs ${GLOBAL_THEME_SURFACES.neutralInput}`}
                   >
+                    <option value="hierarchy">Hierarki Lengkap (CelanaFormal_JumboPria_G02_S03_Problem.mp4)</option>
                     <option value="product_title">Tag Proyek + Kode + Konsep (SerumVitC_S01_Judul.mp4)</option>
                     <option value="order_title">Kode Skrip + Konsep (S01_Judul.mp4)</option>
                     <option value="date_product">Tanggal + Tag Proyek + Kode</option>

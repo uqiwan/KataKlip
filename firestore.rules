@@ -128,14 +128,19 @@ service cloud.firestore {
     function isValidHistoryItem(data, userId, sessionId) {
       return data.keys().hasAll(['id', 'userId', 'timestamp', 'productName'])
         && data.keys().hasOnly([
-          'id', 'userId', 'productId', 'timestamp', 'productName', 'category',
-          'scriptCount', 'durationSeconds', 'config', 'productBrief', 'scripts', 'updatedAt'
+          'id', 'userId', 'projectId', 'productId', 'waveId', 'waveNumber', 'waveCode',
+          'timestamp', 'productName', 'category', 'scriptCount', 'durationSeconds',
+          'config', 'productBrief', 'scripts', 'updatedAt'
         ])
         && data.id == sessionId
         && data.userId == userId
         && isValidId(data.id)
         && isValidId(data.userId)
+        && isOptString(data, 'projectId', 128)
         && isOptString(data, 'productId', 128)
+        && isOptString(data, 'waveId', 128)
+        && isOptNumberRange(data, 'waveNumber', 1, 100000)
+        && isOptString(data, 'waveCode', 16)
         && data.timestamp is number
         && data.productName is string && data.productName.size() <= 256
         && isOptString(data, 'category', 128)
@@ -150,13 +155,17 @@ service cloud.firestore {
     function isValidProductLibraryItem(data, userId, productId) {
       return data.keys().hasAll(['productId', 'userId', 'name', 'updatedAt'])
         && data.keys().hasOnly([
-          'productId', 'userId', 'name', 'category', 'sourceUrl',
-          'productBrief', 'defaultSettings', 'photos', 'createdAt', 'updatedAt'
+          'productId', 'userId', 'projectId', 'productTag', 'nextWaveNumber',
+          'name', 'category', 'sourceUrl', 'productBrief', 'defaultSettings',
+          'photos', 'createdAt', 'updatedAt'
         ])
         && data.productId == productId
         && data.userId == userId
         && isValidId(data.productId)
         && isValidId(data.userId)
+        && isOptString(data, 'projectId', 128)
+        && isOptString(data, 'productTag', 64)
+        && isOptNumberRange(data, 'nextWaveNumber', 1, 100000)
         && data.name is string && data.name.size() > 0 && data.name.size() <= 256
         && isOptString(data, 'category', 128)
         && isOptString(data, 'sourceUrl', 1024)

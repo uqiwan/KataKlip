@@ -28,6 +28,10 @@ import {
 } from '../utils/apiKeys';
 import { STATIC_AFFILIATE_SYSTEM_PROMPT } from '../utils/constants';
 import {
+  buildAntiDuplicatePromptSummary,
+  type PreviousWaveContext,
+} from '../../shared/projectHierarchy';
+import {
   buildTeleprompterFormatPrompt,
   parseTeleprompterFormatResponse,
 } from '../utils/prompterFormatter';
@@ -939,9 +943,10 @@ export async function directGenerateScripts(params: {
   config: GenerationConfig;
   apiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext | null;
   signal?: AbortSignal;
 }): Promise<GenerateScriptsResponse> {
-  const { productBrief, config, apiKey, preferredModel, signal } = params;
+  const { productBrief, config, apiKey, preferredModel, previousWaveContext, signal } = params;
 
   if (signal?.aborted) {
     const abortErr = new Error('Permintaan dibatalkan.');
@@ -952,6 +957,7 @@ export async function directGenerateScripts(params: {
   const targetWords = getTargetWordsForDuration(config.durationSeconds);
   const totalCount = Math.max(1, Math.min(30, config.scriptCount));
   const batchTasks = createBatchTasks(totalCount, config.selectedAngles);
+  const antiDupNote = buildAntiDuplicatePromptSummary(previousWaveContext);
 
   const batchResults = await runWithConcurrency(
     batchTasks,
@@ -963,7 +969,7 @@ export async function directGenerateScripts(params: {
         throw abortErr;
       }
       const endIndex = task.startIndex + task.batchCount - 1;
-      const userPrompt = buildBatchUserPrompt({
+      const basePrompt = buildBatchUserPrompt({
         productBrief,
         config,
         batchNumber: task.batchNumber,
@@ -973,6 +979,7 @@ export async function directGenerateScripts(params: {
         assignedAngles: task.assignedAngles,
         targetWords,
       });
+      const userPrompt = antiDupNote ? `${antiDupNote}\n\n${basePrompt}` : basePrompt;
 
       try {
         const rawText = await callGeminiDirect({
@@ -1073,11 +1080,12 @@ export async function directGenerateScriptsStream(params: {
   config: GenerationConfig;
   apiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext | null;
   signal?: AbortSignal;
   onChunk?: (text: string) => void;
   onScriptReady?: (script: ScriptItem) => void;
 }): Promise<GenerateScriptsResponse> {
-  const { productBrief, config, apiKey, preferredModel, signal, onChunk, onScriptReady } = params;
+  const { productBrief, config, apiKey, preferredModel, previousWaveContext, signal, onChunk, onScriptReady } = params;
 
   if (signal?.aborted) {
     const abortErr = new Error('Permintaan dibatalkan.');
@@ -1088,6 +1096,7 @@ export async function directGenerateScriptsStream(params: {
   const targetWords = getTargetWordsForDuration(config.durationSeconds);
   const totalCount = Math.max(1, Math.min(30, config.scriptCount));
   const batchTasks = createBatchTasks(totalCount, config.selectedAngles);
+  const antiDupNote = buildAntiDuplicatePromptSummary(previousWaveContext);
 
   const processBatchTask = async (
     task: typeof batchTasks[0],
@@ -1099,7 +1108,7 @@ export async function directGenerateScriptsStream(params: {
       throw abortErr;
     }
     const endIndex = task.startIndex + task.batchCount - 1;
-    const userPrompt = buildBatchUserPrompt({
+    const basePrompt = buildBatchUserPrompt({
       productBrief,
       config,
       batchNumber: task.batchNumber,
@@ -1109,6 +1118,7 @@ export async function directGenerateScriptsStream(params: {
       assignedAngles: task.assignedAngles,
       targetWords,
     });
+    const userPrompt = antiDupNote ? `${antiDupNote}\n\n${basePrompt}` : basePrompt;
 
     let accumulatedText = '';
     let lastScannedLength = 0;

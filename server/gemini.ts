@@ -5,6 +5,10 @@
 
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { ProductBrief, GenerationConfig, ScriptItem } from '../src/types/index.ts';
+import {
+  buildAntiDuplicatePromptSummary,
+  type PreviousWaveContext,
+} from '../shared/projectHierarchy.ts';
 import type { ScrapedPageResult } from './ssrf.ts';
 import { STATIC_AFFILIATE_SYSTEM_PROMPT } from '../src/utils/constants.ts';
 import {
@@ -998,6 +1002,7 @@ async function generateBatchOfScripts(params: {
   systemPrompt?: string;
   customApiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext;
   signal?: AbortSignal;
 }): Promise<ScriptItem[]> {
   const {
@@ -1010,11 +1015,12 @@ async function generateBatchOfScripts(params: {
     targetWords,
     customApiKey,
     preferredModel,
+    previousWaveContext,
     signal,
   } = params;
 
   const endIndex = startIndex + batchCount - 1;
-  const userPrompt = buildBatchUserPrompt({
+  const basePrompt = buildBatchUserPrompt({
     productBrief,
     config,
     batchNumber,
@@ -1024,6 +1030,8 @@ async function generateBatchOfScripts(params: {
     assignedAngles,
     targetWords,
   });
+  const antiDupNote = buildAntiDuplicatePromptSummary(previousWaveContext);
+  const userPrompt = antiDupNote ? `${antiDupNote}\n\n${basePrompt}` : basePrompt;
 
   let rawScripts: any[] = [];
   try {
@@ -1100,6 +1108,7 @@ async function generateBatchOfScriptsStream(params: {
   targetWords: { min: number; max: number };
   customApiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext;
   onChunk?: (text: string) => void;
   onScriptReady?: (script: ScriptItem) => void;
   signal?: AbortSignal;
@@ -1114,13 +1123,14 @@ async function generateBatchOfScriptsStream(params: {
     targetWords,
     customApiKey,
     preferredModel,
+    previousWaveContext,
     onChunk,
     onScriptReady,
     signal,
   } = params;
 
   const endIndex = startIndex + batchCount - 1;
-  const userPrompt = buildBatchUserPrompt({
+  const basePrompt = buildBatchUserPrompt({
     productBrief,
     config,
     batchNumber,
@@ -1130,6 +1140,8 @@ async function generateBatchOfScriptsStream(params: {
     assignedAngles,
     targetWords,
   });
+  const antiDupNote = buildAntiDuplicatePromptSummary(previousWaveContext);
+  const userPrompt = antiDupNote ? `${antiDupNote}\n\n${basePrompt}` : basePrompt;
 
   let accumulatedText = '';
   let lastScannedLength = 0;
@@ -1262,9 +1274,10 @@ export async function generateScripts(params: {
   config: GenerationConfig;
   customApiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext;
   signal?: AbortSignal;
 }): Promise<ScriptItem[]> {
-  const { productBrief, config, customApiKey, preferredModel, signal } = params;
+  const { productBrief, config, customApiKey, preferredModel, previousWaveContext, signal } = params;
 
   const targetWords = getTargetWordsForDuration(config.durationSeconds);
   const totalCount = Math.max(1, Math.min(30, config.scriptCount));
@@ -1284,6 +1297,7 @@ export async function generateScripts(params: {
         targetWords,
         customApiKey,
         preferredModel,
+        previousWaveContext,
         signal,
       });
     }
@@ -1312,6 +1326,7 @@ export async function generateScripts(params: {
         targetWords,
         customApiKey,
         preferredModel,
+        previousWaveContext,
         signal,
       });
       if (Array.isArray(topUpScripts)) {
@@ -1361,11 +1376,21 @@ export async function generateScriptsStream(params: {
   config: GenerationConfig;
   customApiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: PreviousWaveContext;
   onChunk?: (text: string) => void;
   onScriptReady?: (script: ScriptItem) => void;
   signal?: AbortSignal;
 }): Promise<ScriptItem[]> {
-  const { productBrief, config, customApiKey, preferredModel, onChunk, onScriptReady, signal } = params;
+  const {
+    productBrief,
+    config,
+    customApiKey,
+    preferredModel,
+    previousWaveContext,
+    onChunk,
+    onScriptReady,
+    signal,
+  } = params;
 
   const targetWords = getTargetWordsForDuration(config.durationSeconds);
   const totalCount = Math.max(1, Math.min(30, config.scriptCount));
@@ -1384,6 +1409,7 @@ export async function generateScriptsStream(params: {
       targetWords,
       customApiKey,
       preferredModel,
+      previousWaveContext,
       onChunk,
       onScriptReady,
       signal,
@@ -1404,6 +1430,7 @@ export async function generateScriptsStream(params: {
           targetWords,
           customApiKey,
           preferredModel,
+          previousWaveContext,
           onChunk: taskIdx === 0 ? onChunk : undefined,
           onScriptReady,
           signal,

@@ -565,7 +565,11 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     try {
       const activeVer = v.active_version ?? undefined;
       const stem = buildDownloadVideoStem({
-        projectName: campaign.nama_produk || campaign.title || campaign.id,
+        projectName: campaign.project_name || campaign.nama_produk || campaign.title || campaign.id,
+        productName: campaign.nama_produk || campaign.title,
+        waveNumber: campaign.wave_number,
+        waveCode: campaign.wave_code,
+        angle: v.strategi_hook || undefined,
         order: v.order || 1,
         rawTitle: activeVer ? `${v.title}_v${activeVer}` : v.title,
         batchDate: campaign.created_at || v.rendered_at,
@@ -600,9 +604,14 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     setDownloadingAllZip(true);
     try {
       const zipFilename = buildProjectZipFilename(
-        campaign.nama_produk || campaign.title || campaign.id,
+        campaign.project_name || campaign.nama_produk || campaign.title || campaign.id,
         campaign.id,
-        { batchDate: campaign.created_at }
+        {
+          productName: campaign.nama_produk,
+          waveNumber: campaign.wave_number,
+          waveCode: campaign.wave_code,
+          batchDate: campaign.created_at,
+        }
       );
       const prepared = await clipcutApi.prepareAllZipDownload(campaign.id, zipFilename);
       const res = await downloadValidatedMedia({
@@ -657,9 +666,14 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     setDownloadingBackupZip(true);
     try {
       const zipFilename = buildProjectZipFilename(
-        campaign.nama_produk || campaign.title || campaign.id,
+        campaign.project_name || campaign.nama_produk || campaign.title || campaign.id,
         campaign.id,
-        { batchDate: campaign.created_at }
+        {
+          productName: campaign.nama_produk,
+          waveNumber: campaign.wave_number,
+          waveCode: campaign.wave_code,
+          batchDate: campaign.created_at,
+        }
       ).replace(/\.zip$/i, '_BackupProyek.zip');
       const res = await downloadValidatedMedia({
         url: clipcutApi.campaignBackupZipUrl(campaign.id),
@@ -1159,20 +1173,35 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           </div>
         }
       >
-        {/* Explorer Hierarchy Breadcrumb: Produk › Project › Script › Video */}
+        {/* Explorer Hierarchy Breadcrumb: Project › Produk › Gelombang › Skrip › VO › Video */}
         <div
           data-testid="clipcut-results-breadcrumb"
           className="mb-3 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-900/50 flex items-center gap-1.5 flex-wrap text-[11px] font-semibold text-slate-600 dark:text-zinc-300"
         >
-          <span className="inline-flex items-center gap-1 text-[#1677FF] dark:text-sky-400 min-w-0 max-w-[160px] truncate">
-            <Package className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{campaign.nama_produk || campaign.title}</span>
+          <span className="inline-flex items-center gap-1 text-[#0F1E45] dark:text-white min-w-0 max-w-[160px] truncate">
+            <FolderKanban className="w-3.5 h-3.5 shrink-0 text-[#1677FF] dark:text-sky-400" />
+            <span className="truncate">{campaign.project_name || campaign.title}</span>
           </span>
-          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-          <span className="inline-flex items-center gap-1 text-[#0F1E45] dark:text-white min-w-0 max-w-[180px] truncate">
-            <FolderKanban className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-zinc-400" />
-            <span className="truncate">{campaign.title}</span>
-          </span>
+          {(campaign.nama_produk || campaign.title) &&
+            (campaign.nama_produk || campaign.title).toLowerCase() !==
+              (campaign.project_name || campaign.title).toLowerCase() && (
+              <>
+                <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+                <span className="inline-flex items-center gap-1 text-[#1677FF] dark:text-sky-400 min-w-0 max-w-[170px] truncate">
+                  <Package className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{campaign.nama_produk || campaign.title}</span>
+                </span>
+              </>
+            )}
+          {campaign.wave_code && (
+            <>
+              <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-sky-300 font-extrabold tabular-nums shrink-0">
+                <Layers className="w-3 h-3 shrink-0" />
+                <span>{campaign.wave_code}</span>
+              </span>
+            </>
+          )}
           <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
           <span className="inline-flex items-center gap-1 text-slate-500 dark:text-zinc-400 tabular-nums shrink-0">
             <FileText className="w-3 h-3 shrink-0" />
@@ -1181,7 +1210,9 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
           <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
             <Film className="w-3 h-3 shrink-0" />
-            <span>{completedOutputsCount} Video</span>
+            <span>
+              {videos.filter((v) => v.has_vo).length} VO · {completedOutputsCount} Video
+            </span>
           </span>
         </div>
 

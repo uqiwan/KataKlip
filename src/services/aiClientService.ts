@@ -115,6 +115,7 @@ export async function executeGenerateScripts(params: {
   config: GenerationConfig;
   apiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: import('../../shared/projectHierarchy').PreviousWaveContext | null;
   signal?: AbortSignal;
 }): Promise<GenerateScriptsResponse> {
   const apiKey = params.apiKey?.trim();
@@ -142,6 +143,7 @@ export async function executeGenerateScripts(params: {
         config: params.config,
         apiKey,
         preferredModel: params.preferredModel,
+        ...(params.previousWaveContext ? { previousWaveContext: params.previousWaveContext } : {}),
       }),
     });
 
@@ -175,6 +177,7 @@ export async function executeGenerateScriptsStream(params: {
   config: GenerationConfig;
   apiKey?: string;
   preferredModel?: string;
+  previousWaveContext?: import('../../shared/projectHierarchy').PreviousWaveContext | null;
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   onScriptReady: (script: ScriptItem) => void;
@@ -193,6 +196,7 @@ export async function executeGenerateScriptsStream(params: {
       config: params.config,
       apiKey,
       preferredModel: params.preferredModel,
+      previousWaveContext: params.previousWaveContext,
       signal: params.signal,
       onChunk: params.onChunk,
       onScriptReady: params.onScriptReady,
@@ -272,6 +276,7 @@ export async function executeGenerateScriptsStream(params: {
         config: params.config,
         apiKey,
         preferredModel: params.preferredModel,
+        ...(params.previousWaveContext ? { previousWaveContext: params.previousWaveContext } : {}),
       }),
       signal: streamAbortController.signal,
     });

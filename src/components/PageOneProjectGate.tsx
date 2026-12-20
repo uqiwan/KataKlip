@@ -48,9 +48,11 @@ export function formatPlatformLabel(platform: PlatformTarget): string {
 interface PageOneProjectGateCardProps {
   mode: 'affiliate' | 'creator';
   initialName?: string;
+  initialProductName?: string;
   initialPlatform?: PlatformTarget;
-  onConfirmProject: (name: string, platform: PlatformTarget) => void;
+  onConfirmProject: (name: string, platform: PlatformTarget, productName?: string) => void;
   savedProducts?: SavedProductProfile[];
+  productStatsById?: Record<string, { waveCount?: number; mediaCount?: number; projectName?: string }>;
   onStartNewBatchFromProduct?: (product: SavedProductProfile) => void;
   onDeleteSavedProduct?: (productId: string) => void;
   existingProjects?: Array<{
@@ -67,9 +69,11 @@ interface PageOneProjectGateCardProps {
 export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
   mode,
   initialName = '',
+  initialProductName = '',
   initialPlatform = 'tiktok',
   onConfirmProject,
   savedProducts = [],
+  productStatsById = {},
   onStartNewBatchFromProduct,
   onDeleteSavedProduct,
   existingProjects = [],
@@ -122,8 +126,13 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
           </div>
           <div className="min-w-0 flex-1 self-center">
             <h2 className="text-base sm:text-lg font-extrabold tracking-tight text-[#0F1E45] dark:text-white leading-snug">
-              {isCreator ? 'Mulai Proyek Konten Baru' : 'Mulai Proyek Produk Baru'}
+              {isCreator ? 'Mulai Proyek Konten Baru' : 'Mulai Project Baru'}
             </h2>
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+              {isCreator
+                ? 'Kelompokkan seri konten & gelombang skrip di bawah satu Project.'
+                : 'Cukup masukkan nama Project. Nama Produk akan otomatis mengikuti hasil scan input di tahap berikutnya.'}
+            </p>
           </div>
         </div>
 
@@ -133,7 +142,7 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
               htmlFor={`${mode}-project-name-input`}
               className="block text-xs font-bold text-[#0F1E45] dark:text-zinc-200 mb-1.5"
             >
-              {isCreator ? 'Nama Proyek / Topik Utama *' : 'Nama Proyek / Produk *'}
+              {isCreator ? 'Nama Project / Seri Utama *' : 'Nama Project *'}
             </label>
             <input
               id={`${mode}-project-name-input`}
@@ -145,8 +154,8 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
               onChange={(e) => setName(e.target.value)}
               placeholder={
                 isCreator
-                  ? 'Contoh: 5 Kebiasaan Pagi Biar Lebih Fokus'
-                  : 'Contoh: Serum Vitamin C GlowBright'
+                  ? 'Contoh: Seri Produktivitas Harian'
+                  : 'Contoh: Celana Formal'
               }
               className={`w-full h-11 px-3.5 rounded-xl text-sm ${GLOBAL_THEME_SURFACES.neutralInput}`}
             />
@@ -191,13 +200,13 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
                 : 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/20'
             }`}
           >
-            <span>Mulai Proyek Ini</span>
+            <span>Mulai Project Ini</span>
             <ArrowRight className="w-4 h-4 shrink-0" />
           </button>
         </div>
       </form>
 
-      {/* Pustaka Produk Tersimpan: Buat Batch Harian Baru Tanpa Upload Ulang Foto */}
+      {/* Pustaka Produk Tersimpan: Buat Gelombang Baru Tanpa Upload Ulang Foto/Footage */}
       {!isCreator && savedProducts.length > 0 && onStartNewBatchFromProduct && (
         <section
           aria-label="Pustaka produk tersimpan"
@@ -207,7 +216,7 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-bold text-[#0F1E45] dark:text-zinc-200">
               <Package className="w-3.5 h-3.5 text-blue-600 dark:text-sky-400 shrink-0" />
-              <span>Pustaka Produk Tersimpan · Buat Batch Video Baru</span>
+              <span>Produk Tersimpan · Mulai Gelombang Baru Tanpa Upload Ulang</span>
             </div>
             <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400 tabular-nums">
               {savedProducts.length} produk
@@ -223,6 +232,7 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
                 (prod.productBrief?.features?.length || 0) +
                 (prod.productBrief?.benefits?.length || 0) +
                 (prod.productBrief?.verifiedFacts?.length || 0);
+              const stats = productStatsById[prod.productId];
               return (
                 <div
                   key={prod.productId}
@@ -243,11 +253,15 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
                     )}
                     <div className="min-w-0 flex-1">
                       <div className="text-xs sm:text-[13px] font-bold text-[#0F1E45] dark:text-white truncate">
-                        {prod.name}
+                        {stats?.projectName && stats.projectName !== prod.name
+                          ? `${stats.projectName} / ${prod.name}`
+                          : prod.name}
                       </div>
-                      <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                      <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate tabular-nums">
                         {[
                           prod.category || 'Umum',
+                          stats?.waveCount ? `${stats.waveCount} Gelombang` : null,
+                          stats?.mediaCount ? `Bank Media: ${stats.mediaCount} klip` : null,
                           factCount > 0 ? `${factCount} poin brief` : null,
                           prod.photos?.length ? `${prod.photos.length} foto` : null,
                         ]
@@ -264,7 +278,7 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
                       className="interactive-btn h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                     >
                       <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                      <span>Buat Batch Baru</span>
+                      <span>+ Gelombang</span>
                     </button>
                     {onDeleteSavedProduct && (
                       <button

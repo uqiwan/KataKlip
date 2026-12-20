@@ -213,8 +213,139 @@ export function sanitizeBatchTag(rawTag?: string | null): string {
   return cleaned;
 }
 
+export function buildProductTag(
+  productName?: string | null,
+  projectName?: string | null,
+  fallback = 'Produk'
+): string {
+  const cleanedProd = String(productName || '').replace(NOISE_PREFIXES, '').trim();
+  const projectWords = new Set(
+    normalizeWords(String(projectName || '').replace(NOISE_PREFIXES, '').trim()).map((w) =>
+      w.toLowerCase()
+    )
+  );
+  const stopWords = new Set(['dan', 'yang', 'untuk', 'dengan', 'di', 'ke', 'dari', 'ukuran', 'model', 'tipe', 'seri', 'original', 'terbaru']);
+  const prodWords = normalizeWords(cleanedProd).filter(
+    (w) => !GENERIC_PROJECT_WORDS.has(w.toLowerCase()) && !stopWords.has(w.toLowerCase())
+  );
+  const distinct = prodWords.filter((w) => !projectWords.has(w.toLowerCase()));
+  const chosen = (distinct.length > 0 ? distinct : prodWords.length > 0 ? prodWords : normalizeWords(cleanedProd)).slice(0, 3);
+  if (!chosen.length) return fallback;
+
+  let out = '';
+  for (const w of chosen) {
+    const piece = toTitleWord(w);
+    if (!out) {
+      out = piece.slice(0, 16);
+    } else if (out.length + piece.length <= 16) {
+      out += piece;
+    } else {
+      break;
+    }
+  }
+  return out || fallback;
+}
+
+export function formatWaveCode(waveNumber?: number | null): string {
+  const safe = Math.max(1, Math.round(Number(waveNumber) || 1));
+  const width = safe >= 100 ? 3 : 2;
+  return `G${String(safe).padStart(width, '0')}`;
+}
+
+export function sanitizeAngleTag(rawAngle?: string | null, fallback = ''): string {
+  const src = String(rawAngle || '').trim();
+  if (!src) return fallback;
+  const map: Array<[RegExp, string]> = [
+    [/\b(problem|masalah|solusi|pain)\b/i, 'Problem'],
+    [/\bugc\b|user\s*generated|testimoni/i, 'UGC'],
+    [/\bpov\b/i, 'POV'],
+    [/\bunbox/i, 'Unboxing'],
+    [/\b(komparasi|banding|vs|versus)\b/i, 'Komparasi'],
+    [/\b(edukasi|tips|tutorial|cara)\b/i, 'Edukasi'],
+    [/\b(story|cerita|pengalaman)\b/i, 'Story'],
+    [/\b(review|ulasan)\b/i, 'Review'],
+    [/\b(promo|diskon|flash|hemat)\b/i, 'Promo'],
+    [/\b(before|after)\b/i, 'BeforeAfter'],
+    [/\b(soft\s*sell)\b/i, 'SoftSell'],
+    [/\b(hard\s*sell|persuasif|scarcity|fomo)\b/i, 'HardSell'],
+    [/\b(demo|bukti|uji)\b/i, 'Demo'],
+  ];
+  for (const [re, tag] of map) {
+    if (re.test(src)) return tag;
+  }
+  const words = normalizeWords(src);
+  if (!words.length) return fallback;
+  let out = '';
+  for (const w of words.slice(0, 2)) {
+    const piece = toTitleWord(w);
+    if (!out) out = piece.slice(0, 12);
+    else if (out.length + piece.length <= 12) out += piece;
+    else break;
+  }
+  return out || fallback;
+}
+
+export function sanitizeFilenameStemSafe(stem: string, maxLen = 92): string {
+  const cleaned = String(stem || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^[_.\s-]+|[_.\s-]+$/g, '');
+  if (cleaned.length <= maxLen) return cleaned || 'Video';
+  return cleaned.slice(0, maxLen).replace(/_+$/, '') || 'Video';
+}
+
+/**
+ * Full hierarchy filename stem matching:
+ * `{ProjectTag}_{ProductTag}_{WaveCode}_{ScriptCode}_{AngleTag}`
+ * e.g. `CelanaFormal_JumboPria_G02_S03_Problem`
+ */
+export function buildHierarchyVideoStem(params: {
+  projectName?: string | null;
+  productName?: string | null;
+  waveNumber?: number | null;
+  waveCode?: string | null;
+  order: number;
+  rawTitle?: string | null;
+  angle?: string | null;
+  angleTag?: string | null;
+  variantTag?: string | null;
+  fallbackId?: string;
+}): string {
+  const projectTag = buildProjectTag(params.projectName || params.productName, 'Proyek');
+  const productTag = params.productName
+    ? buildProductTag(params.productName, params.projectName || '', 'Produk')
+    : '';
+  const resolvedWaveCode =
+    sanitizeBatchTag(params.waveCode) ||
+    (params.waveNumber && params.waveNumber > 0 ? formatWaveCode(params.waveNumber) : '');
+  const parsed = extractScriptCodeInfo(params.rawTitle, params.order);
+  const order = Math.max(1, Math.round(Number(params.order) || parsed.order || 1));
+  const scriptCode = formatScriptCode(order, params.variantTag ?? parsed.variantTag);
+  const angleTag = sanitizeAngleTag(
+    params.angleTag || params.angle || '',
+    toPascalSlug(params.rawTitle || params.fallbackId || 'Video', 14, 'Video')
+  );
+
+  const includeProduct =
+    productTag && productTag.toLowerCase() !== projectTag.toLowerCase();
+  const parts = [
+    projectTag,
+    includeProduct ? productTag : '',
+    resolvedWaveCode,
+    scriptCode,
+    angleTag,
+  ].filter(Boolean);
+
+  return sanitizeFilenameStemSafe(parts.join('_'), 92);
+}
+
 export function buildDownloadVideoStem(params: {
   projectName?: string | null;
+  productName?: string | null;
+  waveNumber?: number | null;
+  waveCode?: string | null;
+  angle?: string | null;
+  angleTag?: string | null;
   order: number;
   rawTitle?: string | null;
   variantTag?: string | null;
@@ -222,6 +353,22 @@ export function buildDownloadVideoStem(params: {
   batchDate?: string | number | Date | null;
   fallbackId?: string;
 }): string {
+  // When wave or explicit hierarchy context is supplied, produce the canonical hierarchy name.
+  if (params.waveCode || (params.waveNumber && params.waveNumber > 0)) {
+    return buildHierarchyVideoStem({
+      projectName: params.projectName,
+      productName: params.productName,
+      waveNumber: params.waveNumber,
+      waveCode: params.waveCode,
+      order: params.order,
+      rawTitle: params.rawTitle,
+      angle: params.angle,
+      angleTag: params.angleTag,
+      variantTag: params.variantTag,
+      fallbackId: params.fallbackId,
+    });
+  }
+
   const parsed = extractScriptCodeInfo(params.rawTitle, params.order);
   const order = Math.max(1, Math.round(Number(params.order) || parsed.order || 1));
   const variantTag = params.variantTag ?? parsed.variantTag;
@@ -254,13 +401,30 @@ export function buildOrderConceptDownloadStem(params: {
 export function buildProjectZipFilename(
   projectName?: string | null,
   fallback = 'Proyek',
-  options?: { batchTag?: string | null; batchDate?: string | number | Date | null }
+  options?: {
+    productName?: string | null;
+    waveNumber?: number | null;
+    waveCode?: string | null;
+    batchTag?: string | null;
+    batchDate?: string | number | Date | null;
+  }
 ): string {
   const tag = buildProjectTag(projectName, fallback);
+  const prodTag = options?.productName
+    ? buildProductTag(options.productName, projectName || '', '')
+    : '';
+  const includeProd = prodTag && prodTag.toLowerCase() !== tag.toLowerCase();
+  const waveCode =
+    sanitizeBatchTag(options?.waveCode) ||
+    (options?.waveNumber && options.waveNumber > 0 ? formatWaveCode(options.waveNumber) : '');
   const cleanBatchTag = sanitizeBatchTag(options?.batchTag);
   const dateTag = formatBatchDateTag(options?.batchDate);
-  const middleParts = [cleanBatchTag, dateTag].filter(Boolean);
-  return middleParts.length > 0
-    ? `${tag}_${middleParts.join('_')}_PaketVideo.zip`
-    : `${tag}_PaketVideo.zip`;
+  const parts = [
+    tag,
+    includeProd ? prodTag : '',
+    waveCode || cleanBatchTag,
+    dateTag,
+  ].filter(Boolean);
+  const stem = sanitizeFilenameStemSafe(parts.join('_'), 84);
+  return waveCode ? `${stem}.zip` : `${stem}_PaketVideo.zip`;
 }

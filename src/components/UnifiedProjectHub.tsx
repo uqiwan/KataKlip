@@ -23,6 +23,7 @@ import {
   Film,
   FolderKanban,
   HardDrive,
+  Layers,
   Loader2,
   MoreHorizontal,
   Package,
@@ -38,6 +39,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import type { HierarchySnapshot, WorkspaceProject } from '../../shared/projectHierarchy';
 import type { HistorySession, SavedProductProfile } from '../types';
 import type { AppMode, CreatorHistorySession, CreatorProject } from '../types/creator';
 import type {
@@ -48,6 +50,7 @@ import type {
   VideoUnitSummary,
 } from '../types/clipcut';
 import { clipcutApi, subscribeLocalQueue } from '../services/clipcutApi';
+import { loadHierarchySnapshot } from '../services/hierarchyStore';
 import { isLocalClipcutMode } from '../services/clipcutLocalMode';
 import { normalizeProductLookupKey } from '../services/productLibraryService';
 import { buildDownloadVideoStem, buildProjectZipFilename } from '../../shared/scriptNaming';
@@ -55,6 +58,7 @@ import { GLOBAL_THEME_SURFACES } from '../utils/globalDesignTokens';
 import { downloadValidatedMedia, fetchValidatedMediaBlobUrl } from '../utils/mediaDownload';
 import { ConfirmModal } from './clipcut/ClipCutUiPrimitives';
 import { ProjectDetailDrawer } from './clipcut/ProjectDetailDrawer';
+import { HierarchyHubView } from './HierarchyHubView';
 
 export type ProjectHubModeFilter = 'all' | 'affiliate' | 'creator';
 export type ProjectHubStatusFilter = 'all' | 'ready' | 'draft';
@@ -106,8 +110,11 @@ export interface UnifiedProjectHubProps {
   activeClipcutCampaignIds?: string[];
   refreshToken?: number;
   savedProducts?: SavedProductProfile[];
-  onStartNewBatchFromProduct?: (product: SavedProductProfile) => void;
+  onStartNewBatchFromProduct?: (product: SavedProductProfile, project?: WorkspaceProject | null) => void;
+  onStartNewProject?: () => void;
   onDeleteSavedProduct?: (productId: string) => void;
+  hierarchySnapshot?: HierarchySnapshot | null;
+  onRefreshHierarchy?: () => void | Promise<void>;
   testIdPrefix?: string;
 }
 
@@ -247,14 +254,53 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
   refreshToken = 0,
   savedProducts = [],
   onStartNewBatchFromProduct,
+  onStartNewProject,
   onDeleteSavedProduct,
+  hierarchySnapshot: externalHierarchySnapshot = null,
+  onRefreshHierarchy,
   testIdPrefix = 'project-hub',
 }) => {
   const [projects, setProjects] = useState<ProjectWithVideosItem[]>([]);
+  const [internalHierarchySnapshot, setInternalHierarchySnapshot] = useState<HierarchySnapshot | null>(null);
+  const [viewMode, setViewMode] = useState<'hierarki' | 'klasik'>(() => {
+    try {
+      const saved = localStorage.getItem('kataklip_hub_view_mode');
+      return saved === 'klasik' ? 'klasik' : 'hierarki';
+    } catch {
+      return 'hierarki';
+    }
+  });
   const [totalStorageBytes, setTotalStorageBytes] = useState<number>(0);
   const [emptyDraftCount, setEmptyDraftCount] = useState<number>(0);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(true);
   const [queueJobs, setQueueJobs] = useState<QueueJob[]>([]);
+
+  const reloadLocalHierarchy = useCallback(async () => {
+    try {
+      if (onRefreshHierarchy) {
+        await onRefreshHierarchy();
+      }
+      const snap = await loadHierarchySnapshot();
+      setInternalHierarchySnapshot(snap);
+    } catch {
+      // ignore non-fatal snapshot read errors
+    }
+  }, [onRefreshHierarchy]);
+
+  useEffect(() => {
+    if (externalHierarchySnapshot) return;
+    let active = true;
+    loadHierarchySnapshot()
+      .then((snap) => {
+        if (active) setInternalHierarchySnapshot(snap);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [externalHierarchySnapshot, refreshToken, affiliateHistory.length, creatorHistory.length]);
+
+  const activeHierarchySnapshot = externalHierarchySnapshot || internalHierarchySnapshot;
 
   const [statusFilter, setStatusFilter] = useState<ProjectHubStatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -1325,6 +1371,156 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         </div>
       )}
 
+      {/* Hierarchy / Classic View Mode Switcher */}
+      <div className="flex items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Mode tampilan daftar proyek"
+          className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'hierarki'}
+            data-testid={`${testIdPrefix}-view-hierarki-btn`}
+            onClick={() => {
+              setViewMode('hierarki');
+              try {
+                localStorage.setItem('kataklip_hub_view_mode', 'hierarki');
+              } catch {
+                // ignore
+              }
+            }}
+            className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
+              viewMode === 'hierarki'
+                ? 'bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 text-[#1677FF] dark:text-sky-400" />
+            <span>Hierarki</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'klasik'}
+            data-testid={`${testIdPrefix}-view-klasik-btn`}
+            onClick={() => {
+              setViewMode('klasik');
+              try {
+                localStorage.setItem('kataklip_hub_view_mode', 'klasik');
+              } catch {
+                // ignore
+              }
+            }}
+            className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
+              viewMode === 'klasik'
+                ? 'bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs'
+                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <FolderKanban className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
+            <span>Klasik</span>
+          </button>
+        </div>
+
+        {onOpenFreshReset && viewMode === 'hierarki' && (
+          <button
+            type="button"
+            data-testid={`${testIdPrefix}-fresh-reset-btn`}
+            onClick={onOpenFreshReset}
+            title="Mulai Fresh / Reset Ruang Kerja"
+            className={`h-8 px-2.5 rounded-xl text-[11px] font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+          >
+            <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="hidden sm:inline">Mulai Fresh</span>
+          </button>
+        )}
+      </div>
+
+      {/* Inline Hub Notice (visible in both modes) */}
+      {viewMode === 'hierarki' && hubMessage && (
+        <div
+          className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+            hubMessage.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+              : hubMessage.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                : 'bg-blue-50 dark:bg-sky-950/35 border-blue-200 dark:border-sky-800 text-blue-700 dark:text-sky-300'
+          }`}
+        >
+          <span>{hubMessage.text}</span>
+          <button
+            type="button"
+            onClick={() => setHubMessage(null)}
+            className="text-current/70 hover:text-current cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {viewMode === 'hierarki' ? (
+        activeHierarchySnapshot ? (
+          <HierarchyHubView
+            snapshot={activeHierarchySnapshot}
+            clipcutProjects={projects}
+            savedProducts={savedProducts}
+            affiliateHistory={affiliateHistory}
+            creatorHistory={creatorHistory}
+            onRefreshHierarchy={reloadLocalHierarchy}
+            onStartNewWaveForProduct={
+              onStartNewBatchFromProduct
+                ? (product, project) => {
+                    onCloseOverlay?.();
+                    onStartNewBatchFromProduct(product, project);
+                  }
+                : undefined
+            }
+            onStartNewProject={() => {
+              onCloseOverlay?.();
+              if (onStartNewProject) {
+                onStartNewProject();
+              } else {
+                onEnterModeStudio?.('affiliate');
+              }
+            }}
+            onOpenAffiliateSession={
+              onLoadAffiliate
+                ? (sess) => {
+                    onCloseOverlay?.();
+                    onLoadAffiliate(sess);
+                  }
+                : undefined
+            }
+            onOpenCreatorSession={
+              onLoadCreator
+                ? (sess) => {
+                    onCloseOverlay?.();
+                    onLoadCreator(sess);
+                  }
+                : undefined
+            }
+            onOpenClipcutCampaign={
+              onOpenClipcutVideo
+                ? (cid, vid, step, orig) => {
+                    onCloseOverlay?.();
+                    onOpenClipcutVideo(cid, vid, step, orig);
+                  }
+                : undefined
+            }
+            onNotify={showHubNotice}
+            modeFilter={modeFilter}
+            testIdPrefix={`${testIdPrefix}-hier`}
+          />
+        ) : (
+          <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
+            <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
+            <span>Memuat hierarki proyek...</span>
+          </div>
+        )
+      ) : (
+        <>
       {/* Search, Status Filter, Sort & Storage Utility Modal Trigger */}
       <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
         <div className="relative w-full sm:flex-1 sm:min-w-[140px]">
@@ -2193,6 +2389,8 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             <span>Hapus Terpilih ({selectedRecords.length})</span>
           </button>
         </div>
+      )}
+        </>
       )}
 
       {/* Unsaved Draft Confirmation Overlay */}

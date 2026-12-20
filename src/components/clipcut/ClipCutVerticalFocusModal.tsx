@@ -55,6 +55,7 @@ import type {
   FontGaya,
   HookPosisi,
   HookWarna,
+  KandidatItem,
   ModeBingkai,
   MotionPresetId,
   PlatformTarget,
@@ -174,6 +175,11 @@ interface ClipCutVerticalFocusModalProps {
   uploadingBgm?: boolean;
   onUploadBgmFiles?: (files: FileList) => void;
   onOpenSwapModal: (slot: SlotRencana) => void;
+  onApplyInlineSwap?: (slot: SlotRencana, kandidat: KandidatItem) => void;
+  onSaveSceneClassOverride?: (
+    slot: SlotRencana,
+    sceneClass: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG'
+  ) => void;
   onTrimCommit: (
     slotIdx: number,
     sumberMulai: number,
@@ -260,6 +266,8 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   uploadingBgm = false,
   onUploadBgmFiles,
   onOpenSwapModal,
+  onApplyInlineSwap,
+  onSaveSceneClassOverride,
   onTrimCommit,
   onSplitCommit,
   onReorderCommit,
@@ -1400,8 +1408,22 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const needsRender = hasUnsavedChanges || previewStale;
   const trimPreviewSlot = trimDrag ? trimDrag.baseRencana.slot[trimDrag.slotIdx] : null;
 
-  const slotScore = selectedSlot?.skor_bukti_klaim;
+  const slotScore =
+    typeof selectedSlot?.verifier_score === 'number' && Number.isFinite(selectedSlot.verifier_score)
+      ? selectedSlot.verifier_score
+      : selectedSlot?.skor_bukti_klaim;
   const hasSlotScore = typeof slotScore === 'number' && Number.isFinite(slotScore);
+  const slotSeverity: 'red' | 'yellow' | 'green' =
+    selectedSlot?.footage_kurang ||
+    selectedSlot?.verifier_verdict === 'SALAH' ||
+    selectedSlot?.scene_class === 'BUANG' ||
+    (hasSlotScore && slotScore! < 55)
+      ? 'red'
+      : selectedSlot?.verifier_verdict === 'RAGU' ||
+          selectedSlot?.unmatched_visual_gap ||
+          (hasSlotScore && slotScore! < 75)
+        ? 'yellow'
+        : 'green';
   const missingHints = Array.isArray(rencana?.ringkasan?.missing_clip_hints)
     ? (rencana!.ringkasan!.missing_clip_hints as string[]).filter(Boolean)
     : [];
@@ -1422,11 +1444,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const panduanVisualPreflight = rencana?.ringkasan?.panduan_visual_preflight as
     | PanduanVisualPreflightReport
     | undefined;
-  const isWeakSlot = Boolean(
-    (hasSlotScore && slotScore! < 70) ||
-      selectedSlot?.unmatched_visual_gap ||
-      selectedSlot?.footage_kurang
-  );
+  const isWeakSlot = slotSeverity !== 'green';
   const missingSlotIndices = useMemo(
     () =>
       (rencana?.slot || [])
@@ -1438,11 +1456,31 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
         .filter((idx) => idx >= 0),
     [rencana?.slot]
   );
+  const problemSlotIndices = useMemo(() => {
+    const scored = (rencana?.slot || [])
+      .map((sl, idx) => {
+        const sc =
+          typeof sl.verifier_score === 'number' && Number.isFinite(sl.verifier_score)
+            ? sl.verifier_score
+            : sl.skor_bukti_klaim;
+        const sev =
+          sl.footage_kurang || sl.verifier_verdict === 'SALAH' || sl.scene_class === 'BUANG' || (typeof sc === 'number' && sc < 55)
+            ? 0
+            : sl.verifier_verdict === 'RAGU' || sl.unmatched_visual_gap || (typeof sc === 'number' && sc < 75)
+              ? 1
+              : 2;
+        return { idx, sev, sc: typeof sc === 'number' ? sc : 100 };
+      })
+      .filter((item) => item.sev < 2)
+      .sort((a, b) => a.sev - b.sev || a.sc - b.sc || a.idx - b.idx);
+    return scored.map((item) => item.idx);
+  }, [rencana?.slot]);
   const hasSceneInfo = Boolean(hasSlotScore || missingHints.length > 0 || dualNeedsAction || selectedSlot);
   const hasQcDiagnostics = Boolean(
     dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0
   );
   const infoText =
+    selectedSlot?.verifier_reason ||
     selectedSlot?.missing_reason ||
     (selectedSlot?.unmatched_visual_gap && selectedSlot?.gap_hint) ||
     (dualNeedsAction && dualVal?.pesan?.[0]) ||
@@ -1814,19 +1852,66 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
               <span className="text-[11px] font-bold text-zinc-400">
                 Adegan #{safeSelectedIdx + 1}
               </span>
-              {holdTag && (
-                <span className="text-[11px] font-bold text-sky-300">
-                  {holdTag}
-                </span>
-              )}
+              <span
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                  slotSeverity === 'red'
+                    ? 'bg-rose-500/20 border-rose-400/35 text-rose-200'
+                    : slotSeverity === 'yellow'
+                      ? 'bg-amber-500/20 border-amber-400/35 text-amber-200'
+                      : 'bg-emerald-500/20 border-emerald-400/35 text-emerald-200'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    slotSeverity === 'red'
+                      ? 'bg-rose-400'
+                      : slotSeverity === 'yellow'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                  }`}
+                />
+                {slotSeverity === 'red'
+                  ? 'Perlu Ganti'
+                  : slotSeverity === 'yellow'
+                    ? 'Cek Ulang'
+                    : 'Cocok'}
+              </span>
             </div>
+
+            {problemSlotIndices.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const curPos = problemSlotIndices.indexOf(safeSelectedIdx);
+                  const nextIdx =
+                    curPos >= 0
+                      ? problemSlotIndices[(curPos + 1) % problemSlotIndices.length]
+                      : problemSlotIndices[0];
+                  onSelectSlot(nextIdx);
+                }}
+                className="h-7 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/25 text-rose-200 text-[10px] font-bold cursor-pointer flex items-center justify-between transition-colors"
+              >
+                <span>Bermasalah Dulu ({problemSlotIndices.length})</span>
+                <span className="tabular-nums">Lompat →</span>
+              </button>
+            )}
+
+            {holdTag && (
+              <span className="text-[10px] font-bold text-sky-300">{holdTag}</span>
+            )}
 
             {hasSlotScore && (
               <div className="flex items-baseline justify-between gap-2 border-b border-white/10 pb-2">
-                <span className="text-[11px] text-zinc-400">Kecocokan</span>
+                <span className="text-[11px] text-zinc-400">
+                  {selectedSlot?.verifier_score != null ? 'Skor Verifikasi' : 'Kecocokan'}
+                </span>
                 <span
                   className={`text-sm font-extrabold tabular-nums ${
-                    isWeakSlot ? 'text-amber-300' : 'text-emerald-300'
+                    slotSeverity === 'red'
+                      ? 'text-rose-300'
+                      : slotSeverity === 'yellow'
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
                   }`}
                 >
                   {Math.round(slotScore!)}%
@@ -1859,6 +1944,66 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
               </p>
             )}
 
+            {selectedSlot && onSaveSceneClassOverride && (
+              <label className="flex flex-col gap-1 pt-1 border-t border-white/10">
+                <span className="text-[10px] font-semibold text-zinc-400">
+                  Koreksi Label Permanen (SHA-256)
+                </span>
+                <select
+                  value={selectedSlot.scene_class || ''}
+                  onChange={(e) => {
+                    const val = e.target.value as
+                      | 'HOOK'
+                      | 'PRODUK_SOLUSI'
+                      | 'DETAIL'
+                      | 'CTA'
+                      | 'BUANG';
+                    if (val) onSaveSceneClassOverride(selectedSlot, val);
+                  }}
+                  className="h-7 rounded-lg bg-black/40 border border-white/15 px-2 text-[10px] font-semibold text-zinc-100 focus:outline-none focus:border-sky-400"
+                >
+                  <option value="" disabled>
+                    Pilih kelas adegan...
+                  </option>
+                  <option value="HOOK">HOOK (Stop Scroll)</option>
+                  <option value="PRODUK_SOLUSI">PRODUK / SOLUSI (Unboxing/Merek)</option>
+                  <option value="DETAIL">DETAIL (Close-up/Fitur)</option>
+                  <option value="CTA">CTA (Terbaik/Varian)</option>
+                  <option value="BUANG">BUANG (Jangan Pakai)</option>
+                </select>
+              </label>
+            )}
+
+            {selectedSlot &&
+              onApplyInlineSwap &&
+              Array.isArray(selectedSlot.kandidat_alternatif) &&
+              selectedSlot.kandidat_alternatif.length > 0 && (
+                <div className="flex flex-col gap-1 pt-1 border-t border-white/10">
+                  <span className="text-[10px] font-semibold text-zinc-400">
+                    Ganti Cepat (1 Klik)
+                  </span>
+                  {selectedSlot.kandidat_alternatif.slice(0, 3).map((alt, altIdx) => (
+                    <button
+                      key={`${alt.video_id}-${alt.sumber_mulai}-${altIdx}`}
+                      type="button"
+                      onClick={() => {
+                        previewRef.current?.pause();
+                        setLoopingScene(false);
+                        onApplyInlineSwap(selectedSlot, alt as KandidatItem);
+                      }}
+                      className="text-left px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] text-zinc-200 cursor-pointer transition-colors"
+                    >
+                      <div className="font-bold truncate">
+                        #{altIdx + 1} · {alt.video_file || `Video ${alt.video_id}`}
+                      </div>
+                      <div className="text-[9px] text-zinc-400 truncate">
+                        {alt.event_label || alt.jenis_bidikan || alt.alasan}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
             {isWeakSlot && selectedSlot && (
               <button
                 type="button"
@@ -1869,7 +2014,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                 }}
                 className="mt-1 h-8 px-3 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 text-amber-200 text-[11px] font-bold cursor-pointer transition-colors"
               >
-                Ganti Klip Ini
+                Lihat Semua Kandidat
               </button>
             )}
           </aside>

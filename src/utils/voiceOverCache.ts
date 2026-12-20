@@ -30,6 +30,8 @@ export interface CachedVoiceOverEntry {
   srtSettingsSignature?: string;
   srtUpdatedAt?: number;
   isManualUnique?: boolean;
+  waveId?: string;
+  pinned?: boolean;
 }
 
 export interface VoiceOverCacheKeyInput {
@@ -42,7 +44,7 @@ export interface VoiceOverCacheKeyInput {
 const DB_NAME = 'gagaswara_voice_over_db';
 const DB_VERSION = 1;
 const STORE_NAME = 'generated_voice_overs';
-const MAX_CACHED_ENTRIES = 150;
+const MAX_CACHED_ENTRIES = 300;
 const LRU_TOUCH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 const memoryCache = new Map<string, CachedVoiceOverEntry>();
@@ -223,12 +225,16 @@ async function pruneOldEntries(db: IDBDatabase): Promise<void> {
       allReq.onsuccess = () => {
         const items = (allReq.result || []) as CachedVoiceOverEntry[];
         if (items.length > MAX_CACHED_ENTRIES) {
-          const sorted = [...items].sort(
-            (a, b) =>
-              (b.lastAccessedAt || b.updatedAt || b.createdAt || 0) -
-              (a.lastAccessedAt || a.updatedAt || a.createdAt || 0)
-          );
-          for (const stale of sorted.slice(MAX_CACHED_ENTRIES)) {
+          const evictable = items
+            .filter((item) => !item.pinned && !item.waveId)
+            .sort(
+              (a, b) =>
+                (b.lastAccessedAt || b.updatedAt || b.createdAt || 0) -
+                (a.lastAccessedAt || a.updatedAt || a.createdAt || 0)
+            );
+          const protectedCount = items.length - evictable.length;
+          const allowedEvictable = Math.max(0, MAX_CACHED_ENTRIES - protectedCount);
+          for (const stale of evictable.slice(allowedEvictable)) {
             store.delete(stale.cacheKey);
             memoryCache.delete(stale.cacheKey);
           }
@@ -245,14 +251,17 @@ async function pruneOldEntries(db: IDBDatabase): Promise<void> {
 export async function saveCachedVoiceOver(entry: CachedVoiceOverEntry): Promise<void> {
   memoryCache.set(entry.cacheKey, entry);
 
-  // Enforce memory cache limit
+  // Enforce memory cache limit (never evict pinned/wave-protected entries)
   if (memoryCache.size > MAX_CACHED_ENTRIES) {
-    const oldest = [...memoryCache.values()].sort(
-      (a, b) =>
-        (a.lastAccessedAt || a.updatedAt || a.createdAt || 0) -
-        (b.lastAccessedAt || b.updatedAt || b.createdAt || 0)
-    );
-    for (const stale of oldest.slice(0, memoryCache.size - MAX_CACHED_ENTRIES)) {
+    const oldestEvictable = [...memoryCache.values()]
+      .filter((e) => !e.pinned && !e.waveId)
+      .sort(
+        (a, b) =>
+          (a.lastAccessedAt || a.updatedAt || a.createdAt || 0) -
+          (b.lastAccessedAt || b.updatedAt || b.createdAt || 0)
+      );
+    const excess = memoryCache.size - MAX_CACHED_ENTRIES;
+    for (const stale of oldestEvictable.slice(0, excess)) {
       memoryCache.delete(stale.cacheKey);
     }
   }

@@ -290,6 +290,44 @@ async function idbGetAll<T>(storeName: string): Promise<T[]> {
   });
 }
 
+async function idbGetAllByIndex<T>(
+  storeName: string,
+  indexName: string,
+  keyValue: string
+): Promise<T[]> {
+  const db = await openClipcutDb();
+  if (!db) {
+    const field = indexName === 'by_campaign' ? 'campaign_id' : indexName === 'by_proyek' ? 'proyek_key' : '';
+    const source =
+      storeName === STORE_LEDGER
+        ? Array.from(memLedger.values())
+        : storeName === STORE_VIDEOS
+          ? Array.from(memVideos.values())
+          : [];
+    if (!field) return [];
+    return (source as unknown as Array<Record<string, unknown>>).filter(
+      (item) => item[field] === keyValue
+    ) as T[];
+  }
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      if (!store.indexNames.contains(indexName)) {
+        const fallbackReq = store.getAll();
+        fallbackReq.onsuccess = () => resolve((fallbackReq.result as T[]) || []);
+        fallbackReq.onerror = () => resolve([]);
+        return;
+      }
+      const req = store.index(indexName).getAll(keyValue);
+      req.onsuccess = () => resolve((req.result as T[]) || []);
+      req.onerror = () => resolve([]);
+    } catch {
+      resolve([]);
+    }
+  });
+}
+
 async function idbPut<T>(storeName: string, value: T, explicitKey?: string): Promise<void> {
   const db = await openClipcutDb();
   if (!db) {
@@ -517,8 +555,8 @@ export async function deleteLocalCampaign(id: string): Promise<void> {
 }
 
 export async function listLocalLedgerByCampaign(campaignId: string): Promise<LocalLedgerRecord[]> {
-  const all = await idbGetAll<LocalLedgerRecord>(STORE_LEDGER);
-  return all
+  const rows = await idbGetAllByIndex<LocalLedgerRecord>(STORE_LEDGER, 'by_campaign', campaignId);
+  return rows
     .filter((item) => item.campaign_id === campaignId)
     .sort((a, b) => (a.added_at || '').localeCompare(b.added_at || ''));
 }
@@ -536,8 +574,8 @@ export async function deleteLocalLedgerEntry(id: string): Promise<void> {
 }
 
 export async function listLocalVideosByCampaign(campaignId: string): Promise<LocalVideoRecord[]> {
-  const all = await idbGetAll<LocalVideoRecord>(STORE_VIDEOS);
-  return all
+  const rows = await idbGetAllByIndex<LocalVideoRecord>(STORE_VIDEOS, 'by_campaign', campaignId);
+  return rows
     .filter((v) => v.campaign_id === campaignId)
     .sort((a, b) => (a.order || 0) - (b.order || 0));
 }
@@ -579,16 +617,17 @@ export function getProyekKeyAliases(proyekKey: string): string[] {
 
 export async function getLocalVideoByProyekKey(proyekKey: string): Promise<LocalVideoRecord | undefined> {
   const aliases = getProyekKeyAliases(proyekKey);
+  for (const alias of aliases) {
+    const hits = await idbGetAllByIndex<LocalVideoRecord>(STORE_VIDEOS, 'by_proyek', alias);
+    if (hits.length > 0) return hits[0];
+  }
   const parts = parseProyekKeyParts(proyekKey);
-  const all = await idbGetAll<LocalVideoRecord>(STORE_VIDEOS);
-  return (
-    all.find((v) => v.proyek_key === proyekKey) ||
-    all.find((v) => aliases.includes(v.proyek_key)) ||
-    (parts
-      ? all.find((v) => v.campaign_id === parts.campaignId && v.id === parts.videoId)
-      : undefined) ||
-    all.find((v) => v.id === proyekKey)
-  );
+  if (parts) {
+    const campVideos = await listLocalVideosByCampaign(parts.campaignId);
+    const byParts = campVideos.find((v) => v.id === parts.videoId);
+    if (byParts) return byParts;
+  }
+  return idbGet<LocalVideoRecord>(STORE_VIDEOS, proyekKey);
 }
 
 export async function saveLocalVideo(video: LocalVideoRecord): Promise<void> {

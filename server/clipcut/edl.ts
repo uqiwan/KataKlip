@@ -7,6 +7,7 @@ import {
   buatKonfigurasiDefault,
   terapkanPresetGayaEdit,
 } from "./config.ts";
+import { pruneCacheDirectoryLru } from "./utils/content_cache.ts";
 import {
   buildEditingTelemetry,
   computeVisualCutBoundaries,
@@ -82,6 +83,7 @@ import type {
   KonfigurasiData,
   LoudnessInfo,
   MotionPresetId,
+  OverlayInfo,
   NarrativeGenre,
   PlatformTarget,
   Rencana,
@@ -3745,7 +3747,13 @@ export async function rakitDariRencana(params: {
   bgmOverride?: string | null;
   skipTwoPassLoudnorm?: boolean;
   onProgress?: (subPct: number, stepLabel: string) => void;
-}): Promise<{ outputPath: string; cacheHit: number; totalPotongan: number }> {
+}): Promise<{
+  outputPath: string;
+  cacheHit: number;
+  totalPotongan: number;
+  encodePasses: number;
+  fastCopyAssembly: boolean;
+}> {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
   const namaProyek = rencana.proyek || path.basename(path.resolve(folderProyek));
   const outputAbs = pathOutputProyek(namaProyek, folderProyek, cfg.folder_output, output);
@@ -3910,6 +3918,40 @@ export async function rakitDariRencana(params: {
       }
     }
 
+    const hasGlobalWm = Boolean(String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "").trim());
+    const hasGlobalHook = Boolean(overlayInfo.hook_aktif && overlayInfo.hook_text);
+    const hasGlobalProgBar = Boolean(overlayInfo.progress_bar_aktif);
+    const isCtaOnlyTailOverlay = Boolean(
+      willReencodeFinalVideo &&
+        ctaAssets &&
+        !assFilename &&
+        !hasGlobalHook &&
+        !hasGlobalWm &&
+        !hasGlobalProgBar
+    );
+    let ctaTailSplitShotIdx = -1;
+    let ctaTailOffsetSec = 0;
+    if (isCtaOnlyTailOverlay) {
+      const cMulaiPre = Math.max(0, Number(overlayInfo.cta_mulai || 0));
+      const ctaWinStartPre = cMulaiPre > 0.5 ? Math.max(0, cMulaiPre - 0.15) : 0;
+      let accFrames = 0;
+      for (let sIdx = 0; sIdx < editorialShots.length; sIdx++) {
+        const shotStartSec = accFrames / cfg.fps;
+        const shotEndSec = (accFrames + editorialShots[sIdx].frames) / cfg.fps;
+        if (shotEndSec > ctaWinStartPre) {
+          if (sIdx >= 1) {
+            ctaTailSplitShotIdx = sIdx;
+            ctaTailOffsetSec = shotStartSec;
+          }
+          break;
+        }
+        accFrames += editorialShots[sIdx].frames;
+      }
+    }
+    const useWindowedCtaComposite = ctaTailSplitShotIdx >= 1;
+    let fastCopyAssembly = !willReencodeFinalVideo;
+    let encodePasses = willReencodeFinalVideo ? 2 : 1;
+
     const daftar: string[] = new Array(editorialShots.length).fill("");
     let cacheHit = 0;
     let completedSegs = 0;
@@ -4037,7 +4079,9 @@ export async function rakitDariRencana(params: {
           lumaAvg: s.luma_avg ?? null,
           colorContLuma: s.color_continuity_luma_delta ?? 0,
           colorContWarmth: s.color_continuity_warmth_delta ?? 0,
-          isIntermediate: willReencodeFinalVideo,
+          isIntermediate:
+            willReencodeFinalVideo &&
+            (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
           manualZoom: s.manual_zoom ?? 1,
           manualPanX: s.manual_pan_x ?? 0.5,
           manualPanY: s.manual_pan_y ?? 0.5,
@@ -4096,7 +4140,9 @@ export async function rakitDariRencana(params: {
               lumaAvg: s.luma_avg ?? null,
               colorContLuma: s.color_continuity_luma_delta ?? 0,
               colorContWarmth: s.color_continuity_warmth_delta ?? 0,
-              isIntermediate: willReencodeFinalVideo,
+              isIntermediate:
+                willReencodeFinalVideo &&
+                (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
               manualZoom: s.manual_zoom ?? 1,
               manualPanX: s.manual_pan_x ?? 0.5,
               manualPanY: s.manual_pan_y ?? 0.5,
@@ -4606,7 +4652,124 @@ export async function rakitDariRencana(params: {
       });
 
     try {
-      if (finalOverlayVf && finalVOutLbl) {
+      if (useWindowedCtaComposite && ctaAssets && finalOverlayVf && finalVOutLbl) {
+        // Smart Windowed Tail Composite:
+        // Copy untouched head segments (zero second encode!), composite CTA ONLY on the tail window,
+        // then stream-copy join head + tail with audio_final.m4a.
+        const headDaftarPath = path.join(folderTemp, "daftar_head.txt");
+        const tailDaftarPath = path.join(folderTemp, "daftar_tail.txt");
+        const tailRawPath = path.join(folderTemp, "tail_cta.mp4");
+        const fullFastDaftarPath = path.join(folderTemp, "daftar_fast.txt");
+        const escLine = (p: string) => `file '${p.replace(/'/g, "'\\''")}'`;
+        fs.writeFileSync(
+          headDaftarPath,
+          daftar.slice(0, ctaTailSplitShotIdx).map(escLine).join("\n"),
+          "utf8"
+        );
+        fs.writeFileSync(
+          tailDaftarPath,
+          daftar.slice(ctaTailSplitShotIdx).map(escLine).join("\n"),
+          "utf8"
+        );
+        const tailDurSec = Math.max(0.5, durTotalVideo - ctaTailOffsetSec);
+        const cMulaiNum = Math.max(0, Number(overlayInfo.cta_mulai || 0) - ctaTailOffsetSec);
+        const cAkhirNum = Math.max(
+          cMulaiNum + 0.5,
+          Number(overlayInfo.cta_akhir || durTotalVideo) - ctaTailOffsetSec
+        );
+        const tailWinStart = cMulaiNum > 0.5 ? Math.max(0, cMulaiNum - 0.15) : 0;
+        const tailWinDur = Math.max(
+          0.5,
+          Math.min(tailDurSec - tailWinStart + 0.25, cAkhirNum - tailWinStart + 0.35)
+        );
+        const shiftedOverlayInfo: OverlayInfo = {
+          ...overlayInfo,
+          cta_mulai: Math.max(0, Number(overlayInfo.cta_mulai || 0) - ctaTailOffsetSec),
+          cta_akhir: Math.max(0.5, Number(overlayInfo.cta_akhir || durTotalVideo) - ctaTailOffsetSec),
+        };
+        const { filterChain: tailOverlayVf, outputLabel: tailVOutLbl } = bangunFilterOverlayVideo({
+          overlayInfo: shiftedOverlayInfo,
+          assFilename: null,
+          cfg,
+          ctaAssets,
+          ctaCardInpIdx: 1,
+          ctaShimmerInpIdx: ctaAssets.shimmerPngPath ? 2 : null,
+          ctaCursorInpIdx: ctaAssets.cursorPngPath
+            ? ctaAssets.shimmerPngPath
+              ? 3
+              : 2
+            : null,
+        });
+        const tailCmd: string[] = [
+          "-y",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          tailDaftarPath,
+        ];
+        const pushTailPng = (pngPath: string) => {
+          tailCmd.push(
+            "-loop",
+            "1",
+            "-framerate",
+            String(cfg.fps),
+            "-itsoffset",
+            tailWinStart.toFixed(3),
+            "-t",
+            tailWinDur.toFixed(3),
+            "-i",
+            pngPath
+          );
+        };
+        pushTailPng(ctaAssets.cardPngPath);
+        if (ctaAssets.shimmerPngPath) pushTailPng(ctaAssets.shimmerPngPath);
+        if (ctaAssets.cursorPngPath) pushTailPng(ctaAssets.cursorPngPath);
+        const tailOutTag = "[v_hwout]";
+        const tailFilter =
+          enc.needsVaapiUpload && tailVOutLbl
+            ? `${tailOverlayVf};${tailVOutLbl}format=nv12,hwupload${tailOutTag}`
+            : tailOverlayVf;
+        const tailOutLbl = enc.needsVaapiUpload ? tailOutTag : tailVOutLbl;
+        await runFinalProgressCmd([
+          ...(enc.hwaccelInputArgs.length
+            ? ["-y", ...enc.hwaccelInputArgs, ...tailCmd.slice(1)]
+            : tailCmd),
+          "-filter_complex",
+          tailFilter,
+          "-map",
+          tailOutLbl,
+          "-an",
+          ...enc.videoCodecArgs,
+          "-t",
+          tailDurSec.toFixed(3),
+          tailRawPath,
+        ]);
+        const headConcatLines = daftar.slice(0, ctaTailSplitShotIdx).map(escLine);
+        headConcatLines.push(escLine(tailRawPath));
+        fs.writeFileSync(fullFastDaftarPath, headConcatLines.join("\n"), "utf8");
+        await runFinalProgressCmd([
+          "-y",
+          "-f",
+          "concat",
+          "-safe",
+          "0",
+          "-i",
+          fullFastDaftarPath,
+          "-i",
+          "audio_final.m4a",
+          "-map",
+          "0:v",
+          "-map",
+          "1:a",
+          "-c:v",
+          "copy",
+          ...tailArgs,
+        ]);
+        fastCopyAssembly = true;
+        encodePasses = 1;
+      } else if (finalOverlayVf && finalVOutLbl) {
         const finalOutTag = "[v_hwout]";
         const hwFilter =
           enc.needsVaapiUpload && finalVOutLbl
@@ -4653,6 +4816,8 @@ export async function rakitDariRencana(params: {
           "copy",
           ...tailArgs,
         ]);
+        fastCopyAssembly = true;
+        encodePasses = 1;
       }
     } catch (assembleErr: any) {
       console.warn(
@@ -4708,8 +4873,21 @@ export async function rakitDariRencana(params: {
       }
     }
 
+    if (cfg.gunakan_cache && cfg.cache_potongan) {
+      pruneCacheDirectoryLru(folderCachePotongan, {
+        maxBytes: 1024 * 1024 * 1024,
+        extensions: [".mp4"],
+      });
+    }
+
     emitProg(1, "Video akhir selesai disatukan");
-    return { outputPath: outputAbs, cacheHit, totalPotongan: slots.length };
+    return {
+      outputPath: outputAbs,
+      cacheHit,
+      totalPotongan: slots.length,
+      encodePasses,
+      fastCopyAssembly,
+    };
   } finally {
     try {
       if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
@@ -4788,6 +4966,8 @@ export async function eksporFinal(
   resolusi: string;
   log_kualitas: string;
   post_render_qc?: ValidasiResult["post_render_qc"];
+  encode_passes?: number;
+  fast_copy_assembly?: boolean;
 }> {
   const t0 = Date.now();
   const cfgFinal = cfgDariRencana(rencana);
@@ -4882,8 +5062,10 @@ export async function eksporFinal(
     total_potongan: res.totalPotongan,
     loudness,
     resolusi: `${cfgFinal.lebar}x${cfgFinal.tinggi}`,
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0}`,
     post_render_qc: postQc.report,
+    encode_passes: res.encodePasses,
+    fast_copy_assembly: res.fastCopyAssembly,
   };
 }
 

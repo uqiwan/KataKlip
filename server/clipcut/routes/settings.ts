@@ -39,7 +39,7 @@ const studioSettingsSchema = z.object({
   reset_dir: z.boolean().optional(),
   output_dir: z.string().optional(),
   output_naming_format: z
-    .enum(["id", "order_title", "product_title", "date_product"])
+    .enum(["id", "order_title", "product_title", "date_product", "hierarchy"])
     .optional(),
   render_quality_preset: z
     .enum(["cepat_720p", "standar_1080p", "tinggi_1080p"])

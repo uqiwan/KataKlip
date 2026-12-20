@@ -737,12 +737,13 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
     }
   };
 
-  const handleApplySwap = async (k: KandidatItem) => {
-    if (!swapSlot) return;
-    const slotIdx = swapSlot.indeks;
+  const handleApplySwap = async (k: KandidatItem, explicitSlot?: SlotRencana) => {
+    const targetSlot = explicitSlot || swapSlot;
+    if (!targetSlot) return;
+    const slotIdx = targetSlot.indeks;
     await flushPendingDelete();
 
-    const prevSlot = data?.rencana?.slot?.[slotIdx] || swapSlot;
+    const prevSlot = data?.rencana?.slot?.[slotIdx] || targetSlot;
     const clauseText = prevSlot?.teks_asli || null;
     const peranAlur = prevSlot?.peran_alur || null;
     const rejectedVideoId = prevSlot?.video_id ?? null;
@@ -786,6 +787,40 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
     } catch (err: any) {
       notify(err.message || 'Gagal mengganti klip', 'error');
       await refreshEditor(true);
+    }
+  };
+
+  const handleSaveSceneClassOverride = async (
+    slot: SlotRencana,
+    sceneClass: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG'
+  ) => {
+    try {
+      await clipcutApi.saveSceneClassOverride(proyekKey, {
+        video_path: slot.video_path,
+        source_sha256: slot.source_sha256,
+        start_sec: Number(slot.sumber_mulai || 0),
+        end_sec: Number(slot.sumber_mulai || 0) + Math.max(0.4, Number(slot.sumber_durasi || slot.durasi || 1.5)),
+        scene_class: sceneClass,
+        note: slot.event_label || slot.peran_alur || undefined,
+      });
+      setData((prev) => {
+        if (!prev?.rencana?.slot) return prev;
+        const nextSlots = prev.rencana.slot.map((s) =>
+          s.indeks === slot.indeks
+            ? {
+                ...s,
+                scene_class: sceneClass,
+                ...(sceneClass === 'BUANG'
+                  ? { verifier_verdict: 'SALAH' as const, footage_kurang: true }
+                  : {}),
+              }
+            : s
+        );
+        return { ...prev, rencana: { ...prev.rencana, slot: nextSlots } };
+      });
+      notify(`Label adegan #${slot.indeks + 1} disimpan permanen: ${sceneClass}`, 'success');
+    } catch (err: any) {
+      notify(err?.message || 'Gagal menyimpan koreksi label adegan', 'error');
     }
   };
 
@@ -1516,6 +1551,10 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
         uploadingBgm={uploadingBgm}
         onUploadBgmFiles={(files) => void handleUploadBgmFiles(files)}
         onOpenSwapModal={(slot) => void openSwapModal(slot)}
+        onApplyInlineSwap={(slot, kandidat) => void handleApplySwap(kandidat, slot)}
+        onSaveSceneClassOverride={(slot, sceneClass) =>
+          void handleSaveSceneClassOverride(slot, sceneClass)
+        }
         onTrimCommit={(idx, sMulai, dur, opts) => void handleVerticalTrimCommit(idx, sMulai, dur, opts)}
         onSplitCommit={(idx, localSec) => void handleSplitSlot(idx, localSec)}
         onReorderCommit={(fromIdx, toIdx) => void handleReorderSlot(fromIdx, toIdx)}

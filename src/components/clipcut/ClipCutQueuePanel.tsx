@@ -86,10 +86,14 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
     setDownloadingId(job.id);
     setDownloadPct(0);
     try {
-      const parsedOrder = extractScriptCodeInfo(job.video_title, 1).order;
+      const parsedInfo = extractScriptCodeInfo(job.video_title, 1);
       const stem = buildDownloadVideoStem({
-        projectName: job.campaign_title || job.campaign_id,
-        order: parsedOrder,
+        projectName: job.project_name || job.campaign_title || job.campaign_id,
+        productName: job.product_name,
+        waveNumber: job.wave_number,
+        waveCode: job.wave_code,
+        angle: job.angle_tag,
+        order: parsedInfo.order,
         rawTitle: job.video_title,
         fallbackId: job.video_id,
       });
@@ -346,6 +350,11 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
               >
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
+                    {job.script_code && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-zinc-800 text-[10px] font-extrabold text-slate-700 dark:text-zinc-200 tabular-nums shrink-0">
+                        {job.script_code}
+                      </span>
+                    )}
                     <span className="text-xs font-extrabold text-[#0F1E45] dark:text-white truncate">
                       {formatConsistentScriptTitle({
                         order: extractScriptCodeInfo(job.video_title, 1).order,
@@ -360,7 +369,16 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
                       {job.status}
                     </span>
                     <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                      {job.campaign_title} · {job.mode}
+                      {[
+                        job.project_name || job.campaign_title,
+                        job.product_name && job.product_name !== (job.project_name || job.campaign_title)
+                          ? job.product_name
+                          : null,
+                        job.wave_code || null,
+                        job.mode,
+                      ]
+                        .filter(Boolean)
+                        .join(' / ')}
                     </span>
                   </div>
 

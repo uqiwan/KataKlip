@@ -548,7 +548,7 @@ app.post('/api/extract-product', async (req: Request, res: Response, next: NextF
 // 2. GENERATE SCRIPTS
 app.post('/api/generate-scripts', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { productBrief, config } = req.body as GenerateScriptsRequest;
+    const { productBrief, config, previousWaveContext } = req.body as GenerateScriptsRequest;
     const customApiKey =
       (req.body as any)?.apiKey || (req.headers['x-gemini-api-key'] as string) || undefined;
 
@@ -573,7 +573,14 @@ app.post('/api/generate-scripts', async (req: Request, res: Response, next: Next
     let scripts;
     try {
       scripts = await withTimeout(
-        generateScripts({ productBrief, config, customApiKey, preferredModel, signal }),
+        generateScripts({
+          productBrief,
+          config,
+          customApiKey,
+          preferredModel,
+          previousWaveContext,
+          signal,
+        }),
         160000,
         'Pembuatan skrip melebihi batas waktu (timeout). Silakan kurangi jumlah skrip atau coba kembali.'
       );
@@ -601,7 +608,7 @@ app.post('/api/generate-scripts-stream', async (req: Request, res: Response) => 
   const abortController = new AbortController();
 
   try {
-    const { productBrief, config } = req.body as GenerateScriptsRequest;
+    const { productBrief, config, previousWaveContext } = req.body as GenerateScriptsRequest;
     const customApiKey =
       (req.body as any)?.apiKey || (req.headers['x-gemini-api-key'] as string) || undefined;
     const preferredModel = (req.body as any)?.preferredModel || (req.body as any)?.model || undefined;
@@ -669,6 +676,7 @@ app.post('/api/generate-scripts-stream', async (req: Request, res: Response) => 
       config,
       customApiKey,
       preferredModel,
+      previousWaveContext,
       signal: abortController.signal,
       onChunk: (text) => {
         if (isClientClosed || res.writableEnded) return;

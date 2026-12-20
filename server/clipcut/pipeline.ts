@@ -12,6 +12,13 @@ import {
 } from "./config.ts";
 import { eksporFinal, perbaikiRencanaOtomatisQC } from "./edl.ts";
 import {
+  StageBenchmarkTracker,
+  computeFileContentSha256,
+  findMatchingSceneClassOverride,
+  inferCanonicalSceneClassFromLegacy,
+  loadSceneClassOverrides,
+} from "./utils/content_cache.ts";
+import {
   analisisSinyalUnitVideo,
   analisisStrukturBgm,
   cariBgm,
@@ -242,6 +249,11 @@ interface ScoredCandidate {
   missing_reason?: string | null;
   suggested_shot_to_record?: string | null;
   scene_id?: string | null;
+  scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
+  source_sha256?: string;
+  verifier_verdict?: "COCOK" | "RAGU" | "SALAH";
+  verifier_score?: number;
+  verifier_reason?: string | null;
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
@@ -1911,6 +1923,8 @@ export function skorUnitDasar(params: {
     ...(unit.apex_end != null ? { apex_end: unit.apex_end } : {}),
     ...(unit.apex_peak_t != null ? { apex_peak_t: unit.apex_peak_t } : {}),
     ...(unit.emotion_mood ? { emotion_mood: unit.emotion_mood as EmotionMood } : {}),
+    ...(unit.scene_class ? { scene_class: unit.scene_class } : {}),
+    ...(unit.source_sha256 ? { source_sha256: unit.source_sha256 } : {}),
     affiliate_pillar: slotPillar,
     anchor_type: anchorType,
     anchor_status:
@@ -2541,6 +2555,8 @@ export async function jalankanPipeline(params: {
   const sharedVideoCache = resolveProductSharedCacheDir(folderAbs, {
     nama_produk: infoProyek.nama_produk,
   });
+  const benchmark = new StageBenchmarkTracker(infoProyek.nama || path.basename(folderAbs));
+  const sceneClassOverrides = loadSceneClassOverrides(sharedVideoCache);
   const cfg = params.cfg ? { ...params.cfg } : buatKonfigurasiDefault();
 
   if (params.preset) terapkanPresetProyek(infoProyek, params.preset);
@@ -2718,6 +2734,16 @@ export async function jalankanPipeline(params: {
           u.fit_roles = ev.fit_roles;
           u.vision_score = ev.quality_score;
           u.jenis_bidikan = ev.shot_type;
+          if (ev.scene_class) u.scene_class = ev.scene_class;
+          if (ev.discard_reason) u.discard_reason = ev.discard_reason;
+          if (ev.source_sha256) u.source_sha256 = ev.source_sha256;
+          if (!u.scene_class) {
+            u.scene_class = inferCanonicalSceneClassFromLegacy(ev);
+          }
+          if (u.scene_class === "BUANG") {
+            u.is_unusable = true;
+            u.unusable_reason = u.unusable_reason || ev.discard_reason || "Diklasifikasikan BUANG";
+          }
           if (ev.apex_peak_t != null) u.apex_peak_t = Math.max(u.a, Math.min(u.b, ev.apex_peak_t));
           if (ev.emotion_mood) u.emotion_mood = ev.emotion_mood;
           if (ev.facial_expression) u.facial_expression = ev.facial_expression;
@@ -2807,18 +2833,59 @@ export async function jalankanPipeline(params: {
           }
         };
 
-        const usablePeakEvs = peakRes.events.filter((ev) => ev.usable);
+        const usablePeakEvs = peakRes.events.filter((ev) => {
+          const sha = ev.source_sha256 || "";
+          const ov = findMatchingSceneClassOverride(sceneClassOverrides, sha, ev.apex_start, ev.apex_end);
+          if (ov) {
+            ev.scene_class = ov.scene_class;
+            if (ov.scene_class === "BUANG") return false;
+            return true;
+          }
+          return ev.usable && ev.scene_class !== "BUANG";
+        });
         if (usablePeakEvs.length >= 2) {
-          // Event-First Unit Segmentation: use AI temporal event boundaries directly so unboxing/action sequences stay intact
+          // Event-First Unit Segmentation with PARALLEL 3-point verification (eliminates sequential FFmpeg bottleneck)
           for (const uOld of unitsForVideo) {
             uOld.is_unusable = true;
             uOld.unusable_reason = "Digantikan oleh segmentasi event-first AI";
           }
-          for (const ev of usablePeakEvs) {
-            const rawEvA = Number(Math.max(0, Math.min(ev.pre_roll_start, ev.apex_start)).toFixed(3));
-            const rawEvB = Number(Math.min(durVid, Math.max(rawEvA + 0.8, ev.apex_end + 0.25)).toFixed(3));
-            if (rawEvB - rawEvA < 0.75) continue;
-            const threePt = await verifikasiTigaTitikKlip(vp, rawEvA, rawEvB).catch(() => null);
+          const t3Start = Date.now();
+          const candidates = usablePeakEvs
+            .map((ev) => {
+              const rawEvA = Number(Math.max(0, Math.min(ev.pre_roll_start, ev.apex_start)).toFixed(3));
+              const rawEvB = Number(Math.min(durVid, Math.max(rawEvA + 0.8, ev.apex_end + 0.25)).toFixed(3));
+              return { ev, rawEvA, rawEvB };
+            })
+            .filter((item) => item.rawEvB - item.rawEvA >= 0.75);
+
+          const threePtResults: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>> | null> = new Array(candidates.length).fill(null);
+          let next3Idx = 0;
+          const threePtWorkers = Math.min(3, Math.max(1, candidates.length));
+          await Promise.all(
+            Array.from({ length: threePtWorkers }, async () => {
+              while (next3Idx < candidates.length) {
+                const idx = next3Idx++;
+                const item = candidates[idx];
+                threePtResults[idx] = await verifikasiTigaTitikKlip(vp, item.rawEvA, item.rawEvB).catch(() => null);
+              }
+            })
+          );
+          benchmark.recordStage("three_point_verify", Date.now() - t3Start, {
+            events: candidates.length,
+            workers: threePtWorkers,
+          });
+
+          const videoShaFallback = (() => {
+            try {
+              return computeFileContentSha256(vp, sharedVideoCache);
+            } catch {
+              return "";
+            }
+          })();
+
+          for (let ci = 0; ci < candidates.length; ci++) {
+            const { ev, rawEvA, rawEvB } = candidates[ci];
+            const threePt = threePtResults[ci];
             const evA =
               threePt?.trimStartSec != null && threePt.trimStartSec < rawEvB - 0.65
                 ? Number(threePt.trimStartSec.toFixed(3))
@@ -2844,9 +2911,26 @@ export async function jalankanPipeline(params: {
               durasi: Number((evB - evA).toFixed(3)),
               is_unusable: false,
               unusable_reason: undefined,
+              source_sha256: ev.source_sha256 || videoShaFallback || bestBase.source_sha256,
               tags_visual: [...(bestBase.tags_visual || [])],
             };
             applyEventToUnit(evUnit, ev);
+            const matchedOv = findMatchingSceneClassOverride(
+              sceneClassOverrides,
+              evUnit.source_sha256 || "",
+              evA,
+              evB
+            );
+            if (matchedOv) {
+              evUnit.scene_class = matchedOv.scene_class;
+              if (matchedOv.scene_class === "BUANG") {
+                evUnit.is_unusable = true;
+                evUnit.unusable_reason = "Ditandai BUANG oleh koreksi pengguna";
+              } else {
+                evUnit.is_unusable = false;
+                evUnit.unusable_reason = undefined;
+              }
+            }
             if (!evUnit.is_unusable) {
               extraPeakUnits.push(evUnit);
             }
@@ -3264,29 +3348,16 @@ export async function jalankanPipeline(params: {
     }
   }
 
-  // Layer 5: Selective Cohesive Director Critic (runs when uncertain/weak/reused slots exist, skips redundant double pass when already high-confidence)
-  const hasUncertainCritiqueSlot = chosenPerSlot.some(
-    (c) => !c || c.status_bukti === "perlu_cek" || (c.skor_bukti_klaim ?? 65) < 72
-  );
-  const avgEvidenceScore =
-    chosenPerSlot.length > 0
-      ? chosenPerSlot.reduce((acc, c) => acc + Number(c?.skor_bukti_klaim ?? 65), 0) /
-        chosenPerSlot.length
-      : 0;
-  const reuseCountCritique = chosenPerSlot.filter((c) => c?.pakai_ulang_slot).length;
-  const needDirectorCritique =
-    hasUncertainCritiqueSlot ||
-    reuseCountCritique > 1 ||
-    (!rerankChanged && avgEvidenceScore < 74);
-
+  // Layer 5: Always-on lightweight 2-pass Batch Verifier (1 contact strip call per video)
+  // Closes false-confidence gaps where local heuristic score looks high (>=74) yet visual contradicts narration.
   let directorCritique: DirectorCritiqueResult | null = null;
   if (
     cfg.director_critique_aktif !== false &&
     isGeminiConfigured() &&
     chosenPerSlot.length >= 2 &&
-    analyzedUnits.length >= 2 &&
-    needDirectorCritique
+    analyzedUnits.length >= 2
   ) {
+    const tVerify0 = Date.now();
     const critiqueStrip = await ensureChosenContactStrip("critic");
     directorCritique = await critiqueStoryboardWithGemini({
       timelineSummary: slots.map((s, slotIdx) => ({
@@ -3319,6 +3390,9 @@ export async function jalankanPipeline(params: {
       contactStripBase64: critiqueStrip?.base64 || null,
       tileMappingText: critiqueStrip?.tileMappingText || null,
     });
+    benchmark.recordStage("verify_batch_critic", Date.now() - tVerify0, {
+      slots: chosenPerSlot.length,
+    });
 
     if (directorCritique?.adjustments?.length) {
       for (const adj of directorCritique.adjustments) {
@@ -3327,7 +3401,8 @@ export async function jalankanPipeline(params: {
         if (adj.suggested_transition && idx > 0 && slots[idx]) {
           slots[idx].transition_in = adj.suggested_transition;
         }
-        if (adj.suggested_alt_video_id != null) {
+        let swapped = false;
+        if (adj.suggested_alt_video_id != null && adj.verdict !== "COCOK") {
           const altCand = scoredMatrix[idx]?.find(
             (c) =>
               c.video === adj.suggested_alt_video_id &&
@@ -3341,6 +3416,34 @@ export async function jalankanPipeline(params: {
             !(nextSlot && nextSlot.unit === altCand.unit);
           if (altCand && avoidsImmediateDup) {
             chosenPerSlot[idx] = { ...altCand, skor_detail: { ...altCand.skor_detail } };
+            swapped = true;
+          }
+        }
+        // Attach explicit 2-pass verdict, score, and human-readable reason for UI triage
+        const target = chosenPerSlot[idx];
+        if (target) {
+          target.verifier_verdict = swapped
+            ? "RAGU"
+            : adj.verdict || (adj.severity === "major" ? "SALAH" : "RAGU");
+          if (typeof adj.match_score === "number") {
+            target.verifier_score = swapped
+              ? Math.max(target.verifier_score ?? 0, Math.min(82, adj.match_score + 15))
+              : adj.match_score;
+          }
+          target.verifier_reason = swapped
+            ? `Diganti otomatis ke alternatif lebih relevan: ${adj.reason || adj.issue}`
+            : adj.reason || adj.issue || null;
+          if (!swapped && target.verifier_verdict === "SALAH") {
+            target.status_bukti = "perlu_cek";
+            target.footage_kurang = true;
+            target.missing_reason = target.missing_reason || adj.reason || adj.issue || "Visual belum cocok dengan narasi";
+            target.suggested_shot_to_record =
+              target.suggested_shot_to_record ||
+              `Rekam 1 klip ${target.anchor_type || "DETAIL"} yang jelas memperlihatkan klaim narasi slot #${idx + 1} (≥2.5 detik).`;
+          } else if (target.verifier_verdict === "COCOK" && (target.verifier_score ?? 0) >= 75) {
+            target.status_bukti = "kuat";
+          } else if (target.verifier_verdict === "RAGU" && target.status_bukti === "kuat") {
+            target.status_bukti = "cukup";
           }
         }
       }
@@ -3549,6 +3652,8 @@ export async function jalankanPipeline(params: {
           : {}),
         ...(alt.is_packaging_hero ? { is_packaging_hero: true } : {}),
         ...(alt.brand_focus_box ? { brand_focus_box: alt.brand_focus_box } : {}),
+        ...(alt.scene_class ? { scene_class: alt.scene_class } : {}),
+        ...(alt.source_sha256 ? { source_sha256: alt.source_sha256 } : {}),
         alasan: `Cocok untuk ${peranSlot} · ${angleDiff} (${alt.jenis_bidikan}${apexLabel})${evLabel}`,
       };
     });
@@ -3972,6 +4077,7 @@ export async function jalankanPipeline(params: {
       params.cliOverrides?.skip_full_frame_scan || cfg.render_quality_preset === "cepat_720p"
     );
     report("Menyatukan video akhir & menyelaraskan suara...", 72);
+    const tRender0 = Date.now();
     const exp = await eksporFinal(
       rencana,
       folderAbs,
@@ -3983,6 +4089,18 @@ export async function jalankanPipeline(params: {
       },
       { skipLoudnessAudit, skipTwoPassLoudnorm, skipAutoQcRepair, skipFullFrameScan }
     );
+    benchmark.recordStage("render_export_final", Date.now() - tRender0, {
+      cache_hit: exp.cache_hit,
+      total_potongan: exp.total_potongan,
+      encode_passes: exp.encode_passes ?? 1,
+      fast_copy_assembly: Boolean(exp.fast_copy_assembly),
+    });
+    benchmark.noteCacheHit(exp.cache_hit);
+    benchmark.noteCacheMiss(Math.max(0, exp.total_potongan - exp.cache_hit));
+    benchmark.noteRenderInfo({
+      encodePasses: exp.encode_passes ?? 1,
+      fastCopyAssembly: Boolean(exp.fast_copy_assembly),
+    });
     outputPath = exp.output_path;
     loudness = exp.loudness;
     if (outputPath && !loudness && !skipLoudnessAudit) {
@@ -3993,6 +4111,11 @@ export async function jalankanPipeline(params: {
   } else {
     jadwalkanProxyVideoProyek(videoSah, folderAbs);
   }
+
+  const benchmarkReport = benchmark.persist(path.join(folderAbs, "_laporan"));
+  rencana.ringkasan = rencana.ringkasan || {};
+  (rencana.ringkasan as any).benchmark = benchmarkReport;
+  simpanRencana(rencana, rencanaPath);
 
   const waktuDetik = Number(((Date.now() - mulaiTotal) / 1000).toFixed(2));
 

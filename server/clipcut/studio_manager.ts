@@ -33,6 +33,7 @@ import {
 } from "./project.ts";
 import {
   buildDownloadVideoStem,
+  buildHierarchyVideoStem,
   buildOrderConceptDownloadStem,
   extractScriptCodeInfo,
   formatConsistentScriptTitle,
@@ -225,7 +226,11 @@ export function normalizeStudioSettings(raw?: Partial<StudioSettings> | null): S
   const def = defaultStudioSettings();
   const fmtRaw = String(raw?.output_naming_format || def.output_naming_format);
   const output_naming_format: OutputNamingFormat =
-    fmtRaw === "id" || fmtRaw === "order_title" || fmtRaw === "product_title" || fmtRaw === "date_product"
+    fmtRaw === "id" ||
+    fmtRaw === "order_title" ||
+    fmtRaw === "product_title" ||
+    fmtRaw === "date_product" ||
+    fmtRaw === "hierarchy"
       ? fmtRaw
       : def.output_naming_format;
   const qualRaw = String(raw?.render_quality_preset || def.render_quality_preset);
@@ -477,7 +482,17 @@ export function resolveVideoOutputPath(
       const dateStr = new Date().toISOString().slice(0, 10);
 
       let customStem = info.videoId;
-      if (fmt === "order_title") {
+      if (fmt === "hierarchy") {
+        customStem = buildHierarchyVideoStem({
+          projectName: campCfg.project_name || campCfg.nama_produk || campCfg.title || info.campaignId,
+          productName: campCfg.nama_produk || campCfg.title || info.campaignId,
+          waveNumber: campCfg.wave_number ?? null,
+          waveCode: campCfg.wave_code ?? null,
+          order: orderNum,
+          rawTitle: meta.title || info.videoId,
+          fallbackId: info.videoId,
+        });
+      } else if (fmt === "order_title") {
         customStem = buildOrderConceptDownloadStem({
           order: orderNum,
           rawTitle: meta.title || info.videoId,
@@ -485,14 +500,20 @@ export function resolveVideoOutputPath(
         });
       } else if (fmt === "product_title") {
         customStem = buildDownloadVideoStem({
-          projectName: projectLabel,
+          projectName: campCfg.project_name || projectLabel,
+          productName: campCfg.nama_produk || projectLabel,
+          waveNumber: campCfg.wave_number ?? null,
+          waveCode: campCfg.wave_code ?? null,
           order: orderNum,
           rawTitle: meta.title || info.videoId,
           fallbackId: info.videoId,
         });
       } else if (fmt === "date_product") {
         customStem = `${dateStr}_${buildDownloadVideoStem({
-          projectName: projectLabel,
+          projectName: campCfg.project_name || projectLabel,
+          productName: campCfg.nama_produk || projectLabel,
+          waveNumber: campCfg.wave_number ?? null,
+          waveCode: campCfg.wave_code ?? null,
           order: orderNum,
           rawTitle: meta.title || info.videoId,
           fallbackId: info.videoId,
@@ -1172,6 +1193,11 @@ export function createCampaign(
     larang_pakai_ulang_ketat?: boolean;
     gagaswara_project_id?: string;
     product_id?: string;
+    project_id?: string;
+    project_name?: string;
+    wave_id?: string;
+    wave_number?: number;
+    wave_code?: string;
     source_origin?: "gagaswara_affiliate" | "gagaswara_creator" | "manual";
   },
   wsRoot?: string | null
@@ -1283,6 +1309,11 @@ export function createCampaign(
       ? { gagaswara_project_id: String(params.gagaswara_project_id).trim() }
       : {}),
     ...(params.product_id ? { product_id: String(params.product_id).trim() } : {}),
+    ...(params.project_id ? { project_id: String(params.project_id).trim() } : {}),
+    ...(params.project_name ? { project_name: String(params.project_name).trim() } : {}),
+    ...(params.wave_id ? { wave_id: String(params.wave_id).trim() } : {}),
+    ...(params.wave_number ? { wave_number: Math.max(1, Math.round(Number(params.wave_number))) } : {}),
+    ...(params.wave_code ? { wave_code: String(params.wave_code).trim() } : {}),
     ...(params.source_origin ? { source_origin: params.source_origin } : {}),
     bgm_moods: {},
     order: maxOrder + 1,
@@ -2932,6 +2963,18 @@ function nextVideoId(campaignId: string, labelHint?: string | null, wsRoot?: str
 }
 
 function resolveSharedEntrySourcePath(cDir: string, entry: LedgerEntry): string | null {
+  if (entry.source_asset_path) {
+    const resolvedRef = path.resolve(entry.source_asset_path);
+    const campaignsBase = path.resolve(path.dirname(cDir));
+    const wsBase = path.resolve(path.dirname(campaignsBase));
+    if (
+      (resolvedRef.startsWith(campaignsBase + path.sep) ||
+        resolvedRef.startsWith(path.join(wsBase, "_product_cache") + path.sep)) &&
+      fs.existsSync(resolvedRef)
+    ) {
+      return resolvedRef;
+    }
+  }
   const bankPath = path.join(cDir, "_bank_bahan", entry.bucket, entry.filename);
   if (fs.existsSync(bankPath)) return bankPath;
   if (entry.assigned_video_id) {
@@ -5877,8 +5920,10 @@ export async function importOldClipsToCampaign(
     entry_id: string;
     target_bucket?: "detail" | "demo" | "umum";
   }>,
-  wsRoot?: string | null
-): Promise<{ ok: boolean; imported: LedgerEntry[]; skipped_duplicates: number }> {
+  wsRoot?: string | null,
+  options?: { mode?: "reference" | "copy" }
+): Promise<{ ok: boolean; imported: LedgerEntry[]; skipped_duplicates: number; mode: "reference" | "copy" }> {
+  const mode: "reference" | "copy" = options?.mode === "copy" ? "copy" : "reference";
   const cDir = campaignDir(campaignId, wsRoot);
   ensureCampaignDirs(cDir);
   const targetLedger = loadLedger(campaignId, wsRoot);
@@ -5918,34 +5963,54 @@ export async function importOldClipsToCampaign(
     if (sha) existingShas.add(sha);
 
     const targetBucket = item.target_bucket || srcEntry.bucket;
-    const destDir = path.join(cDir, "_bank_bahan", targetBucket);
-    const dest = uniqueDestPath(destDir, srcEntry.filename);
-    fs.copyFileSync(srcPath, dest.path);
-    copiedPaths.push(dest.path);
+    let finalFilename = srcEntry.filename;
+    let finalSize = srcEntry.size_bytes || fs.statSync(srcPath).size;
+    let finalDur = srcEntry.durasi;
+    let sourceAssetPath: string | undefined;
 
-    let dur = srcEntry.durasi;
-    if (dur == null || !Number.isFinite(dur)) {
+    if (mode === "reference") {
+      // Zero-copy Product Media Bank reuse: point directly to verified source file & retain analysis metadata
+      sourceAssetPath = path.resolve(srcPath);
+    } else {
+      const destDir = path.join(cDir, "_bank_bahan", targetBucket);
+      const dest = uniqueDestPath(destDir, srcEntry.filename);
+      fs.copyFileSync(srcPath, dest.path);
+      copiedPaths.push(dest.path);
+      finalFilename = dest.filename;
+      finalSize = fs.statSync(dest.path).size;
+    }
+
+    if (finalDur == null || !Number.isFinite(finalDur)) {
       try {
-        dur = Number((await durasiFile(dest.path)).toFixed(2));
+        finalDur = Number((await durasiFile(sourceAssetPath || path.join(cDir, "_bank_bahan", targetBucket, finalFilename))).toFixed(2));
       } catch {
-        dur = null;
+        finalDur = null;
       }
     }
 
     const newEntry: LedgerEntry = {
       id: `${targetBucket}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       sha256: sha,
-      filename: dest.filename,
+      filename: finalFilename,
       bucket: targetBucket,
       ...(srcEntry.media_role ? { media_role: srcEntry.media_role } : {}),
       status: "available",
-      durasi: dur,
-      size_bytes: fs.statSync(dest.path).size,
+      durasi: finalDur,
+      size_bytes: finalSize,
       script_file: null,
       assigned_video_id: null,
       added_at: nowIso(),
       reserved_at: null,
       consumed_at: null,
+      source_campaign_id: srcEntry.source_campaign_id || item.source_campaign_id,
+      shared_product_asset_id: srcEntry.shared_product_asset_id || srcEntry.id,
+      ...(sourceAssetPath ? { source_asset_path: sourceAssetPath } : {}),
+      ...(srcEntry.sharpness_score != null ? { sharpness_score: srcEntry.sharpness_score } : {}),
+      ...(srcEntry.motion_score != null ? { motion_score: srcEntry.motion_score } : {}),
+      ...(srcEntry.macro_detail_quality != null ? { macro_detail_quality: srcEntry.macro_detail_quality } : {}),
+      ...(srcEntry.visual_summary ? { visual_summary: srcEntry.visual_summary } : {}),
+      ...(srcEntry.shot_type ? { shot_type: srcEntry.shot_type } : {}),
+      ...(srcEntry.ai_vision_done ? { ai_vision_done: srcEntry.ai_vision_done } : {}),
     };
     targetLedger.entries.push(newEntry);
     imported.push(newEntry);
@@ -5953,18 +6018,20 @@ export async function importOldClipsToCampaign(
 
   if (imported.length > 0) {
     saveLedger(targetLedger, wsRoot);
-    try {
-      const studioCfg = getStudioSettings(wsRoot);
-      const normCfg = buatKonfigurasiDefault({
-        render_quality_preset: studioCfg.render_quality_preset,
-        jumlah_worker_render: studioCfg.jumlah_worker_render,
-      });
-      terapkanPresetKualitas(normCfg, studioCfg.render_quality_preset);
-      jadwalkanNormalisasiSumberProyek(copiedPaths, cDir, normCfg);
-    } catch {
-      // ignore non-fatal normalization scheduling error
+    if (copiedPaths.length > 0) {
+      try {
+        const studioCfg = getStudioSettings(wsRoot);
+        const normCfg = buatKonfigurasiDefault({
+          render_quality_preset: studioCfg.render_quality_preset,
+          jumlah_worker_render: studioCfg.jumlah_worker_render,
+        });
+        terapkanPresetKualitas(normCfg, studioCfg.render_quality_preset);
+        jadwalkanNormalisasiSumberProyek(copiedPaths, cDir, normCfg);
+      } catch {
+        // ignore non-fatal normalization scheduling error
+      }
     }
   }
 
-  return { ok: true, imported, skipped_duplicates: skippedDuplicates };
+  return { ok: true, imported, skipped_duplicates: skippedDuplicates, mode };
 }

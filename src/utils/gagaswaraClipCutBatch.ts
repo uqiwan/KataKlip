@@ -477,6 +477,11 @@ export async function collectCachedVoiceOversForScripts(params: {
 export async function syncGagaswaraScriptsToClipCut(params: {
   gagaswaraProjectId: string;
   productId?: string;
+  projectId?: string;
+  projectName?: string;
+  waveId?: string;
+  waveNumber?: number;
+  waveCode?: string;
   sourceOrigin: 'gagaswara_affiliate' | 'gagaswara_creator';
   campaignTitle: string;
   productName: string;
@@ -513,6 +518,11 @@ export async function syncGagaswaraScriptsToClipCut(params: {
     basePayload: {
       gagaswara_project_id: params.gagaswaraProjectId,
       ...(params.productId ? { product_id: params.productId } : {}),
+      ...(params.projectId ? { project_id: params.projectId } : {}),
+      ...(params.projectName ? { project_name: params.projectName } : {}),
+      ...(params.waveId ? { wave_id: params.waveId } : {}),
+      ...(typeof params.waveNumber === 'number' && params.waveNumber > 0 ? { wave_number: params.waveNumber } : {}),
+      ...(params.waveCode ? { wave_code: params.waveCode } : {}),
       source_origin: params.sourceOrigin,
       campaign_title: params.campaignTitle,
       product_name: params.productName,
@@ -591,6 +601,11 @@ async function importPreparedItemsInChunks(params: {
   basePayload: {
     gagaswara_project_id: string;
     product_id?: string;
+    project_id?: string;
+    project_name?: string;
+    wave_id?: string;
+    wave_number?: number;
+    wave_code?: string;
     source_origin: 'gagaswara_affiliate' | 'gagaswara_creator';
     campaign_title: string;
     product_name: string;
@@ -888,6 +903,11 @@ export async function ensureVoiceOverBlobForScript(params: {
 export async function runBatchVoiceOverAndSrtForClipCut(params: {
   gagaswaraProjectId: string;
   productId?: string;
+  projectId?: string;
+  projectName?: string;
+  waveId?: string;
+  waveNumber?: number;
+  waveCode?: string;
   sourceOrigin: 'gagaswara_affiliate' | 'gagaswara_creator';
   campaignTitle: string;
   productName: string;
@@ -1055,6 +1075,7 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
                 voiceUsed: generated.voiceUsed,
                 modelUsed: generated.modelUsed,
                 replicationMode: generated.replicationMode,
+                ...(params.waveId ? { waveId: params.waveId } : {}),
                 createdAt: now,
                 updatedAt: now,
               });
@@ -1261,6 +1282,11 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
     basePayload: {
       gagaswara_project_id: params.gagaswaraProjectId,
       ...(params.productId ? { product_id: params.productId } : {}),
+      ...(params.projectId ? { project_id: params.projectId } : {}),
+      ...(params.projectName ? { project_name: params.projectName } : {}),
+      ...(params.waveId ? { wave_id: params.waveId } : {}),
+      ...(typeof params.waveNumber === 'number' && params.waveNumber > 0 ? { wave_number: params.waveNumber } : {}),
+      ...(params.waveCode ? { wave_code: params.waveCode } : {}),
       source_origin: params.sourceOrigin,
       campaign_title: params.campaignTitle,
       product_name: params.productName,

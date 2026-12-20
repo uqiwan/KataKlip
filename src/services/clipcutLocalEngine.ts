@@ -3574,6 +3574,11 @@ export const clipcutLocalEngine = {
           footage_mode: inferredMode,
           gagaswara_project_id: payload.gagaswara_project_id,
           ...(payload.product_id ? { product_id: payload.product_id } : {}),
+          ...(payload.project_id ? { project_id: payload.project_id } : {}),
+          ...(payload.project_name ? { project_name: payload.project_name } : {}),
+          ...(payload.wave_id ? { wave_id: payload.wave_id } : {}),
+          ...(payload.wave_number ? { wave_number: payload.wave_number } : {}),
+          ...(payload.wave_code ? { wave_code: payload.wave_code } : {}),
           source_origin: payload.source_origin || 'gagaswara_affiliate',
         },
         allCampaigns.length + 1
@@ -3594,6 +3599,11 @@ export const clipcutLocalEngine = {
           ? { gagaswara_project_id: payload.gagaswara_project_id }
           : {}),
         ...(payload.product_id ? { product_id: payload.product_id } : {}),
+        ...(payload.project_id ? { project_id: payload.project_id } : {}),
+        ...(payload.project_name ? { project_name: payload.project_name } : {}),
+        ...(payload.wave_id ? { wave_id: payload.wave_id } : {}),
+        ...(payload.wave_number ? { wave_number: payload.wave_number } : {}),
+        ...(payload.wave_code ? { wave_code: payload.wave_code } : {}),
         ...(payload.source_origin ? { source_origin: payload.source_origin } : {}),
         updated_at: nowIso(),
       };
@@ -3736,6 +3746,11 @@ export const clipcutLocalEngine = {
           footage_mode: inferredMode,
           gagaswara_project_id: payload.gagaswara_project_id,
           ...(payload.product_id ? { product_id: payload.product_id } : {}),
+          ...(payload.project_id ? { project_id: payload.project_id } : {}),
+          ...(payload.project_name ? { project_name: payload.project_name } : {}),
+          ...(payload.wave_id ? { wave_id: payload.wave_id } : {}),
+          ...(payload.wave_number ? { wave_number: payload.wave_number } : {}),
+          ...(payload.wave_code ? { wave_code: payload.wave_code } : {}),
           source_origin: payload.source_origin || 'gagaswara_affiliate',
         },
         allCampaigns.length + 1
@@ -3757,6 +3772,11 @@ export const clipcutLocalEngine = {
           ? { gagaswara_project_id: payload.gagaswara_project_id }
           : {}),
         ...(payload.product_id ? { product_id: payload.product_id } : {}),
+        ...(payload.project_id ? { project_id: payload.project_id } : {}),
+        ...(payload.project_name ? { project_name: payload.project_name } : {}),
+        ...(payload.wave_id ? { wave_id: payload.wave_id } : {}),
+        ...(payload.wave_number ? { wave_number: payload.wave_number } : {}),
+        ...(payload.wave_code ? { wave_code: payload.wave_code } : {}),
         updated_at: nowIso(),
       };
     }
@@ -4324,24 +4344,12 @@ export const clipcutLocalEngine = {
         skippedDuplicates++;
         continue;
       }
-      const blob = await getLocalMediaBlob(srcEntry.media_key);
-      if (!blob) continue;
 
       if (srcEntry.sha256) existingShas.add(srcEntry.sha256);
       const targetBucket = item.target_bucket || srcEntry.bucket;
-      const newMediaKey = makeId(`media_${targetBucket}`);
-      await saveLocalMediaBlob(newMediaKey, blob, srcEntry.filename, blob.type || 'video/mp4');
 
-      let newThumbKey: string | undefined;
-      if (srcEntry.thumb_key) {
-        const thumbBlob = await getLocalMediaBlob(srcEntry.thumb_key).catch(() => null);
-        if (thumbBlob) {
-          newThumbKey = makeId('thumb');
-          await saveLocalMediaBlob(newThumbKey, thumbBlob, `${srcEntry.filename}.jpg`, 'image/jpeg');
-        }
-      }
-
-      const cloned: LocalLedgerRecord = {
+      // Zero-copy reference: reuse existing media_key, thumb_key, and cached visual analysis metadata
+      const linked: LocalLedgerRecord = {
         ...srcEntry,
         id: makeId('led'),
         campaign_id: campaignId,
@@ -4351,10 +4359,12 @@ export const clipcutLocalEngine = {
         reserved_at: null,
         consumed_at: null,
         added_at: nowIso(),
-        media_key: newMediaKey,
-        ...(newThumbKey ? { thumb_key: newThumbKey } : { thumb_key: undefined }),
+        source_campaign_id: srcEntry.source_campaign_id || item.source_campaign_id,
+        shared_product_asset_id: srcEntry.shared_product_asset_id || srcEntry.id,
+        media_key: srcEntry.media_key,
+        ...(srcEntry.thumb_key ? { thumb_key: srcEntry.thumb_key } : {}),
       };
-      await saveLocalLedgerEntry(cloned);
+      await saveLocalLedgerEntry(linked);
       importedCount++;
     }
 

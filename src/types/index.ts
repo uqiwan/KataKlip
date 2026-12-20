@@ -196,6 +196,13 @@ export interface ExtractProductResponse {
 export interface GenerateScriptsRequest {
   productBrief: ProductBrief;
   config: GenerationConfig;
+  previousWaveContext?: {
+    waveNumber: number;
+    avoidedAngles?: string[];
+    prioritizedAngles?: string[];
+    avoidedHooks?: string[];
+    avoidedTitles?: string[];
+  };
 }
 
 export interface GenerateScriptsResponse {
@@ -242,20 +249,28 @@ export interface SavedProductDefaultSettings {
 
 export interface SavedProductProfile {
   productId: string;
+  projectId?: string;
   name: string;
+  productTag?: string;
   category: string;
   productBrief: ProductBrief;
   sourceUrl?: string;
   photos: SavedProductPhoto[];
   defaultSettings?: SavedProductDefaultSettings;
+  nextWaveNumber?: number;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface HistorySession {
   id: string;
+  projectId?: string;
   productId?: string;
+  waveId?: string;
+  waveNumber?: number;
+  waveCode?: string;
   timestamp: number;
+  updatedAt?: number;
   productName: string;
   category: string;
   scriptCount: number;

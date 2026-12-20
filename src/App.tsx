@@ -259,6 +259,22 @@ import {
   BatchVoReadinessBanner,
   type BatchVoIssuesState,
 } from './components/BatchVoReadinessBanner';
+import { HierarchyBreadcrumb } from './components/HierarchyBreadcrumb';
+import {
+  buildPreviousWaveContext,
+  formatWaveCode,
+  type HierarchySnapshot,
+  type WorkspaceProject,
+} from '../shared/projectHierarchy';
+import {
+  createOrGetProject,
+  createOrUpdateHierarchyProduct,
+  ensureLegacyBackupAndMigrate,
+  linkWaveToCampaign,
+  loadHierarchySnapshot,
+  recordAffiliateSessionAsWave,
+  reserveNextWaveNumber,
+} from './services/hierarchyStore';
 
 const FIREBASE_AUTH_HINT_KEY = 'gagaswara_firebase_auth_hint';
 
@@ -355,11 +371,13 @@ export default function App() {
   const [activeInputMode, setActiveInputMode] = useState<InputMode>('images');
   const [affiliateProjectConfig, setAffiliateProjectConfig] = useState<{
     name: string;
+    productName?: string;
     platform: PlatformTarget;
     preCampaignId: string | null;
     confirmed: boolean;
   }>({
     name: '',
+    productName: '',
     platform: 'tiktok',
     preCampaignId: null,
     confirmed: false,
@@ -369,10 +387,52 @@ export default function App() {
   const [activeProductId, setActiveProductId] = useState<string | null>(null);
   const activeProductIdRef = React.useRef<string | null>(null);
   activeProductIdRef.current = activeProductId;
+  const [hierarchySnapshot, setHierarchySnapshot] = useState<HierarchySnapshot | null>(null);
+  const [activeWaveMeta, setActiveWaveMeta] = useState<{
+    projectId?: string | null;
+    projectName?: string | null;
+    productId?: string | null;
+    waveId?: string | null;
+    waveNumber?: number | null;
+    waveCode?: string | null;
+  }>({});
+  const activeWaveMetaRef = React.useRef(activeWaveMeta);
+  activeWaveMetaRef.current = activeWaveMeta;
   const lastUploadedProductImagesRef = React.useRef<
     Array<{ name: string; mimeType: string; base64Data: string; size?: number }>
   >([]);
   const lastProductSourceUrlRef = React.useRef<string | undefined>(undefined);
+
+  const refreshHierarchySnapshot = React.useCallback(async () => {
+    try {
+      const snap = await loadHierarchySnapshot();
+      setHierarchySnapshot(snap);
+    } catch {
+      // ignore non-fatal hierarchy load error
+    }
+  }, []);
+
+  const productStatsById = React.useMemo(() => {
+    const stats: Record<string, { waveCount?: number; mediaCount?: number; projectName?: string }> = {};
+    if (!hierarchySnapshot) return stats;
+    const projectMap = new Map(hierarchySnapshot.projects.map((p) => [p.id, p]));
+    const waveCountByProd = new Map<string, number>();
+    for (const w of hierarchySnapshot.waves) {
+      waveCountByProd.set(w.productId, (waveCountByProd.get(w.productId) || 0) + 1);
+    }
+    for (const pr of hierarchySnapshot.products) {
+      const key = pr.legacyProductId || pr.id;
+      const proj = projectMap.get(pr.projectId);
+      const entry = {
+        waveCount: waveCountByProd.get(pr.id) || 0,
+        mediaCount: pr.mediaCount || 0,
+        ...(proj ? { projectName: proj.name } : {}),
+      };
+      stats[pr.id] = entry;
+      stats[key] = entry;
+    }
+    return stats;
+  }, [hierarchySnapshot]);
 
   useEffect(() => {
     let cancelled = false;
@@ -793,9 +853,10 @@ export default function App() {
   }, [appMode, currentStep, affiliateProjectConfig.confirmed]);
 
   const handleConfirmAffiliateProject = React.useCallback(
-    (name: string, platform: PlatformTarget) => {
-      const cleanName = name.trim();
-      if (!cleanName) return;
+    (name: string, platform: PlatformTarget, productName?: string) => {
+      const cleanProjectName = name.trim();
+      const explicitProductName = (productName || '').trim();
+      if (!cleanProjectName) return;
       if (!currentSessionIdRef.current) {
         currentSessionIdRef.current = createHistorySessionId();
       }
@@ -803,30 +864,51 @@ export default function App() {
       const platformLabel = formatPlatformLabel(platform);
       setProductBrief((prev) => ({
         ...prev,
-        name: cleanName,
+        name: explicitProductName,
         platform: platformLabel,
       }));
       setAffiliateProjectConfig({
-        name: cleanName,
+        name: cleanProjectName,
+        productName: explicitProductName,
         platform,
         preCampaignId: null,
         confirmed: true,
       });
+      setActiveWaveMeta((prev) => ({
+        ...prev,
+        projectName: cleanProjectName,
+        productId: null,
+        waveId: null,
+        waveNumber: null,
+        waveCode: null,
+      }));
 
-      void clipcutApi
-        .createCampaign({
-          title: cleanName,
-          nama_produk: cleanName,
-          platform_target: platform,
-          gagaswara_project_id: gagaswaraProjectId,
-          ...(activeProductIdRef.current ? { product_id: activeProductIdRef.current } : {}),
-          source_origin: 'gagaswara_affiliate',
-          trim_hening_vo: false,
+      void createOrGetProject({ name: cleanProjectName, mode: 'affiliate' })
+        .then((proj) => {
+          setActiveWaveMeta((prev) => ({
+            ...prev,
+            projectId: proj.id,
+            projectName: proj.name,
+            productId: null,
+          }));
+          void refreshHierarchySnapshot();
+          const campaignInitialTitle = explicitProductName || cleanProjectName;
+          return clipcutApi.createCampaign({
+            title: campaignInitialTitle,
+            nama_produk: campaignInitialTitle,
+            platform_target: platform,
+            gagaswara_project_id: gagaswaraProjectId,
+            project_id: proj.id,
+            project_name: proj.name,
+            ...(activeProductIdRef.current ? { product_id: activeProductIdRef.current } : {}),
+            source_origin: 'gagaswara_affiliate',
+            trim_hening_vo: false,
+          });
         })
         .then((created) => {
           if (!created?.id) return;
           setAffiliateProjectConfig((prev) =>
-            prev.confirmed && prev.name === cleanName
+            prev.confirmed && prev.name === cleanProjectName
               ? { ...prev, preCampaignId: created.id }
               : prev
           );
@@ -838,7 +920,7 @@ export default function App() {
           // Abaikan diam-diam saat mode offline atau server belum siap
         });
     },
-    []
+    [refreshHierarchySnapshot]
   );
 
   const blobToRawBase64 = React.useCallback(async (blob: Blob): Promise<string> => {
@@ -918,9 +1000,15 @@ export default function App() {
           .filter(Boolean)
           .slice(0, 12);
 
+        const wMeta = activeWaveMetaRef.current;
         const res = await syncGagaswaraScriptsToClipCut({
           gagaswaraProjectId,
           ...(activeProductIdRef.current ? { productId: activeProductIdRef.current } : {}),
+          ...(wMeta.projectId ? { projectId: wMeta.projectId } : {}),
+          ...(wMeta.projectName ? { projectName: wMeta.projectName } : {}),
+          ...(wMeta.waveId ? { waveId: wMeta.waveId } : {}),
+          ...(wMeta.waveNumber ? { waveNumber: wMeta.waveNumber } : {}),
+          ...(wMeta.waveCode ? { waveCode: wMeta.waveCode } : {}),
           sourceOrigin: 'gagaswara_affiliate',
           campaignTitle: prodTitle,
           productName: prodTitle,
@@ -935,6 +1023,12 @@ export default function App() {
           voiceOverSettings,
           replaceUnconsumed: true,
         });
+
+        if (wMeta.waveId && res.response.campaign_id) {
+          void linkWaveToCampaign(wMeta.waveId, res.response.campaign_id, {
+            voReady: res.cachedVoCount,
+          }).then(() => refreshHierarchySnapshot());
+        }
 
         setAffiliateStep5State((prev) => ({
           ...prev,
@@ -1019,6 +1113,8 @@ export default function App() {
           : [];
         const res = await syncGagaswaraScriptsToClipCut({
           gagaswaraProjectId,
+          projectId: creatorProj.projectId,
+          projectName: creatorProj.projectName || title,
           sourceOrigin: 'gagaswara_creator',
           campaignTitle: title,
           productName: title,
@@ -2347,9 +2443,15 @@ export default function App() {
         gayaEdit: mappedSettings.gaya_edit,
         ctaJenis: mappedSettings.cta_jenis,
       });
+      const wMetaBatch = activeWaveMetaRef.current;
       const res = await runBatchVoiceOverAndSrtForClipCut({
         gagaswaraProjectId,
         ...(activeProductIdRef.current ? { productId: activeProductIdRef.current } : {}),
+        ...(wMetaBatch.projectId ? { projectId: wMetaBatch.projectId } : {}),
+        ...(wMetaBatch.projectName ? { projectName: wMetaBatch.projectName } : {}),
+        ...(wMetaBatch.waveId ? { waveId: wMetaBatch.waveId } : {}),
+        ...(wMetaBatch.waveNumber ? { waveNumber: wMetaBatch.waveNumber } : {}),
+        ...(wMetaBatch.waveCode ? { waveCode: wMetaBatch.waveCode } : {}),
         sourceOrigin: 'gagaswara_affiliate',
         campaignTitle: prodTitle,
         productName: prodTitle,
@@ -2368,6 +2470,13 @@ export default function App() {
         signal: controller.signal,
         onProgress: (p) => setBatchClipCutProgress(p),
       });
+
+      if (wMetaBatch.waveId && res.campaign_id) {
+        void linkWaveToCampaign(wMetaBatch.waveId, res.campaign_id, {
+          voReady: res.imported_count,
+          videoPlanned: res.imported_count,
+        }).then(() => refreshHierarchySnapshot());
+      }
 
       setBatchVoIssues(null);
       setVoCacheRefreshToken((t) => t + 1);
@@ -2500,6 +2609,8 @@ export default function App() {
         });
         const res = await runBatchVoiceOverAndSrtForClipCut({
           gagaswaraProjectId,
+          projectId: creatorProj.projectId,
+          projectName: creatorProj.projectName || title,
           sourceOrigin: 'gagaswara_creator',
           campaignTitle: title,
           productName: title,
@@ -2906,6 +3017,105 @@ export default function App() {
     return [];
   });
 
+  // Safely migrate legacy products, history, creator sessions, and orphan ClipCut campaigns into IndexedDB hierarchy
+  useEffect(() => {
+    let active = true;
+    const timer = window.setTimeout(() => {
+      const runMigration = async () => {
+        try {
+          let clipcutInputs: Array<{
+            campaign: {
+              id: string;
+              title: string;
+              nama_produk?: string;
+              product_id?: string;
+              project_id?: string;
+              project_name?: string;
+              wave_id?: string;
+              wave_number?: number;
+              wave_code?: string;
+              gagaswara_project_id?: string;
+              source_origin?: string;
+              created_at?: string;
+              updated_at?: string;
+            };
+            videos?: Array<{
+              id: string;
+              title?: string;
+              order?: number;
+              status?: string;
+              has_output?: boolean;
+              output_filename?: string | null;
+            }>;
+          }> = [];
+          try {
+            const pRes = await clipcutApi.listProjectsWithVideos();
+            clipcutInputs = (pRes?.projects || []).map((item) => ({
+              campaign: {
+                id: item.campaign.id,
+                title: item.campaign.title,
+                nama_produk: item.campaign.nama_produk,
+                product_id: item.campaign.product_id,
+                project_id: item.campaign.project_id,
+                project_name: item.campaign.project_name,
+                wave_id: item.campaign.wave_id,
+                wave_number: item.campaign.wave_number,
+                wave_code: item.campaign.wave_code,
+                gagaswara_project_id: item.campaign.gagaswara_project_id,
+                source_origin: item.campaign.source_origin,
+                created_at: item.campaign.created_at,
+                updated_at: item.campaign.updated_at,
+              },
+              videos: item.videos.map((v) => ({
+                id: v.id,
+                title: v.title,
+                order: v.order,
+                status: v.status,
+                has_output: v.has_output,
+                output_filename: v.output_file ?? null,
+              })),
+            }));
+          } catch {
+            clipcutInputs = affiliateSavedCampaigns.map((c) => ({
+              campaign: {
+                id: c.id,
+                title: c.title,
+                nama_produk: c.nama_produk,
+                product_id: c.product_id,
+                project_id: c.project_id,
+                project_name: c.project_name,
+                wave_id: c.wave_id,
+                wave_number: c.wave_number,
+                wave_code: c.wave_code,
+                gagaswara_project_id: c.gagaswara_project_id,
+                source_origin: c.source_origin,
+                created_at: c.created_at,
+                updated_at: c.updated_at,
+              },
+              videos: [],
+            }));
+          }
+          const migrated = await ensureLegacyBackupAndMigrate({
+            savedProducts,
+            affiliateHistory: history,
+            creatorHistory,
+            clipcutProjects: clipcutInputs,
+          });
+          if (active) {
+            setHierarchySnapshot(migrated.snapshot);
+          }
+        } catch {
+          if (active) void refreshHierarchySnapshot();
+        }
+      };
+      void runMigration();
+    }, 350);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [savedProducts, history, creatorHistory, affiliateSavedCampaigns.length, refreshHierarchySnapshot]);
+
   // Save or update a single session in localStorage (with quota-safe oldest-first pruning)
   const saveSessionToHistory = React.useCallback((newSession: HistorySession) => {
     setHistory((prev) => {
@@ -3069,11 +3279,28 @@ export default function App() {
           : loadedPlatformRaw.includes('tiktok')
             ? 'tiktok'
             : 'universal';
+    const matchedHierarchyWave = hierarchySnapshot?.waves.find(
+      (w) => w.id === session.waveId || w.sourceSessionId === session.id
+    );
+    const matchedHierarchyProject = hierarchySnapshot?.projects.find(
+      (p) => p.id === (session.projectId || matchedHierarchyWave?.projectId)
+    );
+    const loadedProductName = session.productBrief?.name || session.productName || 'Proyek Produk';
+    const loadedProjectName = matchedHierarchyProject?.name || loadedProductName;
     setAffiliateProjectConfig({
-      name: session.productBrief?.name || session.productName || 'Proyek Produk',
+      name: loadedProjectName,
+      productName: loadedProductName,
       platform: loadedPlatform,
-      preCampaignId: null,
+      preCampaignId: matchedHierarchyWave?.campaignId || null,
       confirmed: true,
+    });
+    setActiveWaveMeta({
+      projectId: session.projectId || matchedHierarchyWave?.projectId || null,
+      projectName: loadedProjectName,
+      productId: matchedHierarchyWave?.productId || session.productId || matchedSaved?.productId || null,
+      waveId: session.waveId || matchedHierarchyWave?.id || null,
+      waveNumber: session.waveNumber || matchedHierarchyWave?.waveNumber || null,
+      waveCode: session.waveCode || matchedHierarchyWave?.waveCode || null,
     });
     setCurrentStep(4); // Advance directly to Step 4: Skrip
     setAppMode('affiliate');
@@ -3083,7 +3310,7 @@ export default function App() {
       // ignore
     }
     setGlobalError(null);
-  }, [savedProducts]);
+  }, [savedProducts, hierarchySnapshot]);
 
   const handleDuplicateAffiliateHistorySession = React.useCallback((session: HistorySession) => {
     currentSessionIdRef.current = null;
@@ -3760,13 +3987,14 @@ export default function App() {
 
       const fallbackName = affiliateProjectConfig.name.trim();
       const extractedName = String(resData.productBrief?.name || '').trim();
+      const resolvedProductName = extractedName || fallbackName;
       const platformFallback = affiliateProjectConfig.confirmed
         ? formatPlatformLabel(affiliateProjectConfig.platform)
         : undefined;
 
       const cleanBrief: ProductBrief = {
         ...resData.productBrief,
-        name: extractedName || fallbackName,
+        name: resolvedProductName,
         conflicts: finalConflicts,
         activeSourceMode: data.inputMode,
         platform:
@@ -3781,6 +4009,53 @@ export default function App() {
       setProductBrief(cleanBrief);
       setConflictsFound(finalConflicts);
       setExtractWarning(resData.warning);
+
+      // Automatically sync the scanned Product name directly under the active Project
+      if (resolvedProductName) {
+        setAffiliateProjectConfig((prev) => ({
+          ...prev,
+          productName: resolvedProductName,
+        }));
+        const projectNameForNode =
+          activeWaveMetaRef.current.projectName || fallbackName || resolvedProductName;
+        const preCampaignId = affiliateProjectConfig.preCampaignId;
+        void (async () => {
+          try {
+            const proj = await createOrGetProject({
+              id: activeWaveMetaRef.current.projectId || undefined,
+              name: projectNameForNode,
+              mode: 'affiliate',
+            });
+            const prodNode = await createOrUpdateHierarchyProduct({
+              projectId: proj.id,
+              projectName: proj.name,
+              name: resolvedProductName,
+              category: cleanBrief.category || '',
+              sourceUrl: data.productUrl?.trim() || undefined,
+              legacyProductId: activeProductIdRef.current || undefined,
+            });
+            setActiveWaveMeta((prev) => ({
+              ...prev,
+              projectId: proj.id,
+              projectName: proj.name,
+              productId: prodNode.id,
+            }));
+            void refreshHierarchySnapshot();
+            if (preCampaignId) {
+              void clipcutApi
+                .updateCampaign(preCampaignId, {
+                  title: resolvedProductName,
+                  nama_produk: resolvedProductName,
+                  project_id: proj.id,
+                  project_name: proj.name,
+                })
+                .catch(() => {});
+            }
+          } catch {
+            // Non-fatal hierarchy sync error
+          }
+        })();
+      }
 
       // Advance directly to Step 2: Product Brief Terverifikasi
       setCurrentStep(2);
@@ -3816,6 +4091,12 @@ export default function App() {
     const existingPid = activeProductIdRef.current;
     const configSnapshot = { ...config };
 
+    const trimmedApprovedName = briefSnapshot.name.trim();
+    setAffiliateProjectConfig((prev) => ({
+      ...prev,
+      productName: trimmedApprovedName,
+    }));
+
     void (async () => {
       try {
         const compressedPhotos: SavedProductPhoto[] =
@@ -3824,9 +4105,16 @@ export default function App() {
                 rawImages.slice(0, 6).map((img) => optimizeProductLibraryPhotoWebP(img, 1024, 0.78))
               )
             : [];
+        const currentMeta = activeWaveMetaRef.current;
+        const proj = await createOrGetProject({
+          id: currentMeta.projectId || undefined,
+          name: currentMeta.projectName || affiliateProjectConfig.name || trimmedApprovedName,
+          mode: 'affiliate',
+        });
         const savedRecord = await upsertSavedProduct({
           productId: existingPid,
-          name: briefSnapshot.name,
+          projectId: proj.id,
+          name: trimmedApprovedName,
           category: briefSnapshot.category,
           productBrief: briefSnapshot,
           sourceUrl,
@@ -3839,6 +4127,22 @@ export default function App() {
             scriptStructure: configSnapshot.scriptStructure,
           },
         });
+        const prodNode = await createOrUpdateHierarchyProduct({
+          id: currentMeta.productId || undefined,
+          projectId: proj.id,
+          projectName: proj.name,
+          name: trimmedApprovedName,
+          category: briefSnapshot.category || '',
+          sourceUrl,
+          legacyProductId: savedRecord.productId,
+        });
+        setActiveWaveMeta((prev) => ({
+          ...prev,
+          projectId: proj.id,
+          projectName: proj.name,
+          productId: prodNode.id,
+        }));
+        void refreshHierarchySnapshot();
         lastUploadedProductImagesRef.current = [];
         setActiveProductId(savedRecord.productId);
         setSavedProducts((prev) => {
@@ -3854,7 +4158,13 @@ export default function App() {
         }
         if (preCampaignId) {
           void clipcutApi
-            .updateCampaign(preCampaignId, { product_id: savedRecord.productId })
+            .updateCampaign(preCampaignId, {
+              product_id: savedRecord.productId,
+              title: trimmedApprovedName,
+              nama_produk: trimmedApprovedName,
+              project_id: proj.id,
+              project_name: proj.name,
+            })
             .catch(() => {});
         }
       } catch (err) {
@@ -3902,11 +4212,27 @@ export default function App() {
     setActiveAffiliateScriptIdx(0);
 
     try {
+      const currentMeta = activeWaveMetaRef.current;
+      const activeHierarchyProduct = hierarchySnapshot?.products.find(
+        (p) =>
+          p.id === currentMeta.productId ||
+          (activeProductIdRef.current &&
+            (p.legacyProductId === activeProductIdRef.current || p.id === activeProductIdRef.current))
+      );
+      const previousWaveContext = activeHierarchyProduct
+        ? buildPreviousWaveContext({
+            angleHistory: activeHierarchyProduct.angleHistory || [],
+            availableAngles: Array.isArray(config.selectedAngles) ? config.selectedAngles : undefined,
+            nextWaveNumber: currentMeta.waveNumber || activeHierarchyProduct.nextWaveNumber || 1,
+          }) || null
+        : null;
+
       const resData = await executeGenerateScriptsStream({
         productBrief,
         config,
         apiKey,
         preferredModel: selectedModel,
+        previousWaveContext,
         signal: controller.signal,
         onChunk: () => {
           // Token chunks stream progressively without causing expensive root-level re-renders
@@ -3939,10 +4265,14 @@ export default function App() {
       setVisualModes({});
       setCurrentStep(4);
 
-      // Archive this single generation run as ONE session in History
+      // Archive this single generation run as ONE session in History + full Hierarchy wave in IndexedDB
       const newSession: HistorySession = {
         id: activeSessionId,
         ...(activeProductIdRef.current ? { productId: activeProductIdRef.current } : {}),
+        ...(currentMeta.projectId ? { projectId: currentMeta.projectId } : {}),
+        ...(currentMeta.waveId ? { waveId: currentMeta.waveId } : {}),
+        ...(currentMeta.waveNumber ? { waveNumber: currentMeta.waveNumber } : {}),
+        ...(currentMeta.waveCode ? { waveCode: currentMeta.waveCode } : {}),
         timestamp: Date.now(),
         productName: productBrief.name || 'Produk',
         category: productBrief.category || 'Umum',
@@ -3953,6 +4283,33 @@ export default function App() {
         scripts: generatedScripts,
       };
       saveSessionToHistory(newSession);
+      void recordAffiliateSessionAsWave({
+        session: newSession,
+        projectId: currentMeta.projectId,
+        projectName: currentMeta.projectName || affiliateProjectConfig.name || productBrief.name,
+        productId: currentMeta.productId || activeProductIdRef.current,
+        waveId: currentMeta.waveId,
+        waveNumber: currentMeta.waveNumber,
+      })
+        .then((recorded) => {
+          setActiveWaveMeta({
+            projectId: recorded.project.id,
+            projectName: recorded.project.name,
+            productId: recorded.product.id,
+            waveId: recorded.wave.id,
+            waveNumber: recorded.wave.waveNumber,
+            waveCode: recorded.wave.waveCode,
+          });
+          saveSessionToHistory({
+            ...newSession,
+            projectId: recorded.project.id,
+            waveId: recorded.wave.id,
+            waveNumber: recorded.wave.waveNumber,
+            waveCode: recorded.wave.waveCode,
+          });
+          void refreshHierarchySnapshot();
+        })
+        .catch(() => {});
     } catch (err: any) {
       if (controller.signal.aborted || isAbortError(err)) {
         setScripts([]);
@@ -3964,9 +4321,14 @@ export default function App() {
       if (partialScripts.length > 0) {
         setScripts(partialScripts);
         setCurrentStep(4);
-        saveSessionToHistory({
+        const currentMeta = activeWaveMetaRef.current;
+        const partialSession: HistorySession = {
           id: activeSessionId,
           ...(activeProductIdRef.current ? { productId: activeProductIdRef.current } : {}),
+          ...(currentMeta.projectId ? { projectId: currentMeta.projectId } : {}),
+          ...(currentMeta.waveId ? { waveId: currentMeta.waveId } : {}),
+          ...(currentMeta.waveNumber ? { waveNumber: currentMeta.waveNumber } : {}),
+          ...(currentMeta.waveCode ? { waveCode: currentMeta.waveCode } : {}),
           timestamp: Date.now(),
           productName: productBrief.name || 'Produk',
           category: productBrief.category || 'Umum',
@@ -3975,7 +4337,28 @@ export default function App() {
           productBrief,
           config,
           scripts: partialScripts,
-        });
+        };
+        saveSessionToHistory(partialSession);
+        void recordAffiliateSessionAsWave({
+          session: partialSession,
+          projectId: currentMeta.projectId,
+          projectName: currentMeta.projectName || affiliateProjectConfig.name || productBrief.name,
+          productId: currentMeta.productId || activeProductIdRef.current,
+          waveId: currentMeta.waveId,
+          waveNumber: currentMeta.waveNumber,
+        })
+          .then((recorded) => {
+            setActiveWaveMeta({
+              projectId: recorded.project.id,
+              projectName: recorded.project.name,
+              productId: recorded.product.id,
+              waveId: recorded.wave.id,
+              waveNumber: recorded.wave.waveNumber,
+              waveCode: recorded.wave.waveCode,
+            });
+            void refreshHierarchySnapshot();
+          })
+          .catch(() => {});
       }
 
       handleAiActionError(err, 'Terjadi kesalahan saat memproduksi skrip.', true);
@@ -4307,7 +4690,7 @@ export default function App() {
   );
 
   const handleStartNewBatchFromProduct = React.useCallback(
-    (product: SavedProductProfile) => {
+    (product: SavedProductProfile, project?: WorkspaceProject | null) => {
       if (affiliateAnalyzeAbortRef.current) {
         affiliateAnalyzeAbortRef.current.abort();
         affiliateAnalyzeAbortRef.current = null;
@@ -4355,12 +4738,47 @@ export default function App() {
         cachedVoCount: 0,
       });
       setIsBriefApproved(true);
+
+      const matchedHierarchyProduct = hierarchySnapshot?.products.find(
+        (p) => p.legacyProductId === product.productId || p.id === product.productId
+      );
+      const parentProject =
+        project ||
+        (matchedHierarchyProduct
+          ? hierarchySnapshot?.projects.find((pr) => pr.id === matchedHierarchyProduct.projectId)
+          : undefined) ||
+        null;
+      const parentProjectName = parentProject?.name || briefClone.name;
+
       setAffiliateProjectConfig({
-        name: briefClone.name,
+        name: parentProjectName,
+        productName: briefClone.name,
         platform: resolvedPlatform,
         preCampaignId: null,
         confirmed: true,
       });
+      setActiveWaveMeta({
+        projectId: parentProject?.id || matchedHierarchyProduct?.projectId || null,
+        projectName: parentProjectName,
+        productId: matchedHierarchyProduct?.id || product.productId,
+        waveId: null,
+        waveNumber: matchedHierarchyProduct?.nextWaveNumber || null,
+        waveCode: matchedHierarchyProduct?.nextWaveNumber
+          ? formatWaveCode(matchedHierarchyProduct.nextWaveNumber)
+          : null,
+      });
+      if (matchedHierarchyProduct) {
+        void reserveNextWaveNumber(matchedHierarchyProduct.id)
+          .then((nextNum) => {
+            setActiveWaveMeta((prev) => ({
+              ...prev,
+              waveNumber: nextNum,
+              waveCode: formatWaveCode(nextNum),
+            }));
+            void refreshHierarchySnapshot();
+          })
+          .catch(() => {});
+      }
       setGlobalError(null);
       setConflictsFound([]);
       setExtractWarning(undefined);
@@ -4375,7 +4793,7 @@ export default function App() {
       setCurrentStep(3);
       showToast(`Batch baru untuk "${briefClone.name}" siap — langsung atur skrip!`, 'success');
     },
-    []
+    [hierarchySnapshot, refreshHierarchySnapshot]
   );
 
   const handleDeleteSavedProduct = React.useCallback((productId: string) => {
@@ -5445,6 +5863,38 @@ export default function App() {
         {/* JALUR AFFILIATOR: Tampil Utuh 1 Halaman Sesuai Tahap      */}
         {/* ========================================================= */}
         <div className={appMode === 'affiliate' ? 'flex-1 flex flex-col space-y-4' : 'hidden'}>
+          {(affiliateProjectConfig.confirmed || currentStep >= 2) && (
+            <HierarchyBreadcrumb
+              mode="affiliate"
+              projectName={activeWaveMeta.projectName || affiliateProjectConfig.name || productBrief.name}
+              productName={
+                affiliateProjectConfig.productName || (currentStep >= 2 ? productBrief.name : '')
+              }
+              waveCode={activeWaveMeta.waveCode}
+              waveNumber={activeWaveMeta.waveNumber}
+              scriptCount={scripts.length > 0 ? scripts.length : null}
+              onClickProject={openGlobalProjectHub}
+              onClickProduct={openGlobalProjectHub}
+              onClickWave={openGlobalProjectHub}
+              onNewWave={() => {
+                const matchedProd =
+                  (activeProductId
+                    ? savedProducts.find((p) => p.productId === activeProductId)
+                    : undefined) ||
+                  savedProducts.find(
+                    (p) =>
+                      normalizeProductLookupKey(p.name) ===
+                      normalizeProductLookupKey(productBrief.name || affiliateProjectConfig.productName || '')
+                  );
+                if (matchedProd) {
+                  handleStartNewBatchFromProduct(matchedProd);
+                } else {
+                  setCurrentStep(1);
+                  setAffiliateProjectConfig((prev) => ({ ...prev, confirmed: false }));
+                }
+              }}
+            />
+          )}
           {/* TAHAP 1: GERBANG PROYEK TUNGGAL -> SUMBER INFO PRODUK + RIWAYAT SKRIP */}
           {currentStep === 1 && (
             <div className="animate-page-enter flex-1 flex flex-col">
@@ -5452,9 +5902,11 @@ export default function App() {
                 <PageOneProjectGateCard
                   mode="affiliate"
                   initialName={affiliateProjectConfig.name}
+                  initialProductName={affiliateProjectConfig.productName || ''}
                   initialPlatform={affiliateProjectConfig.platform}
                   onConfirmProject={handleConfirmAffiliateProject}
                   savedProducts={savedProducts}
+                  productStatsById={productStatsById}
                   onStartNewBatchFromProduct={handleStartNewBatchFromProduct}
                   onDeleteSavedProduct={handleDeleteSavedProduct}
                   existingProjects={affiliateSavedCampaigns.map((c) => ({

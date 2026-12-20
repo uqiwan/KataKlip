@@ -10,6 +10,10 @@ import {
   FOLDER_SFX_DEFAULT,
   FOLDER_UTAMA,
 } from "./config.ts";
+import {
+  computeFileContentSha256,
+  pruneCacheDirectoryLru,
+} from "./utils/content_cache.ts";
 import type {
   BgmMood,
   BgmStructureSummary,
@@ -273,10 +277,17 @@ export function setFfmpegMaxConcurrency(limit: number): void {
 export function computeOptimalFfmpegConcurrency(requestedWorkers = 2): number {
   const cpuCount = Math.max(1, os.cpus()?.length || 2);
   const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
-  const memCapped = Math.max(1, Math.floor(freeMemGb / 1.2));
-  const cpuCapped = Math.max(1, Math.min(4, cpuCount));
+  const memCapped = freeMemGb < 2.2 ? 1 : freeMemGb < 3.6 ? 2 : Math.max(2, Math.floor(freeMemGb / 1.4));
+  const cpuCapped = Math.max(1, Math.min(4, Math.floor(cpuCount / 2) || 1));
   const reqCapped = Math.max(1, Math.min(4, Math.round(requestedWorkers) + 1));
-  return Math.max(1, Math.min(reqCapped, cpuCapped, memCapped));
+  const optimal = Math.max(1, Math.min(reqCapped, cpuCapped, memCapped));
+  return optimal;
+}
+
+export function applyAdaptiveFfmpegSemaphoreLimit(requestedWorkers = 2): number {
+  const optimal = computeOptimalFfmpegConcurrency(requestedWorkers);
+  ffmpegSemaphore.setLimit(optimal);
+  return optimal;
 }
 
 export function computeBoundedFfmpegThreads(
@@ -4361,12 +4372,13 @@ function computeSourceProxyCachePath(videoPath: string, folderProyek: string): {
     if (!videoPath || !folderProyek || !fs.existsSync(videoPath)) return null;
     const st = fs.statSync(videoPath);
     if (!st.isFile() || st.size < 256) return null;
+    const cacheDir = path.join(path.resolve(folderProyek), "_cache", "web_proxies");
+    const contentHash = computeFileContentSha256(videoPath, cacheDir);
     const key = crypto
       .createHash("sha256")
-      .update(`${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:proxy540_v1`)
+      .update(`${contentHash}:proxy540_v2`)
       .digest("hex")
       .slice(0, 20);
-    const cacheDir = path.join(path.resolve(folderProyek), "_cache", "web_proxies");
     return {
       cacheDir,
       proxyPath: path.join(cacheDir, `proxy_${key}.mp4`),
@@ -4450,6 +4462,7 @@ export async function ensureSourceVideoProxy(
       const st = await fs.promises.stat(tmpPath).catch(() => null);
       if (st && st.isFile() && st.size > 4096) {
         await fs.promises.rename(tmpPath, info.proxyPath);
+        pruneCacheDirectoryLru(info.cacheDir, { maxBytes: 768 * 1024 * 1024, extensions: [".mp4"] });
         return info.proxyPath;
       }
     } catch {

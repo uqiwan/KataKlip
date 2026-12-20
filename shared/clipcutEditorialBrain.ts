@@ -625,7 +625,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         : nonUnusableOnly.length > 0
           ? nonUnusableOnly
           : rawCands;
-    if (nonUnusableOnly.length === 0) {
+    // Honest shortage policy: NEVER silently hide a missing-class or contradictory slot.
+    // Flag it in unusableFallbackSlots whenever no contract-valid candidate exists.
+    if (nonUnusableOnly.length === 0 || (contractValidOnly.length === 0 && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot))) {
       unusableFallbackSlots.push(i);
     }
 

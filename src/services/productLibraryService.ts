@@ -137,6 +137,9 @@ export async function getSavedProduct(productId: string): Promise<SavedProductPr
 
 export async function upsertSavedProduct(input: {
   productId?: string | null;
+  projectId?: string | null;
+  productTag?: string;
+  nextWaveNumber?: number;
   name: string;
   category?: string;
   productBrief: ProductBrief;
@@ -159,8 +162,17 @@ export async function upsertSavedProduct(input: {
       ? sanitizeSavedPhotos(input.photos)
       : sanitizeSavedPhotos(existing?.photos);
 
+  const resolvedProjectId = input.projectId ?? existing?.projectId;
+  const resolvedProductTag = input.productTag ?? existing?.productTag;
+  const resolvedNextWaveNumber = input.nextWaveNumber ?? existing?.nextWaveNumber;
+
   const record: SavedProductProfile = {
     productId: existing?.productId || input.productId || createProductId(),
+    ...(resolvedProjectId ? { projectId: resolvedProjectId } : {}),
+    ...(resolvedProductTag ? { productTag: resolvedProductTag } : {}),
+    ...(typeof resolvedNextWaveNumber === 'number' && resolvedNextWaveNumber > 0
+      ? { nextWaveNumber: resolvedNextWaveNumber }
+      : {}),
     name: cleanName,
     category: cleanCategory,
     productBrief: {

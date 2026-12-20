@@ -25,9 +25,11 @@ import {
 import {
   beginUploadActivity,
   jadwalkanNormalisasiSumberProyek,
+  jadwalkanProxyVideoProyek,
   klasifikasiMoodBgm,
   stripAudioFromVideoLossless,
 } from "../ffmpeg.ts";
+import { registerKnownFileSha256 } from "../utils/content_cache.ts";
 import { bersihkanNamaFile } from "../project.ts";
 import {
   addAvailableAssetsToVideo,
@@ -1298,6 +1300,7 @@ export function createCampaignsRouter(): Router {
     asyncHandler(async (req: Request, res: Response) => {
       const cid = String(req.params.id || "");
       const schema = z.object({
+        mode: z.enum(["reference", "copy"]).optional(),
         items: z
           .array(
             z.object({
@@ -1311,7 +1314,9 @@ export function createCampaignsRouter(): Router {
       });
       const body = parseWithSchema(schema, req.body || {});
       const result = await withProjectLock(`camp:${cid}`, () =>
-        importOldClipsToCampaign(cid, body.items, appState.folderUtama)
+        importOldClipsToCampaign(cid, body.items, appState.folderUtama, {
+          mode: body.mode || "reference",
+        })
       );
       kirimJson(res, 200, result);
     })
@@ -1519,6 +1524,9 @@ export function createCampaignsRouter(): Router {
             !result.skipped_duplicate
           ) {
             const storedPath = path.join(cDir, "_bank_bahan", bucket, result.filename);
+            if (assembled.sha256) {
+              registerKnownFileSha256(storedPath, assembled.sha256);
+            }
             const studioCfg = getStudioSettings(appState.folderUtama);
             const normCfg = buatKonfigurasiDefault({
               render_quality_preset: studioCfg.render_quality_preset,
@@ -1526,6 +1534,7 @@ export function createCampaignsRouter(): Router {
             });
             terapkanPresetKualitas(normCfg, studioCfg.render_quality_preset);
             jadwalkanNormalisasiSumberProyek([storedPath], cDir, normCfg);
+            jadwalkanProxyVideoProyek([storedPath], cDir);
           }
           kirimJson(res, 200, { ok: true, ...result });
         } catch (err) {
@@ -2056,6 +2065,12 @@ export function createCampaignsRouter(): Router {
     campaign_id: z.string().trim().optional(),
     gagaswara_project_id: z.string().trim().max(160).optional(),
     product_id: z.string().trim().max(160).optional(),
+    project_id: z.string().trim().max(160).optional(),
+    project_name: z.string().trim().max(160).optional(),
+    wave_id: z.string().trim().max(160).optional(),
+    wave_number: z.coerce.number().int().min(1).max(999).optional(),
+    wave_code: z.string().trim().max(24).optional(),
+    angle_tag: z.string().trim().max(40).optional(),
     source_origin: z.enum(["gagaswara_affiliate", "gagaswara_creator", "manual"]).optional(),
     campaign_title: z.string().trim().max(160).optional(),
     product_name: z.string().trim().max(160).optional(),
@@ -2126,6 +2141,11 @@ export function createCampaignsRouter(): Router {
             footage_mode: inferredFootageMode,
             gagaswara_project_id: body.gagaswara_project_id,
             ...(body.product_id ? { product_id: body.product_id } : {}),
+            ...(body.project_id ? { project_id: body.project_id } : {}),
+            ...(body.project_name ? { project_name: body.project_name } : {}),
+            ...(body.wave_id ? { wave_id: body.wave_id } : {}),
+            ...(body.wave_number ? { wave_number: body.wave_number } : {}),
+            ...(body.wave_code ? { wave_code: body.wave_code } : {}),
             source_origin: body.source_origin || "gagaswara_affiliate",
           },
           appState.folderUtama
@@ -2137,6 +2157,11 @@ export function createCampaignsRouter(): Router {
         body.cta_text ||
         body.gagaswara_project_id ||
         body.product_id ||
+        body.project_id ||
+        body.project_name ||
+        body.wave_id ||
+        body.wave_number ||
+        body.wave_code ||
         body.platform_target ||
         body.ritme_editing ||
         body.gaya_edit ||
@@ -2161,6 +2186,11 @@ export function createCampaignsRouter(): Router {
               ? { gagaswara_project_id: body.gagaswara_project_id }
               : {}),
             ...(body.product_id ? { product_id: body.product_id } : {}),
+            ...(body.project_id ? { project_id: body.project_id } : {}),
+            ...(body.project_name ? { project_name: body.project_name } : {}),
+            ...(body.wave_id ? { wave_id: body.wave_id } : {}),
+            ...(body.wave_number ? { wave_number: body.wave_number } : {}),
+            ...(body.wave_code ? { wave_code: body.wave_code } : {}),
             ...(body.source_origin ? { source_origin: body.source_origin } : {}),
           },
           appState.folderUtama
@@ -2272,6 +2302,11 @@ export function createCampaignsRouter(): Router {
     campaign_id: z.string().trim().optional(),
     gagaswara_project_id: z.string().trim().max(160).optional(),
     product_id: z.string().trim().max(160).optional(),
+    project_id: z.string().trim().max(160).optional(),
+    project_name: z.string().trim().max(160).optional(),
+    wave_id: z.string().trim().max(160).optional(),
+    wave_number: z.coerce.number().int().min(1).max(999).optional(),
+    wave_code: z.string().trim().max(24).optional(),
     source_origin: z.enum(["gagaswara_affiliate", "gagaswara_creator", "manual"]).optional(),
     campaign_title: z.string().trim().max(160).optional(),
     product_name: z.string().trim().max(160).optional(),
@@ -2353,6 +2388,11 @@ export function createCampaignsRouter(): Router {
             footage_mode: inferredBatchFootageMode,
             gagaswara_project_id: body.gagaswara_project_id,
             ...(body.product_id ? { product_id: body.product_id } : {}),
+            ...(body.project_id ? { project_id: body.project_id } : {}),
+            ...(body.project_name ? { project_name: body.project_name } : {}),
+            ...(body.wave_id ? { wave_id: body.wave_id } : {}),
+            ...(body.wave_number ? { wave_number: body.wave_number } : {}),
+            ...(body.wave_code ? { wave_code: body.wave_code } : {}),
             source_origin: body.source_origin || "gagaswara_affiliate",
           },
           appState.folderUtama
@@ -2365,6 +2405,11 @@ export function createCampaignsRouter(): Router {
         body.cta_text ||
         body.gagaswara_project_id ||
         body.product_id ||
+        body.project_id ||
+        body.project_name ||
+        body.wave_id ||
+        body.wave_number ||
+        body.wave_code ||
         body.platform_target ||
         body.ritme_editing ||
         body.gaya_edit ||
@@ -2389,6 +2434,11 @@ export function createCampaignsRouter(): Router {
               ? { gagaswara_project_id: body.gagaswara_project_id }
               : {}),
             ...(body.product_id ? { product_id: body.product_id } : {}),
+            ...(body.project_id ? { project_id: body.project_id } : {}),
+            ...(body.project_name ? { project_name: body.project_name } : {}),
+            ...(body.wave_id ? { wave_id: body.wave_id } : {}),
+            ...(body.wave_number ? { wave_number: body.wave_number } : {}),
+            ...(body.wave_code ? { wave_code: body.wave_code } : {}),
             ...(body.source_origin ? { source_origin: body.source_origin } : {}),
           },
           appState.folderUtama

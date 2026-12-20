@@ -86,6 +86,9 @@ export interface DirectorCritiqueItem {
   slot_idx: number;
   issue: string;
   severity: "minor" | "major";
+  verdict?: "COCOK" | "RAGU" | "SALAH";
+  match_score?: number;
+  reason?: string;
   suggested_alt_video_id?: number;
   suggested_alt_start?: number;
   suggested_transition?: TransitionHint;
@@ -214,7 +217,7 @@ export type SubtitlePosisi = "bawah" | "standar" | "agak_atas" | "tengah" | "ata
 export type HookPosisi = "atas" | "tengah" | "bawah";
 export type FontGaya = "tebal_modern" | "rounded" | "minimalis";
 export type WatermarkPosisi = "kiri_atas" | "kanan_atas" | "bawah_kanan";
-export type OutputNamingFormat = "id" | "order_title" | "product_title" | "date_product";
+export type OutputNamingFormat = "id" | "order_title" | "product_title" | "date_product" | "hierarchy";
 export type RenderQualityPreset = "cepat_720p" | "standar_1080p" | "tinggi_1080p";
 export type BgmMood = "enerjik" | "santai" | "estetik";
 export type EfekLayoutBukti = "normal" | "pip_bukti" | "split_before_after";
@@ -485,6 +488,18 @@ export interface PeakVisualEvent {
   has_product_visible?: boolean;
   has_meaningful_activity?: boolean;
   empty_moment_type?: "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked" | "none";
+  scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
+  secondary_classes?: Array<"HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA">;
+  discard_reason?: string | null;
+  product_visibility?: "clear" | "partial" | "none";
+  brand_visibility?: "clear" | "partial" | "none";
+  variant_cue?: {
+    has_color_variants?: boolean;
+    has_size_cue?: boolean;
+    visible_colors?: string[];
+  };
+  source_sha256?: string;
+  confidence?: number;
 }
 
 export interface KandidatAlternatif {
@@ -519,6 +534,8 @@ export interface KandidatAlternatif {
   hold_with_prev?: boolean;
   sentence_complete?: boolean;
   has_product_visible?: boolean | null;
+  scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
+  source_sha256?: string;
 }
 
 export interface SlotOverlay {
@@ -633,6 +650,12 @@ export interface SlotRencana {
   missing_reason?: string | null;
   suggested_shot_to_record?: string | null;
   scene_id?: string | null;
+  scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
+  source_sha256?: string;
+  verifier_verdict?: "COCOK" | "RAGU" | "SALAH";
+  verifier_score?: number;
+  verifier_reason?: string | null;
+  availability_status?: "tersedia" | "footage_kurang";
 }
 
 export interface OverlayInfo {
@@ -945,6 +968,9 @@ export interface VisualUnitAnalysis {
   empty_moment_type?: "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked" | "none";
   unusable_reason?: string;
   human_presence?: "none" | "hands_or_fingers_only" | "half_body" | "full_body";
+  scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
+  discard_reason?: string | null;
+  source_sha256?: string;
 }
 
 export interface FrameVisualMetric {
@@ -1011,6 +1037,12 @@ export interface LedgerEntry {
   edge_density?: number;
   motion_score?: number;
   macro_detail_quality?: number;
+  source_asset_path?: string;
+  source_campaign_id?: string;
+  shared_product_asset_id?: string;
+  visual_summary?: string;
+  shot_type?: string;
+  ai_vision_done?: boolean;
 }
 
 export interface ProjectLedger {
@@ -1172,6 +1204,11 @@ export interface CampaignConfig {
   footage_mode?: FootageMode;
   smart_classifier_hints?: SmartClassifierHints;
   product_id?: string;
+  project_id?: string;
+  project_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
   gagaswara_project_id?: string;
   source_origin?: "gagaswara_affiliate" | "gagaswara_creator" | "manual";
   order: number;
@@ -1321,6 +1358,16 @@ export interface QueueJob {
   finished_at: string | null;
   duration_sec: number | null;
   quality_override?: RenderQualityPreset | null;
+  project_id?: string;
+  project_name?: string;
+  product_id?: string;
+  product_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
+  script_id?: string;
+  script_code?: string;
+  angle_tag?: string;
 }
 
 export interface QueueState {

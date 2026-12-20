@@ -34,7 +34,11 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waveId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "waveNumber": { "type": "number" },
+        "waveCode": { "type": "string", "maxLength": 16 },
         "timestamp": { "type": "number" },
         "productName": { "type": "string", "maxLength": 256 },
         "category": { "type": "string", "maxLength": 128 },
@@ -51,6 +55,9 @@
       "properties": {
         "productId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productTag": { "type": "string", "maxLength": 64 },
+        "nextWaveNumber": { "type": "number" },
         "name": { "type": "string", "maxLength": 256 },
         "category": { "type": "string", "maxLength": 128 },
         "sourceUrl": { "type": "string", "maxLength": 1024 },

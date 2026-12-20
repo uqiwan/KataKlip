@@ -504,6 +504,12 @@ export function buildClipCutPayloadFromAffiliateScript(params: {
   cueSegmentMap?: number[];
   gagaswaraProjectId?: string;
   productId?: string;
+  projectId?: string;
+  projectName?: string;
+  waveId?: string;
+  waveNumber?: number;
+  waveCode?: string;
+  angleTag?: string;
   campaignId?: string;
   createVideoUnit?: boolean;
 }): GagaswaraToClipCutPayload {
@@ -518,6 +524,12 @@ export function buildClipCutPayloadFromAffiliateScript(params: {
     cueSegmentMap,
     gagaswaraProjectId,
     productId,
+    projectId,
+    projectName,
+    waveId,
+    waveNumber,
+    waveCode,
+    angleTag,
     campaignId,
     createVideoUnit,
   } = params;
@@ -551,6 +563,12 @@ export function buildClipCutPayloadFromAffiliateScript(params: {
   return {
     campaign_id: campaignId,
     ...(productId ? { product_id: productId } : {}),
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(projectName ? { project_name: projectName } : {}),
+    ...(waveId ? { wave_id: waveId } : {}),
+    ...(typeof waveNumber === 'number' && waveNumber > 0 ? { wave_number: waveNumber } : {}),
+    ...(waveCode ? { wave_code: waveCode } : {}),
+    ...(angleTag || script.angle ? { angle_tag: angleTag || script.angle } : {}),
     gagaswara_project_id: gagaswaraProjectId,
     source_origin: 'gagaswara_affiliate',
     campaign_title: productBrief.name ? `${productBrief.name}` : script.title,
@@ -585,6 +603,13 @@ export function buildClipCutPayloadFromCreatorScript(params: {
   srtText?: string;
   cueSegmentMap?: number[];
   gagaswaraProjectId?: string;
+  productId?: string;
+  projectId?: string;
+  projectName?: string;
+  waveId?: string;
+  waveNumber?: number;
+  waveCode?: string;
+  angleTag?: string;
   campaignId?: string;
   createVideoUnit?: boolean;
 }): GagaswaraToClipCutPayload {
@@ -597,6 +622,13 @@ export function buildClipCutPayloadFromCreatorScript(params: {
     srtText,
     cueSegmentMap,
     gagaswaraProjectId,
+    productId,
+    projectId,
+    projectName,
+    waveId,
+    waveNumber,
+    waveCode,
+    angleTag,
     campaignId,
     createVideoUnit,
   } = params;
@@ -640,6 +672,13 @@ export function buildClipCutPayloadFromCreatorScript(params: {
 
   return {
     campaign_id: campaignId,
+    ...(productId ? { product_id: productId } : {}),
+    ...(projectId ? { project_id: projectId } : {}),
+    ...(projectName ? { project_name: projectName } : {}),
+    ...(waveId ? { wave_id: waveId } : {}),
+    ...(typeof waveNumber === 'number' && waveNumber > 0 ? { wave_number: waveNumber } : {}),
+    ...(waveCode ? { wave_code: waveCode } : {}),
+    ...(angleTag || blueprint.angle ? { angle_tag: angleTag || blueprint.angle } : {}),
     gagaswara_project_id: gagaswaraProjectId,
     source_origin: 'gagaswara_creator',
     campaign_title: productOrTopic,

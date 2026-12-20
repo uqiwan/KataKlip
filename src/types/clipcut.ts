@@ -70,7 +70,7 @@ export type SubtitlePosisi = 'bawah' | 'standar' | 'agak_atas' | 'tengah' | 'ata
 export type HookPosisi = 'atas' | 'tengah' | 'bawah';
 export type FontGaya = 'tebal_modern' | 'rounded' | 'minimalis';
 export type WatermarkPosisi = 'kiri_atas' | 'kanan_atas' | 'bawah_kanan';
-export type OutputNamingFormat = 'id' | 'order_title' | 'product_title' | 'date_product';
+export type OutputNamingFormat = 'id' | 'order_title' | 'product_title' | 'date_product' | 'hierarchy';
 export type RenderQualityPreset = 'cepat_720p' | 'standar_1080p' | 'tinggi_1080p';
 export type BgmMood = 'enerjik' | 'santai' | 'estetik';
 export type EfekLayoutBukti = 'normal' | 'pip_bukti' | 'split_before_after';
@@ -146,6 +146,12 @@ export interface LedgerEntry {
   edge_density?: number;
   motion_score?: number;
   macro_detail_quality?: number;
+  source_asset_path?: string;
+  source_campaign_id?: string;
+  shared_product_asset_id?: string;
+  visual_summary?: string;
+  shot_type?: string;
+  ai_vision_done?: boolean;
 }
 
 export interface VideoOutputVersion {
@@ -291,6 +297,11 @@ export interface CampaignConfig {
   bgm_moods?: Record<string, BgmMood>;
   footage_mode?: FootageMode;
   product_id?: string;
+  project_id?: string;
+  project_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
   gagaswara_project_id?: string;
   source_origin?: 'gagaswara_affiliate' | 'gagaswara_creator' | 'manual';
   order: number;
@@ -514,6 +525,16 @@ export interface QueueJob {
   started_at: string | null;
   finished_at: string | null;
   duration_sec: number | null;
+  project_id?: string;
+  project_name?: string;
+  product_id?: string;
+  product_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
+  script_id?: string;
+  script_code?: string;
+  angle_tag?: string;
 }
 
 export interface QueueState {
@@ -641,6 +662,12 @@ export interface SlotRencana {
   missing_reason?: string | null;
   suggested_shot_to_record?: string | null;
   scene_id?: string | null;
+  scene_class?: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG';
+  source_sha256?: string;
+  verifier_verdict?: 'COCOK' | 'RAGU' | 'SALAH';
+  verifier_score?: number;
+  verifier_reason?: string | null;
+  availability_status?: 'tersedia' | 'footage_kurang';
 }
 
 export interface OverlayInfo {
@@ -1036,6 +1063,12 @@ export interface GagaswaraScriptBlueprint {
 export interface GagaswaraToClipCutPayload {
   campaign_id?: string;
   product_id?: string;
+  project_id?: string;
+  project_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
+  angle_tag?: string;
   gagaswara_project_id?: string;
   source_origin?: 'gagaswara_affiliate' | 'gagaswara_creator' | 'manual';
   campaign_title?: string;
@@ -1110,6 +1143,11 @@ export interface GagaswaraBatchImportItemPayload {
 export interface GagaswaraBatchImportPayload {
   campaign_id?: string;
   product_id?: string;
+  project_id?: string;
+  project_name?: string;
+  wave_id?: string;
+  wave_number?: number;
+  wave_code?: string;
   gagaswara_project_id?: string;
   source_origin?: 'gagaswara_affiliate' | 'gagaswara_creator' | 'manual';
   campaign_title?: string;

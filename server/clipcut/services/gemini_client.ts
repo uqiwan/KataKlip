@@ -27,6 +27,11 @@ import {
   preprosesAudioUntukTranskrip,
   type FrameVisualMetric,
 } from "../ffmpeg.ts";
+import {
+  computeFileContentSha256,
+  inferCanonicalSceneClassFromLegacy,
+  normalizeCanonicalSceneClass,
+} from "../utils/content_cache.ts";
 import type {
   AssetBucket,
   DirectorCritiqueResult,
@@ -638,10 +643,11 @@ export async function transcribeVoSegmentsWithGemini(params: {
       .join(",");
 
     if (folderCache) {
+      const audioContentHash = computeFileContentSha256(readPath, folderCache);
       const key = crypto
         .createHash("sha256")
         .update(
-          `${path.resolve(readPath)}:${stat.size}:${stat.mtimeMs}:${durAudio.toFixed(2)}:${existingScriptText.trim()}:${hintSig}:${silSig}:vo_seg_v4_story`
+          `${audioContentHash}:${durAudio.toFixed(2)}:${existingScriptText.trim()}:${hintSig}:${silSig}:vo_seg_v5_sha`
         )
         .digest("hex")
         .slice(0, 20);
@@ -906,12 +912,12 @@ export async function analyzeVideoStoryboardWithGemini(params: {
   const cryptoMod = await import("node:crypto");
   let cacheFile: string | null = null;
   try {
-    const st = fs.statSync(videoPath);
     const sig = units.map((u) => `${u.unit}:${u.a.toFixed(2)}-${u.b.toFixed(2)}`).join(",");
     if (folderCache) {
+      const videoContentHash = computeFileContentSha256(videoPath, folderCache);
       const key = cryptoMod.default
         .createHash("sha256")
-        .update(`${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:${sig}:sb_v3_brand`)
+        .update(`${videoContentHash}:${sig}:sb_v4_sha`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -1229,14 +1235,15 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
   }
 
   let cacheFile: string | null = null;
+  let sourceVideoSha256 = "";
   try {
-    const st = fs.statSync(videoPath);
+    sourceVideoSha256 = computeFileContentSha256(videoPath, folderCache);
     if (folderCache) {
+      // Cache key is strictly based on video BYTE content SHA-256 + schema version
+      // so renaming the file, copying to a new batch, or renaming the product NEVER invalidates analysis.
       const key = crypto
         .createHash("sha256")
-        .update(
-          `${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:${durasi.toFixed(2)}:${productName || ""}:${productCategory || ""}:peak_events_v6_temporal`
-        )
+        .update(`${sourceVideoSha256}:peak_events_v7_5class`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -1244,7 +1251,15 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       if (fs.existsSync(cacheFile)) {
         const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
         if (Array.isArray(cached) && cached.length) {
-          return { events: cached as PeakVisualEvent[], warning: null };
+          return {
+            events: (cached as PeakVisualEvent[]).map((ev) => ({
+              ...ev,
+              source_sha256: ev.source_sha256 || sourceVideoSha256,
+              scene_class:
+                ev.scene_class || inferCanonicalSceneClassFromLegacy(ev),
+            })),
+            warning: null,
+          };
         }
       }
     }
@@ -1405,6 +1420,16 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di segmen ini, false jika produk tidak terlihat.\n` +
       `- has_meaningful_activity: boolean true jika ada demonstrasi, pemakaian, ekspresi, peragaan, atau sorotan produk bermakna; false jika hanya ruangan/latar/meja kosong, momen transisi kosong, diam menunggu tanpa aksi, atau berjalan ke kamera.\n` +
       `- empty_moment_type: TEPAT SATU dari "none" | "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked".\n` +
+      `- scene_class: WAJIB TEPAT SATU dari 5 kelas kanonis: HOOK | PRODUK_SOLUSI | DETAIL | CTA | BUANG:\n` +
+      `  * HOOK: visual penarik perhatian kuat (scroll-stopper, ekspresi/masalah kontras, before-after, aksi dinamis).\n` +
+      `  * PRODUK_SOLUSI: produk baru dibuka/unboxing/reveal atau produk utuh dengan merek/label terlihat jelas.\n` +
+      `  * DETAIL: close-up/macro detail fisik (tekstur bahan, jahitan, fitur, tombol, komponen, cara pakai jarak dekat).\n` +
+      `  * CTA: kondisi terbaik produk (dipakai nyaman, hero shot rapi siap beli, atau pilihan warna/ukuran/varian).\n` +
+      `  * BUANG: transisi kosong, jalan menyalakan/mematikan kamera, ruangan kosong tanpa produk, blur parah, gelap, watermark berat.\n` +
+      `- discard_reason: jika scene_class=BUANG wajib isi salah satu: camera_setup | walking_away | blurry | dark | no_product | transition_blank | watermark_heavy (selain itu "").\n` +
+      `- product_visibility: clear | partial | none.\n` +
+      `- brand_visibility: clear | partial | none.\n` +
+      `- confidence: angka 0.0-1.0 tingkat keyakinan klasifikasi scene_class.\n` +
       `- usable: WAJIB true untuk close-up/makro produk fisik, permukaan bahan, tekstur, ubin/keramik/tile/granit, motif, jahitan, atau detail produk yang TAJAM (meskipun statis, tanpa orang, dan tanpa teks). WAJIB false jika tidak ada produk DAN tidak ada aktivitas, momen transisi kosong/whip-pan/geser kamera, blur parah, gelap total, kamar/ruangan/meja/latar kosong tanpa objek produk, jari menutup lensa, ATAU gerakan berjalan menyalakan/mematikan kamera.\n` +
       `- unusable_reason: alasan singkat jika usable=false (mis. "jalan nyalakan/matikan kamera", "latar kosong tanpa produk", "blur", "gelap").\n` +
       `- quality_score: 1-100.`;
@@ -1472,6 +1497,11 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 usable: { type: Type.BOOLEAN },
                 unusable_reason: { type: Type.STRING },
                 quality_score: { type: Type.INTEGER },
+                scene_class: { type: Type.STRING },
+                discard_reason: { type: Type.STRING },
+                product_visibility: { type: Type.STRING },
+                brand_visibility: { type: Type.STRING },
+                confidence: { type: Type.NUMBER },
               },
               required: [
                 "apex_start",
@@ -1487,6 +1517,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 "has_product_visible",
                 "has_meaningful_activity",
                 "empty_moment_type",
+                "scene_class",
                 "usable",
                 "quality_score",
               ],
@@ -1713,9 +1744,41 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         visual_tags: Array.isArray(row?.visual_tags)
           ? row.visual_tags.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 10)
           : [],
-        usable: usabilityVerdict.usable,
+        usable: usabilityVerdict.usable && normalizeCanonicalSceneClass(row?.scene_class) !== "BUANG",
         quality_score: Math.max(1, Math.min(100, Math.round(Number(row?.quality_score ?? 75)))),
         ...(usabilityVerdict.reason ? { unusable_reason: usabilityVerdict.reason.slice(0, 96) } : {}),
+        scene_class:
+          !usabilityVerdict.usable
+            ? "BUANG"
+            : normalizeCanonicalSceneClass(row?.scene_class) ||
+              inferCanonicalSceneClassFromLegacy({
+                usable: usabilityVerdict.usable,
+                empty_moment_type: usabilityVerdict.emptyType,
+                is_scroll_stopper: row?.is_scroll_stopper === true,
+                is_unboxing_reveal: row?.is_unboxing_reveal === true,
+                is_packaging_hero: isPkgHero,
+                is_packing_hero: row?.is_packing_hero === true,
+                is_product_in_use: row?.is_product_in_use === true,
+                has_color_variants: row?.has_color_variants === true,
+                affiliate_pillar,
+                content_category,
+                shot_type,
+                brand_visibility_score,
+              }),
+        ...(row?.discard_reason ? { discard_reason: String(row.discard_reason).trim().slice(0, 48) } : {}),
+        ...(row?.product_visibility === "clear" || row?.product_visibility === "partial" || row?.product_visibility === "none"
+          ? { product_visibility: row.product_visibility }
+          : { product_visibility: hasProductVisible === false ? "none" : "clear" }),
+        ...(row?.brand_visibility === "clear" || row?.brand_visibility === "partial" || row?.brand_visibility === "none"
+          ? { brand_visibility: row.brand_visibility }
+          : { brand_visibility: brand_visibility_score >= 0.65 ? "clear" : brand_visibility_score >= 0.25 ? "partial" : "none" }),
+        ...(Number.isFinite(Number(row?.confidence))
+          ? { confidence: Number(Math.max(0, Math.min(1, Number(row.confidence))).toFixed(3)) }
+          : {}),
+        ...(sourceVideoSha256 ? { source_sha256: sourceVideoSha256 } : {}),
+        ...(row?.has_color_variants === true
+          ? { variant_cue: { has_color_variants: true } }
+          : {}),
       });
     }
 
@@ -2282,7 +2345,14 @@ export async function critiqueStoryboardWithGemini(params: {
       `${JSON.stringify(timelineSummary)}\n${stripNote}\n` +
       `Audit keselarasan frame visual dengan makna narasi, urutan kronologis 4 Bagian Panduan Visual (1. Hook scroll-stopper -> 2. Produk sebagai solusi/unboxing/label merek -> 3. Detail produk/close-up fitur & manfaat -> 4. CTA terbaik/dipakai/pilihan warna & ukuran), dan variasi visual antar-slot:\n` +
       `1. Beri skor 0-100 untuk narrative_coherence_score, emotional_arc_score, dan audio_visual_sync_score.\n` +
-      `2. Jika ada slot yang di awal/tengah/akhir frame visualnya kosong, tidak menampakkan produk, melompat mundur secara kronologis, bertabrakan dengan makna/objek narasi, atau terasa monoton dibanding alternatif yang lebih cocok, tambahkan item ke "adjustments" dengan memilih "suggested_alt_video_id" & "suggested_alt_start" PERSIS dari daftar "alternatif" slot tersebut, atau sarankan "suggested_transition" (hard_cut|j_cut|l_cut|beat_drop).`;
+      `2. Untuk SETIAP slot (0..${timelineSummary.length - 1}), kembalikan entri pada "adjustments" berisi:\n` +
+      `   - "slot_idx": nomor slot\n` +
+      `   - "verdict": TEPAT SATU dari "COCOK" (visual benar-benar cocok narasi & kelas), "RAGU" (kurang spesifik/agak lemah), atau "SALAH" (melenceng/kosong/salah kelas)\n` +
+      `   - "match_score": angka 0-100 keselarasan visual aktual dengan kalimat narasi\n` +
+      `   - "reason": 1 kalimat singkat konkret bahasa Indonesia\n` +
+      `   - "issue": ringkasan masalah jika RAGU/SALAH (kosongkan "" jika COCOK)\n` +
+      `   - "severity": "major" jika SALAH, "minor" jika RAGU/COCOK\n` +
+      `   - Jika RAGU/SALAH dan ada kandidat lebih tepat, isi "suggested_alt_video_id" & "suggested_alt_start" PERSIS dari daftar "alternatif" slot tersebut, atau sarankan "suggested_transition" (hard_cut|j_cut|l_cut|beat_drop).`;
 
     const contents = contactStripBase64
       ? {
@@ -2313,13 +2383,16 @@ export async function critiqueStoryboardWithGemini(params: {
                   type: Type.OBJECT,
                   properties: {
                     slot_idx: { type: Type.INTEGER },
+                    verdict: { type: Type.STRING },
+                    match_score: { type: Type.INTEGER },
+                    reason: { type: Type.STRING },
                     issue: { type: Type.STRING },
                     severity: { type: Type.STRING },
                     suggested_alt_video_id: { type: Type.INTEGER },
                     suggested_alt_start: { type: Type.NUMBER },
                     suggested_transition: { type: Type.STRING },
                   },
-                  required: ["slot_idx", "issue", "severity"],
+                  required: ["slot_idx", "verdict", "match_score", "reason", "issue", "severity"],
                 },
               },
             },
@@ -2333,12 +2406,13 @@ export async function critiqueStoryboardWithGemini(params: {
           },
         },
       }),
-      24_000,
+      28_000,
       "kritik sutradara storytelling AI"
     );
 
     const parsed = JSON.parse((response.text ?? "{}").trim());
     const validTrans = new Set(["hard_cut", "j_cut", "l_cut", "beat_drop"]);
+    const validVerdicts = new Set(["COCOK", "RAGU", "SALAH"]);
     const result: DirectorCritiqueResult = {
       narrative_coherence_score: Math.max(0, Math.min(100, Math.round(Number(parsed?.narrative_coherence_score ?? 80)))),
       emotional_arc_score: Math.max(0, Math.min(100, Math.round(Number(parsed?.emotional_arc_score ?? 80)))),
@@ -2347,13 +2421,38 @@ export async function critiqueStoryboardWithGemini(params: {
       adjustments: Array.isArray(parsed?.adjustments)
         ? parsed.adjustments
             .filter((a: any) => Number.isFinite(Number(a?.slot_idx)))
-            .slice(0, 6)
+            .slice(0, Math.max(12, timelineSummary.length))
             .map((a: any) => {
               const transRaw = String(a?.suggested_transition || "").trim().toLowerCase();
+              const rawVerdict = String(a?.verdict || "").trim().toUpperCase();
+              const scoreNum = Number(a?.match_score);
+              const verdict = (
+                validVerdicts.has(rawVerdict)
+                  ? rawVerdict
+                  : Number.isFinite(scoreNum)
+                    ? scoreNum >= 75
+                      ? "COCOK"
+                      : scoreNum >= 55
+                        ? "RAGU"
+                        : "SALAH"
+                    : a?.severity === "major"
+                      ? "SALAH"
+                      : "RAGU"
+              ) as "COCOK" | "RAGU" | "SALAH";
+              const matchScore = Number.isFinite(scoreNum)
+                ? Math.max(0, Math.min(100, Math.round(scoreNum)))
+                : verdict === "COCOK"
+                  ? 84
+                  : verdict === "RAGU"
+                    ? 64
+                    : 38;
               return {
                 slot_idx: Number(a.slot_idx),
+                verdict,
+                match_score: matchScore,
+                reason: String(a?.reason || a?.issue || "").trim().slice(0, 180),
                 issue: String(a?.issue || "").trim().slice(0, 160),
-                severity: a?.severity === "major" ? "major" : "minor",
+                severity: verdict === "SALAH" || a?.severity === "major" ? "major" : "minor",
                 ...(Number.isFinite(Number(a?.suggested_alt_video_id))
                   ? { suggested_alt_video_id: Number(a.suggested_alt_video_id) }
                   : {}),
