@@ -393,30 +393,41 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
       };
     }
 
+    let sseRetryCount = 0;
+    let lastSseAttemptAt = 0;
+    let pollErrorStreak = 0;
+    let lastResumeAt = 0;
+
+    const getRateLimitBackoffMs = () => {
+      if (pollErrorStreak <= 0) return 0;
+      return Math.min(30_000, 4_000 * Math.pow(2, pollErrorStreak - 1));
+    };
+
     const scheduleNextPoll = () => {
       if (disposed) return;
       if (pollTimer !== null) {
         window.clearTimeout(pollTimer);
       }
       const sseStale =
-        hasActiveJobsRef && Date.now() - lastQueueUpdateAt > 6500;
+        hasActiveJobsRef && Date.now() - lastQueueUpdateAt > 8500;
       if (sseStale && sseOpen) {
         sseOpen = false;
       }
       const isHidden =
         typeof document !== 'undefined' && document.visibilityState === 'hidden';
       const inDeepEditor = effectiveStepRef.current === 'editor';
-      const intervalMs = isHidden
+      const baseIntervalMs = isHidden
         ? hasActiveJobsRef
-          ? 7000
-          : 15000
+          ? 12000
+          : 30000
         : inDeepEditor && !hasActiveJobsRef
-          ? 20000
+          ? 25000
           : sseOpen
-            ? 12000
+            ? 15000
             : hasActiveJobsRef
-              ? 2200
-              : 4000;
+              ? 4000
+              : 8000;
+      const intervalMs = Math.max(baseIntervalMs, getRateLimitBackoffMs());
       pollTimer = window.setTimeout(() => {
         if (disposed) return;
         if ((isHidden || inDeepEditor) && !hasActiveJobsRef) {
@@ -425,11 +436,26 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         }
         void clipcutApi
           .getQueue()
-          .then((q) => handleQueueUpdate(q))
-          .catch(() => {})
+          .then((q) => {
+            pollErrorStreak = 0;
+            handleQueueUpdate(q);
+          })
+          .catch((err: any) => {
+            if (err?.status === 429 || err?.isRateLimited) {
+              pollErrorStreak = Math.min(pollErrorStreak + 1, 5);
+            } else {
+              pollErrorStreak = Math.min(pollErrorStreak + 1, 3);
+            }
+          })
           .finally(() => {
-            if (!es || es.readyState === EventSource.CLOSED) {
-              connectSse();
+            if (
+              pollErrorStreak === 0 &&
+              (!es || es.readyState === EventSource.CLOSED)
+            ) {
+              const sseCooldown = Math.min(30_000, 3_500 * Math.pow(2, Math.min(sseRetryCount, 4)));
+              if (Date.now() - lastSseAttemptAt >= sseCooldown) {
+                connectSse();
+              }
             }
             scheduleNextPoll();
           });
@@ -438,18 +464,28 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
 
     const connectSse = () => {
       if (disposed) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      lastSseAttemptAt = Date.now();
       try {
         es?.close();
         es = new EventSource(clipcutApi.queueStreamUrl());
         es.onopen = () => {
           sseOpen = true;
+          sseRetryCount = 0;
           lastQueueUpdateAt = Date.now();
         };
         es.onerror = () => {
           sseOpen = false;
+          sseRetryCount = Math.min(sseRetryCount + 1, 5);
+          // Close EventSource on error so browser doesn't tight-loop reconnect against a 429 proxy
+          try {
+            es?.close();
+          } catch {}
+          es = null;
         };
         es.onmessage = (ev) => {
           sseOpen = true;
+          sseRetryCount = 0;
           try {
             const parsed = JSON.parse(ev.data) as QueueState;
             handleQueueUpdate(parsed);
@@ -459,23 +495,31 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         };
       } catch {
         sseOpen = false;
+        sseRetryCount = Math.min(sseRetryCount + 1, 5);
       }
     };
 
     const refreshOnResume = (force = false) => {
       if (disposed) return;
       if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (!force && now - lastResumeAt < 8_000) return;
+      lastResumeAt = now;
       void refreshQueue();
       if (activeCampaignId && effectiveStepRef.current !== 'editor') {
         void refreshCampaignDetail(activeCampaignId);
       }
-      if (!es || es.readyState === EventSource.CLOSED) {
+      if (
+        pollErrorStreak === 0 &&
+        (!es || es.readyState === EventSource.CLOSED) &&
+        now - lastSseAttemptAt >= 8_000
+      ) {
         connectSse();
       }
     };
 
     const handleVisibilityOrOnline = () => refreshOnResume(false);
-    const handleNativeResume = () => refreshOnResume(true);
+    const handleNativeResume = () => refreshOnResume(false);
 
     connectSse();
     scheduleNextPoll();
@@ -902,7 +946,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     onGoToResults={() => setStep('results')}
                     onOpenVideoEditor={(vid) => openVideoEditor(activeCampaignId, vid)}
                     onBatchCreated={() => {
-                      setStep('results');
+                      setView('queue');
                       void refreshCampaignDetail(activeCampaignId);
                       void refreshQueue();
                       void refreshHub();
@@ -939,6 +983,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     onRefreshQueue={() => void refreshQueue()}
                     onEditVideo={(vid) => openVideoEditor(activeCampaignId, vid)}
                     onGoToSetup={() => setStep('setup')}
+                    onGoToQueue={() => setView('queue')}
                     notify={notify}
                     modeAccent={modeAccent}
                     highlightedVideoId={lastRenderedVideoId}
@@ -999,6 +1044,9 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
               onBackToCampaign={() => {
                 setView('campaign');
                 setStep('results');
+                if (activeCampaignId) {
+                  void refreshCampaignDetail(activeCampaignId);
+                }
               }}
               onOpenVideoEditor={(cid, vid) => openVideoEditor(cid, vid)}
               notify={notify}

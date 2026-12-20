@@ -74,6 +74,29 @@ export function isGeminiConfigured(): boolean {
   return resolveEffectiveClipcutApiKeys().length > 0;
 }
 
+let geminiRateLimitCooldownUntilMs = 0;
+
+export function isGeminiRateLimitCoolingDown(): boolean {
+  return Date.now() < geminiRateLimitCooldownUntilMs;
+}
+
+export function noteGeminiPossibleRateLimitError(err: unknown): boolean {
+  const anyErr = err as any;
+  const status = Number(anyErr?.status || anyErr?.code || 0);
+  const msg = String(anyErr?.message || err || "").toLowerCase();
+  const isLimited =
+    status === 429 ||
+    msg.includes("429") ||
+    msg.includes("rate exceeded") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("too many requests") ||
+    msg.includes("quota exceeded");
+  if (isLimited) {
+    geminiRateLimitCooldownUntilMs = Math.max(geminiRateLimitCooldownUntilMs, Date.now() + 20_000);
+  }
+  return isLimited;
+}
+
 export function getGeminiClient(explicitKey?: string): GoogleGenAI {
   const apiKey = (explicitKey || resolveEffectiveClipcutApiKey()).trim();
   if (!apiKey) {
@@ -1825,6 +1848,12 @@ export interface HolisticSlotInput {
   teks: string;
   arahan: string;
   anchorType?: string;
+  requiredShotType?: string;
+  requiredUnboxingStage?: string;
+  targetEmotion?: string;
+  targetEnergy?: string;
+  overlayText?: string;
+  requiredProof?: string;
 }
 
 export interface HolisticCandidateInput {
@@ -1855,7 +1884,13 @@ export async function rerankStoryboardWithGemini(params: {
     anchor: s.anchorType || "PENDUKUNG",
     peran: s.peran,
     narasi: s.teks.slice(0, 140),
-    arahan: s.arahan.slice(0, 120),
+    arahan: s.arahan.slice(0, 140),
+    ...(s.requiredShotType ? { target_shot: s.requiredShotType } : {}),
+    ...(s.requiredUnboxingStage ? { unboxing_stage: s.requiredUnboxingStage } : {}),
+    ...(s.targetEmotion ? { target_emotion: s.targetEmotion } : {}),
+    ...(s.targetEnergy ? { target_energy: s.targetEnergy } : {}),
+    ...(s.overlayText ? { overlay_text: s.overlayText.slice(0, 60) } : {}),
+    ...(s.requiredProof ? { required_proof: s.requiredProof.slice(0, 100) } : {}),
     kandidat: (candidatesPerSlot[idx] || []).slice(0, 4).map((c) => ({
       unit: c.unit,
       video: c.video,
@@ -1873,7 +1908,7 @@ export async function rerankStoryboardWithGemini(params: {
       const stripSig = contactStripBase64 ? crypto.createHash("sha1").update(contactStripBase64.slice(0, 2048)).digest("hex").slice(0, 10) : "noimg";
       const key = crypto
         .createHash("sha256")
-        .update(`director_rerank_v3_authority:${productName || ""}:${stripSig}:${JSON.stringify(compactPayload)}`)
+        .update(`director_rerank_v4_stage4sync:${productName || ""}:${stripSig}:${JSON.stringify(compactPayload)}`)
         .digest("hex")
         .slice(0, 20);
       cacheFile = path.join(folderCache, `rerank_${key}.json`);
@@ -1896,6 +1931,10 @@ export async function rerankStoryboardWithGemini(params: {
     }
   }
 
+  if (isGeminiRateLimitCoolingDown()) {
+    return bonuses;
+  }
+
   try {
     const ai = getGeminiClient();
     const stripNote = contactStripBase64
@@ -1912,6 +1951,7 @@ export async function rerankStoryboardWithGemini(params: {
       `  (2) SOLUSI_PRODUK (Informasi produk sebagai solusi): momen pertama produk mau dibuka/unboxing — masih terbungkus kemasan, ada label atau identitas merek yang jelas.\n` +
       `  (3) DETAIL_PRODUK (Detail fitur & manfaat): shot jarak dekat/close-up bagian detail, tekstur, bahan, jahitan, fungsi, dan manfaat nyata.\n` +
       `  (4) CTA (Call to Action): produk atau model dalam keadaan terbaik — sedang dipakai dengan nyaman, siap dikemas, atau menampilkan banyak pilihan warna/ukuran/varian.\n` +
+      `- Patuhi panduan Tahap 4 bila tersedia pada slot (target_shot, unboxing_stage, target_emotion, target_energy, required_proof, overlay_text) sehingga klip terpilih selaras secara visual, jenis bidikan, energi gerak, dan nuansa emosi dengan narasi VO.\n` +
       `- Berikan delta (-0.42 sampai +0.42): beri +0.28..+0.42 pada kandidat yang paling tepat membuktikan narasi & tahap Panduan Visual tersebut, dan -0.30..-0.42 pada kandidat yang meleset, tidak menampilkan produk, pasif, transisi kosong, atau melompat mundur secara kronologis.\n` +
       `- Prioritaskan urutan cerita kronologis yang mengalir alami dan nol adegan kosong/tanpa produk (kepatuhan video affiliate).`;
 
@@ -1969,7 +2009,8 @@ export async function rerankStoryboardWithGemini(params: {
         }
       }
     }
-  } catch {
+  } catch (err) {
+    noteGeminiPossibleRateLimitError(err);
     // Graceful offline / API-failure fallback
   }
 
@@ -2026,6 +2067,10 @@ export async function generateStoryBeatSheetWithGemini(params: {
     } catch {
       cacheFile = null;
     }
+  }
+
+  if (isGeminiRateLimitCoolingDown()) {
+    return { genre: "affiliate_persuasion", beats: [] };
   }
 
   try {
@@ -2162,7 +2207,8 @@ export async function generateStoryBeatSheetWithGemini(params: {
       } catch {}
     }
     return result;
-  } catch {
+  } catch (err) {
+    noteGeminiPossibleRateLimitError(err);
     return { genre: "affiliate_persuasion", beats: [] };
   }
 }
@@ -2218,6 +2264,10 @@ export async function critiqueStoryboardWithGemini(params: {
     } catch {
       cacheFile = null;
     }
+  }
+
+  if (isGeminiRateLimitCoolingDown()) {
+    return null;
   }
 
   try {
@@ -2321,7 +2371,8 @@ export async function critiqueStoryboardWithGemini(params: {
       } catch {}
     }
     return result;
-  } catch {
+  } catch (err) {
+    noteGeminiPossibleRateLimitError(err);
     return null;
   }
 }

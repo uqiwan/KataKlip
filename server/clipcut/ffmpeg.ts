@@ -1150,6 +1150,34 @@ export async function verifikasiTigaTitikKlip(
   };
 }
 
+function computeFastContentCacheKey(filePath: string, suffix: string): string {
+  const st = fs.statSync(filePath);
+  const hash = crypto.createHash("sha256");
+  hash.update(`v3:${st.size}:${suffix}:`);
+  try {
+    const chunkSize = 64 * 1024;
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const head = Buffer.alloc(Math.min(chunkSize, st.size));
+      if (head.length > 0) {
+        fs.readSync(fd, head, 0, head.length, 0);
+        hash.update(head);
+      }
+      if (st.size > chunkSize) {
+        const tailLen = Math.min(chunkSize, st.size - chunkSize);
+        const tail = Buffer.alloc(tailLen);
+        fs.readSync(fd, tail, 0, tailLen, Math.max(0, st.size - tailLen));
+        hash.update(tail);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    hash.update(`${path.resolve(filePath)}:${st.mtimeMs}`);
+  }
+  return hash.digest("hex").slice(0, 20);
+}
+
 export async function deteksiAdeganVideo(
   videoPath: string,
   durasi: number,
@@ -1159,12 +1187,7 @@ export async function deteksiAdeganVideo(
   let cacheFile: string | null = null;
   if (folderCache && cfg.gunakan_cache) {
     try {
-      const st = fs.statSync(videoPath);
-      const key = crypto
-        .createHash("sha256")
-        .update(`${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:${cfg.batas_adegan_panjang}:adegan_v2`)
-        .digest("hex")
-        .slice(0, 20);
+      const key = computeFastContentCacheKey(videoPath, `${cfg.batas_adegan_panjang}:adegan_v3`);
       fs.mkdirSync(folderCache, { recursive: true });
       cacheFile = path.join(folderCache, `adegan_${key}.json`);
       if (fs.existsSync(cacheFile)) {
@@ -2238,12 +2261,7 @@ export async function ekstrakFrameMetricsVideo(
   let cacheFile: string | null = null;
   if (folderCache && cfg.gunakan_cache) {
     try {
-      const st = fs.statSync(videoPath);
-      const key = crypto
-        .createHash("sha256")
-        .update(`${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:frames160_v6`)
-        .digest("hex")
-        .slice(0, 20);
+      const key = computeFastContentCacheKey(videoPath, "frames160_v7");
       fs.mkdirSync(folderCache, { recursive: true });
       cacheFile = path.join(folderCache, `frames_${key}.json`);
       if (fs.existsSync(cacheFile)) {
@@ -4514,10 +4532,27 @@ export async function ensureNormalizedSourceForRender(
     .digest("hex")
     .slice(0, 20);
   const outMp4 = path.join(cacheDir, `norm_${key}.mp4`);
+  const metaJson = path.join(cacheDir, `norm_${key}.meta.json`);
 
   if (fs.existsSync(outMp4) && fs.statSync(outMp4).size > 4096) {
     try {
+      if (fs.existsSync(metaJson)) {
+        const cachedMeta = JSON.parse(fs.readFileSync(metaJson, "utf8")) as InfoVideo;
+        if (
+          cachedMeta &&
+          Number(cachedMeta.lebar) > 0 &&
+          Number(cachedMeta.tinggi) > 0 &&
+          typeof cachedMeta.pix_fmt === "string"
+        ) {
+          return { path: outMp4, info: cachedMeta, normalized: true };
+        }
+      }
       const normInfo = await deteksiInfoVideo(outMp4);
+      try {
+        fs.writeFileSync(metaJson, JSON.stringify(normInfo), "utf8");
+      } catch {
+        // ignore sidecar write error
+      }
       return { path: outMp4, info: normInfo, normalized: true };
     } catch {
       // rebuild below
@@ -4593,6 +4628,11 @@ export async function ensureNormalizedSourceForRender(
       if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 4096) {
         fs.renameSync(tmpOut, outMp4);
         const normInfo = await deteksiInfoVideo(outMp4);
+        try {
+          fs.writeFileSync(metaJson, JSON.stringify(normInfo), "utf8");
+        } catch {
+          // ignore sidecar write error
+        }
         return { path: outMp4, info: normInfo, normalized: true };
       }
     } catch {

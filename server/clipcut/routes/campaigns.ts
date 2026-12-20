@@ -217,6 +217,7 @@ const createCampaignSchema = z.object({
     })
     .optional(),
   larang_pakai_ulang_ketat: z.boolean().optional(),
+  pairing_policy: z.enum(["share_pool", "strict_unique"]).optional(),
   order: z.coerce.number().int().min(0).max(100000).optional(),
   archived: z.boolean().optional(),
   footage_mode: z.enum(["single_per_video", "multi_demo_detail"]).optional(),
@@ -754,7 +755,9 @@ export function createCampaignsRouter(): Router {
       return null;
     }
 
-    const baseZipFilename = buildProjectZipFilename(cfg.nama_produk || cfg.title || cfg.id, cid);
+    const baseZipFilename = buildProjectZipFilename(cfg.nama_produk || cfg.title || cfg.id, cid, {
+      batchDate: cfg.created_at,
+    });
     const zipFilename = wantedSet
       ? `${baseZipFilename.replace(/\.zip$/i, "")}_Terpilih_${outputs.length}.zip`
       : baseZipFilename;
@@ -1013,6 +1016,58 @@ export function createCampaignsRouter(): Router {
         ...klasifikasiMoodBgm(filename, campaign.bgm_moods),
       }));
       const autoPairPrev = previewAutoPair({ campaignId: cid }, appState.folderUtama);
+      const cDir = campaignDir(cid, appState.folderUtama);
+      const voDir = path.join(cDir, "_bank_bahan", "vo");
+      const collectedBlueprints: Array<Record<string, any>> = [];
+      for (const entry of ledger.entries) {
+        if (entry.bucket === "vo" && entry.blueprint_file) {
+          const bpPath = path.join(voDir, path.basename(entry.blueprint_file));
+          if (fs.existsSync(bpPath)) {
+            try {
+              const parsed = JSON.parse(fs.readFileSync(bpPath, "utf8"));
+              if (parsed && typeof parsed === "object") collectedBlueprints.push(parsed);
+            } catch {
+              // ignore malformed blueprint
+            }
+          }
+        }
+      }
+      if (collectedBlueprints.length === 0) {
+        for (const vid of videos) {
+          const bpPath = path.join(cDir, "videos", vid.id, "gagaswara_blueprint.json");
+          if (fs.existsSync(bpPath)) {
+            try {
+              const parsed = JSON.parse(fs.readFileSync(bpPath, "utf8"));
+              if (parsed && typeof parsed === "object") collectedBlueprints.push(parsed);
+            } catch {
+              // ignore malformed blueprint
+            }
+          }
+        }
+      }
+      const primaryBp = collectedBlueprints[0] || null;
+      const stage4BlueprintSummary =
+        primaryBp && Array.isArray(primaryBp.segments) && primaryBp.segments.length > 0
+          ? {
+              script_count: collectedBlueprints.length,
+              structure_name: primaryBp.structure_name || null,
+              hook_overlay: primaryBp.hook_overlay || null,
+              cta_text: primaryBp.cta_text || null,
+              daftar_bukti: Array.isArray(primaryBp.daftar_bukti) ? primaryBp.daftar_bukti.slice(0, 6) : [],
+              segments: primaryBp.segments.slice(0, 12).map((seg: any) => ({
+                name: String(seg?.segment_name || seg?.name || seg?.section || "Segmen"),
+                visual_direction: typeof seg?.visual_direction === "string" ? seg.visual_direction : undefined,
+                required_shot_type: typeof seg?.required_shot_type === "string" ? seg.required_shot_type : undefined,
+                required_unboxing_stage:
+                  typeof seg?.required_unboxing_stage === "string" ? seg.required_unboxing_stage : undefined,
+                target_emotion: typeof seg?.target_emotion === "string" ? seg.target_emotion : undefined,
+                target_energy: typeof seg?.target_energy === "string" ? seg.target_energy : undefined,
+                overlay_text: typeof seg?.overlay_text === "string" ? seg.overlay_text : undefined,
+                audio_note: typeof seg?.audio_note === "string" ? seg.audio_note : undefined,
+                must_show_product: typeof seg?.must_show_product === "boolean" ? seg.must_show_product : undefined,
+              })),
+            }
+          : null;
       kirimJson(res, 200, {
         campaign,
         ledger: ledger.entries,
@@ -1020,6 +1075,7 @@ export function createCampaignsRouter(): Router {
         bgm_files: bgmFiles,
         bgm_items: bgmItems,
         auto_pair_preview: autoPairPrev,
+        stage4_blueprint_summary: stage4BlueprintSummary,
       });
     })
   );
@@ -1845,6 +1901,7 @@ export function createCampaignsRouter(): Router {
         projectName: cfg.nama_produk || cfg.title || cid,
         order: unit?.order || 1,
         rawTitle: unit?.title || vid,
+        batchDate: cfg.created_at,
         fallbackId: vid,
       });
       const zipName = `${stem}_${slugAman(platform, "universal")}_Paket.zip`;
@@ -1889,6 +1946,7 @@ export function createCampaignsRouter(): Router {
         projectName: cfg.nama_produk || cfg.title || cid,
         order: unit?.order || 1,
         rawTitle: unit?.title || vid,
+        batchDate: cfg.created_at,
         fallbackId: vid,
       });
       const zipName = `${stem}_MultiPlatform.zip`;

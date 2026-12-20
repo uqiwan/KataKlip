@@ -194,11 +194,32 @@ function toSafeConceptWordsSlug(rawText?: string | null, maxLen = 30, fallback =
   return pieces.join('_') || fallback;
 }
 
+export function formatBatchDateTag(dateInput?: string | number | Date | null): string {
+  if (dateInput === null || dateInput === undefined || dateInput === '') return '';
+  const d = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (!Number.isFinite(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}${m}${day}`;
+}
+
+export function sanitizeBatchTag(rawTag?: string | null): string {
+  const cleaned = String(rawTag || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9-]+/g, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 14);
+  return cleaned;
+}
+
 export function buildDownloadVideoStem(params: {
   projectName?: string | null;
   order: number;
   rawTitle?: string | null;
   variantTag?: string | null;
+  batchTag?: string | null;
+  batchDate?: string | number | Date | null;
   fallbackId?: string;
 }): string {
   const parsed = extractScriptCodeInfo(params.rawTitle, params.order);
@@ -207,7 +228,12 @@ export function buildDownloadVideoStem(params: {
   const scriptCode = formatScriptCode(order, variantTag);
   const fallback = params.fallbackId ? toPascalSlug(params.fallbackId, 16, 'Video') : 'Video';
   const conceptSlug = toSafeConceptWordsSlug(params.rawTitle, 32, fallback);
-  return `${scriptCode}_${conceptSlug}`;
+  const cleanBatchTag = sanitizeBatchTag(params.batchTag);
+  const dateTag = formatBatchDateTag(params.batchDate);
+  const middleParts = [cleanBatchTag, dateTag].filter(Boolean);
+  return middleParts.length > 0
+    ? `${scriptCode}_${middleParts.join('_')}_${conceptSlug}`
+    : `${scriptCode}_${conceptSlug}`;
 }
 
 export function buildOrderConceptDownloadStem(params: {
@@ -225,7 +251,16 @@ export function buildOrderConceptDownloadStem(params: {
   return `${scriptCode}_${conceptSlug}`;
 }
 
-export function buildProjectZipFilename(projectName?: string | null, fallback = 'Proyek'): string {
+export function buildProjectZipFilename(
+  projectName?: string | null,
+  fallback = 'Proyek',
+  options?: { batchTag?: string | null; batchDate?: string | number | Date | null }
+): string {
   const tag = buildProjectTag(projectName, fallback);
-  return `${tag}_PaketVideo.zip`;
+  const cleanBatchTag = sanitizeBatchTag(options?.batchTag);
+  const dateTag = formatBatchDateTag(options?.batchDate);
+  const middleParts = [cleanBatchTag, dateTag].filter(Boolean);
+  return middleParts.length > 0
+    ? `${tag}_${middleParts.join('_')}_PaketVideo.zip`
+    : `${tag}_PaketVideo.zip`;
 }

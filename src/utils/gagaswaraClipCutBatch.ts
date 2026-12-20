@@ -59,6 +59,73 @@ export {
   buildFallbackSrtFromScript,
 };
 
+export type BatchVoItemState = 'waiting' | 'generating' | 'aligning' | 'ready' | 'failed';
+
+export interface BatchVoItemStatus {
+  index: number;
+  scriptId: string;
+  title: string;
+  status: BatchVoItemState;
+  usedCache?: boolean;
+  error?: string;
+}
+
+export class BatchVoiceOverPartialError extends Error {
+  readonly readyCount: number;
+  readonly total: number;
+  readonly failedItems: BatchVoItemStatus[];
+  readonly itemsStatus: BatchVoItemStatus[];
+  readonly isMissingKey: boolean;
+
+  constructor(params: {
+    readyCount: number;
+    total: number;
+    failedItems: BatchVoItemStatus[];
+    itemsStatus: BatchVoItemStatus[];
+    isMissingKey?: boolean;
+  }) {
+    const failedCount = params.failedItems.length;
+    const summary =
+      params.readyCount > 0
+        ? `${params.readyCount} dari ${params.total} voice over siap. ${failedCount} skrip gagal dibuat — ulangi yang gagal untuk melanjutkan.`
+        : `${failedCount} dari ${params.total} voice over gagal dibuat. Periksa koneksi atau teks skrip lalu coba lagi.`;
+    super(summary);
+    this.name = 'BatchVoiceOverPartialError';
+    this.readyCount = params.readyCount;
+    this.total = params.total;
+    this.failedItems = params.failedItems;
+    this.itemsStatus = params.itemsStatus;
+    this.isMissingKey = Boolean(params.isMissingKey);
+  }
+}
+
+export function validateBatchSpokenText(spokenText: string): string | null {
+  const cleaned = String(spokenText || '').trim();
+  if (!cleaned) {
+    return 'Teks narasi skrip kosong.';
+  }
+  return null;
+}
+
+export function assertBatchVoiceOverParity(
+  expectedTotal: number,
+  preparedItems: Array<Partial<GagaswaraBatchImportItemPayload> | undefined | null>
+): void {
+  if (!Array.isArray(preparedItems) || preparedItems.length !== expectedTotal) {
+    throw new Error(
+      `Jumlah voice over (${preparedItems?.length ?? 0}) tidak sama dengan jumlah skrip (${expectedTotal}).`
+    );
+  }
+  for (let i = 0; i < expectedTotal; i++) {
+    const item = preparedItems[i];
+    if (!item || !String(item.audio_base64 || '').trim()) {
+      throw new Error(
+        `Voice over untuk skrip ke-${i + 1} belum siap. Semua skrip wajib memiliki voice over sebelum lanjut.`
+      );
+    }
+  }
+}
+
 export interface BatchClipCutProgress {
   phase: 'generating_vo' | 'aligning_srt' | 'uploading_clipcut' | 'done';
   completed: number;
@@ -67,6 +134,9 @@ export interface BatchClipCutProgress {
   usedCacheCount: number;
   percent?: number;
   detailText?: string;
+  readyCount?: number;
+  failedCount?: number;
+  itemsStatus?: BatchVoItemStatus[];
 }
 
 export interface Step5SyncResult {
@@ -539,7 +609,24 @@ async function importPreparedItemsInChunks(params: {
   replaceUnconsumed: boolean;
   onChunkUploaded?: (chunkIndex: number, totalChunks: number) => void;
 }): Promise<GagaswaraBatchImportResponse> {
-  const batches = splitPreparedItemsIntoSafeBatches(params.items);
+  const normalizedItems = params.items.map((item, idx) => ({
+    ...item,
+    script_order: item.script_order && item.script_order > 0 ? item.script_order : idx + 1,
+    ...(item.gagaswara_blueprint
+      ? {
+          gagaswara_blueprint: {
+            ...item.gagaswara_blueprint,
+            script_order:
+              item.gagaswara_blueprint.script_order && item.gagaswara_blueprint.script_order > 0
+                ? item.gagaswara_blueprint.script_order
+                : item.script_order && item.script_order > 0
+                  ? item.script_order
+                  : idx + 1,
+          },
+        }
+      : {}),
+  }));
+  const batches = splitPreparedItemsIntoSafeBatches(normalizedItems);
   let campaignId: string | undefined;
   let createdCampaign = false;
   let mergedResponse: GagaswaraBatchImportResponse | null = null;
@@ -826,11 +913,23 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
   }
 
   const settingsSignature = buildVoiceOverSettingsSignature(params.voiceOverSettings);
-  const preparedItems: GagaswaraBatchImportItemPayload[] = new Array(total);
+  const preparedItems: Array<GagaswaraBatchImportItemPayload | undefined> = new Array(total);
   const scriptFractions = new Array<number>(total).fill(0);
+  const itemsStatus: BatchVoItemStatus[] = params.scripts.map((s, idx) => ({
+    index: idx,
+    scriptId: String(s.id || `script-${idx + 1}`),
+    title: (s.title || `Skrip ${idx + 1}`).trim(),
+    status: 'waiting',
+  }));
 
   let usedCacheCount = 0;
-  let completedCount = 0;
+  let readyCount = 0;
+  let failedCount = 0;
+  let sawMissingKeyError = false;
+
+  const isUserAbort = (err: unknown): boolean =>
+    Boolean(params.signal?.aborted) ||
+    (err instanceof Error && err.name === 'AbortError');
 
   const computePrepPercent = (): number => {
     const sum = scriptFractions.reduce((acc, v) => acc + v, 0);
@@ -844,12 +943,15 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
   ) => {
     params.onProgress?.({
       phase,
-      completed: completedCount,
+      completed: readyCount + failedCount,
       total,
       currentTitle: title,
       usedCacheCount,
       percent: computePrepPercent(),
       detailText,
+      readyCount,
+      failedCount,
+      itemsStatus: itemsStatus.map((item) => ({ ...item })),
     });
   };
 
@@ -871,6 +973,28 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
         const { spokenText, hookOverlay, ctaText, segments } = extractSpokenScriptForVoiceOver(script);
         const scriptTitle = (script.title || `Skrip ${i + 1}`).trim();
 
+        const textValidationError = validateBatchSpokenText(spokenText);
+        if (textValidationError) {
+          itemsStatus[i] = {
+            ...itemsStatus[i],
+            status: 'failed',
+            error: textValidationError,
+          };
+          scriptFractions[i] = 1;
+          failedCount++;
+          emitPrepProgress(
+            'generating_vo',
+            scriptTitle,
+            `Gagal (${i + 1}/${total}): ${textValidationError}`
+          );
+          continue;
+        }
+
+        itemsStatus[i] = {
+          ...itemsStatus[i],
+          status: 'generating',
+          error: undefined,
+        };
         scriptFractions[i] = Math.max(scriptFractions[i], 0.08);
         emitPrepProgress(
           'generating_vo',
@@ -880,179 +1004,241 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
             : `Membuat Voice Over AI: ${scriptTitle}`
         );
 
-        const cacheKey = buildVoiceOverCacheKey({
-          scriptId: script.id,
-          scriptNumber: i + 1,
-          productName: params.productName,
-          sourceText: spokenText,
-        });
-
-        let audioBlob: Blob | null = null;
-        const cached = await loadCachedVoiceOver(cacheKey);
-        const hasFreshVo = shouldUseCachedVoiceOver(cached, spokenText, settingsSignature) && cached;
-
         let voTicker: ReturnType<typeof setInterval> | null = null;
-        if (hasFreshVo && cached) {
-          audioBlob = cached.audioBlob;
-          usedCacheCount++;
-        } else {
-          voTicker = setInterval(() => {
-            if (scriptFractions[i] < 0.48) {
-              scriptFractions[i] = Math.min(0.48, scriptFractions[i] + 0.05);
-              emitPrepProgress(
-                'generating_vo',
-                scriptTitle,
-                total > 1
-                  ? `Menghasilkan audio VO (${i + 1}/${total}): ${scriptTitle}`
-                  : `Menghasilkan audio Voice Over: ${scriptTitle}`
-              );
-            }
-          }, 1200);
-          try {
-            const generated = await generateVoiceOverBlobWithLongSupport({
-              spokenText,
-              voiceOverSettings: params.voiceOverSettings,
-              personalVoiceProfiles: params.personalVoiceProfiles,
-              apiKey: params.apiKey,
-              signal: params.signal,
-            });
-            audioBlob = generated.audioBlob;
-            const now = Date.now();
-            await saveCachedVoiceOver({
-              cacheKey,
-              sourceTextHash: hashVoiceOverText(spokenText),
-              settingsSignature,
-              voText: normalizeVoiceOverSourceText(spokenText),
-              audioBlob,
-              voiceUsed: generated.voiceUsed,
-              modelUsed: generated.modelUsed,
-              replicationMode: generated.replicationMode,
-              createdAt: now,
-              updatedAt: now,
-            });
-          } finally {
-            if (voTicker) clearInterval(voTicker);
-          }
-        }
-
-        if (params.signal?.aborted) {
-          const abortErr = new Error('Proses pembuatan VO & SRT massal dibatalkan.');
-          abortErr.name = 'AbortError';
-          throw abortErr;
-        }
-
-        scriptFractions[i] = Math.max(scriptFractions[i], 0.56);
-
-        const hasFreshSrt =
-          hasFreshVo &&
-          shouldUseCachedSrt(cached, spokenText, settingsSignature, {
-            allowClientFallback: false,
-          }) &&
-          Boolean(cached?.srtText);
-
         let srtTicker: ReturnType<typeof setInterval> | null = null;
-        if (!hasFreshSrt) {
+
+        try {
+          const cacheKey = buildVoiceOverCacheKey({
+            scriptId: script.id,
+            scriptNumber: i + 1,
+            productName: params.productName,
+            sourceText: spokenText,
+          });
+
+          let audioBlob: Blob | null = null;
+          const cached = await loadCachedVoiceOver(cacheKey);
+          const hasFreshVo = shouldUseCachedVoiceOver(cached, spokenText, settingsSignature) && cached;
+
+          if (hasFreshVo && cached) {
+            audioBlob = cached.audioBlob;
+            usedCacheCount++;
+            itemsStatus[i] = { ...itemsStatus[i], usedCache: true };
+          } else {
+            voTicker = setInterval(() => {
+              if (scriptFractions[i] < 0.48) {
+                scriptFractions[i] = Math.min(0.48, scriptFractions[i] + 0.05);
+                emitPrepProgress(
+                  'generating_vo',
+                  scriptTitle,
+                  total > 1
+                    ? `Menghasilkan audio VO (${i + 1}/${total}): ${scriptTitle}`
+                    : `Menghasilkan audio Voice Over: ${scriptTitle}`
+                );
+              }
+            }, 1200);
+            try {
+              const generated = await generateVoiceOverBlobWithLongSupport({
+                spokenText,
+                voiceOverSettings: params.voiceOverSettings,
+                personalVoiceProfiles: params.personalVoiceProfiles,
+                apiKey: params.apiKey,
+                signal: params.signal,
+              });
+              audioBlob = generated.audioBlob;
+              const now = Date.now();
+              await saveCachedVoiceOver({
+                cacheKey,
+                sourceTextHash: hashVoiceOverText(spokenText),
+                settingsSignature,
+                voText: normalizeVoiceOverSourceText(spokenText),
+                audioBlob,
+                voiceUsed: generated.voiceUsed,
+                modelUsed: generated.modelUsed,
+                replicationMode: generated.replicationMode,
+                createdAt: now,
+                updatedAt: now,
+              });
+            } finally {
+              if (voTicker) {
+                clearInterval(voTicker);
+                voTicker = null;
+              }
+            }
+          }
+
+          if (params.signal?.aborted) {
+            const abortErr = new Error('Proses pembuatan VO & SRT massal dibatalkan.');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+
+          if (!audioBlob || audioBlob.size === 0) {
+            throw new Error('Audio voice over kosong atau gagal dibuat.');
+          }
+
+          itemsStatus[i] = { ...itemsStatus[i], status: 'aligning' };
+          scriptFractions[i] = Math.max(scriptFractions[i], 0.56);
+
+          const hasFreshSrt =
+            hasFreshVo &&
+            shouldUseCachedSrt(cached, spokenText, settingsSignature, {
+              allowClientFallback: false,
+            }) &&
+            Boolean(cached?.srtText);
+
+          if (!hasFreshSrt) {
+            emitPrepProgress(
+              'aligning_srt',
+              scriptTitle,
+              total > 1
+                ? `Menyelaraskan subtitle .srt (${i + 1}/${total}): ${scriptTitle}`
+                : `Menyelaraskan subtitle .srt: ${scriptTitle}`
+            );
+            srtTicker = setInterval(() => {
+              if (scriptFractions[i] < 0.84) {
+                scriptFractions[i] = Math.min(0.84, scriptFractions[i] + 0.04);
+                emitPrepProgress(
+                  'aligning_srt',
+                  scriptTitle,
+                  total > 1
+                    ? `Menyelaraskan waktu kata .srt (${i + 1}/${total}): ${scriptTitle}`
+                    : `Menyelaraskan waktu kata .srt: ${scriptTitle}`
+                );
+              }
+            }, 1100);
+          }
+
+          let srtText = '';
+          let srtMethod: CachedSrtMethod = 'ffmpeg_silence_align';
+          let cueSegmentMap: number[] = [];
+          let audioBase64 = '';
+          let audioExt: 'wav' | 'mp3' | 'm4a' = 'wav';
+
+          try {
+            const mime = (audioBlob.type || '').toLowerCase();
+            audioExt = mime.includes('mpeg') || mime.includes('mp3') ? 'mp3' : 'wav';
+            audioBase64 = await blobToBase64(audioBlob);
+
+            const srtRes =
+              hasFreshSrt && cached?.srtText
+                ? {
+                    srtText: cached.srtText,
+                    cueSegmentMap: Array.isArray(cached.cueSegmentMap) ? cached.cueSegmentMap : [],
+                    method: (cached.srtMethod || 'ffmpeg_silence_align') as CachedSrtMethod,
+                  }
+                : await generateSrtForSingleScript({
+                    audioBlob,
+                    audioBase64,
+                    audioExt,
+                    scriptText: spokenText,
+                    segments,
+                    cacheKey,
+                    settingsSignature,
+                    cacheSourceText: spokenText,
+                    signal: params.signal,
+                  });
+            srtText = srtRes.srtText;
+            srtMethod = srtRes.method;
+            cueSegmentMap = srtRes.cueSegmentMap;
+          } finally {
+            if (srtTicker) {
+              clearInterval(srtTicker);
+              srtTicker = null;
+            }
+          }
+
+          if (!String(audioBase64 || '').trim()) {
+            throw new Error('Data audio voice over tidak valid.');
+          }
+
+          const blueprint = buildGagaswaraBlueprintFromScriptItem({
+            script,
+            scriptOrder: i + 1,
+            sourceOrigin: params.sourceOrigin,
+            productName: params.productName,
+            productCategory: params.productCategory,
+            daftarBukti: params.daftarBukti,
+            hookOverlay,
+            ctaText,
+            cueSegmentMap: cueSegmentMap.length > 0 ? cueSegmentMap : undefined,
+            srtMethod,
+          });
+
+          preparedItems[i] = {
+            script_id: script.id,
+            script_order: i + 1,
+            script_title: formatConsistentScriptTitle({
+              order: i + 1,
+              rawTitle: scriptTitle,
+            }),
+            script_text: spokenText,
+            srt_text: srtText,
+            srt_method: srtMethod,
+            audio_base64: audioBase64,
+            audio_ext: audioExt,
+            hook_overlay: hookOverlay,
+            cta_text: ctaText,
+            ...(blueprint.structure_id ? { structure_id: blueprint.structure_id } : {}),
+            ...(blueprint.structure_name ? { structure_name: blueprint.structure_name } : {}),
+            gagaswara_blueprint: blueprint,
+          };
+
+          itemsStatus[i] = { ...itemsStatus[i], status: 'ready', error: undefined };
+          scriptFractions[i] = 1;
+          readyCount++;
           emitPrepProgress(
             'aligning_srt',
             scriptTitle,
             total > 1
-              ? `Menyelaraskan subtitle .srt (${i + 1}/${total}): ${scriptTitle}`
-              : `Menyelaraskan subtitle .srt: ${scriptTitle}`
+              ? `${readyCount} dari ${total} voice over siap`
+              : `Audio VO & SRT siap dikirim ke Studio`
           );
-          srtTicker = setInterval(() => {
-            if (scriptFractions[i] < 0.84) {
-              scriptFractions[i] = Math.min(0.84, scriptFractions[i] + 0.04);
-              emitPrepProgress(
-                'aligning_srt',
-                scriptTitle,
-                total > 1
-                  ? `Menyelaraskan waktu kata .srt (${i + 1}/${total}): ${scriptTitle}`
-                  : `Menyelaraskan waktu kata .srt: ${scriptTitle}`
-              );
-            }
-          }, 1100);
+        } catch (err: any) {
+          if (voTicker) {
+            clearInterval(voTicker);
+            voTicker = null;
+          }
+          if (srtTicker) {
+            clearInterval(srtTicker);
+            srtTicker = null;
+          }
+          if (isUserAbort(err)) {
+            throw err;
+          }
+          if (err?.isMissingKey) {
+            sawMissingKeyError = true;
+          }
+          const errorMessage = String(err?.message || 'Gagal membuat voice over untuk skrip ini.').trim();
+          itemsStatus[i] = {
+            ...itemsStatus[i],
+            status: 'failed',
+            error: errorMessage,
+          };
+          scriptFractions[i] = 1;
+          failedCount++;
+          emitPrepProgress(
+            'generating_vo',
+            scriptTitle,
+            `Gagal (${scriptTitle}): ${errorMessage}`
+          );
         }
-
-        let srtText = '';
-        let srtMethod: CachedSrtMethod = 'ffmpeg_silence_align';
-        let cueSegmentMap: number[] = [];
-        let audioBase64 = '';
-        let audioExt: 'wav' | 'mp3' | 'm4a' = 'wav';
-
-        try {
-          const mime = (audioBlob.type || '').toLowerCase();
-          audioExt = mime.includes('mpeg') || mime.includes('mp3') ? 'mp3' : 'wav';
-          audioBase64 = await blobToBase64(audioBlob);
-
-          const srtRes =
-            hasFreshSrt && cached?.srtText
-              ? {
-                  srtText: cached.srtText,
-                  cueSegmentMap: Array.isArray(cached.cueSegmentMap) ? cached.cueSegmentMap : [],
-                  method: (cached.srtMethod || 'ffmpeg_silence_align') as CachedSrtMethod,
-                }
-              : await generateSrtForSingleScript({
-                  audioBlob,
-                  audioBase64,
-                  audioExt,
-                  scriptText: spokenText,
-                  segments,
-                  cacheKey,
-                  settingsSignature,
-                  cacheSourceText: spokenText,
-                  signal: params.signal,
-                });
-          srtText = srtRes.srtText;
-          srtMethod = srtRes.method;
-          cueSegmentMap = srtRes.cueSegmentMap;
-        } finally {
-          if (srtTicker) clearInterval(srtTicker);
-        }
-
-        const blueprint = buildGagaswaraBlueprintFromScriptItem({
-          script,
-          scriptOrder: i + 1,
-          sourceOrigin: params.sourceOrigin,
-          productName: params.productName,
-          productCategory: params.productCategory,
-          daftarBukti: params.daftarBukti,
-          hookOverlay,
-          ctaText,
-          cueSegmentMap: cueSegmentMap.length > 0 ? cueSegmentMap : undefined,
-          srtMethod,
-        });
-
-        preparedItems[i] = {
-          script_id: script.id,
-          script_order: i + 1,
-          script_title: formatConsistentScriptTitle({
-            order: i + 1,
-            rawTitle: scriptTitle,
-          }),
-          script_text: spokenText,
-          srt_text: srtText,
-          srt_method: srtMethod,
-          audio_base64: audioBase64,
-          audio_ext: audioExt,
-          hook_overlay: hookOverlay,
-          cta_text: ctaText,
-          ...(blueprint.structure_id ? { structure_id: blueprint.structure_id } : {}),
-          ...(blueprint.structure_name ? { structure_name: blueprint.structure_name } : {}),
-          gagaswara_blueprint: blueprint,
-        };
-
-        scriptFractions[i] = 1;
-        completedCount++;
-        emitPrepProgress(
-          'aligning_srt',
-          scriptTitle,
-          total > 1
-            ? `Selesai ${completedCount}/${total} paket VO & SRT`
-            : `Audio VO & SRT siap dikirim ke Studio`
-        );
       }
     })
   );
+
+  const failedItems = itemsStatus.filter((item) => item.status === 'failed');
+  if (failedItems.length > 0) {
+    throw new BatchVoiceOverPartialError({
+      readyCount,
+      total,
+      failedItems,
+      itemsStatus: itemsStatus.map((item) => ({ ...item })),
+      isMissingKey: sawMissingKeyError,
+    });
+  }
+
+  assertBatchVoiceOverParity(total, preparedItems);
+  const verifiedItems = preparedItems as GagaswaraBatchImportItemPayload[];
 
   params.onProgress?.({
     phase: 'uploading_clipcut',
@@ -1061,7 +1247,10 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
     currentTitle: params.campaignTitle,
     usedCacheCount,
     percent: 88,
-    detailText: 'Mengirim paket VO + SRT ke Edit Video 9:16...',
+    detailText: `Semua ${total} voice over siap — mengirim ke Edit Video...`,
+    readyCount: total,
+    failedCount: 0,
+    itemsStatus: itemsStatus.map((item) => ({ ...item })),
   });
 
   const recommendedFootageMode =
@@ -1083,10 +1272,10 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
       ...(params.ctaJenis ? { cta_jenis: params.ctaJenis } : {}),
       ...(params.preset ? { preset: params.preset } : {}),
       footage_mode: recommendedFootageMode,
-      hook_overlay: preparedItems[0]?.hook_overlay || '',
-      cta_text: preparedItems[0]?.cta_text || '',
+      hook_overlay: verifiedItems[0]?.hook_overlay || '',
+      cta_text: verifiedItems[0]?.cta_text || '',
     },
-    items: preparedItems,
+    items: verifiedItems,
     replaceUnconsumed: params.replaceUnconsumed ?? true,
     onChunkUploaded: (chunkIdx, totalChunks) => {
       const uploadPct = Math.min(98, 88 + Math.round((chunkIdx / Math.max(1, totalChunks)) * 10));
@@ -1101,6 +1290,9 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
           totalChunks > 1
             ? `Menyinkronkan paket VO + SRT (${chunkIdx}/${totalChunks})...`
             : 'Menyinkronkan paket VO + SRT ke Edit Video 9:16...',
+        readyCount: total,
+        failedCount: 0,
+        itemsStatus: itemsStatus.map((item) => ({ ...item })),
       });
     },
   });
@@ -1112,7 +1304,10 @@ export async function runBatchVoiceOverAndSrtForClipCut(params: {
     currentTitle: imported.campaign_title,
     usedCacheCount,
     percent: 100,
-    detailText: 'VO & SRT siap digunakan!',
+    detailText: `${total} dari ${total} voice over siap!`,
+    readyCount: total,
+    failedCount: 0,
+    itemsStatus: itemsStatus.map((item) => ({ ...item })),
   });
 
   return imported;

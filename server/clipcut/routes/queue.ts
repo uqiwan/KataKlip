@@ -9,6 +9,7 @@ import {
   pauseQueueAfterCurrent,
   removeOrSkipQueueJob,
   retryFailedJobs,
+  retryQueueJob,
   setAntiSleepEnabled,
   startOrResumeQueue,
   subscribeQueue,
@@ -147,6 +148,14 @@ export function createQueueRouter(): Router {
     asyncHandler((req: Request, res: Response) => {
       const body = parseWithSchema(antiSleepSchema, req.body || {});
       kirimJson(res, 200, setAntiSleepEnabled(body.enabled));
+    })
+  );
+
+  router.post(
+    "/api/clipcut/queue/jobs/:jobId/retry",
+    asyncHandler((req: Request, res: Response) => {
+      const jobId = String(req.params.jobId || "");
+      kirimJson(res, 200, retryQueueJob(jobId, true));
     })
   );
 

@@ -179,23 +179,69 @@ export function mimeFromPath(filePath: string): string {
 }
 
 const MAX_RANGE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB chunk cap keeps 206 responses well below Cloud Run / proxy 32 MiB limits
+const VALID_MP4_BOXES = new Set(["ftyp", "free", "wide", "mdat", "moov", "skip"]);
+
+function hasValidMp4ContainerHeader(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(64);
+    const bytesRead = fs.readSync(fd, buf, 0, 64, 0);
+    if (bytesRead < 12) return false;
+    const boxType = buf.subarray(4, 8).toString("ascii");
+    if (VALID_MP4_BOXES.has(boxType)) return true;
+    return buf.subarray(0, bytesRead).toString("ascii").includes("ftyp");
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}
 
 export function kirimFileMedia(
   req: Request,
   res: Response,
   pathFile: string,
   downloadFilename?: string | null,
-  options?: { cacheControl?: string }
+  options?: { cacheControl?: string; verifyMp4Header?: boolean }
 ): void {
-  if (!pathFile || !fs.existsSync(pathFile) || !fs.statSync(pathFile).isFile()) {
+  if (!pathFile) {
     kirimJson(res, 404, { error: "File media belum tersedia." });
     return;
   }
 
-  const stat = fs.statSync(pathFile);
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(pathFile);
+  } catch {
+    kirimJson(res, 404, { error: "File media belum tersedia." });
+    return;
+  }
+
+  if (!stat.isFile()) {
+    kirimJson(res, 404, { error: "File media belum tersedia." });
+    return;
+  }
+
   const ukuran = stat.size;
   if (ukuran < 256) {
     kirimJson(res, 422, { error: "File media kosong atau belum selesai dirender." });
+    return;
+  }
+  if (
+    options?.verifyMp4Header &&
+    path.extname(pathFile).toLowerCase() === ".mp4" &&
+    !hasValidMp4ContainerHeader(pathFile)
+  ) {
+    kirimJson(res, 422, {
+      error: "File video belum selesai dirender atau rusak. Silakan render ulang video ini.",
+    });
     return;
   }
   const ctype = mimeFromPath(pathFile);

@@ -5,6 +5,22 @@ import {ProcessOverlayProvider} from './contexts/ProcessOverlayContext.tsx';
 import {isMobileApp} from './utils/api.ts';
 import './index.css';
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason: any = event.reason;
+    const msg = String(reason?.message || reason || '').toLowerCase();
+    if (
+      reason?.status === 429 ||
+      reason?.isRateLimited === true ||
+      msg.includes('rate exceeded') ||
+      msg.includes('too many requests')
+    ) {
+      event.preventDefault();
+      console.warn('[App] Permintaan dibatasi sesaat (429), dicegah agar tidak memutus tampilan:', reason?.message || reason);
+    }
+  });
+}
+
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
     <ProcessOverlayProvider>

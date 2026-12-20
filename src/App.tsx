@@ -39,66 +39,63 @@ import {
   OPEN_FRESH_RESET_MODAL_EVENT,
   purgeBrowserCachesAndServiceWorkers,
 } from './utils/workspaceReset';
+import { WorkspaceFreshResetModal } from './components/WorkspaceFreshResetModal';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 
 const STARTUP_FRESH_RESET_INFO = applyStartupFreshResetIfNeeded();
 
-const ScriptCard = React.lazy(() =>
+const ScriptCard = lazyWithRetry(() =>
   import('./components/ScriptCard').then((m) => ({ default: m.ScriptCard }))
 );
-const CreatorFlow = React.lazy(() =>
+const CreatorFlow = lazyWithRetry(() =>
   import('./components/creator/CreatorFlow').then((m) => ({ default: m.CreatorFlow }))
 );
-const FocusFlowSuite = React.lazy(() =>
+const FocusFlowSuite = lazyWithRetry(() =>
   import('./components/focusflow/FocusFlowSuite').then((m) => ({ default: m.FocusFlowSuite }))
 );
-const ClipCutSuite = React.lazy(() =>
+const ClipCutSuite = lazyWithRetry(() =>
   import('./components/clipcut/ClipCutSuite').then((m) => ({ default: m.ClipCutSuite }))
 );
-const ClipCutDirectEditorPortal = React.lazy(() =>
+const ClipCutDirectEditorPortal = lazyWithRetry(() =>
   import('./components/clipcut/ClipCutDirectManualEditor').then((m) => ({
     default: m.ClipCutDirectEditorPortal,
   }))
 );
-const VoiceOverModal = React.lazy(() =>
+const VoiceOverModal = lazyWithRetry(() =>
   import('./components/VoiceOverModal').then((m) => ({ default: m.VoiceOverModal }))
 );
-const TeleprompterModal = React.lazy(() =>
+const TeleprompterModal = lazyWithRetry(() =>
   import('./components/TeleprompterModal').then((m) => ({ default: m.TeleprompterModal }))
 );
-const FloatingTeleprompter = React.lazy(() =>
+const FloatingTeleprompter = lazyWithRetry(() =>
   import('./components/FloatingTeleprompter').then((m) => ({ default: m.FloatingTeleprompter }))
 );
-const AndroidOverlayModal = React.lazy(() =>
+const AndroidOverlayModal = lazyWithRetry(() =>
   import('./components/AndroidOverlayModal').then((m) => ({ default: m.AndroidOverlayModal }))
 );
-const OverlayPermissionModal = React.lazy(() =>
+const OverlayPermissionModal = lazyWithRetry(() =>
   import('./components/OverlayPermissionModal').then((m) => ({ default: m.OverlayPermissionModal }))
 );
-const QuotaExhaustedModal = React.lazy(() =>
+const QuotaExhaustedModal = lazyWithRetry(() =>
   import('./components/QuotaExhaustedModal').then((m) => ({ default: m.QuotaExhaustedModal }))
 );
-const ApiKeyModal = React.lazy(() =>
+const ApiKeyModal = lazyWithRetry(() =>
   import('./components/ApiKeyModal').then((m) => ({ default: m.ApiKeyModal }))
 );
-const ManualCopyModal = React.lazy(() =>
+const ManualCopyModal = lazyWithRetry(() =>
   import('./components/ManualCopyModal').then((m) => ({ default: m.ManualCopyModal }))
 );
-const ProductBriefEditor = React.lazy(() =>
+const ProductBriefEditor = lazyWithRetry(() =>
   import('./components/ProductBriefEditor').then((m) => ({ default: m.ProductBriefEditor }))
 );
-const GeneratorConfigPanel = React.lazy(() =>
+const GeneratorConfigPanel = lazyWithRetry(() =>
   import('./components/GeneratorConfigPanel').then((m) => ({ default: m.GeneratorConfigPanel }))
 );
-const GlobalHistoryDrawer = React.lazy(() =>
+const GlobalHistoryDrawer = lazyWithRetry(() =>
   import('./components/GlobalHistoryDrawer').then((m) => ({ default: m.GlobalHistoryDrawer }))
 );
-const ResetConfirmModal = React.lazy(() =>
+const ResetConfirmModal = lazyWithRetry(() =>
   import('./components/ResetConfirmModal').then((m) => ({ default: m.ResetConfirmModal }))
-);
-const WorkspaceFreshResetModal = React.lazy(() =>
-  import('./components/WorkspaceFreshResetModal').then((m) => ({
-    default: m.WorkspaceFreshResetModal,
-  }))
 );
 import {
   loadLocalVoiceProfiles,
@@ -250,6 +247,7 @@ import {
 import {
   type BatchClipCutProgress,
   type ClipCutSegmentInput,
+  BatchVoiceOverPartialError,
   buildGagaswaraSyncFingerprint,
   ensureVoiceOverBlobForScript,
   generateSrtForSingleScript,
@@ -257,6 +255,10 @@ import {
   runBatchVoiceOverAndSrtForClipCut,
   syncGagaswaraScriptsToClipCut,
 } from './utils/gagaswaraClipCutBatch';
+import {
+  BatchVoReadinessBanner,
+  type BatchVoIssuesState,
+} from './components/BatchVoReadinessBanner';
 
 const FIREBASE_AUTH_HINT_KEY = 'gagaswara_firebase_auth_hint';
 
@@ -651,6 +653,7 @@ export default function App() {
   } | null>(null);
   const [isSendingToClipCut, setIsSendingToClipCut] = useState<boolean>(false);
   const [batchClipCutProgress, setBatchClipCutProgress] = useState<BatchClipCutProgress | null>(null);
+  const [batchVoIssues, setBatchVoIssues] = useState<BatchVoIssuesState | null>(null);
   const batchClipCutAbortRef = React.useRef<AbortController | null>(null);
   const [voCacheRefreshToken, setVoCacheRefreshToken] = useState<number>(0);
 
@@ -714,6 +717,12 @@ export default function App() {
     let pollTimer: number | null = null;
 
     const pollQueueStatus = async () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        pollTimer = window.setTimeout(() => {
+          if (!cancelled) void pollQueueStatus();
+        }, 12000);
+        return;
+      }
       try {
         const res = await clipcutApi.getQueue();
         if (cancelled) return;
@@ -724,7 +733,7 @@ export default function App() {
           setBackgroundClipcutJob(active);
           pollTimer = window.setTimeout(() => {
             if (!cancelled) void pollQueueStatus();
-          }, 3000);
+          }, 5000);
           return;
         }
         if (seenActiveBgJobIdRef.current) {
@@ -736,7 +745,7 @@ export default function App() {
         }
         setBackgroundClipcutJob(null);
       } catch {
-        // Ignore background queue poll error silently
+        // Ignore background queue poll error silently (avoid storming on 429)
       }
     };
 
@@ -2306,12 +2315,15 @@ export default function App() {
     const controller = new AbortController();
     batchClipCutAbortRef.current = controller;
     setIsSendingToClipCut(true);
+    setBatchVoIssues(null);
     setBatchClipCutProgress({
       phase: 'generating_vo',
       completed: 0,
       total: scripts.length,
       currentTitle: scripts[0]?.title || 'Skrip 1',
       usedCacheCount: 0,
+      readyCount: 0,
+      failedCount: 0,
     });
 
     try {
@@ -2357,6 +2369,7 @@ export default function App() {
         onProgress: (p) => setBatchClipCutProgress(p),
       });
 
+      setBatchVoIssues(null);
       setVoCacheRefreshToken((t) => t + 1);
       setVoiceOverModalState((prev) => ({ ...prev, isOpen: false }));
       setIsFocusFlowOpen(false);
@@ -2373,6 +2386,18 @@ export default function App() {
     } catch (err: any) {
       if (err?.name === 'AbortError' || isAbortError(err)) {
         showToast('Proses pembuatan VO + SRT massal dibatalkan.', 'info');
+      } else if (err instanceof BatchVoiceOverPartialError) {
+        if (err.isMissingKey) setApiKeyModalOpen(true);
+        setVoCacheRefreshToken((t) => t + 1);
+        setBatchVoIssues({
+          scope: 'affiliate',
+          projectKey: resolveAffiliateGagaswaraProjectId(),
+          readyCount: err.readyCount,
+          total: err.total,
+          failedItems: err.failedItems,
+          itemsStatus: err.itemsStatus,
+        });
+        showToast(err.message, 'error');
       } else {
         if (err?.isMissingKey) setApiKeyModalOpen(true);
         showToast(err?.message || 'Gagal membuat paket VO + SRT massal.', 'error');
@@ -2442,12 +2467,15 @@ export default function App() {
       const controller = new AbortController();
       batchClipCutAbortRef.current = controller;
       setIsSendingToClipCut(true);
+      setBatchVoIssues(null);
       setBatchClipCutProgress({
         phase: 'generating_vo',
         completed: 0,
         total: items.length,
         currentTitle: items[0]?.title || 'Skrip Kreator',
         usedCacheCount: 0,
+        readyCount: 0,
+        failedCount: 0,
       });
 
       try {
@@ -2491,6 +2519,7 @@ export default function App() {
           onProgress: (p) => setBatchClipCutProgress(p),
         });
 
+        setBatchVoIssues(null);
         setVoCacheRefreshToken((t) => t + 1);
         setVoiceOverModalState((prev) => ({ ...prev, isOpen: false }));
         setIsFocusFlowOpen(false);
@@ -2513,6 +2542,18 @@ export default function App() {
       } catch (err: any) {
         if (err?.name === 'AbortError' || isAbortError(err)) {
           showToast('Proses pembuatan VO + SRT dibatalkan.', 'info');
+        } else if (err instanceof BatchVoiceOverPartialError) {
+          if (err.isMissingKey) setApiKeyModalOpen(true);
+          setVoCacheRefreshToken((t) => t + 1);
+          setBatchVoIssues({
+            scope: 'creator',
+            projectKey: creatorProj.projectId,
+            readyCount: err.readyCount,
+            total: err.total,
+            failedItems: err.failedItems,
+            itemsStatus: err.itemsStatus,
+          });
+          showToast(err.message, 'error');
         } else {
           if (err?.isMissingKey) setApiKeyModalOpen(true);
           showToast(err?.message || 'Gagal mengirim paket ke Edit Video.', 'error');
@@ -3567,13 +3608,14 @@ export default function App() {
   useEffect(() => {
     if (activeRenderCount <= 0 || isLocalClipcutMode()) return;
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void clipcutApi
         .getQueue()
         .then((q) => {
           reportQueueSnapshotForNotifications(q);
         })
         .catch(() => {});
-    }, 4000);
+    }, 6000);
     return () => window.clearInterval(timer);
   }, [activeRenderCount]);
 
@@ -4761,6 +4803,8 @@ export default function App() {
       ? (() => {
           const total = batchClipCutProgress?.total ?? 1;
           const completed = batchClipCutProgress?.completed ?? 0;
+          const readyCount = batchClipCutProgress?.readyCount ?? completed;
+          const failedCount = batchClipCutProgress?.failedCount ?? 0;
           const phase = batchClipCutProgress?.phase;
           const pct = batchClipCutProgress
             ? typeof batchClipCutProgress.percent === 'number'
@@ -4776,19 +4820,21 @@ export default function App() {
           const liveStepText = batchClipCutProgress
             ? batchClipCutProgress.detailText ||
               (phase === 'uploading_clipcut'
-                ? 'Menyiapkan paket VO + SRT ke Edit Video 9:16...'
+                ? `Semua ${total} voice over siap — menyiapkan paket ke Edit Video...`
                 : phase === 'aligning_srt'
                 ? `Menyelaraskan subtitle .srt: ${batchClipCutProgress.currentTitle}`
+                : total > 1
+                ? `${readyCount} dari ${total} voice over siap${failedCount > 0 ? ` (${failedCount} gagal)` : ''}`
                 : `Membuat Voice Over AI: ${batchClipCutProgress.currentTitle}`)
-            : 'Menyiapkan Voice Over & subtitle .srt untuk Edit Video 9:16...';
+            : 'Menyiapkan Voice Over & subtitle .srt...';
           return {
             mode: appMode === 'creator' ? 'creator' : 'affiliate',
             stage: total > 1 ? 'vo_batch' : 'vo_single',
-            contextSummary: batchClipCutProgress?.currentTitle || productBrief.name || 'Edit Video 9:16',
+            contextSummary: batchClipCutProgress?.currentTitle || productBrief.name || 'Generate Voice Over',
             scriptCount: total,
-            completedUnits: total > 1 ? completed : undefined,
+            completedUnits: total > 1 ? readyCount : undefined,
             totalUnits: total > 1 ? total : undefined,
-            unitLabel: 'skrip',
+            unitLabel: 'voice over',
             externalPercent: pct,
             liveStepText,
             priority: 42,
@@ -5310,6 +5356,8 @@ export default function App() {
                       batchClipCutProgress={batchClipCutProgress}
                       onCancelBatchClipCut={handleCancelBatchClipCut}
                       voCacheRefreshToken={voCacheRefreshToken}
+                      batchVoIssues={batchVoIssues}
+                      onDismissBatchVoIssues={() => setBatchVoIssues(null)}
                       onEnterEditVideo={handleEnterCreatorStep5}
                       isEnteringEditVideo={creatorStep5State.isSyncing}
                       externalStepTarget={creatorStepJumpTarget}
@@ -5591,9 +5639,25 @@ export default function App() {
                   Math.max(0, scripts.length - 1)
                 );
                 const activeScript = scripts[safeAffiliateIdx];
+                const currentAffiliateProjectKey = resolveAffiliateGagaswaraProjectId();
+                const scopedAffiliateVoIssues =
+                  batchVoIssues &&
+                  batchVoIssues.scope === 'affiliate' &&
+                  batchVoIssues.projectKey === currentAffiliateProjectKey &&
+                  batchVoIssues.total === scripts.length
+                    ? batchVoIssues
+                    : null;
 
                 return (
                   <div className="flex-1 flex flex-col gap-3">
+                    {scopedAffiliateVoIssues && (
+                      <BatchVoReadinessBanner
+                        issues={scopedAffiliateVoIssues}
+                        isRetrying={isSendingToClipCut || Boolean(batchClipCutProgress)}
+                        onRetryFailed={() => void handleBatchExportAffiliateToClipCut()}
+                        onDismiss={() => setBatchVoIssues(null)}
+                      />
+                    )}
                     {activeScript && (
                       <React.Suspense fallback={<ScriptSkeletonPreview mode="affiliate" compact />}>
                         <ScriptCard
@@ -5650,6 +5714,18 @@ export default function App() {
                           clipCutProgress={batchClipCutProgress}
                           onCancelClipCut={handleCancelBatchClipCut}
                           voCacheRefreshToken={voCacheRefreshToken}
+                          batchVoReadiness={
+                            batchVoIssues &&
+                            batchVoIssues.scope === 'affiliate' &&
+                            batchVoIssues.projectKey === resolveAffiliateGagaswaraProjectId() &&
+                            batchVoIssues.total === scripts.length
+                              ? {
+                                  readyCount: batchVoIssues.readyCount,
+                                  total: batchVoIssues.total,
+                                  failedCount: batchVoIssues.failedItems.length,
+                                }
+                              : null
+                          }
                         />
                       </React.Suspense>
                     )}

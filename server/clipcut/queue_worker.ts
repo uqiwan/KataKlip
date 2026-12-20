@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   buatKonfigurasiDefault,
@@ -121,7 +122,22 @@ export function setQueueOutputDir(outputDir?: string | null): string {
   return outDirGlobal;
 }
 
-export function initQueueWorker(wsRoot?: string | null, outputDir?: string | null): QueueState {
+export function resolveSafeQueueMaxWorkers(
+  requestedWorkers = 2,
+  cpuCount = Math.max(1, os.cpus()?.length || 2),
+  freeMemGb = os.freemem() / (1024 * 1024 * 1024)
+): number {
+  const req = Math.max(1, Math.min(3, Math.round(Number(requestedWorkers) || 1)));
+  if (freeMemGb < 2.2 || cpuCount <= 2) return 1;
+  if (freeMemGb < 4.5 || cpuCount <= 4) return Math.min(2, req);
+  return req;
+}
+
+export function initQueueWorker(
+  wsRoot?: string | null,
+  outputDir?: string | null,
+  options?: { autoResume?: boolean }
+): QueueState {
   if (wsRoot) wsRootGlobal = path.resolve(wsRoot);
   if (outputDir !== undefined && outputDir !== null) outDirGlobal = path.resolve(outputDir);
 
@@ -130,6 +146,7 @@ export function initQueueWorker(wsRoot?: string | null, outputDir?: string | nul
     try {
       const raw = JSON.parse(fs.readFileSync(fp, "utf8")) as QueueState;
       const jobs: QueueJob[] = Array.isArray(raw.jobs) ? raw.jobs : [];
+      const wasRunning = raw.status === "running";
       let hadInterrupted = false;
       for (const j of jobs) {
         if (j.status === "running") {
@@ -140,8 +157,11 @@ export function initQueueWorker(wsRoot?: string | null, outputDir?: string | nul
         }
       }
       const hasQueued = jobs.some((j) => j.status === "queued");
+      const shouldAutoResume = Boolean(
+        options?.autoResume && hasQueued && (hadInterrupted || wasRunning)
+      );
       stateCache = {
-        status: hadInterrupted || hasQueued ? "paused" : "idle",
+        status: shouldAutoResume ? "running" : hadInterrupted || hasQueued ? "paused" : "idle",
         pause_after_current: false,
         anti_sleep: raw.anti_sleep !== false,
         active_job_id: null,
@@ -149,6 +169,12 @@ export function initQueueWorker(wsRoot?: string | null, outputDir?: string | nul
         updated_at: nowIso(),
       };
       persistQueueState();
+      if (shouldAutoResume) {
+        startAntiSleepIfNeeded();
+        setImmediate(() => {
+          void runQueueLoop();
+        });
+      }
       return stateCache;
     } catch {
       // recreate clean queue below
@@ -324,7 +350,10 @@ export function enqueueCampaignVideos(
       );
     }
 
-    if (campCfg.larang_pakai_ulang_ketat !== false && selected.length > 0) {
+    const isStrictUnique =
+      campCfg.pairing_policy === "strict_unique" ||
+      (campCfg.pairing_policy === undefined && campCfg.larang_pakai_ulang_ketat === true);
+    if (isStrictUnique && selected.length > 0) {
       const ledger = loadLedger(campaignId, wsRootGlobal);
       const unrenderedNonVariant = allVideos.filter((v) => !v.is_variant && !v.has_output);
       const availVoCount = ledger.entries.filter(
@@ -498,6 +527,27 @@ export function retryFailedJobs(autoStart = true): QueueState {
   return st;
 }
 
+export function retryQueueJob(jobId: string, autoStart = true): QueueState {
+  const st = getQueueState();
+  const job = st.jobs.find((j) => j.id === jobId);
+  if (!job) throw new Error("Tugas antrean tidak ditemukan.");
+  if (job.status === "running") {
+    throw new Error("Tugas sedang berjalan.");
+  }
+  job.status = "queued";
+  job.step = "Menunggu ulang";
+  job.progress_pct = 0;
+  job.error = null;
+  job.started_at = null;
+  job.finished_at = null;
+  job.duration_sec = null;
+  persistQueueState();
+  if (autoStart) {
+    return startOrResumeQueue();
+  }
+  return st;
+}
+
 export function clearFinishedJobs(): QueueState {
   const st = getQueueState();
   st.jobs = st.jobs.filter((j) => j.status === "queued" || j.status === "running");
@@ -618,7 +668,12 @@ async function processQueueJob(
       ffmpeg_threads: boundedThreads,
       output_naming_format: studioCfg.output_naming_format,
       ...(skipAudioHeavyPass
-        ? { skip_loudness_audit: true, skip_two_pass_loudnorm: true }
+        ? {
+            skip_loudness_audit: true,
+            skip_two_pass_loudnorm: true,
+            skip_auto_qc_repair: true,
+            skip_full_frame_scan: true,
+          }
         : {}),
     };
 
@@ -751,6 +806,8 @@ async function processQueueJob(
           {
             skipLoudnessAudit: skipAudioHeavyPass,
             skipTwoPassLoudnorm: skipAudioHeavyPass,
+            skipAutoQcRepair: skipAudioHeavyPass,
+            skipFullFrameScan: skipAudioHeavyPass,
           }
         );
         nextJob.step = "Mengunci bahan agar tidak dipakai ulang...";
@@ -860,7 +917,7 @@ async function runQueueLoop(): Promise<void> {
   const activeJobIds = new Set<string>();
   try {
     const studioCfg = getStudioSettings(wsRootGlobal);
-    const maxWorkers = Math.max(1, Math.min(3, Number(studioCfg.jumlah_worker_render || 2)));
+    const maxWorkers = resolveSafeQueueMaxWorkers(studioCfg.jumlah_worker_render || 2);
 
     const initialQueuedCount = getQueueState().jobs.filter((j) => j.status === "queued").length;
     const workerCount = Math.min(maxWorkers, Math.max(1, initialQueuedCount));

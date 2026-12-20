@@ -408,6 +408,8 @@ export interface UnifiedBeamCandidate {
   isProductInUse?: boolean;
   hasColorVariants?: boolean;
   isPackingHero?: boolean;
+  unmatchedVisualGap?: boolean;
+  hardContradiction?: boolean;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -611,7 +613,18 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       return true;
     });
     const nonUnusableOnly = usableCands.length > 0 ? usableCands : rawCands.filter((c) => !c.isUnusable);
-    const allMatrixCands = nonUnusableOnly.length > 0 ? nonUnusableOnly : rawCands;
+    // Hard-gate strict 4-anchor slots: exclude contract-failing / contradictory clips
+    // whenever ANY matching candidate exists in the unified Scene Library.
+    const contractValidOnly =
+      slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot
+        ? nonUnusableOnly.filter((c) => !c.hardContradiction && !c.unmatchedVisualGap)
+        : nonUnusableOnly.filter((c) => !c.hardContradiction);
+    const allMatrixCands =
+      contractValidOnly.length > 0
+        ? contractValidOnly
+        : nonUnusableOnly.length > 0
+          ? nonUnusableOnly
+          : rawCands;
     if (nonUnusableOnly.length === 0) {
       unusableFallbackSlots.push(i);
     }
@@ -669,6 +682,11 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         }
         if (strictAffiliateGate && !slotMeta.allowProductAbsent && cand.hasProductVisible === false && !cand.isBrandHero) {
           adj -= 1.6;
+        }
+        if (cand.hardContradiction) {
+          adj -= 1.8;
+        } else if (cand.unmatchedVisualGap && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot)) {
+          adj -= 0.85;
         }
 
         if (emergency) {
@@ -2363,6 +2381,21 @@ export function resolveFourAnchorType(params: {
     return 'DETAIL_PRODUK';
   }
   return 'PENDUKUNG';
+}
+
+export function buildSuggestedShotForAnchor(anchorType: FourAnchorType): string {
+  switch (anchorType) {
+    case 'HOOK':
+      return 'Rekam 2-3 detik pembuka yang kontras/dinamis (gerak cepat, ekspresi jelas, atau masalah nyata) agar penonton berhenti scroll.';
+    case 'SOLUSI_PRODUK':
+      return 'Rekam momen produk baru dibuka/unboxing dengan logo atau merek terlihat jelas dan terang.';
+    case 'DETAIL_PRODUK':
+      return 'Rekam close-up makro yang tajam (jarak dekat tekstur, jahitan, bahan, atau fitur utama) dengan cahaya cukup.';
+    case 'CTA':
+      return 'Rekam produk dalam kondisi terbaik (dipakai model, tampilan lengkap, atau pilihan warna/ukuran berjejer).';
+    default:
+      return 'Rekam shot tambahan yang relevan dengan kalimat narasi pada bagian ini.';
+  }
 }
 
 export interface FourAnchorsAuditSummary {

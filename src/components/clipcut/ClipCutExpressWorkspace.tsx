@@ -39,6 +39,7 @@ import type {
   LedgerEntry,
   MediaRole,
   QueueState,
+  RelatedOldClipItem,
   SmartCommitDecision,
   SmartImportJobSummary,
 } from '../../types/clipcut';
@@ -189,8 +190,62 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     setOptimisticStyleId(null);
   }, [campaign.id, campaign.gaya_edit]);
 
+  const [relatedProductClips, setRelatedProductClips] = useState<RelatedOldClipItem[]>([]);
+  const [importingRelatedClips, setImportingRelatedClips] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRelatedProductClips([]);
+    clipcutApi
+      .listRelatedOldClips(campaign.id)
+      .then((res) => {
+        if (cancelled) return;
+        const fresh = (res?.clips || []).filter((c) => !c.already_in_campaign);
+        setRelatedProductClips(fresh);
+      })
+      .catch(() => {
+        // non-fatal: ignore when no related clips or offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [campaign.id, ledger.entries.length]);
+
+  const handleReuseAllProductFootage = async () => {
+    if (importingRelatedClips || relatedProductClips.length === 0) return;
+    setImportingRelatedClips(true);
+    try {
+      const res = await clipcutApi.importOldClipsToCampaign(
+        campaign.id,
+        relatedProductClips.map((c) => ({
+          source_campaign_id: c.source_campaign_id,
+          entry_id: c.entry_id,
+          target_bucket: c.bucket,
+        }))
+      );
+      const count =
+        typeof res.imported_count === 'number'
+          ? res.imported_count
+          : 'imported' in res && Array.isArray(res.imported)
+            ? res.imported.length
+            : 0;
+      setRelatedProductClips([]);
+      await onRefresh();
+      notify(
+        count > 0
+          ? `${count} footage dari batch sebelumnya siap dipakai tanpa upload ulang.`
+          : 'Footage produk ini sudah ada di batch ini.',
+        'success'
+      );
+    } catch (err: any) {
+      notify(err?.message || 'Gagal mengambil footage dari batch sebelumnya.', 'error');
+    } finally {
+      setImportingRelatedClips(false);
+    }
+  };
+
   const [showMixedAiUpload, setShowMixedAiUpload] = useState(false);
-  const [autoRender, setAutoRender] = useState(true);
+  const autoRender = true;
   const [useAiVision, setUseAiVision] = useState(true);
   const [modeUpdating, setModeUpdating] = useState(false);
 
@@ -662,7 +717,32 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       decisions,
     });
 
-    if (shouldAutoPair && (availableVoCount > 0 || waitingVideosCount > 0)) {
+    let freshDetail: CampaignDetailResponse | null = null;
+    try {
+      freshDetail = await clipcutApi.getCampaignDetail(campaign.id);
+    } catch {
+      freshDetail = null;
+    }
+    const freshAvailableVoCount = freshDetail
+      ? freshDetail.ledger.filter((e) => e.bucket === 'vo' && e.status === 'available').length
+      : availableVoCount;
+    const freshWaitingVideosCount = freshDetail
+      ? freshDetail.videos.filter(
+          (v) =>
+            v.status === 'menunggu_bahan' &&
+            v.has_vo &&
+            !v.has_detail &&
+            !v.has_demo &&
+            v.umum_files.length === 0
+        ).length
+      : waitingVideosCount;
+    const freshHybridCount = freshDetail
+      ? freshDetail.ledger.filter(
+          (e) => e.bucket === 'umum' && e.media_role === 'hybrid' && e.status === 'available'
+        ).length
+      : hybridClips.length;
+
+    if (shouldAutoPair && (freshAvailableVoCount > 0 || freshWaitingVideosCount > 0)) {
       setStage('pairing');
       setStageMessage('Memasangkan VO + SRT dengan footage terbaik...');
       setStagePct(86);
@@ -673,12 +753,30 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
         min_demo: campaign.autopair_min_demo ?? 0,
         rasio_durasi_min: campaign.autopair_rasio_durasi ?? 1.0,
         wajib_detail_dan_demo:
-          shootingMode === 'multi_demo_detail' && hybridClips.length === 0
+          shootingMode === 'multi_demo_detail' && freshHybridCount === 0
             ? true
             : Boolean(campaign.autopair_wajib_detail_demo),
       });
 
       const newVideoIds = pairRes.created.map((v) => v.id);
+      const missingVoCount = pairRes.preview?.sisa_vo_kurang?.length || 0;
+      const totalTargetVos = newVideoIds.length + missingVoCount;
+      const isStrictPolicy =
+        campaign.pairing_policy === 'strict_unique' ||
+        (campaign.pairing_policy === undefined && campaign.larang_pakai_ulang_ketat === true);
+      if (isStrictPolicy && missingVoCount > 0) {
+        const blockingReason =
+          pairRes.preview?.preflight_gate?.blocking_issues?.[0] ||
+          pairRes.preview?.sisa_vo_kurang?.[0]?.alasan ||
+          'Jumlah footage belum mencukupi untuk semua skrip/VO.';
+        notify(
+          `Baru ${newVideoIds.length} dari ${totalTargetVos} skrip/VO yang bisa dipasangkan (${blockingReason}). Lengkapi footage agar semua ${totalTargetVos} video dirender sekaligus.`,
+          'error'
+        );
+        await onRefresh();
+        return;
+      }
+
       if (newVideoIds.length > 0) {
         setStage('enqueueing');
         setStageMessage(
@@ -841,6 +939,20 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       });
 
       const createdIds = pairRes.created.map((v) => v.id);
+      const missingVoCount = pairRes.preview?.sisa_vo_kurang?.length || 0;
+      if (strictQuotaActive && missingVoCount > 0) {
+        const totalExpected = createdIds.length + missingVoCount;
+        const blockingReason =
+          pairRes.preview?.preflight_gate?.blocking_issues?.[0] ||
+          pairRes.preview?.sisa_vo_kurang?.[0]?.alasan ||
+          'Jumlah footage belum cukup untuk semua skrip/VO.';
+        notify(
+          `Baru ${createdIds.length} dari ${totalExpected} skrip/VO yang terpasang (${blockingReason}). Lengkapi footage terlebih dahulu agar seluruh video dirender.`,
+          'error'
+        );
+        await onRefresh();
+        return;
+      }
       const readyIds = videos
         .filter((v) => v.status === 'siap_proses' || v.status === 'draft_timeline')
         .map((v) => v.id);
@@ -930,7 +1042,10 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
   const hasPendingWorkForGate = requiredScriptCount > 0;
   const preflightBlocked =
     hasPendingWorkForGate && auto_pair_preview.preflight_gate?.status === 'blocked';
-  const strictQuotaActive = campaign.larang_pakai_ulang_ketat !== false && requiredScriptCount > 0;
+  const isStrictPolicyGlobal =
+    campaign.pairing_policy === 'strict_unique' ||
+    (campaign.pairing_policy === undefined && campaign.larang_pakai_ulang_ketat === true);
+  const strictQuotaActive = isStrictPolicyGlobal && requiredScriptCount > 0;
   const demoStockCount =
     demoClips.length +
     unrenderedNonVariantVideos.reduce((acc, v) => acc + v.demo_files.length, 0);
@@ -1307,6 +1422,44 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
             )}
           </div>
 
+          {/* Reuse Product Footage Banner (Batch 2+ without re-upload) */}
+          {relatedProductClips.length > 0 && (
+            <div
+              data-testid="clipcut-reuse-product-footage-banner"
+              className="rounded-xl border border-blue-200/90 dark:border-sky-800/70 bg-blue-50/75 dark:bg-sky-950/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+            >
+              <div className="min-w-0 space-y-0.5">
+                <p className="text-xs font-extrabold text-[#0F1E45] dark:text-white flex items-center gap-1.5">
+                  <Film className="w-3.5 h-3.5 text-blue-600 dark:text-sky-400 shrink-0" />
+                  <span>
+                    {relatedProductClips.length} footage produk ini tersedia dari batch sebelumnya
+                  </span>
+                </p>
+                <p className="text-[11px] text-slate-600 dark:text-zinc-300">
+                  Pakai ulang langsung tanpa upload ulang — hasil edit dan hook tetap dibedakan otomatis.
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="clipcut-reuse-product-footage-btn"
+                disabled={busy || importingRelatedClips}
+                onClick={() => void handleReuseAllProductFootage()}
+                className="interactive-btn min-h-[36px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-sky-500 dark:hover:bg-sky-400 text-white dark:text-zinc-950 text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {importingRelatedClips ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {importingRelatedClips
+                    ? 'Mengambil footage...'
+                    : `Pakai Ulang (${relatedProductClips.length})`}
+                </span>
+              </button>
+            </div>
+          )}
+
           {/* Direct Drag-and-Drop Dashed Upload Dropzones */}
           <div className="space-y-3" data-testid="clipcut-phase-upload">
             {(() => {
@@ -1635,21 +1788,34 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     })}
                   </div>
 
-                  {availableFootage.length > 0 && (
+                  {(availableFootage.length > 0 || Boolean(detail.stage4_blueprint_summary?.segments?.length)) && (
                     <BlueprintSyncPanel
-                      title="Cek Kesiapan 4 Bagian Panduan Visual"
+                      title={
+                        detail.stage4_blueprint_summary?.segments?.length
+                          ? 'Sinkronisasi Panduan Visual Tahap 4 → 5'
+                          : 'Cek Kesiapan 4 Bagian Panduan Visual'
+                      }
                       compact
-                      defaultExpanded={false}
-                      preflight={evaluatePanduanVisualPreflight({
-                        clips: availableFootage.map((e) => ({
-                          file: e.filename,
-                          role: e.media_role || (e.bucket === 'detail' ? 'detail' : e.bucket === 'demo' ? 'demo' : 'umum'),
-                          usable: e.usable !== false,
-                          shot_type: e.bucket === 'detail' ? 'close-up' : null,
-                          motion_score: e.motion_score ?? null,
-                          macro_detail_quality: e.macro_detail_quality ?? null,
-                        })),
-                      })}
+                      defaultExpanded={Boolean(detail.stage4_blueprint_summary?.segments?.length)}
+                      stage4Summary={detail.stage4_blueprint_summary || null}
+                      preflight={
+                        availableFootage.length > 0
+                          ? evaluatePanduanVisualPreflight({
+                              clips: availableFootage.map((e) => ({
+                                file: e.filename,
+                                role: e.media_role || (e.bucket === 'detail' ? 'detail' : e.bucket === 'demo' ? 'demo' : 'umum'),
+                                usable: e.usable !== false,
+                                shot_type: e.bucket === 'detail' ? 'close-up' : null,
+                                motion_score: e.motion_score ?? null,
+                                macro_detail_quality: e.macro_detail_quality ?? null,
+                              })),
+                              blueprintSegments: detail.stage4_blueprint_summary?.segments?.map((s) => ({
+                                name: s.name,
+                                visual_direction: s.visual_direction,
+                              })),
+                            })
+                          : null
+                      }
                     />
                   )}
 
@@ -1929,11 +2095,39 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                         : auto_pair_preview.dual_footage_warnings || [];
                     const actions = gate?.recommended_actions || [];
                     const isBlocked = gate?.status === 'blocked' || quotaGateBlocked;
+                    const sharedReuseCount = auto_pair_preview.ringkasan.shared_reuse_count || 0;
+                    const showSharePoolInfo =
+                      !isBlocked &&
+                      !isStrictPolicyGlobal &&
+                      (sharedReuseCount > 0 ||
+                        (requiredScriptCount > 1 &&
+                          availableFootage.length > 0 &&
+                          availableFootage.length < requiredScriptCount));
                     if (
+                      blockingIssues.length === 0 &&
+                      !(auto_pair_preview.dual_footage_valid === false && warningList.length > 0) &&
+                      !showSharePoolInfo
+                    ) {
+                      return null;
+                    }
+                    if (
+                      showSharePoolInfo &&
                       blockingIssues.length === 0 &&
                       !(auto_pair_preview.dual_footage_valid === false && warningList.length > 0)
                     ) {
-                      return null;
+                      return (
+                        <div
+                          data-testid="clipcut-share-pool-notice"
+                          className="px-3.5 py-2.5 rounded-xl border border-sky-300/80 dark:border-sky-800/70 bg-sky-50/85 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200 text-[11px] space-y-0.5"
+                        >
+                          <div className="font-extrabold">
+                            Mode Pool Bersama Aktif · {requiredScriptCount} Video dari {availableFootage.length} Footage
+                          </div>
+                          <div>
+                            Seluruh adegan dari Demo &amp; Detail digabung sebagai satu pustaka. Analisis cukup 1x dan setiap skrip otomatis dibedakan (terutama Hook &amp; potongan waktu).
+                          </div>
+                        </div>
+                      );
                     }
                     return (
                       <div
@@ -2221,15 +2415,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
               )}
             </div>
 
-            {/* Compact Symmetric Quick Switches */}
-            <div className="pt-2 border-t border-slate-200/70 dark:border-zinc-800">
-              <SwitchField
-                label="Langsung Render MP4 (saat klik tombol di bawah)"
-                checked={autoRender}
-                onChange={setAutoRender}
-                disabled={busy}
-              />
-            </div>
+            {/* Single-click automatic rendering is always enabled (no 2-step draft wait). */}
 
             {/* Collapsed Folder Scan Sub-Menu (Opens on click) */}
             {showAdvancedFolderScan && !isMobileApp() && !isLocalClipcutMode() && (

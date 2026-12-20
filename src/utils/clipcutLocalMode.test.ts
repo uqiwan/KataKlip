@@ -331,3 +331,80 @@ test('buildLocalAutoPairPreview enforces strict unique footage quota across hybr
   assert.notEqual(previewAllDoneWithLeftover.preflight_gate?.status, 'blocked');
   assert.equal(previewAllDoneWithLeftover.preflight_gate?.blocking_issues.length ?? 0, 0);
 });
+
+test('buildLocalAutoPairPreview pairs 5 scripts with 5 unique footage cleanly without false shared flags or reserved clip reuse', async () => {
+  const { buildLocalAutoPairPreview } = await import('./clipcutLocalPlanner');
+  const campaign: CampaignConfig = {
+    id: 'camp_5x5',
+    title: '5x5 Campaign',
+    nama_produk: 'Serum Vitamin C',
+    preset: 'ugc_natural',
+    platform_target: 'tiktok',
+    mode_bingkai: 'crop',
+    hook_text_default: 'Coba ini',
+    hook_warna_tekanan: 'kuning',
+    cta_text_default: 'Checkout',
+    cta_jenis: 'keranjang',
+    cta_alasan_default: '',
+    variasi_strategi_cta: true,
+    subtitle_aktif: true,
+    larang_pakai_ulang_ketat: true,
+    footage_mode: 'single_per_video',
+    order: 1,
+    archived: false,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+  };
+
+  const entries = [];
+  for (let i = 1; i <= 5; i++) {
+    entries.push({
+      id: `vo_5x5_${i}`,
+      campaign_id: 'camp_5x5',
+      sha256: `sha_vo_5x5_${i}`,
+      filename: `vo_${i}.wav`,
+      bucket: 'vo' as const,
+      status: 'available' as const,
+      durasi: 12,
+      size_bytes: 5000,
+      added_at: '2026-01-01T00:00:00.000Z',
+    });
+    entries.push({
+      id: `clip_5x5_${i}`,
+      campaign_id: 'camp_5x5',
+      sha256: `sha_clip_5x5_${i}`,
+      filename: `clip_${i}.mp4`,
+      bucket: 'umum' as const,
+      media_role: 'hybrid' as const,
+      usable: true,
+      status: 'available' as const,
+      durasi: 18,
+      size_bytes: 10000,
+      added_at: '2026-01-01T00:00:00.000Z',
+    });
+  }
+
+  const preview = buildLocalAutoPairPreview(campaign, entries, [], {
+    footage_mode: 'single_per_video',
+  });
+  assert.equal(preview.siap_dibuat.length, 5);
+  assert.equal(preview.sisa_vo_kurang.length, 0);
+  assert.equal(preview.ringkasan.shared_reuse_count, 0);
+  for (const plan of preview.siap_dibuat) {
+    assert.equal(plan.shared_entry_ids, undefined);
+  }
+  const uniqueIds = new Set(
+    preview.siap_dibuat.flatMap((p) => [...p.detail, ...p.demo, ...p.umum].map((e) => e.id))
+  );
+  assert.equal(uniqueIds.size, 5);
+
+  const withReserved = entries.map((e) =>
+    e.id === 'clip_5x5_1' ? { ...e, status: 'reserved' as const } : e
+  );
+  const reservedPreview = buildLocalAutoPairPreview(campaign, withReserved, [], {
+    footage_mode: 'single_per_video',
+  });
+  assert.equal(reservedPreview.siap_dibuat.length, 4);
+  assert.equal(reservedPreview.sisa_vo_kurang.length, 1);
+  assert.equal(reservedPreview.preflight_gate?.status, 'blocked');
+});

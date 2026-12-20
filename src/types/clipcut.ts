@@ -252,6 +252,7 @@ export interface CampaignConfig {
   cta_sfx_preset?: CtaSfxPreset;
   subtitle_aktif: boolean;
   larang_pakai_ulang_ketat: boolean;
+  pairing_policy?: 'share_pool' | 'strict_unique';
   variasi_strategi_hook?: boolean;
   hook_gaya_teks?: HookGaya;
   hook_animasi_mode?: HookAnimasi;
@@ -465,6 +466,25 @@ export interface AutoPairPreview {
   preflight_gate?: PreflightGateInfo;
 }
 
+export interface Stage4BlueprintSummary {
+  script_count: number;
+  structure_name?: string | null;
+  hook_overlay?: string | null;
+  cta_text?: string | null;
+  daftar_bukti?: string[];
+  segments: Array<{
+    name: string;
+    visual_direction?: string;
+    required_shot_type?: string;
+    required_unboxing_stage?: string;
+    target_emotion?: string;
+    target_energy?: string;
+    overlay_text?: string;
+    audio_note?: string;
+    must_show_product?: boolean;
+  }>;
+}
+
 export interface CampaignDetailResponse {
   campaign: CampaignSummary;
   ledger: LedgerEntry[];
@@ -472,6 +492,7 @@ export interface CampaignDetailResponse {
   bgm_files: string[];
   bgm_items?: Array<{ filename: string; mood: BgmMood; manual: boolean }>;
   auto_pair_preview: AutoPairPreview;
+  stage4_blueprint_summary?: Stage4BlueprintSummary | null;
 }
 
 export interface QueueJob {
@@ -616,6 +637,10 @@ export interface SlotRencana {
   must_show_product?: boolean;
   target_duration_sec?: number | null;
   audio_note?: string | null;
+  footage_kurang?: boolean;
+  missing_reason?: string | null;
+  suggested_shot_to_record?: string | null;
+  scene_id?: string | null;
 }
 
 export interface OverlayInfo {

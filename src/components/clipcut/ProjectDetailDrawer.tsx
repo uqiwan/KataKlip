@@ -207,6 +207,7 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
         projectName: camp.nama_produk || camp.title || camp.id,
         order: v.order || 1,
         rawTitle: activeVer ? `${v.title}_v${activeVer}` : v.title,
+        batchDate: camp.created_at || v.rendered_at,
         fallbackId: v.id,
       });
       await downloadValidatedMedia({
@@ -232,7 +233,9 @@ export const ProjectDetailDrawer: React.FC<ProjectDetailDrawerProps> = ({
     setDownloadingZipMode('all');
     try {
       const camp = detail.campaign;
-      const fallbackName = buildProjectZipFilename(camp.nama_produk || camp.title || camp.id, camp.id);
+      const fallbackName = buildProjectZipFilename(camp.nama_produk || camp.title || camp.id, camp.id, {
+        batchDate: camp.created_at,
+      });
       const { url, filename } = await clipcutApi.prepareAllZipDownload(camp.id, fallbackName);
       const res = await downloadValidatedMedia({
         url,

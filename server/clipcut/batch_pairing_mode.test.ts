@@ -129,7 +129,12 @@ test("imbalanced multi_demo_detail (7 Demo + 3 Detail for 5 VOs) enforces strict
   const { ws, cleanup } = makeTempWorkspace();
   try {
     const camp = createCampaign(
-      { title: "Batch Imbalanced", nama_produk: "Jaket Denim", footage_mode: "multi_demo_detail" },
+      {
+        title: "Batch Imbalanced",
+        nama_produk: "Jaket Denim",
+        footage_mode: "multi_demo_detail",
+        pairing_policy: "strict_unique",
+      },
       ws
     );
     const ledger = loadLedger(camp.id, ws);
@@ -222,11 +227,16 @@ test("imbalanced multi_demo_detail (7 Demo + 3 Detail for 5 VOs) enforces strict
   }
 });
 
-test("strict unique-video-per-script (default) prevents repeating footage across 5 scripts, while explicit opt-out allows shared_master_slice", () => {
+test("explicit strict_unique prevents repeating footage across 5 scripts, while default share_pool allows shared_master_slice across N=1..30 scripts", () => {
   const { ws, out, cleanup } = makeTempWorkspace();
   try {
     const camp = createCampaign(
-      { title: "Power Bank 1-Shot", nama_produk: "Power Bank 20000mAh", footage_mode: "single_per_video" },
+      {
+        title: "Power Bank 1-Shot",
+        nama_produk: "Power Bank 20000mAh",
+        footage_mode: "single_per_video",
+        pairing_policy: "strict_unique",
+      },
       ws
     );
     const ledger = loadLedger(camp.id, ws);
@@ -274,16 +284,21 @@ test("strict unique-video-per-script (default) prevents repeating footage across
     ledger.entries.push(hyb1, hyb2, hybDup);
     saveLedger(ledger, ws);
 
-    // 1. Default strict unique policy: 2 unique videos for 5 VOs => only 2 created, 3 waiting for unique videos
+    // 1. Explicit strict_unique policy: 2 unique videos for 5 VOs => only 2 created, 3 waiting for unique videos
     const strictPreview = previewAutoPair({ campaignId: camp.id }, ws);
     assert.equal(strictPreview.ringkasan.unique_videos_available, 2);
     assert.equal(strictPreview.siap_dibuat.length, 2);
     assert.equal(strictPreview.sisa_vo_kurang.length, 3);
     assert.equal(strictPreview.ringkasan.shared_reuse_count, 0);
 
-    // 2. When 5 distinct demo+detail pairs exist, all 5 scripts receive distinct source video files
+    // 2. When 5 distinct demo+detail pairs exist in strict_unique mode, all 5 scripts receive distinct pairs
     const campMulti = createCampaign(
-      { title: "5 Unik Multi", nama_produk: "Gamis", footage_mode: "multi_demo_detail" },
+      {
+        title: "5 Unik Multi",
+        nama_produk: "Gamis",
+        footage_mode: "multi_demo_detail",
+        pairing_policy: "strict_unique",
+      },
       ws
     );
     const ledgerMulti = loadLedger(campMulti.id, ws);
@@ -326,9 +341,10 @@ test("strict unique-video-per-script (default) prevents repeating footage across
     );
     assert.equal(new Set(assignedFiles).size, 5, "All 5 scripts must use 5 different video pairs");
 
-    // 3. Explicit opt-out (`larang_pakai_ulang_ketat: false`) enables shared_master_slice
+    // 3. Explicit share_pool (`larang_pakai_ulang_ketat: false`) enables shared_master_slice for all 5 scripts
     const cfgPath = path.join(campaignDir(camp.id, ws), "_project.json");
     const campCfg = loadCampaignConfig(camp.id, ws);
+    campCfg.pairing_policy = "share_pool";
     campCfg.larang_pakai_ulang_ketat = false;
     fs.writeFileSync(cfgPath, JSON.stringify(campCfg, null, 2), "utf8");
 
@@ -336,13 +352,58 @@ test("strict unique-video-per-script (default) prevents repeating footage across
     assert.equal(resOptOut.created.length, 5);
     assert.ok((resOptOut.preview.ringkasan.shared_reuse_count || 0) >= 3);
 
-    const updatedLedger = loadLedger(camp.id, ws);
-    const reservedMasterA = updatedLedger.entries.find(
-      (e) => (e.id === "hyb_1" || e.id === "hyb_dup") && e.status === "reserved"
-    );
-    const hyb2Updated = updatedLedger.entries.find((e) => e.id === "hyb_2");
-    assert.ok(reservedMasterA?.assigned_video_id, "Primary video ownership recorded cleanly");
-    assert.equal(hyb2Updated?.status, "reserved");
+    // 4. Default share_pool matrix: N=1, 5, 10, 20, 30 scripts with 1 demo + 1 detail ALWAYS create N videos
+    for (const n of [1, 5, 10, 20, 30]) {
+      const cShare = createCampaign(
+        { title: `Share Pool ${n}`, nama_produk: "Jaket", footage_mode: "multi_demo_detail" },
+        ws
+      );
+      assert.equal(cShare.pairing_policy, "share_pool");
+      assert.equal(cShare.larang_pakai_ulang_ketat, false);
+      const lShare = loadLedger(cShare.id, ws);
+      for (let i = 1; i <= n; i++) {
+        lShare.entries.push(
+          seedLedgerAsset({
+            campaignId: cShare.id,
+            wsRoot: ws,
+            id: `sp_${n}_vo_${i}`,
+            filename: `vo_${n}_${i}.wav`,
+            bucket: "vo",
+            durasi: 15,
+          })
+        );
+      }
+      lShare.entries.push(
+        seedLedgerAsset({
+          campaignId: cShare.id,
+          wsRoot: ws,
+          id: `sp_${n}_dem`,
+          filename: `demo_master_${n}.mp4`,
+          bucket: "demo",
+          media_role: "demo",
+          durasi: 30,
+        }),
+        seedLedgerAsset({
+          campaignId: cShare.id,
+          wsRoot: ws,
+          id: `sp_${n}_det`,
+          filename: `detail_master_${n}.mp4`,
+          bucket: "detail",
+          media_role: "detail",
+          durasi: 25,
+        })
+      );
+      saveLedger(lShare, ws);
+      const shareRes = autoPairVideos({ campaignId: cShare.id }, ws, out);
+      assert.equal(shareRes.created.length, n, `Expected ${n} videos for ${n} scripts in share_pool`);
+      assert.equal(shareRes.preview.sisa_vo_kurang.length, 0);
+      assert.equal(shareRes.preview.preflight_gate?.can_proceed, true);
+      if (n > 1) {
+        for (const vid of shareRes.created) {
+          assert.ok(vid.demo_files.length >= 1 && vid.detail_files.length >= 1, "Every video gets both demo + detail");
+        }
+      }
+    }
   } finally {
     cleanup();
   }
@@ -481,7 +542,12 @@ test("previewAutoPair blocks rendering until uploaded footage matches script quo
   try {
     // Case 1: single_per_video with 5 scripts/VOs and only 1 footage clip -> BLOCKED
     const campSingle = createCampaign(
-      { title: "Quota Single", nama_produk: "Buku Anak", footage_mode: "single_per_video" },
+      {
+        title: "Quota Single",
+        nama_produk: "Buku Anak",
+        footage_mode: "single_per_video",
+        pairing_policy: "strict_unique",
+      },
       ws
     );
     const lSingle = loadLedger(campSingle.id, ws);
@@ -535,7 +601,12 @@ test("previewAutoPair blocks rendering until uploaded footage matches script quo
 
     // Case 2: multi_demo_detail with 5 scripts/VOs and 5 demo + 3 detail -> BLOCKED until 5 demo + 5 detail
     const campDual = createCampaign(
-      { title: "Quota Dual", nama_produk: "Celana Formal", footage_mode: "multi_demo_detail" },
+      {
+        title: "Quota Dual",
+        nama_produk: "Celana Formal",
+        footage_mode: "multi_demo_detail",
+        pairing_policy: "strict_unique",
+      },
       ws
     );
     const lDual = loadLedger(campDual.id, ws);
@@ -627,6 +698,62 @@ test("previewAutoPair does not emit false missing Demo/Detail block when all scr
     assert.notEqual(preview.preflight_gate?.status, "blocked");
     assert.equal(preview.preflight_gate?.blocking_issues.length ?? 0, 0);
     assert.equal(preview.dual_footage_valid, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test("single_per_video with 5 scripts and 5 footage pairs 5 distinct videos and maksVideo=1 never starves the other 4 scripts", () => {
+  const { ws, cleanup } = makeTempWorkspace();
+  try {
+    const camp = createCampaign(
+      { title: "Five Batch", nama_produk: "Tas Kulit", footage_mode: "single_per_video" },
+      ws
+    );
+    const l = loadLedger(camp.id, ws);
+    for (let i = 1; i <= 5; i++) {
+      l.entries.push(
+        seedLedgerAsset({
+          campaignId: camp.id,
+          wsRoot: ws,
+          id: `vo5_${i}`,
+          filename: `vo_${i}.wav`,
+          bucket: "vo",
+          durasi: 15,
+        })
+      );
+      l.entries.push(
+        seedLedgerAsset({
+          campaignId: camp.id,
+          wsRoot: ws,
+          id: `clip5_${i}`,
+          filename: `VID_clip_${i}.mp4`,
+          bucket: "umum",
+          media_role: "hybrid",
+          durasi: 20,
+        })
+      );
+    }
+    saveLedger(l, ws);
+
+    const fullPreview = previewAutoPair({ campaignId: camp.id, footageMode: "single_per_video" }, ws);
+    assert.equal(fullPreview.siap_dibuat.length, 5);
+    assert.equal(fullPreview.sisa_vo_kurang.length, 0);
+    const usedIds = new Set(
+      fullPreview.siap_dibuat.flatMap((it) => [...it.detail, ...it.demo, ...it.umum].map((e) => e.id))
+    );
+    assert.equal(usedIds.size, 5);
+
+    const onePreview = previewAutoPair(
+      { campaignId: camp.id, footageMode: "single_per_video", maksVideo: 1 },
+      ws
+    );
+    assert.equal(onePreview.siap_dibuat.length, 1);
+    const firstClipCount =
+      onePreview.siap_dibuat[0].detail.length +
+      onePreview.siap_dibuat[0].demo.length +
+      onePreview.siap_dibuat[0].umum.length;
+    assert.equal(firstClipCount, 1);
   } finally {
     cleanup();
   }

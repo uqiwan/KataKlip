@@ -33,7 +33,6 @@ import {
   FileText,
   FileVideo,
   AlertTriangle,
-  Film,
 } from 'lucide-react';
 import { ScriptItem, ScriptSegment } from '../types';
 import type {
@@ -159,6 +158,7 @@ interface ScriptCardProps {
   clipCutProgress?: BatchClipCutProgress | null;
   onCancelClipCut?: () => void;
   voCacheRefreshToken?: number;
+  batchVoReadiness?: { readyCount: number; total: number; failedCount: number } | null;
 }
 
 function cleanDialogueText(text: string): string {
@@ -214,6 +214,7 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
   clipCutProgress = null,
   onCancelClipCut,
   voCacheRefreshToken = 0,
+  batchVoReadiness = null,
 }) => {
   const displayBadgeTitle = creatorLabel || getConceptDisplayTitle(index, script);
 
@@ -350,7 +351,6 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
   const [inlineVoVideo, setInlineVoVideo] = useState<{ blob: Blob; ext: 'mp4' | 'webm' } | null>(null);
   const [hasStaleCachedTextAudio, setHasStaleCachedTextAudio] = useState<boolean>(false);
   const [inlinePlaybackRate, setInlinePlaybackRate] = useState<1 | 1.25 | 1.5>(1);
-  const [videoScope, setVideoScope] = useState<'single' | 'all'>('single');
 
   const inlineVoAudioRef = useRef<HTMLAudioElement | null>(null);
   const inlineVoUrlRef = useRef<string | null>(null);
@@ -1221,15 +1221,10 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
   };
 
   const hasMultiScripts = totalScriptCount > 1 && Boolean(onSendAllToClipCut);
-  const effectiveVideoScope: 'single' | 'all' = hasMultiScripts
-    ? videoScope
-    : !onSendToClipCut && onSendAllToClipCut
-      ? 'all'
-      : 'single';
 
   const handleRunAutoEditVideo = () => {
     if (isSendingToClipCut || Boolean(clipCutProgress)) return;
-    if (effectiveVideoScope === 'all' && onSendAllToClipCut) {
+    if (onSendAllToClipCut) {
       onSendAllToClipCut();
       return;
     }
@@ -1243,8 +1238,6 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
           ? inlineVoAudio.blob
           : null;
       onSendToClipCut(script, syncedBlob);
-    } else if (onSendAllToClipCut) {
-      onSendAllToClipCut();
     }
   };
 
@@ -2115,7 +2108,25 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
         >
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F1E45] dark:text-white truncate">
-              {isVoReadyForCard ? (
+              {batchVoReadiness && batchVoReadiness.total > 1 ? (
+                <span
+                  data-testid="script-vo-batch-readiness"
+                  className={`inline-flex items-center gap-1 truncate ${
+                    batchVoReadiness.failedCount > 0
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {batchVoReadiness.failedCount > 0 ? (
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {batchVoReadiness.readyCount} dari {batchVoReadiness.total} voice over siap
+                  </span>
+                </span>
+              ) : isVoReadyForCard ? (
                 <span
                   data-testid="script-vo-ready-status"
                   className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 truncate"
@@ -2147,59 +2158,24 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-            {hasMultiScripts && !clipCutProgress && (
-              <div
-                role="group"
-                aria-label="Cakupan Edit Video Otomatis"
-                className="hidden sm:inline-flex items-center gap-0.5 p-0.5 rounded-xl bg-slate-100 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800 text-[11px] font-semibold"
-              >
-                <button
-                  type="button"
-                  data-testid="script-scope-single-btn"
-                  disabled={isBusyAutoEdit}
-                  onClick={() => setVideoScope('single')}
-                  className={`min-h-[32px] px-2.5 rounded-lg cursor-pointer whitespace-nowrap transition-colors ${
-                    effectiveVideoScope === 'single'
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-white shadow-2xs font-bold'
-                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  Skrip ini
-                </button>
-                <button
-                  type="button"
-                  data-testid="script-scope-all-btn"
-                  disabled={isBusyAutoEdit}
-                  onClick={() => setVideoScope('all')}
-                  className={`min-h-[32px] px-2.5 rounded-lg cursor-pointer whitespace-nowrap transition-colors ${
-                    effectiveVideoScope === 'all'
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-white shadow-2xs font-bold'
-                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                >
-                  Semua ({totalScriptCount})
-                </button>
-              </div>
-            )}
-
             <button
               type="button"
               data-testid="script-auto-edit-btn"
               onClick={handleRunAutoEditVideo}
-              disabled={isBusyAutoEdit || !inlineNarrationText}
+              disabled={isBusyAutoEdit || (!hasMultiScripts && !inlineNarrationText)}
               className={`interactive-btn min-h-[42px] px-3.5 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 shadow-xs ${primaryBtnCls}`}
             >
               {isBusyAutoEdit ? (
                 <Loader2 className="w-4 h-4 animate-spin shrink-0" />
               ) : (
-                <Film className="w-4 h-4 shrink-0" />
+                <Volume2 className="w-4 h-4 shrink-0" />
               )}
               <span>
                 {isBusyAutoEdit
-                  ? 'Menyiapkan...'
-                  : effectiveVideoScope === 'all'
-                    ? `Edit Video (${totalScriptCount})`
-                    : 'Edit Video Otomatis'}
+                  ? 'Membuat Voice Over...'
+                  : hasMultiScripts
+                    ? `Generate Voice Over (${totalScriptCount})`
+                    : 'Generate Voice Over'}
               </span>
             </button>
           </div>

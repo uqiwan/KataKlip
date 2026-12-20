@@ -45,6 +45,7 @@ import { CreatorAnalysisPage } from './CreatorAnalysisPage';
 import { CreatorBriefPage } from './CreatorBriefPage';
 import { CreatorScriptPage } from './CreatorScriptPage';
 import { CreatorPrompterPage } from './CreatorPrompterPage';
+import type { BatchVoIssuesState } from '../BatchVoReadinessBanner';
 import type { GlobalWorkflowNavProps } from '../GlobalWorkflowNav';
 import { useRegisterProcessOverlay } from '../../contexts/ProcessOverlayContext';
 import {
@@ -100,6 +101,8 @@ interface CreatorFlowProps {
   renderStep5Workspace?: (project: CreatorProject, onBackToScripts: () => void) => React.ReactNode;
   externalStepTarget?: { projectId: string; step: CreatorStep; token: number } | null;
   voCacheRefreshToken?: number;
+  batchVoIssues?: BatchVoIssuesState | null;
+  onDismissBatchVoIssues?: () => void;
   onOpenProjectHub?: () => void;
 }
 
@@ -159,6 +162,8 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
   renderStep5Workspace,
   externalStepTarget,
   voCacheRefreshToken = 0,
+  batchVoIssues = null,
+  onDismissBatchVoIssues,
   onOpenProjectHub,
 }) => {
   const [savedProjects, setSavedProjects] = useState<CreatorProject[]>(() =>
@@ -1228,6 +1233,8 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
           batchClipCutProgress={batchClipCutProgress}
           onCancelBatchClipCut={onCancelBatchClipCut}
           voCacheRefreshToken={voCacheRefreshToken}
+          batchVoIssues={batchVoIssues}
+          onDismissBatchVoIssues={onDismissBatchVoIssues}
         />
       )}
 

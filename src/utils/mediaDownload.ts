@@ -151,10 +151,43 @@ function resolveRequestCredentials(url: string): RequestCredentials {
   return 'omit';
 }
 
+const TRANSIENT_PROXY_STATUSES = new Set([502, 503, 504]);
+
+function delayWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function performMediaFetch(url: string, init: RequestInit): Promise<Response> {
-  return /^https?:\/\//i.test(url)
-    ? await fetch(url, init)
-    : await fetchApiWithFallback(url, init);
+  const maxAttempts = 3;
+  let lastResponse: Response | null = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const resp = /^https?:\/\//i.test(url)
+      ? await fetch(url, init)
+      : await fetchApiWithFallback(url, init);
+    if (!TRANSIENT_PROXY_STATUSES.has(resp.status) || attempt === maxAttempts) {
+      return resp;
+    }
+    lastResponse = resp;
+    const backoffMs = attempt === 1 ? 350 : 900;
+    await delayWithAbort(backoffMs, init.signal);
+  }
+  return lastResponse!;
 }
 
 async function readResponseBytes(

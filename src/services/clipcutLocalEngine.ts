@@ -1875,7 +1875,16 @@ function buildDefaultCampaignConfig(
     cta_animasi: partial.cta_animasi || 'shimmer_pop',
     cta_sfx_preset: partial.cta_sfx_preset || 'whoosh_click',
     subtitle_aktif: partial.subtitle_aktif ?? false,
-    larang_pakai_ulang_ketat: partial.larang_pakai_ulang_ketat ?? false,
+    pairing_policy:
+      partial.pairing_policy === 'strict_unique' || partial.pairing_policy === 'share_pool'
+        ? partial.pairing_policy
+        : partial.larang_pakai_ulang_ketat
+          ? 'strict_unique'
+          : 'share_pool',
+    larang_pakai_ulang_ketat:
+      partial.pairing_policy !== undefined
+        ? partial.pairing_policy === 'strict_unique'
+        : partial.larang_pakai_ulang_ketat ?? false,
     variasi_strategi_hook: partial.variasi_strategi_hook ?? true,
     hook_gaya_teks: partial.hook_gaya_teks || 'box_kontras',
     hook_animasi_mode: partial.hook_animasi_mode || 'instant_pop',
@@ -2386,9 +2395,13 @@ async function renderProjectLocally(
           dualFootageValid: effectiveValidasi.dual_footage_validation?.status === 'valid',
         });
         postQcReport = qc;
-        const hasDefects =
-          (qc.freeze_segments?.length || 0) > 0 || (qc.black_segments?.length || 0) > 0;
-        if (!hasDefects || attempt === 1) break;
+        const freezeDurationSec = (qc.freeze_segments || []).reduce(
+          (acc, seg) => acc + Math.max(0, Number(seg.end || 0) - Number(seg.start || 0)),
+          0
+        );
+        const hasMaterialDefects =
+          (qc.black_segments?.length || 0) > 0 || freezeDurationSec >= 0.45;
+        if (!hasMaterialDefects || attempt === 1) break;
         const repaired = repairLocalImpactedSlotsForPostQc(effectiveRencana, qc);
         if (repaired.length === 0) break;
         allRepairedSlots.push(...repaired);
@@ -2522,7 +2535,10 @@ async function renderProjectLocally(
         entry.usage_render_count = Number(entry.usage_render_count || 0) + 1;
         entry.last_rendered_video_id = video.id;
         entry.consumed_at = entry.consumed_at || tsDone;
-        if (!sharedSet.has(entry.id) && campaign.larang_pakai_ulang_ketat !== false) {
+        const isStrictUnique =
+          campaign.pairing_policy === 'strict_unique' ||
+          (campaign.pairing_policy === undefined && campaign.larang_pakai_ulang_ketat === true);
+        if (!sharedSet.has(entry.id) && isStrictUnique) {
           entry.status = 'consumed';
           entry.assigned_video_id = entry.assigned_video_id || video.id;
         }
@@ -2717,12 +2733,14 @@ async function processLocalQueueLoop(): Promise<void> {
             const ensured = await ensureRencanaForLocalVideo(campaign, video, ledger);
             const preAuditScore = Number(ensured.validasi?.qc_audit?.skor ?? 0);
             const isFastPreset = nextJob.quality_override === 'cepat_720p';
+            const remainingQueuedCount = q.jobs.filter((j) => j.status === 'queued').length;
+            const isMultiBatchRun = remainingQueuedCount > 0;
             const shouldRunDirectorQa =
               hasGeminiKey &&
               ensured.rencana.slot.length >= 2 &&
               !(ensured.rencana.ringkasan as any)?.director_qa_done &&
               (!isFastPreset || preAuditScore < 76) &&
-              preAuditScore < 84;
+              preAuditScore < (isMultiBatchRun ? 78 : 84);
             if (shouldRunDirectorQa) {
               nextJob.step = 'Audit Sutradara AI untuk Hook, Solusi & VO...';
               nextJob.progress_pct = 9;
@@ -2742,7 +2760,9 @@ async function processLocalQueueLoop(): Promise<void> {
                   campaign,
                   sourceEntries: refreshedSrcs,
                 }),
-                new Promise<void>((resolve) => setTimeout(resolve, 12_000)),
+                new Promise<void>((resolve) =>
+                  setTimeout(resolve, isMultiBatchRun ? 7_500 : 12_000)
+                ),
               ]).catch(() => undefined);
               await saveLocalRencanaRecord({
                 proyek_key: video.proyek_key,
@@ -2838,6 +2858,8 @@ async function processLocalQueueLoop(): Promise<void> {
       emitQueueUpdate(latest);
 
       if (latest.status !== 'running') break;
+      // Yield briefly between jobs so browser GC can release Canvas/WebCodecs buffers cleanly on large batches
+      await new Promise<void>((r) => window.setTimeout(r, 80));
     }
   } finally {
     if (bgRenderId) {
@@ -3111,6 +3133,35 @@ export const clipcutLocalEngine = {
       };
     });
     const autoPairPreview = buildLocalAutoPairPreview(campaign, ledger, videos);
+    const localBlueprints = [
+      ...ledger.filter((e) => e.bucket === 'vo' && e.blueprint).map((e) => e.blueprint!),
+      ...videos.filter((v) => v.blueprint).map((v) => v.blueprint!),
+    ];
+    const primaryLocalBp = localBlueprints[0] || null;
+    const stage4BlueprintSummary =
+      primaryLocalBp && Array.isArray(primaryLocalBp.segments) && primaryLocalBp.segments.length > 0
+        ? {
+            script_count: localBlueprints.length,
+            structure_name: primaryLocalBp.structure_name || null,
+            hook_overlay: primaryLocalBp.hook_overlay || null,
+            cta_text: primaryLocalBp.cta_text || null,
+            daftar_bukti: Array.isArray(primaryLocalBp.daftar_bukti)
+              ? primaryLocalBp.daftar_bukti.slice(0, 6)
+              : [],
+            segments: primaryLocalBp.segments.slice(0, 12).map((seg) => ({
+              name: String(seg.segment_name || 'Segmen'),
+              visual_direction: seg.visual_direction || undefined,
+              required_shot_type: seg.required_shot_type || undefined,
+              required_unboxing_stage: seg.required_unboxing_stage || undefined,
+              target_emotion: seg.target_emotion || undefined,
+              target_energy: seg.target_energy || undefined,
+              overlay_text: seg.overlay_text || undefined,
+              audio_note: seg.audio_note || undefined,
+              must_show_product:
+                typeof seg.must_show_product === 'boolean' ? seg.must_show_product : undefined,
+            })),
+          }
+        : null;
 
     return {
       campaign: summary,
@@ -3119,6 +3170,7 @@ export const clipcutLocalEngine = {
       bgm_files: bgmFiles,
       bgm_items: bgmItems,
       auto_pair_preview: autoPairPreview,
+      stage4_blueprint_summary: stage4BlueprintSummary,
     };
   },
 
@@ -3721,8 +3773,18 @@ export const clipcutLocalEngine = {
     }
 
     const existingLedgerNow = await listLocalLedgerByCampaign(target.id);
-    const existingVoShas = new Set(
-      existingLedgerNow.filter((e) => e.bucket === 'vo').map((e) => e.sha256)
+    const makeVoDedupeKey = (sha: string, orderHint: number, titleHint: string) =>
+      `${sha}__${orderHint}__${slugAman(titleHint, 'skrip').slice(0, 24)}`;
+    const existingVoKeys = new Set(
+      existingLedgerNow
+        .filter((e) => e.bucket === 'vo')
+        .map((e) =>
+          makeVoDedupeKey(
+            e.sha256,
+            e.blueprint?.script_order || 0,
+            e.blueprint?.script_title || e.filename
+          )
+        )
     );
 
     const outItems: GagaswaraBatchImportResponse['items'] = [];
@@ -3745,13 +3807,22 @@ export const clipcutLocalEngine = {
         const mime = ext === 'mp3' ? 'audio/mpeg' : ext === 'm4a' ? 'audio/mp4' : 'audio/wav';
         const audioBlob = base64ToBlob(item.audio_base64, mime);
         const sha = await computeBlobSha256(audioBlob);
-        if (existingVoShas.has(sha)) {
+        const dedupeKey = makeVoDedupeKey(sha, order, cleanTitle);
+        if (existingVoKeys.has(dedupeKey)) {
           skippedDuplicate = true;
-          const dup = existingLedgerNow.find((e) => e.bucket === 'vo' && e.sha256 === sha);
+          const dup = existingLedgerNow.find(
+            (e) =>
+              e.bucket === 'vo' &&
+              makeVoDedupeKey(
+                e.sha256,
+                e.blueprint?.script_order || 0,
+                e.blueprint?.script_title || e.filename
+              ) === dedupeKey
+          );
           voEntryId = dup?.id || null;
           voFilename = dup?.filename || null;
         } else {
-          existingVoShas.add(sha);
+          existingVoKeys.add(dedupeKey);
           const dur = await probeAudioDuration(audioBlob);
           const mediaKey = makeId('media_vo');
           voFilename = `${stem}.${ext}`;
@@ -6355,7 +6426,10 @@ Kembalikan JSON valid:
         );
       }
 
-      if (campaign.larang_pakai_ulang_ketat !== false && selected.length > 0) {
+      const isStrictUnique =
+        campaign.pairing_policy === 'strict_unique' ||
+        (campaign.pairing_policy === undefined && campaign.larang_pakai_ulang_ketat === true);
+      if (isStrictUnique && selected.length > 0) {
         const unrenderedNonVariant = videos.filter((v) => !v.is_variant && !v.has_output);
         const availVoCount = ledger.filter(
           (e) => e.bucket === 'vo' && e.status === 'available'
@@ -6556,14 +6630,36 @@ Kembalikan JSON valid:
   async retryQueue() {
     const q = await getLocalQueueState();
     q.jobs.forEach((j) => {
-      if (j.status === 'failed') {
+      if (j.status === 'failed' || j.status === 'skipped') {
         j.status = 'queued';
         j.error = null;
         j.progress_pct = 0;
         j.step = 'Siap diulang';
+        j.finished_at = null;
       }
     });
     q.status = 'running';
+    q.updated_at = nowIso();
+    await saveLocalQueueState(q);
+    emitQueueUpdate(q);
+    void processLocalQueueLoop();
+    return q;
+  },
+
+  async retryQueueJob(jobId: string) {
+    const q = await getLocalQueueState();
+    const job = q.jobs.find((j) => j.id === jobId);
+    if (!job) throw new Error('Tugas antrean tidak ditemukan.');
+    if (job.status === 'running') throw new Error('Tugas sedang berjalan.');
+    job.status = 'queued';
+    job.error = null;
+    job.progress_pct = 0;
+    job.step = 'Siap diulang';
+    job.started_at = null;
+    job.finished_at = null;
+    job.duration_sec = null;
+    q.status = 'running';
+    q.pause_after_current = false;
     q.updated_at = nowIso();
     await saveLocalQueueState(q);
     emitQueueUpdate(q);

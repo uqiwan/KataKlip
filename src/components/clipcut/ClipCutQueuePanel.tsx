@@ -3,13 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUp,
   CheckCircle2,
+  Clock,
   Download,
   Edit3,
+  Film,
   Loader2,
   Pause,
   Play,
@@ -121,9 +123,76 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
     }
   };
 
+  const runningCount = queue.jobs.filter((j) => j.status === 'running').length;
   const queuedCount = queue.jobs.filter((j) => j.status === 'queued').length;
   const completedCount = queue.jobs.filter((j) => j.status === 'completed').length;
   const failedCount = queue.jobs.filter((j) => j.status === 'failed').length;
+  const totalActiveScope = runningCount + queuedCount + completedCount + failedCount;
+
+  const { overallPct, etaLabel } = useMemo(() => {
+    if (totalActiveScope === 0) {
+      return { overallPct: 0, etaLabel: null as string | null };
+    }
+    const progressSum = queue.jobs.reduce((acc, j) => {
+      if (j.status === 'completed' || j.status === 'failed' || j.status === 'skipped') {
+        return acc + 100;
+      }
+      if (j.status === 'running') {
+        return acc + Math.max(2, Math.min(99, Number(j.progress_pct || 0)));
+      }
+      return acc;
+    }, 0);
+    const pct = Math.max(0, Math.min(100, Math.round(progressSum / Math.max(1, totalActiveScope))));
+
+    const remainingUnits =
+      queuedCount +
+      queue.jobs
+        .filter((j) => j.status === 'running')
+        .reduce((acc, j) => acc + Math.max(0.05, 1 - Math.min(99, Number(j.progress_pct || 0)) / 100), 0);
+
+    const finishedDurations = queue.jobs
+      .filter((j) => j.status === 'completed' && typeof j.duration_sec === 'number' && j.duration_sec > 0.5)
+      .map((j) => j.duration_sec as number);
+
+    if (remainingUnits <= 0 || runningCount + queuedCount === 0) {
+      return { overallPct: pct, etaLabel: null };
+    }
+    if (finishedDurations.length === 0) {
+      return { overallPct: pct, etaLabel: 'Menghitung...' };
+    }
+    const avgSec = finishedDurations.reduce((a, b) => a + b, 0) / finishedDurations.length;
+    const estSec = Math.max(1, Math.round(avgSec * remainingUnits));
+    return { overallPct: pct, etaLabel: fmtDurasi(estSec) };
+  }, [queue.jobs, totalActiveScope, queuedCount, runningCount]);
+
+  // Notify once when an active batch finishes (transitions from active -> idle)
+  const hadActiveBatchRef = useRef(false);
+  useEffect(() => {
+    const isActiveNow = runningCount > 0 || queuedCount > 0;
+    if (isActiveNow) {
+      hadActiveBatchRef.current = true;
+      return;
+    }
+    if (hadActiveBatchRef.current && (completedCount > 0 || failedCount > 0)) {
+      hadActiveBatchRef.current = false;
+      const summaryMsg =
+        failedCount > 0
+          ? `Antrean selesai: ${completedCount} video berhasil, ${failedCount} gagal.`
+          : `Semua ${completedCount} video selesai dirender dan siap ditonton/diunduh.`;
+      notify(summaryMsg, failedCount > 0 ? 'info' : 'success');
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        window.Notification.permission === 'granted'
+      ) {
+        try {
+          new window.Notification('Render Video Selesai', { body: summaryMsg });
+        } catch {
+          // ignore notification errors
+        }
+      }
+    }
+  }, [runningCount, queuedCount, completedCount, failedCount, notify]);
 
   return (
     <div className="space-y-4">
@@ -206,9 +275,63 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
         onChange={(next) => void execAction(() => clipcutApi.setAntiSleep(next))}
       />
 
+      {totalActiveScope > 0 && (
+        <div
+          data-testid="clipcut-queue-summary-bar"
+          className={`${GLOBAL_THEME_SURFACES.neutralSubCard} p-3.5 space-y-2.5`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-3 flex-wrap tabular-nums">
+              <span className="font-bold text-amber-600 dark:text-amber-400">
+                Menunggu: {queuedCount}
+              </span>
+              <span className="font-bold text-blue-600 dark:text-sky-400">
+                Diproses: {runningCount}
+              </span>
+              <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                Selesai: {completedCount}
+              </span>
+              <span className="font-bold text-rose-600 dark:text-rose-400">
+                Gagal: {failedCount}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 tabular-nums font-bold text-[#0F1E45] dark:text-white">
+              {etaLabel && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                  <Clock className="w-3.5 h-3.5" />
+                  ETA: {etaLabel}
+                </span>
+              )}
+              <span>{overallPct}%</span>
+            </div>
+          </div>
+
+          <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-zinc-800 overflow-hidden">
+            <div
+              className="h-full rounded-full bg-blue-600 dark:bg-sky-500 transition-all duration-300"
+              style={{ width: `${overallPct}%` }}
+            />
+          </div>
+
+          {onBackToCampaign && completedCount > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="clipcut-queue-open-results-btn"
+                onClick={onBackToCampaign}
+                className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Film className="w-3.5 h-3.5" />
+                Lihat Hasil Video ({completedCount})
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <SectionCard
         title={`Antrean Render Massal (${queue.jobs.length})`}
-        subtitle={`Menunggu: ${queuedCount} · Selesai: ${completedCount} · Gagal: ${failedCount}`}
+        subtitle={`Menunggu: ${queuedCount} · Diproses: ${runningCount} · Selesai: ${completedCount} · Gagal: ${failedCount}`}
       >
         {queue.jobs.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-400">
@@ -273,6 +396,23 @@ export const ClipCutQueuePanel: React.FC<ClipCutQueuePanelProps> = ({
                           <span>MP4</span>
                         </>
                       )}
+                    </button>
+                  )}
+                  {(job.status === 'failed' || job.status === 'skipped') && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void execAction(
+                          () => clipcutApi.retryQueueJob(job.id),
+                          `Video "${job.video_title}" dijadwalkan ulang.`
+                        )
+                      }
+                      title="Ulangi hanya video ini"
+                      className="h-8 px-2.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Ulangi
                     </button>
                   )}
                   <button

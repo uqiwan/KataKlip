@@ -13,6 +13,7 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -20,10 +21,12 @@ import {
   FileEdit,
   FileText,
   Film,
+  FolderKanban,
   HardDriveDownload,
   Layers,
   Loader2,
   MoreHorizontal,
+  Package,
   Pause,
   Play,
   Plus,
@@ -88,6 +91,7 @@ interface ClipCutVideoListTabProps {
   onRefreshQueue?: () => void;
   onEditVideo: (videoId: string) => void;
   onGoToSetup: () => void;
+  onGoToQueue?: () => void;
   notify: (msg: string, type?: 'success' | 'error' | 'info') => void;
   modeAccent?: 'affiliate' | 'creator';
   highlightedVideoId?: string | null;
@@ -101,6 +105,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
   onRefreshQueue,
   onEditVideo,
   onGoToSetup,
+  onGoToQueue,
   notify,
   modeAccent = 'affiliate',
   highlightedVideoId = null,
@@ -563,6 +568,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         projectName: campaign.nama_produk || campaign.title || campaign.id,
         order: v.order || 1,
         rawTitle: activeVer ? `${v.title}_v${activeVer}` : v.title,
+        batchDate: campaign.created_at || v.rendered_at,
         fallbackId: v.id,
       });
       const res = await downloadValidatedMedia({
@@ -595,7 +601,8 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     try {
       const zipFilename = buildProjectZipFilename(
         campaign.nama_produk || campaign.title || campaign.id,
-        campaign.id
+        campaign.id,
+        { batchDate: campaign.created_at }
       );
       const prepared = await clipcutApi.prepareAllZipDownload(campaign.id, zipFilename);
       const res = await downloadValidatedMedia({
@@ -651,7 +658,8 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     try {
       const zipFilename = buildProjectZipFilename(
         campaign.nama_produk || campaign.title || campaign.id,
-        campaign.id
+        campaign.id,
+        { batchDate: campaign.created_at }
       ).replace(/\.zip$/i, '_BackupProyek.zip');
       const res = await downloadValidatedMedia({
         url: clipcutApi.campaignBackupZipUrl(campaign.id),
@@ -725,11 +733,14 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
   };
 
   const handleMove = async (index: number, dir: -1 | 1) => {
-    const next = [...videos];
+    const readyList = videos.filter((v) => v.has_output);
+    const pendingList = videos.filter((v) => !v.has_output);
     const targetIdx = index + dir;
-    if (targetIdx < 0 || targetIdx >= next.length) return;
-    const [moved] = next.splice(index, 1);
-    next.splice(targetIdx, 0, moved);
+    if (targetIdx < 0 || targetIdx >= readyList.length) return;
+    const nextReady = [...readyList];
+    const [moved] = nextReady.splice(index, 1);
+    nextReady.splice(targetIdx, 0, moved);
+    const next = [...nextReady, ...pendingList];
     try {
       await clipcutApi.reorderVideos(
         campaign.id,
@@ -1006,14 +1017,15 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
   }, [previewVideo, closePreviewModal]);
 
   const readyVideos = useMemo(() => videos.filter((v) => v.has_output), [videos]);
+  const pendingVideos = useMemo(() => videos.filter((v) => !v.has_output), [videos]);
   const completedOutputsCount = readyVideos.length;
   const selectableVideos = useMemo(
-    () => videos.filter((v) => jobByVideoId.get(v.id)?.status !== 'running'),
-    [videos, jobByVideoId]
+    () => readyVideos.filter((v) => jobByVideoId.get(v.id)?.status !== 'running'),
+    [readyVideos, jobByVideoId]
   );
   const selectedDownloadableIds = useMemo(
-    () => videos.filter((v) => selectedVideoIds.has(v.id) && v.has_output).map((v) => v.id),
-    [videos, selectedVideoIds]
+    () => readyVideos.filter((v) => selectedVideoIds.has(v.id) && v.has_output).map((v) => v.id),
+    [readyVideos, selectedVideoIds]
   );
   const selectedDeletableVideos = useMemo(
     () => selectableVideos.filter((v) => selectedVideoIds.has(v.id)),
@@ -1031,7 +1043,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     runningCampaignJobs.length > 0 ||
     queuedCampaignJobs.length > 0 ||
     failedCampaignJobs.length > 0 ||
-    campaign.progres.draft > 0;
+    pendingVideos.length > 0;
   const showQueueBar =
     runningCampaignJobs.length > 0 ||
     queuedCampaignJobs.length > 0 ||
@@ -1042,7 +1054,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     <div ref={containerRef} className="flex-1 flex flex-col gap-4">
       <div className="space-y-4">
         <SectionCard
-        title={`Hasil Video (${videos.length})`}
+        title={`Hasil Video (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
 
@@ -1147,6 +1159,32 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           </div>
         }
       >
+        {/* Explorer Hierarchy Breadcrumb: Produk › Project › Script › Video */}
+        <div
+          data-testid="clipcut-results-breadcrumb"
+          className="mb-3 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-900/50 flex items-center gap-1.5 flex-wrap text-[11px] font-semibold text-slate-600 dark:text-zinc-300"
+        >
+          <span className="inline-flex items-center gap-1 text-[#1677FF] dark:text-sky-400 min-w-0 max-w-[160px] truncate">
+            <Package className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{campaign.nama_produk || campaign.title}</span>
+          </span>
+          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-[#0F1E45] dark:text-white min-w-0 max-w-[180px] truncate">
+            <FolderKanban className="w-3.5 h-3.5 shrink-0 text-slate-500 dark:text-zinc-400" />
+            <span className="truncate">{campaign.title}</span>
+          </span>
+          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-slate-500 dark:text-zinc-400 tabular-nums shrink-0">
+            <FileText className="w-3 h-3 shrink-0" />
+            <span>{videos.length} Skrip</span>
+          </span>
+          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+            <Film className="w-3 h-3 shrink-0" />
+            <span>{completedOutputsCount} Video</span>
+          </span>
+        </div>
+
         {/* Secondary Status Strip (only shown when non-completed items exist to avoid duplicating header count) */}
         {videos.length > 0 && hasSecondaryStatusItems && (
           <div className="mb-3 flex items-center gap-3.5 flex-wrap text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
@@ -1168,11 +1206,20 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                 <span>{failedCampaignJobs.length} Gagal</span>
               </span>
             )}
-            {campaign.progres.draft > 0 && (
-              <span title="Masih berupa draft" className="inline-flex items-center gap-1">
+            {pendingVideos.length > 0 && (
+              <span title="Belum selesai dirender" className="inline-flex items-center gap-1 font-semibold">
                 <FileEdit className="w-3.5 h-3.5 text-slate-400" />
-                <span>{campaign.progres.draft} Draft</span>
+                <span>{pendingVideos.length} Belum selesai</span>
               </span>
+            )}
+            {pendingVideos.length > 0 && !showQueueBar && (
+              <button
+                type="button"
+                onClick={onGoToQueue || onGoToSetup}
+                className={`ml-auto font-bold hover:underline cursor-pointer ${accentTextClass}`}
+              >
+                {onGoToQueue ? 'Buka Antrean →' : 'Kelola Footage →'}
+              </button>
             )}
           </div>
         )}
@@ -1209,6 +1256,16 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {onGoToQueue && (
+                <button
+                  type="button"
+                  data-testid="clipcut-results-open-queue-btn"
+                  onClick={onGoToQueue}
+                  className={`interactive-press min-h-[34px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+                >
+                  <span>Buka Antrean</span>
+                </button>
+              )}
               {queue.status === 'running' ? (
                 <button
                   type="button"
@@ -1299,23 +1356,42 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           </div>
         )}
 
-        {videos.length === 0 ? (
+        {readyVideos.length === 0 ? (
           <div className="py-10 px-4 text-center space-y-3 border border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
             <p className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
-              Belum ada video.
+              {pendingVideos.length > 0
+                ? `${pendingVideos.length} video masih dalam antrean atau belum selesai dirender. Hanya video MP4 yang selesai & siap diputar yang tampil di sini.`
+                : 'Belum ada video selesai.'}
             </p>
-            <button
-              type="button"
-              onClick={onGoToSetup}
-              className={`interactive-press min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${accentPrimaryBtnClass}`}
-            >
-              <Plus className="w-4 h-4" />
-              <span>Masukkan Footage</span>
-            </button>
+            <div className="flex items-center justify-center gap-2 flex-wrap">
+              {pendingVideos.length > 0 && onGoToQueue && (
+                <button
+                  type="button"
+                  data-testid="clipcut-empty-results-open-queue-btn"
+                  onClick={onGoToQueue}
+                  className={`interactive-press min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${accentPrimaryBtnClass}`}
+                >
+                  <Clock className="w-4 h-4" />
+                  <span>Pantau Antrean ({pendingVideos.length})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onGoToSetup}
+                className={`interactive-press min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  pendingVideos.length > 0 && onGoToQueue
+                    ? GLOBAL_THEME_SURFACES.secondaryBtn
+                    : accentPrimaryBtnClass
+                }`}
+              >
+                <Plus className="w-4 h-4" />
+                <span>{pendingVideos.length > 0 ? 'Kelola Footage' : 'Masukkan Footage'}</span>
+              </button>
+            </div>
           </div>
         ) : (
           <div className="divide-y divide-slate-100 dark:divide-zinc-800/90 rounded-2xl border border-slate-200/85 dark:border-zinc-800 bg-white dark:bg-[#141A29]">
-            {videos.map((v, idx) => {
+            {readyVideos.map((v, idx) => {
               const statusMeta = VIDEO_STATUS_META[v.status];
               const job = jobByVideoId.get(v.id);
               const isRunning = job?.status === 'running';
@@ -1450,7 +1526,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                             <button
                               type="button"
                               aria-label="Turunkan urutan"
-                              disabled={idx === videos.length - 1}
+                              disabled={idx === readyVideos.length - 1}
                               onClick={() => void handleMove(idx, 1)}
                               className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-600 dark:text-zinc-300 flex items-center justify-center cursor-pointer disabled:opacity-30"
                             >

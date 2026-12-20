@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   FOLDER_UTAMA,
@@ -34,6 +35,7 @@ import {
   cariBgm,
   deteksiInfoVideo,
   deteksiKapabilitasFfmpeg,
+  durasiFile,
   ensureNormalizedSourceForRender,
   jalankanPerintah,
   jalankanPerintahDenganProgress,
@@ -3718,6 +3720,23 @@ export function buildFastBatchAudioFilter(opts?: {
   return `dynaudnorm=f=150:g=15${loopFade},alimiter=limit=0.95`;
 }
 
+function resolveSegmentCacheDir(folderProyek: string): string {
+  const folderAbs = path.resolve(folderProyek);
+  const parent = path.dirname(folderAbs);
+  if (path.basename(parent) === "videos") {
+    return path.join(path.dirname(parent), "_shared_cache", "potongan");
+  }
+  return path.join(folderAbs, "_cache", "potongan");
+}
+
+function computeSafeSubConcurrency(requestedWorkers: number): number {
+  const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
+  const req = Math.max(1, Math.min(4, Math.round(requestedWorkers || 2)));
+  if (freeMemGb < 1.8) return 1;
+  if (freeMemGb < 3.5) return Math.min(2, req);
+  return Math.max(2, req);
+}
+
 export async function rakitDariRencana(params: {
   rencana: Rencana;
   folderProyek: string;
@@ -3730,6 +3749,12 @@ export async function rakitDariRencana(params: {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
   const namaProyek = rencana.proyek || path.basename(path.resolve(folderProyek));
   const outputAbs = pathOutputProyek(namaProyek, folderProyek, cfg.folder_output, output);
+  const outputDir = path.dirname(outputAbs);
+  fs.mkdirSync(outputDir, { recursive: true });
+  const tmpOutputAbs = path.join(
+    outputDir,
+    `.tmp_${path.basename(outputAbs, ".mp4")}_${process.pid}_${Date.now()}.mp4`
+  );
   const emitProg = (frac01: number, stepLabel: string) => {
     if (!onProgress) return;
     onProgress(Math.max(0, Math.min(100, Math.round(frac01 * 100))), stepLabel);
@@ -3779,7 +3804,8 @@ export async function rakitDariRencana(params: {
     const uniqueSrcPaths = [...new Set(slots.map((s) => path.resolve(s.video_path)))];
     const sourceResolvedMap = new Map<string, { path: string; info: InfoVideo }>();
     let inspectedCount = 0;
-    await jalankanParalelTerbatas(uniqueSrcPaths, 2, async (vp) => {
+    const inspectConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
+    await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
       const rawInfo = await deteksiInfoVideo(vp);
       const norm = await ensureNormalizedSourceForRender(vp, rawInfo, folderProyek, cfg);
       sourceResolvedMap.set(vp, { path: norm.path, info: norm.info });
@@ -3845,7 +3871,7 @@ export async function rakitDariRencana(params: {
     const finalVOutLbl = vOutLbl;
     const willReencodeFinalVideo = Boolean(finalOverlayVf && finalVOutLbl);
 
-    const folderCachePotongan = path.join(folderProyek, "_cache", "potongan");
+    const folderCachePotongan = resolveSegmentCacheDir(folderProyek);
     if (cfg.gunakan_cache && cfg.cache_potongan) {
       fs.mkdirSync(folderCachePotongan, { recursive: true });
     }
@@ -3890,7 +3916,7 @@ export async function rakitDariRencana(params: {
 
     await jalankanParalelTerbatas(
       editorialShots,
-      Math.min(4, Math.max(2, Number(cfg.jumlah_worker_render || 3))),
+      computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2)),
       async (shot, shotPos) => {
         const i = shot.firstIdx;
         const s = slots[i];
@@ -4031,62 +4057,88 @@ export async function rakitDariRencana(params: {
           daftar[shotPos] = path.resolve(cachedPath);
           cacheHit++;
         } else {
-          const outP = path.join(folderTemp, `p${String(shotPos).padStart(3, "0")}.mp4`);
+          const useSegCache = Boolean(cfg.gunakan_cache && cfg.cache_potongan);
+          const outP = useSegCache
+            ? path.join(
+                folderCachePotongan,
+                `.tmp_${key}_${process.pid}_${Date.now()}_${shotPos}.mp4`
+              )
+            : path.join(folderTemp, `p${String(shotPos).padStart(3, "0")}.mp4`);
           const shotSrcSum = shot.slotIndices.reduce(
             (acc, idx) => acc + Number(slots[idx]?.sumber_durasi || slots[idx]?.durasi || 0),
             0
           );
-          await renderPotongan({
-            fileVideo: vp,
-            mulaiSumber: Number(s.sumber_mulai),
-            butuhDetik: butuh,
-            jumlahFrameOverride: slotFrames,
-            faktor: Number(s.faktor_slowmo),
-            focusX,
-            focusY,
-            kecemerlangan,
-            variasiUlang,
-            slotIdx: i,
-            peranAlur: s.peran_alur ?? null,
-            fasePacing: s.fase_pacing ?? null,
-            arahZoom: s.arah_zoom || (i % 2 === 0 ? "out" : "in"),
-            kekuatanZoom: Number(s.kekuatan_zoom || 0),
-            outPath: outP,
-            cfg,
-            infoVideo: iv,
-            transIn,
-            efekLayoutAktif,
-            pipVideoPath,
-            pipStart,
-            roiBox: s.roi_box,
-            brandFocusBox: s.brand_focus_box,
-            lumaAvg: s.luma_avg ?? null,
-            colorContLuma: s.color_continuity_luma_delta ?? 0,
-            colorContWarmth: s.color_continuity_warmth_delta ?? 0,
-            isIntermediate: willReencodeFinalVideo,
-            manualZoom: s.manual_zoom ?? 1,
-            manualPanX: s.manual_pan_x ?? 0.5,
-            manualPanY: s.manual_pan_y ?? 0.5,
-            boomerang: isBoomerangSeg,
-            durasiVideoSumber: Number(
-              (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id))?.durasi ||
-                (Number(s.sumber_mulai) + Math.max(butuh, shotSrcSum))
-            ),
-            cameraMotion: s.camera_motion ?? null,
-            motionSpeed: s.motion_speed ?? null,
-            apexTerdeteksi: Boolean(s.apex_terdeteksi),
-            apexStart: s.apex_start ?? null,
-            apexEnd: s.apex_end ?? null,
-            apexPeakT: s.apex_peak_t ?? null,
-            speedRampAktif: s.speed_ramp_aktif ?? null,
-            jenisBidikan: s.jenis_bidikan ?? null,
-            requiresRoiPunchIn,
-          });
-          if (cfg.gunakan_cache && cfg.cache_potongan) {
-            fs.copyFileSync(outP, cachedPath);
-            daftar[shotPos] = path.resolve(cachedPath);
-          } else {
-            daftar[shotPos] = path.resolve(outP);
+          try {
+            await renderPotongan({
+              fileVideo: vp,
+              mulaiSumber: Number(s.sumber_mulai),
+              butuhDetik: butuh,
+              jumlahFrameOverride: slotFrames,
+              faktor: Number(s.faktor_slowmo),
+              focusX,
+              focusY,
+              kecemerlangan,
+              variasiUlang,
+              slotIdx: i,
+              peranAlur: s.peran_alur ?? null,
+              fasePacing: s.fase_pacing ?? null,
+              arahZoom: s.arah_zoom || (i % 2 === 0 ? "out" : "in"),
+              kekuatanZoom: Number(s.kekuatan_zoom || 0),
+              outPath: outP,
+              cfg,
+              infoVideo: iv,
+              transIn,
+              efekLayoutAktif,
+              pipVideoPath,
+              pipStart,
+              roiBox: s.roi_box,
+              brandFocusBox: s.brand_focus_box,
+              lumaAvg: s.luma_avg ?? null,
+              colorContLuma: s.color_continuity_luma_delta ?? 0,
+              colorContWarmth: s.color_continuity_warmth_delta ?? 0,
+              isIntermediate: willReencodeFinalVideo,
+              manualZoom: s.manual_zoom ?? 1,
+              manualPanX: s.manual_pan_x ?? 0.5,
+              manualPanY: s.manual_pan_y ?? 0.5,
+              boomerang: isBoomerangSeg,
+              durasiVideoSumber: Number(
+                (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id))?.durasi ||
+                  (Number(s.sumber_mulai) + Math.max(butuh, shotSrcSum))
+              ),
+              cameraMotion: s.camera_motion ?? null,
+              motionSpeed: s.motion_speed ?? null,
+              apexTerdeteksi: Boolean(s.apex_terdeteksi),
+              apexStart: s.apex_start ?? null,
+              apexEnd: s.apex_end ?? null,
+              apexPeakT: s.apex_peak_t ?? null,
+              speedRampAktif: s.speed_ramp_aktif ?? null,
+              jenisBidikan: s.jenis_bidikan ?? null,
+              requiresRoiPunchIn,
+            });
+            if (useSegCache) {
+              try {
+                fs.renameSync(outP, cachedPath);
+              } catch {
+                fs.copyFileSync(outP, cachedPath);
+                try {
+                  fs.unlinkSync(outP);
+                } catch {
+                  // ignore cleanup error
+                }
+              }
+              daftar[shotPos] = path.resolve(cachedPath);
+            } else {
+              daftar[shotPos] = path.resolve(outP);
+            }
+          } catch (segErr) {
+            if (useSegCache) {
+              try {
+                if (fs.existsSync(outP)) fs.unlinkSync(outP);
+              } catch {
+                // ignore cleanup error
+              }
+            }
+            throw segErr;
           }
         }
         completedSegs += shot.slotIndices.length;
@@ -4540,7 +4592,7 @@ export async function rakitDariRencana(params: {
       durTotalVideo.toFixed(3),
       "-movflags",
       "+faststart",
-      outputAbs,
+      tmpOutputAbs,
     ];
 
     const runFinalProgressCmd = (args: string[]) =>
@@ -4626,13 +4678,44 @@ export async function rakitDariRencana(params: {
       ]);
     }
 
-    if (!fs.existsSync(outputAbs) || fs.statSync(outputAbs).size < 1024) {
+    let tmpSize = 0;
+    try {
+      tmpSize = fs.statSync(tmpOutputAbs).size;
+    } catch {
+      tmpSize = 0;
+    }
+    if (tmpSize < 1024) {
       throw new Error("File video MP4 hasil render kosong atau gagal ditulis ke disk.");
+    }
+
+    // Verify container integrity before atomically publishing over outputAbs
+    const [probed, probedDur] = await Promise.all([
+      deteksiInfoVideo(tmpOutputAbs),
+      durasiFile(tmpOutputAbs).catch(() => 0),
+    ]);
+    if (!probed || !(probed.lebar > 0 && probed.tinggi > 0) || !(probedDur >= 0.1)) {
+      throw new Error("File video MP4 hasil render tidak valid atau durasi terpotong.");
+    }
+
+    try {
+      fs.renameSync(tmpOutputAbs, outputAbs);
+    } catch {
+      fs.copyFileSync(tmpOutputAbs, outputAbs);
+      try {
+        fs.unlinkSync(tmpOutputAbs);
+      } catch {
+        // ignore temp cleanup error
+      }
     }
 
     emitProg(1, "Video akhir selesai disatukan");
     return { outputPath: outputAbs, cacheHit, totalPotongan: slots.length };
   } finally {
+    try {
+      if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
+    } catch {
+      // ignore temp cleanup error
+    }
     fs.rmSync(folderTemp, { recursive: true, force: true });
   }
 }
@@ -4691,6 +4774,8 @@ export async function eksporFinal(
   options?: {
     skipLoudnessAudit?: boolean;
     skipTwoPassLoudnorm?: boolean;
+    skipAutoQcRepair?: boolean;
+    skipFullFrameScan?: boolean;
     _postQcAttempt?: number;
     _repairedSlots?: number[];
   }
@@ -4734,10 +4819,10 @@ export async function eksporFinal(
     validasiPraRender: preRenderVal,
     repairedSlots: options?._repairedSlots,
     repairAttempts: attempt,
-    skipFullFrameScan: isFast720p,
+    skipFullFrameScan: Boolean(isFast720p || options?.skipFullFrameScan),
   });
 
-  const maxRepairAttempts = isFast720p ? 0 : 1;
+  const maxRepairAttempts = isFast720p || options?.skipAutoQcRepair ? 0 : 1;
   if (attempt < maxRepairAttempts && postQc.criticalSlotIndices.length > 0) {
     const repaired = repairImpactedSlotsForPostQc(rencana, postQc.criticalSlotIndices);
     if (repaired.length > 0) {

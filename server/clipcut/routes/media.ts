@@ -670,6 +670,7 @@ export function createEditorMediaRouter(): Router {
         : null;
       kirimFileMedia(req, res, pVid, downloadName, {
         cacheControl: wantDownload ? "no-store, private" : "private, max-age=300",
+        verifyMp4Header: jenis === "final",
       });
     })
   );
@@ -1367,6 +1368,17 @@ export function createEditorMediaRouter(): Router {
       kirimJson(res, 200, { ok: true });
     })
   );
+
+  router.get("/api/clipcut/health", (_req: Request, res: Response) => {
+    const memMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    kirimJson(res, 200, {
+      ok: true,
+      status: "ready",
+      rss_mb: memMb,
+      uptime_sec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   return router;
 }

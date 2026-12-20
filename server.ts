@@ -2125,7 +2125,9 @@ async function startServer() {
   setClipcutFfmpegMaxConcurrency(
     computeClipcutFfmpegConcurrency(clipcutCfg.jumlah_worker_render)
   );
-  initClipcutQueueWorker(clipcutAppState.folderUtama, clipcutAppState.folderOutput);
+  initClipcutQueueWorker(clipcutAppState.folderUtama, clipcutAppState.folderOutput, {
+    autoResume: true,
+  });
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`[KataKlip] Server running on port ${PORT}`);

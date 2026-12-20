@@ -153,6 +153,80 @@ function getStoredGeminiKeyHeaders(): Record<string, string> {
   }
 }
 
+const CLIPCUT_GET_CACHE_TTL_MS = 1500;
+const clipcutInFlightGets = new Map<string, Promise<any>>();
+const clipcutGetCache = new Map<string, { at: number; data: any }>();
+let clipcutRateLimitUntilMs = 0;
+let clipcutRateLimitStreak = 0;
+
+export function getClipcutRateLimitRemainingMs(): number {
+  return Math.max(0, clipcutRateLimitUntilMs - Date.now());
+}
+
+export function isClipcutRateLimited(): boolean {
+  return Date.now() < clipcutRateLimitUntilMs;
+}
+
+export function isRateLimitError(err: any): boolean {
+  if (!err) return false;
+  if (err.status === 429 || err.isRateLimited === true) return true;
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('rate exceeded') || msg.includes('too many requests') || msg.includes('status 429');
+}
+
+function noteRateLimitResponse(retryAfterHeader: string | null): number {
+  clipcutRateLimitStreak = Math.min(clipcutRateLimitStreak + 1, 5);
+  let delayMs = Math.min(30_000, 3_500 * Math.pow(2, clipcutRateLimitStreak - 1));
+  if (retryAfterHeader) {
+    const asSeconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      delayMs = Math.min(45_000, Math.max(2_000, Math.round(asSeconds * 1000)));
+    }
+  }
+  clipcutRateLimitUntilMs = Math.max(clipcutRateLimitUntilMs, Date.now() + delayMs);
+  return delayMs;
+}
+
+function clearRateLimitStreak(): void {
+  if (clipcutRateLimitStreak > 0 && Date.now() >= clipcutRateLimitUntilMs) {
+    clipcutRateLimitStreak = 0;
+  }
+}
+
+export function invalidateClipcutReadCache(prefix?: string): void {
+  if (!prefix) {
+    clipcutGetCache.clear();
+    return;
+  }
+  for (const key of clipcutGetCache.keys()) {
+    if (key.startsWith(prefix)) {
+      clipcutGetCache.delete(key);
+    }
+  }
+}
+
+export function resetClipcutRateLimitStateForTests(): void {
+  clipcutRateLimitUntilMs = 0;
+  clipcutRateLimitStreak = 0;
+  clipcutInFlightGets.clear();
+  clipcutGetCache.clear();
+}
+
+function buildRateLimitError(retryDelayMs: number): Error & { status: number; isRateLimited: boolean; retryAfterMs: number } {
+  const secs = Math.max(2, Math.ceil(retryDelayMs / 1000));
+  const err = new Error(
+    `Server sedang membatasi permintaan sesaat (Rate limit). Mencoba lagi otomatis dalam ${secs} detik...`
+  ) as Error & { status: number; isRateLimited: boolean; retryAfterMs: number };
+  err.status = 429;
+  err.isRateLimited = true;
+  err.retryAfterMs = retryDelayMs;
+  return err;
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function formatBackendNetworkError(err: any): Error {
   if (isNetworkOrFetchFailure(err)) {
     return new Error(
@@ -164,47 +238,115 @@ function formatBackendNetworkError(err: any): Error {
   return err instanceof Error ? err : new Error(String(err || 'Permintaan gagal.'));
 }
 
-async function requestJson<T>(endpoint: string, init?: RequestInit): Promise<T> {
-  const token = await getClipcutAuthToken();
-  const headers: Record<string, string> = {
-    ...getStoredGeminiKeyHeaders(),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    ...((init?.headers as Record<string, string>) || {}),
-  };
+async function requestJson<T>(
+  endpoint: string,
+  init?: RequestInit,
+  options?: { retryOn429?: number; skipRateLimitGate?: boolean }
+): Promise<T> {
+  const method = String(init?.method || 'GET').toUpperCase();
+  const maxRetries =
+    options?.retryOn429 ?? (method === 'POST' && /import-batch-from-gagaswara|auto-pair|enqueue/.test(endpoint) ? 2 : 0);
 
-  let res: Response;
-  try {
-    res = await fetchApiWithFallback(endpoint, {
-      ...init,
-      headers,
+  if (!options?.skipRateLimitGate && method === 'GET' && isClipcutRateLimited()) {
+    throw buildRateLimitError(getClipcutRateLimitRemainingMs());
+  }
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const token = await getClipcutAuthToken();
+    const headers: Record<string, string> = {
+      ...getStoredGeminiKeyHeaders(),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...((init?.headers as Record<string, string>) || {}),
+    };
+
+    let res: Response;
+    try {
+      res = await fetchApiWithFallback(endpoint, {
+        ...init,
+        headers,
+      });
+    } catch (err: any) {
+      throw formatBackendNetworkError(err);
+    }
+
+    const text = await res.text();
+    const lowerText = text.toLowerCase();
+    const isPlainRateLimit =
+      res.status === 429 ||
+      lowerText.includes('rate exceeded') ||
+      (res.status >= 500 && lowerText.includes('too many requests'));
+
+    if (isPlainRateLimit) {
+      const retryDelayMs = noteRateLimitResponse(res.headers.get('retry-after'));
+      if (attempt < maxRetries) {
+        await waitMs(Math.min(retryDelayMs, 8_000));
+        continue;
+      }
+      throw buildRateLimitError(retryDelayMs);
+    }
+
+    clearRateLimitStreak();
+
+    let data: any;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      if (text.includes('<!doctype html') || text.includes('<html')) {
+        const htmlErr: any = new Error(
+          `Server backend mengembalikan HTML (${res.status}). Pastikan server aktif.`
+        );
+        htmlErr.status = res.status;
+        throw htmlErr;
+      }
+      const parseErr: any = new Error(text || `HTTP ${res.status}`);
+      parseErr.status = res.status;
+      throw parseErr;
+    }
+
+    if (!res.ok) {
+      const err: any = new Error(data?.error || `Permintaan gagal (${res.status})`);
+      err.status = res.status;
+      if (data?.code) err.code = data.code;
+      if (isFfmpegMissingError(err)) {
+        err.code = 'FFMPEG_NOT_AVAILABLE';
+        setRuntimeLocalFallback(
+          'Server tidak memiliki FFmpeg aktif — beralih otomatis ke Mode Lokal Perangkat.'
+        );
+      }
+      throw err;
+    }
+
+    if (method !== 'GET') {
+      invalidateClipcutReadCache('/api/clipcut/');
+    }
+    return data as T;
+  }
+
+  throw buildRateLimitError(getClipcutRateLimitRemainingMs() || 3_500);
+}
+
+function requestJsonGetCached<T>(
+  endpoint: string,
+  ttlMs = CLIPCUT_GET_CACHE_TTL_MS
+): Promise<T> {
+  const cached = clipcutGetCache.get(endpoint);
+  if (cached && Date.now() - cached.at < ttlMs) {
+    return Promise.resolve(cached.data as T);
+  }
+  const existing = clipcutInFlightGets.get(endpoint);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = requestJson<T>(endpoint)
+    .then((data) => {
+      clipcutGetCache.set(endpoint, { at: Date.now(), data });
+      return data;
+    })
+    .finally(() => {
+      clipcutInFlightGets.delete(endpoint);
     });
-  } catch (err: any) {
-    throw formatBackendNetworkError(err);
-  }
-
-  const text = await res.text();
-  let data: any;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    if (text.includes('<!doctype html') || text.includes('<html')) {
-      throw new Error(`Server backend mengembalikan HTML (${res.status}). Pastikan server aktif.`);
-    }
-    throw new Error(text || `HTTP ${res.status}`);
-  }
-  if (!res.ok) {
-    const err: any = new Error(data?.error || `Permintaan gagal (${res.status})`);
-    err.status = res.status;
-    if (data?.code) err.code = data.code;
-    if (isFfmpegMissingError(err)) {
-      err.code = 'FFMPEG_NOT_AVAILABLE';
-      setRuntimeLocalFallback(
-        'Server tidak memiliki FFmpeg aktif — beralih otomatis ke Mode Lokal Perangkat.'
-      );
-    }
-    throw err;
-  }
-  return data as T;
+  clipcutInFlightGets.set(endpoint, promise);
+  return promise;
 }
 
 function postJson<T>(endpoint: string, body?: unknown, init?: RequestInit): Promise<T> {
@@ -608,19 +750,19 @@ export const clipcutApi = {
   listCampaigns: async () =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).listCampaigns()
-      : requestJson<{
+      : requestJsonGetCached<{
           campaigns: CampaignSummary[];
           session: SessionState;
           templates: ProjectTemplate[];
           studio_settings: StudioSettingsInfo['studio_settings'];
           workspace: string;
           output_dir: string;
-        }>('/api/clipcut/campaigns'),
+        }>('/api/clipcut/campaigns', 2500),
 
   listProjectsWithVideos: async () =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).listProjectsWithVideos()
-      : requestJson<ProjectsWithVideosResponse>('/api/clipcut/projects-with-videos'),
+      : requestJsonGetCached<ProjectsWithVideosResponse>('/api/clipcut/projects-with-videos', 2500),
 
   cleanupEmptyDraftProjects: async (excludeCampaignIds: string[] = []) =>
     isLocalClipcutMode()
@@ -659,7 +801,10 @@ export const clipcutApi = {
   getCampaignDetail: async (id: string) =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).getCampaignDetail(id)
-      : requestJson<CampaignDetailResponse>(`/api/clipcut/campaigns/${encodeURIComponent(id)}`),
+      : requestJsonGetCached<CampaignDetailResponse>(
+          `/api/clipcut/campaigns/${encodeURIComponent(id)}`,
+          1500
+        ),
 
   createCampaign: async (payload: Partial<CampaignConfig> & { title: string }) =>
     isLocalClipcutMode()
@@ -1680,7 +1825,7 @@ export const clipcutApi = {
   getQueue: async () =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).getQueue()
-      : requestJson<QueueState>('/api/clipcut/queue'),
+      : requestJsonGetCached<QueueState>('/api/clipcut/queue', 1800),
 
   enqueueCampaign: async (
     campaignId: string,
@@ -1751,6 +1896,10 @@ export const clipcutApi = {
     isLocalClipcutMode()
       ? (await getLocalEngine()).retryQueue()
       : postJson<QueueState>('/api/clipcut/queue/retry'),
+  retryQueueJob: async (jobId: string) =>
+    isLocalClipcutMode()
+      ? (await getLocalEngine()).retryQueueJob(jobId)
+      : postJson<QueueState>(`/api/clipcut/queue/jobs/${encodeURIComponent(jobId)}/retry`),
   clearQueue: async () =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).clearQueue()

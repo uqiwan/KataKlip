@@ -282,7 +282,10 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     zoom_halus: true,
     skala_supersample_zoom: 1.25,
     mode_slowmo: "duplikat",
-    jumlah_worker_render: Math.min(4, Math.max(2, Math.floor(os.cpus().length / 2))),
+    jumlah_worker_render:
+      os.freemem() / (1024 * 1024 * 1024) < 2.2 || (os.cpus()?.length || 1) <= 2
+        ? 1
+        : Math.min(3, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2))),
     cache_potongan: true,
     ambang_adegan: 27.0,
     algoritma: "baru",

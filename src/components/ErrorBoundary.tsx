@@ -5,10 +5,12 @@
 
 import React from 'react';
 import { AlertCircle, RotateCcw } from 'lucide-react';
+import { isDynamicImportError } from '../utils/lazyWithRetry';
 
 interface ErrorBoundaryState {
   hasError: boolean;
   message: string;
+  isChunkError: boolean;
 }
 
 export class ErrorBoundary extends React.Component<
@@ -17,21 +19,27 @@ export class ErrorBoundary extends React.Component<
 > {
   constructor(props: { children: React.ReactNode; onReset?: () => void }) {
     super(props);
-    this.state = { hasError: false, message: '' };
+    this.state = { hasError: false, message: '', isChunkError: false };
   }
 
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     const raw = error instanceof Error ? error.message : String(error || 'Terjadi kesalahan sistem.');
+    const isChunkError = isDynamicImportError(error);
     let readable = raw;
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.error === 'string') {
-        readable = `Akses database memerlukan izin atau sinkronisasi ulang (${parsed.error}).`;
+    if (isChunkError) {
+      readable =
+        'Modul tampilan gagal dimuat sementara. Silakan muat ulang halaman untuk menyegarkan aplikasi.';
+    } else {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed.error === 'string') {
+          readable = `Akses database memerlukan izin atau sinkronisasi ulang (${parsed.error}).`;
+        }
+      } catch {
+        // keep raw message
       }
-    } catch {
-      // keep raw message
     }
-    return { hasError: true, message: readable };
+    return { hasError: true, message: readable, isChunkError };
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo) {
@@ -57,13 +65,17 @@ export class ErrorBoundary extends React.Component<
             <button
               type="button"
               onClick={() => {
-                this.setState({ hasError: false, message: '' });
+                if (this.state.isChunkError && typeof window !== 'undefined') {
+                  window.location.reload();
+                  return;
+                }
+                this.setState({ hasError: false, message: '', isChunkError: false });
                 this.props.onReset?.();
               }}
               className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-[#1677FF] text-white text-xs font-bold hover:bg-[#0958D9] transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Muat Ulang Tampilan</span>
+              <span>{this.state.isChunkError ? 'Muat Ulang Halaman' : 'Muat Ulang Tampilan'}</span>
             </button>
           </div>
         </div>

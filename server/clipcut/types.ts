@@ -396,6 +396,7 @@ export interface InfoProyek {
   strategi_cta?: StrategiCta | null;
   media_roles?: Record<string, MediaRole>;
   larang_pakai_ulang_ketat?: boolean;
+  pairing_policy?: PairingPolicy;
   social_caption?: string | null;
   hashtags?: string[] | null;
   angle?: string | null;
@@ -403,6 +404,7 @@ export interface InfoProyek {
   gagaswara_blueprint?: GagaswaraScriptBlueprint | null;
 }
 
+export type PairingPolicy = "share_pool" | "strict_unique";
 export type FootageMode = "single_per_video" | "multi_demo_detail";
 export type MediaRole = "detail" | "demo" | "umum" | "hybrid";
 export type AssetBucket = "vo" | "detail" | "demo" | "umum" | "bgm";
@@ -627,6 +629,10 @@ export interface SlotRencana {
   must_show_product?: boolean;
   target_duration_sec?: number | null;
   audio_note?: string | null;
+  footage_kurang?: boolean;
+  missing_reason?: string | null;
+  suggested_shot_to_record?: string | null;
+  scene_id?: string | null;
 }
 
 export interface OverlayInfo {
@@ -1126,6 +1132,7 @@ export interface CampaignConfig {
   cta_sfx_preset?: CtaSfxPreset;
   subtitle_aktif: boolean;
   larang_pakai_ulang_ketat: boolean;
+  pairing_policy?: PairingPolicy;
   variasi_strategi_hook?: boolean;
   hook_gaya_teks?: "box_kontras" | "outline";
   hook_animasi_mode?: "instant_pop" | "ketik_cepat" | "statis";

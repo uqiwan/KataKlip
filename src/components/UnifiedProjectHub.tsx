@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   Copy,
@@ -41,6 +42,7 @@ import type { HistorySession, SavedProductProfile } from '../types';
 import type { AppMode, CreatorHistorySession, CreatorProject } from '../types/creator';
 import type {
   ClipcutSourceOrigin,
+  PlatformTarget,
   ProjectWithVideosItem,
   QueueJob,
   VideoUnitSummary,
@@ -409,6 +411,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
 
   const fetchHubData = useCallback(async (isCancelled?: () => boolean) => {
     if (isFetchingRef.current) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     isFetchingRef.current = true;
     try {
       const [projRes, queueRes] = await Promise.all([
@@ -422,7 +425,9 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         setEmptyDraftCount(Number(projRes.empty_draft_count || 0));
       }
       const jobs = Array.isArray(queueRes?.jobs) ? queueRes.jobs : [];
-      setQueueJobs(jobs);
+      if (queueRes) {
+        setQueueJobs(jobs);
+      }
 
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
@@ -433,7 +438,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         pollTimerRef.current = window.setTimeout(() => {
           pollTimerRef.current = null;
           void fetchHubData(isCancelled);
-        }, 2500);
+        }, 4500);
       }
     } finally {
       isFetchingRef.current = false;
@@ -445,10 +450,15 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
 
   useEffect(() => {
     let cancelled = false;
+    let lastFocusRefreshAt = Date.now();
     const isCancelled = () => cancelled;
     void fetchHubData(isCancelled);
 
-    const onFocus = () => void fetchHubData(isCancelled);
+    const onFocus = () => {
+      if (Date.now() - lastFocusRefreshAt < 10_000) return;
+      lastFocusRefreshAt = Date.now();
+      void fetchHubData(isCancelled);
+    };
     window.addEventListener('focus', onFocus);
 
     let unsubLocal: (() => void) | null = null;
@@ -778,6 +788,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
     | {
         kind: 'master_group';
         groupKey: string;
+        mode: 'affiliate' | 'creator';
         product: SavedProductProfile | null;
         title: string;
         category: string;
@@ -810,6 +821,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
       string,
       {
         groupKey: string;
+        mode: 'affiliate' | 'creator';
         product: SavedProductProfile | null;
         title: string;
         category: string;
@@ -819,8 +831,30 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
     const entries: HubDisplayEntry[] = [];
 
     for (const rec of filteredRecords) {
-      if (rec.mode !== 'affiliate') {
-        entries.push({ kind: 'single', record: rec });
+      if (rec.mode === 'creator') {
+        const explicitCreatorPid = rec.campaignItem?.campaign.product_id || '';
+        const rawCreatorName =
+          rec.campaignItem?.campaign.nama_produk || rec.creatorSession?.title || rec.title;
+        const normCreatorName = normalizeProductLookupKey(rawCreatorName);
+        const groupKey = explicitCreatorPid
+          ? `creator-pid:${explicitCreatorPid}`
+          : normCreatorName
+            ? `creator-name:${normCreatorName}`
+            : `creator-rec:${rec.key}`;
+
+        let grp = groupsMap.get(groupKey);
+        if (!grp) {
+          grp = {
+            groupKey,
+            mode: 'creator',
+            product: null,
+            title: rawCreatorName || rec.title,
+            category: rec.subtitle || 'Konten Kreator',
+            batches: [],
+          };
+          groupsMap.set(groupKey, grp);
+        }
+        grp.batches.push(rec);
         continue;
       }
 
@@ -844,6 +878,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
       if (!grp) {
         grp = {
           groupKey,
+          mode: 'affiliate',
           product: matchedProduct,
           title: matchedProduct?.name || rawName || rec.title,
           category: matchedProduct?.category || rec.subtitle || '',
@@ -869,6 +904,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         }
         groupsMap.set(gKey, {
           groupKey: gKey,
+          mode: 'affiliate',
           product: prod,
           title: prod.name,
           category: prod.category,
@@ -878,10 +914,6 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
     }
 
     for (const grp of groupsMap.values()) {
-      if (!grp.product && grp.batches.length === 1) {
-        entries.push({ kind: 'single', record: grp.batches[0] });
-        continue;
-      }
       const maxBatchTs = grp.batches.reduce((mx, b) => Math.max(mx, b.updatedAtMs), 0);
       const updatedAtMs = Math.max(maxBatchTs, grp.product?.updatedAt || 0);
       const isPinned = grp.batches.some((b) => b.isPinned);
@@ -893,6 +925,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
       entries.push({
         kind: 'master_group',
         groupKey: grp.groupKey,
+        mode: grp.mode,
         product: grp.product,
         title: grp.title,
         category: grp.category,
@@ -1037,6 +1070,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         projectName: campaignTitle || campaignId,
         order: video.order || 1,
         rawTitle: activeVer ? `${video.title}_v${activeVer}` : video.title,
+        batchDate: video.rendered_at || Date.now(),
         fallbackId: video.id,
       });
       await downloadValidatedMedia({
@@ -1061,7 +1095,9 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
     if (!camp || downloadingZipId) return;
     setDownloadingZipId(camp.id);
     try {
-      const zipFilename = buildProjectZipFilename(camp.nama_produk || camp.title || camp.id, camp.id);
+      const zipFilename = buildProjectZipFilename(camp.nama_produk || camp.title || camp.id, camp.id, {
+        batchDate: camp.created_at,
+      });
       const { url, filename } = await clipcutApi.prepareAllZipDownload(camp.id, zipFilename);
       await downloadValidatedMedia({
         url,
@@ -1553,7 +1589,8 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             const renderRecordCard = (
               rec: UnifiedProjectRecord,
               nestedInMaster = false,
-              masterTitle?: string
+              masterTitle?: string,
+              batchIndexLabel?: string
             ) => {
               const isCreator = rec.mode === 'creator';
               const camp = rec.campaignItem?.campaign || null;
@@ -1599,6 +1636,19 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
               };
 
               const isSelected = selectedRecordKeys.has(rec.key);
+              const isProjectExpanded = expandedKeys.has(rec.key);
+              const campVideos = rec.campaignItem?.videos || [];
+              const sessionScripts =
+                rec.affiliateSession?.scripts ||
+                (rec.creatorSession
+                  ? [
+                      {
+                        id: rec.creatorSession.id,
+                        title: rec.creatorSession.title,
+                      },
+                    ]
+                  : []);
+              const canExpandTree = campVideos.length > 0 || sessionScripts.length > 0;
 
               return (
                 <article
@@ -1607,7 +1657,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                   onClick={isSelectMode ? () => toggleSelectRecord(rec.key) : undefined}
                   className={`${
                     nestedInMaster
-                      ? `py-2.5 first:pt-1 last:pb-0.5 ${isSelected ? 'bg-blue-50/50 dark:bg-sky-950/25 rounded-xl px-2 -mx-2' : ''}`
+                      ? `py-2 first:pt-1 last:pb-0.5 ${isSelected ? 'bg-blue-50/50 dark:bg-sky-950/25 rounded-xl px-2 -mx-2' : ''}`
                       : `rounded-2xl border p-3 sm:p-3.5 shadow-2xs ${
                           isSelected
                             ? 'border-[#1677FF] dark:border-sky-500 bg-blue-50/45 dark:bg-sky-950/25'
@@ -1615,7 +1665,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                         }`
                   } ${isSelectMode ? 'cursor-pointer transition-colors' : ''}`}
                 >
-                  <div className="flex items-center justify-between gap-2.5">
+                  <div className="flex items-center justify-between gap-2">
                     {isSelectMode && (
                       <input
                         type="checkbox"
@@ -1626,6 +1676,25 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                         onClick={(e) => e.stopPropagation()}
                         className="w-4 h-4 rounded border-slate-300 text-[#1677FF] focus:ring-[#1677FF] cursor-pointer shrink-0"
                       />
+                    )}
+                    {!isSelectMode && canExpandTree && (
+                      <button
+                        type="button"
+                        data-testid={`${testIdPrefix}-expand-tree-${camp?.id || rec.key}`}
+                        aria-label={isProjectExpanded ? 'Tutup daftar skrip & video' : 'Buka daftar skrip & video'}
+                        aria-expanded={isProjectExpanded}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleExpanded(rec.key);
+                        }}
+                        className="w-7 h-7 rounded-lg text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                      >
+                        {isProjectExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </button>
                     )}
                     <div className="min-w-0 flex-1">
                       {isRenaming ? (
@@ -1664,12 +1733,33 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                       ) : (
                         <>
                           <div className="flex items-center gap-1.5 min-w-0">
+                            <FolderKanban
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                isCreator
+                                  ? 'text-violet-600 dark:text-violet-400'
+                                  : 'text-[#1677FF] dark:text-sky-400'
+                              }`}
+                            />
                             {rec.isPinned && (
                               <Pin className="w-3 h-3 text-[#1677FF] dark:text-sky-400 shrink-0" />
+                            )}
+                            {batchIndexLabel && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wide shrink-0 tabular-nums ${
+                                  isCreator
+                                    ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300'
+                                    : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-300'
+                                }`}
+                              >
+                                {batchIndexLabel}
+                              </span>
                             )}
                             <h4 className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white leading-snug truncate">
                               {rec.title}
                             </h4>
+                            <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[9px] font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400 shrink-0">
+                              Project
+                            </span>
                           </div>
                           <div className="mt-0.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums truncate flex items-center gap-1.5">
                             {rec.activeRenderCount > 0 ? (
@@ -1734,6 +1824,171 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* Level 3 (Script) → Level 4 (Video) Explorer Sub-Tree */}
+                  {!isSelectMode && isProjectExpanded && canExpandTree && (
+                    <div
+                      data-testid={`${testIdPrefix}-tree-children-${camp?.id || rec.key}`}
+                      className="mt-2 ml-3.5 pl-3 border-l-2 border-slate-200/80 dark:border-zinc-700/80 space-y-2"
+                    >
+                      {campVideos.length > 0
+                        ? campVideos.map((vid, vIdx) => {
+                            const orderLabel = `S${String(vid.order || vIdx + 1).padStart(2, '0')}`;
+                            const isVideoReady = Boolean(vid.has_output);
+                            const isVideoActive = activeJobsByProyek.has(vid.proyek_key);
+                            const thumbBroken = Boolean(brokenThumbs[vid.proyek_key]);
+                            const verNum = vid.active_version || (vid.output_versions?.length ? vid.output_versions.length : null);
+                            return (
+                              <div
+                                key={vid.id}
+                                className="rounded-xl border border-slate-100 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-zinc-950/45 p-2 space-y-1.5"
+                              >
+                                {/* Level 3: Script Node */}
+                                <div className="flex items-center justify-between gap-2 min-w-0">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <FileText className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />
+                                    <span className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200/80 dark:border-zinc-700 text-[9.5px] font-extrabold text-slate-700 dark:text-zinc-200 tabular-nums shrink-0">
+                                      {orderLabel}
+                                    </span>
+                                    <span className="text-[11px] font-bold text-[#0F1E45] dark:text-zinc-100 truncate">
+                                      {vid.title}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold shrink-0 ${
+                                      isVideoReady
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                        : isVideoActive
+                                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                                          : 'bg-slate-200/70 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
+                                    }`}
+                                  >
+                                    {isVideoReady ? 'Siap' : isVideoActive ? 'Merender' : 'Menunggu'}
+                                  </span>
+                                </div>
+
+                                {/* Level 4: Video Output Leaf */}
+                                <div className="ml-2 pl-2.5 border-l border-slate-300/80 dark:border-zinc-700 flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <button
+                                      type="button"
+                                      disabled={!isVideoReady}
+                                      onClick={() =>
+                                        setQuickPlay({
+                                          campaignId: camp!.id,
+                                          campaignTitle: rec.title,
+                                          sourceOrigin: rec.sourceOrigin,
+                                          video: vid,
+                                        })
+                                      }
+                                      className="relative w-7 h-11 rounded-md overflow-hidden bg-slate-900 border border-slate-200/70 dark:border-zinc-700 shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                                    >
+                                      {isVideoReady && !thumbBroken ? (
+                                        <img
+                                          src={clipcutApi.videoCoverThumbUrl(
+                                            vid.proyek_key,
+                                            `${vid.active_version || ''}_${vid.rendered_at || vid.updated_at}`
+                                          )}
+                                          alt={vid.title}
+                                          loading="lazy"
+                                          onError={() =>
+                                            setBrokenThumbs((prev) => ({ ...prev, [vid.proyek_key]: true }))
+                                          }
+                                          className="w-full h-full object-cover"
+                                        />
+                                      ) : (
+                                        <div className="w-full h-full flex items-center justify-center">
+                                          <Film className="w-3 h-3 text-slate-500" />
+                                        </div>
+                                      )}
+                                    </button>
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-700 dark:text-zinc-200 truncate">
+                                        <Video className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                        <span className="truncate">
+                                          {isVideoReady ? `Video Output${verNum ? ` · V${verNum}` : ''}` : 'Belum dirender'}
+                                        </span>
+                                      </div>
+                                      <p className="text-[10px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
+                                        {vid.vo_durasi ? `${Math.round(vid.vo_durasi)} dtk` : 'Durasi otomatis'}
+                                        {(vid.output_versions?.length || 0) > 1
+                                          ? ` · ${vid.output_versions!.length} versi`
+                                          : ''}
+                                      </p>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {isVideoReady && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          title="Putar video"
+                                          onClick={() =>
+                                            setQuickPlay({
+                                              campaignId: camp!.id,
+                                              campaignTitle: rec.title,
+                                              sourceOrigin: rec.sourceOrigin,
+                                              video: vid,
+                                            })
+                                          }
+                                          className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
+                                        >
+                                          <Play className="w-3 h-3 fill-current" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          title="Unduh MP4"
+                                          disabled={downloadingKey === vid.proyek_key}
+                                          onClick={() => void handleDownloadVideo(camp!.id, rec.title, vid)}
+                                          className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer disabled:opacity-45"
+                                        >
+                                          {downloadingKey === vid.proyek_key ? (
+                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                          ) : (
+                                            <Download className="w-3 h-3" />
+                                          )}
+                                        </button>
+                                      </>
+                                    )}
+                                    {onOpenClipcutVideo && camp && (
+                                      <button
+                                        type="button"
+                                        title="Edit di Studio Video"
+                                        onClick={() => {
+                                          onCloseOverlay?.();
+                                          onOpenClipcutVideo(camp.id, vid.id, 'editor', rec.sourceOrigin);
+                                        }}
+                                        className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[#1677FF] dark:text-sky-400 hover:bg-blue-50 dark:hover:bg-sky-950/40 flex items-center justify-center cursor-pointer"
+                                      >
+                                        <Edit3 className="w-3 h-3" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })
+                        : sessionScripts.map((sc, sIdx) => (
+                            <div
+                              key={sc.id || sIdx}
+                              className="rounded-lg border border-slate-100 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                <span className="text-[10px] font-bold text-slate-500 tabular-nums shrink-0">
+                                  S{String(sIdx + 1).padStart(2, '0')}
+                                </span>
+                                <span className="text-[11px] font-semibold text-slate-700 dark:text-zinc-200 truncate">
+                                  {sc.title || `Skrip ${sIdx + 1}`}
+                                </span>
+                              </div>
+                              <span className="text-[9.5px] font-semibold text-slate-400 shrink-0">
+                                Draf Skrip
+                              </span>
+                            </div>
+                          ))}
+                    </div>
+                  )}
                 </article>
               );
             };
@@ -1747,13 +2002,61 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                 ? `data:${coverPhoto.mimeType};base64,${coverPhoto.base64Data}`
                 : null;
               const isCollapsed = collapsedMasterKeys.has(entry.groupKey);
+              const isCreatorGroup = entry.mode === 'creator';
+              const totalScripts = entry.batches.reduce((acc, b) => acc + Math.max(b.scriptCount, b.totalVideos), 0);
               const productMeta = [
-                `${entry.batches.length} Proyek`,
+                `${entry.batches.length} Batch`,
+                totalScripts > 0 ? `${totalScripts} Skrip` : null,
                 entry.totalVideos > 0 ? `${entry.readyCount}/${entry.totalVideos} Video` : null,
                 entry.updatedAtMs > 0 ? formatRelativeDate(entry.updatedAtMs) : null,
               ]
                 .filter(Boolean)
                 .join(' · ');
+
+              const buildSafeProductProfile = (): SavedProductProfile | null => {
+                if (entry.product) return entry.product;
+                if (isCreatorGroup || entry.batches.length === 0) return null;
+                const latestBatch = entry.batches[0];
+                const camp = latestBatch.campaignItem?.campaign;
+                const sess = latestBatch.affiliateSession;
+                const fallbackProductId =
+                  camp?.product_id ||
+                  sess?.productId ||
+                  `legacy_${slugifyProjectKey(entry.title || entry.groupKey)}`;
+                return {
+                  productId: fallbackProductId,
+                  name: entry.title || camp?.nama_produk || sess?.productName || 'Produk',
+                  category: entry.category || '',
+                  productBrief: sess?.productBrief || {
+                    name: entry.title || 'Produk',
+                    category: entry.category || '',
+                    description: '',
+                    features: [],
+                    benefits: [],
+                    audience: '',
+                    painPoints: [],
+                    restrictions: [],
+                    sources: [],
+                    conflicts: [],
+                    verifiedFacts: [],
+                    platform: 'TikTok',
+                  },
+                  photos: [],
+                  defaultSettings: {
+                    platform: (camp?.platform_target || 'tiktok') as PlatformTarget,
+                  },
+                  createdAt: latestBatch.updatedAtMs || Date.now(),
+                  updatedAt: entry.updatedAtMs || Date.now(),
+                };
+              };
+
+              const batchTargetProduct = buildSafeProductProfile();
+              const chronologicalOrder = [...entry.batches]
+                .sort((a, b) => a.updatedAtMs - b.updatedAtMs)
+                .reduce((map, rec, idx) => {
+                  map.set(rec.key, idx + 1);
+                  return map;
+                }, new Map<string, number>());
 
               return (
                 <section
@@ -1761,7 +2064,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                   data-testid={`${testIdPrefix}-master-product-${entry.product?.productId || entry.groupKey}`}
                   className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900/65 p-3 sm:p-3.5 space-y-2.5 shadow-2xs"
                 >
-                  {/* Level 1: Product Header */}
+                  {/* Level 1: Product / Topic Root Node */}
                   <div className="flex items-center justify-between gap-2.5">
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
                       {thumbSrc ? (
@@ -1772,14 +2075,31 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                           className="w-10 h-10 rounded-xl object-cover border border-slate-200 dark:border-zinc-700 shrink-0 bg-slate-100 dark:bg-zinc-800"
                         />
                       ) : (
-                        <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-400 flex items-center justify-center shrink-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                            isCreatorGroup
+                              ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400'
+                              : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-400'
+                          }`}
+                        >
                           <Package className="w-4.5 h-4.5" />
                         </div>
                       )}
                       <div className="min-w-0 flex-1">
-                        <h3 className="text-xs sm:text-sm font-extrabold text-[#0F1E45] dark:text-white leading-snug truncate">
-                          {entry.title}
-                        </h3>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <h3 className="text-xs sm:text-sm font-extrabold text-[#0F1E45] dark:text-white leading-snug truncate">
+                            {entry.title}
+                          </h3>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wide shrink-0 ${
+                              isCreatorGroup
+                                ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300'
+                                : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-300'
+                            }`}
+                          >
+                            {isCreatorGroup ? 'Topik' : 'Produk'}
+                          </span>
+                        </div>
                         <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums truncate mt-0.5">
                           {productMeta}
                         </p>
@@ -1787,24 +2107,24 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {entry.product && onStartNewBatchFromProduct && (
+                      {batchTargetProduct && onStartNewBatchFromProduct && (
                         <button
                           type="button"
-                          data-testid={`${testIdPrefix}-new-batch-${entry.product.productId}`}
+                          data-testid={`${testIdPrefix}-new-batch-${batchTargetProduct.productId}`}
                           onClick={() => {
                             onCloseOverlay?.();
-                            onStartNewBatchFromProduct(entry.product!);
+                            onStartNewBatchFromProduct(batchTargetProduct);
                           }}
                           className="h-8 px-2.5 rounded-lg bg-[#1677FF] hover:bg-[#1262D6] text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
                         >
                           <Plus className="w-3.5 h-3.5 shrink-0" />
-                          <span>Proyek Baru</span>
+                          <span>Buat Batch Baru</span>
                         </button>
                       )}
                       {entry.batches.length > 0 && (
                         <button
                           type="button"
-                          aria-label={isCollapsed ? 'Tampilkan proyek' : 'Sembunyikan proyek'}
+                          aria-label={isCollapsed ? 'Tampilkan batch' : 'Sembunyikan batch'}
                           onClick={() => toggleMasterCollapsed(entry.groupKey)}
                           className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 flex items-center justify-center cursor-pointer hover:bg-slate-50"
                         >
@@ -1828,10 +2148,13 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                     </div>
                   </div>
 
-                  {/* Level 2: Clean Divider List of Projects under Product */}
+                  {/* Level 2: Clean Divider List of Batches under Product/Topic */}
                   {!isCollapsed && entry.batches.length > 0 && (
                     <div className="pt-1.5 border-t border-slate-100 dark:border-zinc-800 divide-y divide-slate-100 dark:divide-zinc-800/80">
-                      {entry.batches.map((b) => renderRecordCard(b, true, entry.title))}
+                      {entry.batches.map((b) => {
+                        const batchNum = chronologicalOrder.get(b.key) || 1;
+                        return renderRecordCard(b, true, entry.title, `Batch ${batchNum}`);
+                      })}
                     </div>
                   )}
                 </section>

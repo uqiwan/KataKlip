@@ -1422,12 +1422,28 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const panduanVisualPreflight = rencana?.ringkasan?.panduan_visual_preflight as
     | PanduanVisualPreflightReport
     | undefined;
-  const isWeakSlot = Boolean((hasSlotScore && slotScore! < 70) || selectedSlot?.unmatched_visual_gap);
+  const isWeakSlot = Boolean(
+    (hasSlotScore && slotScore! < 70) ||
+      selectedSlot?.unmatched_visual_gap ||
+      selectedSlot?.footage_kurang
+  );
+  const missingSlotIndices = useMemo(
+    () =>
+      (rencana?.slot || [])
+        .map((sl, idx) =>
+          sl.footage_kurang || sl.unmatched_visual_gap || sl.anchor_status === 'perlu_perbaikan'
+            ? idx
+            : -1
+        )
+        .filter((idx) => idx >= 0),
+    [rencana?.slot]
+  );
   const hasSceneInfo = Boolean(hasSlotScore || missingHints.length > 0 || dualNeedsAction || selectedSlot);
   const hasQcDiagnostics = Boolean(
-    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight
+    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0
   );
   const infoText =
+    selectedSlot?.missing_reason ||
     (selectedSlot?.unmatched_visual_gap && selectedSlot?.gap_hint) ||
     (dualNeedsAction && dualVal?.pesan?.[0]) ||
     selectedSlot?.catatan_bukti ||
@@ -1818,13 +1834,30 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
               </div>
             )}
 
+            {selectedSlot?.footage_kurang && (
+              <div className="px-2 py-1 rounded-lg bg-rose-500/20 border border-rose-400/35 text-rose-200 text-[10px] font-bold">
+                Footage Kurang · Belum Sesuai Struktur
+              </div>
+            )}
+
             <p
               className={`text-[11px] leading-relaxed ${
-                dualNeedsAction ? 'text-amber-200 font-semibold' : 'text-zinc-300'
+                selectedSlot?.footage_kurang
+                  ? 'text-rose-200 font-semibold'
+                  : dualNeedsAction
+                    ? 'text-amber-200 font-semibold'
+                    : 'text-zinc-300'
               }`}
             >
               {infoText}
             </p>
+
+            {selectedSlot?.suggested_shot_to_record && (
+              <p className="text-[10px] leading-snug text-amber-200/90 bg-amber-500/10 border border-amber-400/20 rounded-lg p-2">
+                <span className="font-bold">Saran rekaman:</span>{' '}
+                {selectedSlot.suggested_shot_to_record}
+              </p>
+            )}
 
             {isWeakSlot && selectedSlot && (
               <button
@@ -1858,6 +1891,21 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                 </span>
               )}
             </div>
+
+            {missingSlotIndices.length > 0 && (
+              <button
+                type="button"
+                data-testid="clipcut-jump-missing-slot"
+                onClick={() => {
+                  const curPos = missingSlotIndices.indexOf(selectedSlotIdx ?? -1);
+                  const nextIdx = missingSlotIndices[(curPos + 1) % missingSlotIndices.length];
+                  onSelectSlot(nextIdx);
+                }}
+                className="w-full h-8 px-2.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/35 text-rose-200 text-[10px] font-extrabold cursor-pointer transition-colors text-center"
+              >
+                Slot Kurang / Perlu Cek ({missingSlotIndices.length}) · Loncat
+              </button>
+            )}
 
             <div className="space-y-1.5 text-[11px]">
               {typeof dim?.keutuhan_kalimat === 'number' && (

@@ -18,12 +18,13 @@ import type {
   BlueprintSyncAudit,
   PanduanVisualPreflightReport,
 } from '../../../shared/clipcutBlueprintSync';
-import type { SlotRencana } from '../../types/clipcut';
+import type { SlotRencana, Stage4BlueprintSummary } from '../../types/clipcut';
 
 interface BlueprintSyncPanelProps {
   preflight?: PanduanVisualPreflightReport | null;
   audit?: BlueprintSyncAudit | null;
   slots?: SlotRencana[];
+  stage4Summary?: Stage4BlueprintSummary | null;
   defaultExpanded?: boolean;
   compact?: boolean;
   title?: string;
@@ -33,13 +34,14 @@ export const BlueprintSyncPanel: React.FC<BlueprintSyncPanelProps> = ({
   preflight,
   audit,
   slots,
+  stage4Summary,
   defaultExpanded = false,
   compact = false,
   title = 'Sinkronisasi Tahap 4 → 5',
 }) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
-  if (!preflight && !audit && !(slots && slots.length > 0)) {
+  if (!preflight && !audit && !(slots && slots.length > 0) && !stage4Summary) {
     return null;
   }
 
@@ -186,6 +188,57 @@ export const BlueprintSyncPanel: React.FC<BlueprintSyncPanelProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            </div>
+          )}
+
+          {stage4Summary && stage4Summary.segments.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                <span>
+                  Panduan Visual Tahap 4
+                  {stage4Summary.structure_name ? ` · ${stage4Summary.structure_name}` : ''}
+                </span>
+                <span className="tabular-nums">{stage4Summary.segments.length} segmen</span>
+              </div>
+              <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                {stage4Summary.segments.map((seg, idx) => (
+                  <div
+                    key={`${seg.name}-${idx}`}
+                    className="rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-2 py-1.5 space-y-0.5 text-[10px]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-indigo-300 truncate">
+                        #{idx + 1} · {seg.name}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {seg.required_shot_type && (
+                          <span className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-300 text-[9px] font-bold">
+                            {seg.required_shot_type}
+                          </span>
+                        )}
+                        {seg.target_energy && (
+                          <span className="px-1 py-0.5 rounded bg-indigo-500/20 text-indigo-200 text-[9px] font-bold uppercase">
+                            {seg.target_energy}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {seg.visual_direction && (
+                      <p className="text-zinc-300 leading-snug">{seg.visual_direction}</p>
+                    )}
+                    {seg.overlay_text && (
+                      <p className="text-amber-300/90 truncate" title={seg.overlay_text}>
+                        Overlay: “{seg.overlay_text}”
+                      </p>
+                    )}
+                    {seg.audio_note && (
+                      <p className="text-zinc-400 truncate" title={seg.audio_note}>
+                        Audio: {seg.audio_note}
+                      </p>
+                    )}
+                  </div>
+                ))}
               </div>
             </div>
           )}

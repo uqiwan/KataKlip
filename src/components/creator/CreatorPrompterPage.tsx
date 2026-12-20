@@ -29,6 +29,7 @@ import { buildCreatorProductionNotesSummary } from '../../utils/creatorProductio
 import { validateCreatorScriptOutput } from '../../utils/creatorScriptEngine';
 import { buildDownloadVideoStem } from '../../../shared/scriptNaming';
 import { getConceptDisplayTitle, ScriptCard } from '../ScriptCard';
+import { BatchVoReadinessBanner, type BatchVoIssuesState } from '../BatchVoReadinessBanner';
 import { GLOBAL_THEME_SURFACES } from '../../utils/globalDesignTokens';
 
 interface CreatorPrompterPageProps {
@@ -67,6 +68,8 @@ interface CreatorPrompterPageProps {
   batchClipCutProgress?: BatchClipCutProgress | null;
   onCancelBatchClipCut?: () => void;
   voCacheRefreshToken?: number;
+  batchVoIssues?: BatchVoIssuesState | null;
+  onDismissBatchVoIssues?: () => void;
 }
 
 export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
@@ -101,6 +104,8 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
   batchClipCutProgress = null,
   onCancelBatchClipCut,
   voCacheRefreshToken = 0,
+  batchVoIssues = null,
+  onDismissBatchVoIssues,
 }) => {
   // 1 outer grouped dropdown (default closed -> 1 compact line) + 3 closed-by-default sub-dropdowns
   const [isGroupOpen, setIsGroupOpen] = useState(false);
@@ -215,8 +220,25 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
     project.scriptVersions.findIndex((ver) => ver.id === activeVersion?.id)
   );
 
+  const scopedBatchVoIssues =
+    batchVoIssues &&
+    batchVoIssues.scope === 'creator' &&
+    batchVoIssues.projectKey === project.projectId &&
+    batchVoIssues.total === project.scriptVersions.length
+      ? batchVoIssues
+      : null;
+
   return (
     <div className="animate-in fade-in duration-150 space-y-3 sm:space-y-3.5 pb-4 lg:pb-0">
+      {scopedBatchVoIssues && onBatchSendToClipCut && (
+        <BatchVoReadinessBanner
+          issues={scopedBatchVoIssues}
+          isRetrying={isSendingToClipCut || Boolean(batchClipCutProgress)}
+          onRetryFailed={() => onBatchSendToClipCut(project)}
+          onDismiss={() => onDismissBatchVoIssues?.()}
+        />
+      )}
+
       {/* 2. Kartu Skrip Final — Narasi lisan bersih langsung tampil */}
       <div className="space-y-4">
         {scriptItems.map((script, idx) => (
@@ -292,6 +314,15 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
               clipCutProgress={batchClipCutProgress}
               onCancelClipCut={onCancelBatchClipCut}
               voCacheRefreshToken={voCacheRefreshToken}
+              batchVoReadiness={
+                scopedBatchVoIssues
+                  ? {
+                      readyCount: scopedBatchVoIssues.readyCount,
+                      total: scopedBatchVoIssues.total,
+                      failedCount: scopedBatchVoIssues.failedItems.length,
+                    }
+                  : null
+              }
             />
           </div>
         ))}

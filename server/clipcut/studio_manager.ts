@@ -70,6 +70,7 @@ import type {
   MultiPlatformExportItem,
   MultiPlatformExportResult,
   OutputNamingFormat,
+  PairingPolicy,
   PlatformTarget,
   ProjectLedger,
   ProjectTemplate,
@@ -204,7 +205,10 @@ export function defaultStudioSettings(): StudioSettings {
   return {
     output_naming_format: "product_title",
     render_quality_preset: "cepat_720p",
-    jumlah_worker_render: Math.min(4, Math.max(2, Math.floor(os.cpus().length / 2))),
+    jumlah_worker_render:
+      os.freemem() / (1024 * 1024 * 1024) < 2.2 || (os.cpus()?.length || 1) <= 2
+        ? 1
+        : Math.min(3, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2))),
     brand_kit: defaultBrandKit(),
   };
 }
@@ -1032,7 +1036,16 @@ function writeVideoProyekJson(
       ? { comment_starters: bp.comment_starters }
       : {}),
     bahasa: "id",
-    larang_pakai_ulang_ketat: campCfg.larang_pakai_ulang_ketat !== false,
+    larang_pakai_ulang_ketat:
+      campCfg.pairing_policy !== undefined
+        ? campCfg.pairing_policy === "strict_unique"
+        : Boolean(campCfg.larang_pakai_ulang_ketat),
+    pairing_policy:
+      campCfg.pairing_policy === "strict_unique" || campCfg.pairing_policy === "share_pool"
+        ? campCfg.pairing_policy
+        : campCfg.larang_pakai_ulang_ketat
+          ? "strict_unique"
+          : "share_pool",
     media_roles: mediaRoles,
     pengaturan: {
       platform_target: campCfg.platform_target || "universal",
@@ -1155,6 +1168,8 @@ export function createCampaign(
     efek_spotlight_bukti?: boolean;
     custom_preset_id?: string;
     footage_mode?: FootageMode;
+    pairing_policy?: PairingPolicy;
+    larang_pakai_ulang_ketat?: boolean;
     gagaswara_project_id?: string;
     product_id?: string;
     source_origin?: "gagaswara_affiliate" | "gagaswara_creator" | "manual";
@@ -1208,7 +1223,20 @@ export function createCampaign(
     subtitle_aktif: Boolean(params.subtitle_aktif),
     progress_bar_aktif: params.progress_bar_aktif !== false,
     proof_callout_aktif: params.proof_callout_aktif !== false,
-    larang_pakai_ulang_ketat: true,
+    pairing_policy:
+      params.pairing_policy === "strict_unique" || params.pairing_policy === "share_pool"
+        ? params.pairing_policy
+        : params.larang_pakai_ulang_ketat !== undefined
+          ? params.larang_pakai_ulang_ketat
+            ? "strict_unique"
+            : "share_pool"
+          : "share_pool",
+    larang_pakai_ulang_ketat:
+      params.pairing_policy !== undefined
+        ? params.pairing_policy === "strict_unique"
+        : params.larang_pakai_ulang_ketat !== undefined
+          ? Boolean(params.larang_pakai_ulang_ketat)
+          : false,
     variasi_strategi_hook: params.variasi_strategi_hook !== false,
     hook_gaya_teks: params.hook_gaya_teks || bk?.hook_gaya_teks || gayaDef?.hook_gaya_teks || "box_kontras",
     hook_animasi_mode: params.hook_animasi_mode || bk?.hook_animasi_mode || gayaDef?.hook_animasi_mode || "instant_pop",
@@ -1306,6 +1334,11 @@ export function updateCampaign(
   if (cleanPatch.pacing_speed_lift !== undefined) {
     const p = Number(cleanPatch.pacing_speed_lift);
     cleanPatch.pacing_speed_lift = Number.isFinite(p) ? Math.max(1.0, Math.min(1.25, p)) : cfg.pacing_speed_lift;
+  }
+  if (cleanPatch.pairing_policy !== undefined) {
+    cleanPatch.larang_pakai_ulang_ketat = cleanPatch.pairing_policy === "strict_unique";
+  } else if (cleanPatch.larang_pakai_ulang_ketat !== undefined) {
+    cleanPatch.pairing_policy = cleanPatch.larang_pakai_ulang_ketat ? "strict_unique" : "share_pool";
   }
   const updated: CampaignConfig = {
     ...cfg,
@@ -2761,6 +2794,28 @@ export function deleteBankBahanAsset(
       `Bahan '${entry.filename}' sudah selesai dirender permanen dan tidak dapat dihapus dari Stok Bahan.`
     );
   }
+  // Guard deletion if footage is still referenced as a shared master by any VideoUnit
+  const vRoot = path.join(cDir, "videos");
+  if (fs.existsSync(vRoot)) {
+    const referencingVideos: string[] = [];
+    for (const vid of fs.readdirSync(vRoot)) {
+      const vMetaPath = path.join(vRoot, vid, "meta.json");
+      if (!fs.existsSync(vMetaPath)) continue;
+      try {
+        const vm = JSON.parse(fs.readFileSync(vMetaPath, "utf8"));
+        if (Array.isArray(vm.shared_entry_ids) && vm.shared_entry_ids.includes(entry.id)) {
+          referencingVideos.push(vm.title || vid);
+        }
+      } catch {
+        // ignore corrupt meta
+      }
+    }
+    if (referencingVideos.length > 0) {
+      throw new Error(
+        `Bahan '${entry.filename}' sedang dipakai bersama oleh ${referencingVideos.length} video (${referencingVideos.slice(0, 2).join(", ")}). Hapus atau lepas referensi video terkait terlebih dahulu.`
+      );
+    }
+  }
   if (entry.status === "reserved") {
     const inVid = detachEntryFromDraftVideo(cDir, entry);
     if (inVid && fs.existsSync(inVid)) {
@@ -3245,7 +3300,9 @@ export function previewAutoPair(
       .sort((a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true }))
   );
 
-  const strictUniquePerScript = campDefaults?.larang_pakai_ulang_ketat !== false;
+  const strictUniquePerScript =
+    campDefaults?.pairing_policy === "strict_unique" ||
+    (campDefaults?.pairing_policy === undefined && campDefaults?.larang_pakai_ulang_ketat === true);
   const hybridPool = umumPool.filter((e) => e.media_role === "hybrid");
   const pureUmumPool = umumPool.filter((e) => e.media_role !== "hybrid");
   const totalFootageAvail = detailPool.length + demoPool.length + umumPool.length;
@@ -3306,7 +3363,11 @@ export function previewAutoPair(
         });
       }
 
-      if (siapDibuat.length > 0 && singleQueue.length > 0) {
+      if (
+        siapDibuat.length > 0 &&
+        singleQueue.length > 0 &&
+        ownedCount >= combinedVoCandidates.length
+      ) {
         let progressMade = true;
         while (singleQueue.length > 0 && progressMade) {
           progressMade = false;
@@ -3378,6 +3439,28 @@ export function previewAutoPair(
               ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
               : {}),
           });
+        }
+      }
+
+      if (!strictUniquePerScript) {
+        // In share_pool mode, mark any master referenced by >= 2 scripts as shared
+        // so the original file stays intact inside _bank_bahan (hardlink/copy only).
+        const useCounts = new Map<string, number>();
+        for (const item of siapDibuat) {
+          for (const e of [...item.detail, ...item.demo, ...item.umum]) {
+            useCounts.set(e.id, (useCounts.get(e.id) || 0) + 1);
+          }
+        }
+        for (const item of siapDibuat) {
+          const sharedIds = [...item.detail, ...item.demo, ...item.umum]
+            .filter((e) => (useCounts.get(e.id) || 0) > 1)
+            .map((e) => e.id);
+          if (sharedIds.length > 0) {
+            item.shared_entry_ids = Array.from(new Set([...(item.shared_entry_ids || []), ...sharedIds]));
+            if (item.pairing_strategy === "single_shot") {
+              item.pairing_strategy = "shared_master_slice";
+            }
+          }
         }
       }
 
@@ -3459,8 +3542,8 @@ export function previewAutoPair(
       detWork.splice(0, reqDet);
       demWork.splice(0, reqDem);
 
-      // Only absorb surplus clips into earlier scripts if enough remain for upcoming VOs
-      const remainingVos = Math.max(0, targetCount - i - 1);
+      // Only absorb surplus clips into earlier scripts if enough remain for all upcoming VOs
+      const remainingVos = Math.max(0, combinedVoCandidates.length - i - 1);
       const sumDur = () =>
         [...pickedDetail, ...pickedDemo, ...pickedUmum].reduce(
           (s, x) => s + Number(x.durasi || 4),
@@ -3508,6 +3591,25 @@ export function previewAutoPair(
           ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
           : {}),
       });
+    }
+    if (!strictUniquePerScript) {
+      const useCounts = new Map<string, number>();
+      for (const item of siapDibuat) {
+        for (const e of [...item.detail, ...item.demo, ...item.umum]) {
+          useCounts.set(e.id, (useCounts.get(e.id) || 0) + 1);
+        }
+      }
+      for (const item of siapDibuat) {
+        const sharedIds = [...item.detail, ...item.demo, ...item.umum]
+          .filter((e) => (useCounts.get(e.id) || 0) > 1)
+          .map((e) => e.id);
+        if (sharedIds.length > 0) {
+          item.shared_entry_ids = Array.from(new Set([...(item.shared_entry_ids || []), ...sharedIds]));
+          if (item.pairing_strategy === "balanced_demo_detail" && siapDibuat.length > 1) {
+            item.pairing_strategy = "shared_master_slice";
+          }
+        }
+      }
     }
     if (siapDibuat.some((it) => (it.shared_entry_ids?.length || 0) > 0)) {
       finalizeSliceMetadata(siapDibuat);
@@ -3590,40 +3692,48 @@ export function previewAutoPair(
           }
         }
       } else {
-        // Opt-out mode: allocate 1 Demo + 1 Detail first, falling back to shared_master_slice
-        for (const p of plans) {
-          if (demQ.length > 0) {
-            addClipToPlan(p, demQ.shift()!);
-          } else if (umQ.length > 0) {
-            addClipToPlan(p, umQ.shift()!);
+        // share_pool mode: give every script access to the combined Scene Library (demo + detail + umum)
+        // so all N scripts produce N distinct videos drawing from both demo & detail angles.
+        const maxPerPlanPool = 12;
+        const shareDemo = demoPool.slice(0, maxPerPlanPool);
+        const shareDetail = detailPool.slice(0, maxPerPlanPool);
+        const shareUmum = [...pureUmumPool, ...hybridPool].slice(0, maxPerPlanPool);
+        const totalSharedPool = shareDemo.length + shareDetail.length + shareUmum.length;
+
+        if (totalSharedPool <= maxPerPlanPool) {
+          for (const p of plans) {
+            const seenInPlan = new Set<string>();
+            for (const c of [...shareDemo, ...shareDetail, ...shareUmum]) {
+              if (seenInPlan.has(c.id)) continue;
+              seenInPlan.add(c.id);
+              addClipToPlan(p, c, plans.length > 1);
+            }
+          }
+        } else {
+          // Larger library: give each script a balanced rotated slice combining demo + detail + umum
+          for (let pi = 0; pi < plans.length; pi++) {
+            const p = plans[pi];
+            const takeFrom = (arr: LedgerEntry[], count: number) => {
+              if (arr.length === 0) return;
+              const n = Math.min(arr.length, count);
+              for (let k = 0; k < n; k++) {
+                addClipToPlan(p, arr[(pi + k) % arr.length], plans.length > 1);
+              }
+            };
+            takeFrom(shareDemo, 3);
+            takeFrom(shareDetail, 3);
+            takeFrom(shareUmum, 2);
           }
         }
-        for (const p of plans) {
-          if (detQ.length > 0) {
-            addClipToPlan(p, detQ.shift()!);
-          } else if (umQ.length > 0) {
-            addClipToPlan(p, umQ.shift()!);
-          }
-        }
-        let masterCursor = 0;
-        for (const p of plans) {
-          if (p.detail.length + p.demo.length + p.umum.length > 0) continue;
-          if (demQ.length > 0) {
-            addClipToPlan(p, demQ.shift()!);
-          } else if (detQ.length > 0) {
-            addClipToPlan(p, detQ.shift()!);
-          } else if (umQ.length > 0) {
-            addClipToPlan(p, umQ.shift()!);
-          } else {
-            const master = allMasters[masterCursor % allMasters.length];
-            masterCursor++;
-            addClipToPlan(p, master, true);
-          }
-        }
+        // Drain queues so Pass 3 does not duplicate clips already assigned
+        detQ.length = 0;
+        demQ.length = 0;
+        umQ.length = 0;
       }
 
-      // Pass 3: Evenly distribute surplus clips across scripts still below balanced role or duration
-      let progressMade = true;
+      // Pass 3: Evenly distribute surplus clips only when no other scripts are still waiting for footage
+      const hasWaitingVosBeyondPlans = combinedVoCandidates.length > readyCount;
+      let progressMade = !hasWaitingVosBeyondPlans;
       while (detQ.length + demQ.length + umQ.length > 0 && progressMade) {
         progressMade = false;
         const sortedIdx = plans

@@ -96,6 +96,7 @@ import {
   expandSharedSemanticTokens,
 } from "../../src/utils/clipcutProEditorRules.ts";
 import {
+  buildSuggestedShotForAnchor,
   computeAlignedSlotClipOffset,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
@@ -237,14 +238,150 @@ interface ScoredCandidate {
   hard_contradiction?: boolean;
   has_product_visible?: boolean | null;
   unusable_fallback?: boolean;
+  footage_kurang?: boolean;
+  missing_reason?: string | null;
+  suggested_shot_to_record?: string | null;
+  scene_id?: string | null;
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
+const HOOK_LEDGER_FILENAME = "hook_ledger.json";
+
+interface HookLedgerEntry {
+  video_id: string;
+  video_file: string;
+  start_sec: number;
+  end_sec: number;
+  updated_at: string;
+}
+
+export function resolveCampaignSharedCacheDir(folderAbs: string): string {
+  const parent = path.dirname(folderAbs);
+  if (path.basename(parent) === "videos") {
+    return path.join(path.dirname(parent), "_shared_cache");
+  }
+  return path.join(folderAbs, "_cache");
+}
+
+function normalizeProductCacheSlug(raw?: string | null): string {
+  const s = String(raw || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+  return s;
+}
+
+export function resolveProductSharedCacheDir(
+  folderAbs: string,
+  hint?: { product_id?: string | null; nama_produk?: string | null } | null
+): string {
+  const campaignCacheDir = resolveCampaignSharedCacheDir(folderAbs);
+  const parent = path.dirname(folderAbs);
+  if (path.basename(parent) !== "videos") {
+    return campaignCacheDir;
+  }
+  const cDir = path.dirname(parent);
+  const campaignsRootDir = path.dirname(cDir);
+  const wsRootDir = path.dirname(campaignsRootDir);
+
+  let rawProductId = String(hint?.product_id || "").trim();
+  let rawProductName = String(hint?.nama_produk || "").trim();
+  if (!rawProductId) {
+    try {
+      const campJsonPath = path.join(cDir, "campaign.json");
+      if (fs.existsSync(campJsonPath)) {
+        const parsed = JSON.parse(fs.readFileSync(campJsonPath, "utf8")) as {
+          product_id?: string;
+          nama_produk?: string;
+        };
+        rawProductId = String(parsed?.product_id || "").trim();
+        if (!rawProductName) {
+          rawProductName = String(parsed?.nama_produk || "").trim();
+        }
+      }
+    } catch {
+      // fall back to nama_produk hint or campaign-level shared cache
+    }
+  }
+
+  const productKey = rawProductId
+    ? `pid_${normalizeProductCacheSlug(rawProductId)}`
+    : rawProductName
+      ? `name_${normalizeProductCacheSlug(rawProductName)}`
+      : "";
+  if (!productKey || productKey === "pid_" || productKey === "name_") {
+    return campaignCacheDir;
+  }
+  return path.join(wsRootDir, "_product_cache", productKey);
+}
+
+function readHookLedgerFile(fp: string): HookLedgerEntry[] {
+  if (!fs.existsSync(fp)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(fp, "utf8"));
+    return Array.isArray(parsed) ? (parsed as HookLedgerEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function loadCrossScriptHookLedger(
+  folderAbs: string,
+  productHint?: { product_id?: string | null; nama_produk?: string | null } | null
+): HookLedgerEntry[] {
+  const campaignCacheDir = resolveCampaignSharedCacheDir(folderAbs);
+  const productCacheDir = resolveProductSharedCacheDir(folderAbs, productHint);
+  const byVideoId = new Map<string, HookLedgerEntry>();
+
+  const dirs = productCacheDir !== campaignCacheDir
+    ? [productCacheDir, campaignCacheDir]
+    : [campaignCacheDir];
+
+  for (const dir of dirs) {
+    const entries = readHookLedgerFile(path.join(dir, HOOK_LEDGER_FILENAME));
+    for (const e of entries) {
+      if (!e || !e.video_id) continue;
+      const prev = byVideoId.get(e.video_id);
+      if (!prev || (Date.parse(e.updated_at || "") || 0) >= (Date.parse(prev.updated_at || "") || 0)) {
+        byVideoId.set(e.video_id, e);
+      }
+    }
+  }
+  return Array.from(byVideoId.values()).slice(-120);
+}
+
+export function recordCrossScriptHookLedger(
+  folderAbs: string,
+  entry: Omit<HookLedgerEntry, "updated_at">,
+  productHint?: { product_id?: string | null; nama_produk?: string | null } | null
+): void {
+  try {
+    const nowIsoStr = new Date().toISOString();
+    const campaignCacheDir = resolveCampaignSharedCacheDir(folderAbs);
+    const productCacheDir = resolveProductSharedCacheDir(folderAbs, productHint);
+    const targetDirs = productCacheDir !== campaignCacheDir
+      ? [campaignCacheDir, productCacheDir]
+      : [campaignCacheDir];
+
+    for (const dir of targetDirs) {
+      fs.mkdirSync(dir, { recursive: true });
+      const fp = path.join(dir, HOOK_LEDGER_FILENAME);
+      const existing = readHookLedgerFile(fp).filter((e) => e.video_id !== entry.video_id);
+      existing.push({ ...entry, updated_at: nowIsoStr });
+      fs.writeFileSync(fp, JSON.stringify(existing.slice(-120), null, 2), "utf8");
+    }
+  } catch {
+    // non-fatal ledger persistence failure
+  }
+}
 
 export function loadManualSwapFeedbackRules(folderAbs: string): ManualSwapFeedbackRule[] {
   const paths = [path.join(folderAbs, "_cache", MANUAL_FEEDBACK_FILENAME)];
-  const parentCache = path.join(path.dirname(folderAbs), "_shared_cache", MANUAL_FEEDBACK_FILENAME);
-  if (parentCache !== paths[0]) paths.push(parentCache);
+  const parentCache = path.join(resolveCampaignSharedCacheDir(folderAbs), MANUAL_FEEDBACK_FILENAME);
+  if (!paths.includes(parentCache)) paths.push(parentCache);
   const out: ManualSwapFeedbackRule[] = [];
   for (const fp of paths) {
     try {
@@ -1261,20 +1398,17 @@ export function skorUnitDasar(params: {
     }
   }
 
-  // Bucket affinity (detail vs demo vs hybrid) balanced across pacing phases & intent
+  // Soft upload-bucket prior: extracted scenes are treated as one unified Scene Library;
+  // bucket tag (demo/detail/hybrid) is only a weak initial tie-breaker, never a rigid rule.
   if (videoRole === "demo") {
-    if (intent.preferDemo) dasar += 0.22;
-    else if (intent.preferMasalah || intent.preferHasil) dasar += 0.16;
-    else if (fasePacing === "opening") dasar += 0.14;
-    else if (fasePacing === "body") dasar += 0.13;
+    if (intent.preferDemo) dasar += 0.06;
+    else if (intent.preferMasalah || intent.preferHasil) dasar += 0.04;
+    else if (fasePacing === "opening") dasar += 0.04;
   } else if (videoRole === "detail") {
-    if (intent.preferDetail) dasar += 0.19;
-    else if (fasePacing === "closing") dasar += 0.16;
-    else if (fasePacing === "body") dasar += 0.08;
-    else if (fasePacing === "opening" && intent.preferCloseupShot) dasar += 0.13;
+    if (intent.preferDetail) dasar += 0.05;
+    else if (fasePacing === "closing") dasar += 0.04;
   } else if (videoRole === "hybrid") {
-    // 1-Shot Lengkap carries both demonstration and close-up detail smoothly across any segment
-    dasar += intent.preferDemo || intent.preferDetail ? 0.15 : 0.1;
+    dasar += intent.preferDemo || intent.preferDetail ? 0.04 : 0.02;
   }
 
   // Timestamp slice rotation when multiple scripts share long master footage
@@ -1516,19 +1650,47 @@ export function skorUnitDasar(params: {
     }
   }
 
-  // Storytelling Layer 4: Emotional & Kinetic Energy Congruence + Diegetic Audio + Burned-in Text Penalty
+  // Storytelling Layer 4: Emotional & Kinetic Energy Congruence + Stage 4 Guidance + Diegetic Audio
+  const stage4EmotionRaw = String((slotInfo as any).target_emotion || "").trim();
+  const stage4EnergyRaw = String((slotInfo as any).target_energy || "").trim().toLowerCase();
+  const effectiveEmotionTone = slotInfo.emotion_tone || (stage4EmotionRaw || undefined);
+  const effectiveEnergyScore =
+    typeof slotInfo.energy_score === "number"
+      ? slotInfo.energy_score
+      : stage4EnergyRaw === "high"
+        ? 8
+        : stage4EnergyRaw === "medium"
+          ? 5.5
+          : stage4EnergyRaw === "low"
+            ? 3
+            : undefined;
   const moodBonus = scoreEmotionMoodMatch(
-    slotInfo.emotion_tone,
+    effectiveEmotionTone,
     unit.emotion_mood,
     unit.warmth_score,
     unit.kecemerlangan
   );
   dasar += moodBonus;
-  if (typeof slotInfo.energy_score === "number") {
-    const targetGerak = Math.min(0.9, Math.max(0.2, slotInfo.energy_score / 10));
+  if (typeof effectiveEnergyScore === "number") {
+    const targetGerak = Math.min(0.9, Math.max(0.2, effectiveEnergyScore / 10));
     const energyDiff = Math.abs(gerakan - targetGerak);
-    if (energyDiff <= 0.18) dasar += 0.06;
-    else if (energyDiff >= 0.44) dasar -= 0.07;
+    if (energyDiff <= 0.18) dasar += 0.08;
+    else if (energyDiff >= 0.44) dasar -= 0.08;
+  }
+  const reqShotNorm = String(slotInfo.required_shot_type || "").trim().toLowerCase();
+  const unitShotNorm = String(unit.jenis_bidikan || "").trim().toLowerCase();
+  if (reqShotNorm && unitShotNorm) {
+    const isShotMatch =
+      unitShotNorm.includes(reqShotNorm) ||
+      (reqShotNorm.includes("close") && /close|macro|detail/.test(unitShotNorm)) ||
+      (reqShotNorm.includes("medium") && /medium|mid|waist/.test(unitShotNorm)) ||
+      (reqShotNorm.includes("wide") && /wide|full|establish/.test(unitShotNorm)) ||
+      (reqShotNorm.includes("action") && /action|dynamic|motion/.test(unitShotNorm));
+    if (isShotMatch) dasar += 0.11;
+  }
+  if (slotInfo.must_show_product === true) {
+    if (unit.has_product_visible === true) dasar += 0.08;
+    else if (unit.has_product_visible === false) dasar -= 0.22;
   }
   if (apexSyncOffsetMs != null && Math.abs(apexSyncOffsetMs) <= 180) {
     dasar += 0.09;
@@ -1758,13 +1920,33 @@ export function skorUnitDasar(params: {
           ? "valid"
           : "perlu_perbaikan",
     ...(unit.freeze_ratio != null ? { freeze_ratio: unit.freeze_ratio } : {}),
+    scene_id: `v${unit.video}_${unit.a.toFixed(1)}_${unit.b.toFixed(1)}`,
     ...(!contractEval.meetsContract
       ? {
           unmatched_visual_gap: true,
           gap_hint: contractEval.gapHint || pillarAlignment.missingRequirementHint || null,
+          ...(anchorType !== "PENDUKUNG"
+            ? {
+                footage_kurang: true,
+                missing_reason:
+                  contractEval.reason ||
+                  pillarAlignment.missingRequirementHint ||
+                  `Visual belum memenuhi syarat struktur ${anchorType}`,
+                suggested_shot_to_record:
+                  contractEval.gapHint || buildSuggestedShotForAnchor(anchorType),
+              }
+            : {}),
         }
       : {}),
-    ...(contradictionUnit.hardReject ? { hard_contradiction: true } : {}),
+    ...(contradictionUnit.hardReject
+      ? {
+          hard_contradiction: true,
+          footage_kurang: true,
+          missing_reason: contradictionUnit.reason || "Visual bertentangan dengan narasi",
+          suggested_shot_to_record:
+            contractEval.gapHint || buildSuggestedShotForAnchor(anchorType),
+        }
+      : {}),
     ...(unit.has_product_visible !== undefined ? { has_product_visible: unit.has_product_visible } : {}),
     skor_detail: {
       total: Number(Math.max(0.05, dasar).toFixed(4)),
@@ -1799,6 +1981,8 @@ export function pilihKlipGlobalOptimal(params: {
   videoFiles?: string[];
   productName?: string | null;
   durAudio?: number;
+  hookLedgerUsed?: HookLedgerEntry[];
+  currentVideoId?: string;
 }): {
   chosenPerSlot: ScoredCandidate[];
   scoredMatrix: ScoredCandidate[][];
@@ -1900,6 +2084,22 @@ export function pilihKlipGlobalOptimal(params: {
         scored.skor_detail.total = Number(
           Math.max(0.05, scored.skor_detail.total + dirDelta).toFixed(4)
         );
+      }
+      const hookLedgerUsed = params.hookLedgerUsed || [];
+      if (slotIdx === 0 && hookLedgerUsed.length > 0 && videoFiles[u.video]) {
+        const candBase = path.basename(videoFiles[u.video]).toLowerCase();
+        const collidedSiblingHook = hookLedgerUsed.some((h) => {
+          if (params.currentVideoId && h.video_id === params.currentVideoId) return false;
+          if (path.basename(h.video_file).toLowerCase() !== candBase) return false;
+          const ov = Math.min(u.b, h.end_sec) - Math.max(u.a, h.start_sec);
+          return ov > 0.35 || Math.abs(u.a - h.start_sec) < 0.8;
+        });
+        if (collidedSiblingHook) {
+          scored.skor_detail.total = Number(
+            Math.max(0.04, scored.skor_detail.total - 0.34).toFixed(4)
+          );
+          scored.alasan = `${scored.alasan} [hook-rotasi-lintas-skrip]`;
+        }
       }
       if (manualFeedbackRules && manualFeedbackRules.length > 0) {
         const fb = scoreCandidateWithManualFeedback({
@@ -2040,6 +2240,8 @@ export function pilihKlipGlobalOptimal(params: {
         isBrandHero: Boolean(cand.is_packaging_hero || (cand.brand_visibility_score ?? 0) >= 0.6),
         isMacroDetail: Boolean((unitObj?.macro_detail_quality ?? 0) >= 0.55 || cand.jenis_bidikan === "close-up"),
         isClosingHero: Boolean(unitObj?.is_packing_hero || unitObj?.is_product_in_use || unitObj?.has_color_variants),
+        unmatchedVisualGap: Boolean(cand.unmatched_visual_gap),
+        hardContradiction: Boolean(cand.hard_contradiction),
         cand,
         candIdx,
       };
@@ -2334,9 +2536,13 @@ export async function jalankanPipeline(params: {
   const mulaiTotal = Date.now();
   const folderAbs = path.resolve(params.folderProyek);
   const folderCache = path.join(folderAbs, "_cache");
+  const infoProyek = muatInfoProyek(folderAbs);
+  // Product-level shared analysis cache: reuses FFmpeg scene/frame metrics across scripts AND future batches of the same product!
+  const sharedVideoCache = resolveProductSharedCacheDir(folderAbs, {
+    nama_produk: infoProyek.nama_produk,
+  });
   const cfg = params.cfg ? { ...params.cfg } : buatKonfigurasiDefault();
 
-  const infoProyek = muatInfoProyek(folderAbs);
   if (params.preset) terapkanPresetProyek(infoProyek, params.preset);
   const gayaEditAktif =
     params.cliOverrides?.gaya_edit ?? infoProyek.pengaturan?.gaya_edit ?? cfg.gaya_edit;
@@ -2444,8 +2650,8 @@ export async function jalankanPipeline(params: {
       while (nextPrepIdx < videoSah.length) {
         const vi = nextPrepIdx++;
         const [scenes, fms] = await Promise.all([
-          deteksiAdeganVideo(videoSah[vi], durasiVideo[vi], cfg, folderCache),
-          ekstrakFrameMetricsVideo(videoSah[vi], cfg, folderCache).catch(() => [] as FrameVisualMetric[]),
+          deteksiAdeganVideo(videoSah[vi], durasiVideo[vi], cfg, sharedVideoCache),
+          ekstrakFrameMetricsVideo(videoSah[vi], cfg, sharedVideoCache).catch(() => [] as FrameVisualMetric[]),
         ]);
         adeganVideo[vi] = scenes;
         if (fms.length > 0) frameMetricsByVideo.set(vi, fms);
@@ -2464,7 +2670,7 @@ export async function jalankanPipeline(params: {
           videoPath: videoSah[vi],
           videoIndex: vi,
           units: rawUnits,
-          folderCache,
+          folderCache: sharedVideoCache,
           cfg,
         });
       }
@@ -2490,14 +2696,14 @@ export async function jalankanPipeline(params: {
       // Layer 3 Primary: Temporal Native Video Pass / Adaptive Keyframe Sheet Peak Indexing
       const frameMetrics =
         frameMetricsByVideo.get(vi) ||
-        (await ekstrakFrameMetricsVideo(vp, cfg, folderCache));
+        (await ekstrakFrameMetricsVideo(vp, cfg, sharedVideoCache));
       const peakRes = await analyzeSourceVideoPeakEventsWithGemini({
         videoPath: vp,
         videoFile: path.basename(vp),
         durasi: durVid,
         productName: infoProyek.nama_produk,
         productCategory: infoProyek.kategori_produk || infoProyek.preset,
-        folderCache,
+        folderCache: sharedVideoCache,
         frameMetrics,
         useTemporalVideo: cfg.temporal_video_ai !== false,
       });
@@ -2708,7 +2914,7 @@ export async function jalankanPipeline(params: {
         units: unitsForVideo,
         productName: infoProyek.nama_produk,
         productCategory: infoProyek.kategori_produk || infoProyek.preset,
-        folderCache,
+        folderCache: sharedVideoCache,
         extractFrameFn: async (tSec, outJpg) => {
           await jalankanPerintah(
             "ffmpeg",
@@ -2924,6 +3130,9 @@ export async function jalankanPipeline(params: {
   }
 
   const manualFeedbackRules = loadManualSwapFeedbackRules(folderAbs);
+  const productCacheHint = { nama_produk: infoProyek.nama_produk };
+  const hookLedgerUsed = loadCrossScriptHookLedger(folderAbs, productCacheHint);
+  const currentVideoId = path.basename(folderAbs);
 
   // 4. Global optimization pemilihan klip + holistic director rerank + Layer-5 Director Critique
   report("Memilih klip terbaik untuk setiap adegan...", 58);
@@ -2944,7 +3153,22 @@ export async function jalankanPipeline(params: {
     videoFiles: videoSah,
     productName: infoProyek.nama_produk,
     durAudio,
+    hookLedgerUsed,
+    currentVideoId,
   });
+
+  if (chosenPerSlot[0] && videoSah[chosenPerSlot[0].video]) {
+    recordCrossScriptHookLedger(
+      folderAbs,
+      {
+        video_id: currentVideoId,
+        video_file: path.basename(videoSah[chosenPerSlot[0].video]),
+        start_sec: Number(chosenPerSlot[0].mulai || 0),
+        end_sec: Number((chosenPerSlot[0].mulai || 0) + (chosenPerSlot[0].panjang || 2)),
+      },
+      productCacheHint
+    );
+  }
 
   let cachedStripSig = "";
   let cachedStrip: { stripPath: string; tileMappingText: string; base64: string } | null = null;
@@ -2985,6 +3209,20 @@ export async function jalankanPipeline(params: {
           s.visual_contract?.required_visual_proof || s.arahan_visual || s.visual_metaphor || ""
         ),
         anchorType: String(chosenPerSlot[slotIdx]?.anchor_type || s.anchor_type || "PENDUKUNG"),
+        requiredShotType: s.required_shot_type || undefined,
+        requiredUnboxingStage: s.required_unboxing_stage || undefined,
+        targetEmotion: (s as any).target_emotion || s.emotion_tone || undefined,
+        targetEnergy:
+          (s as any).target_energy ||
+          (typeof s.energy_score === "number"
+            ? s.energy_score >= 7
+              ? "high"
+              : s.energy_score <= 4
+                ? "low"
+                : "medium"
+            : undefined),
+        overlayText: s.overlay_segmen || undefined,
+        requiredProof: s.visual_contract?.required_visual_proof || (s.label_bukti || [])[0] || undefined,
       })),
       candidatesPerSlot: scoredMatrix.map((cands) =>
         cands.slice(0, 6).map((c) => ({
@@ -3039,7 +3277,7 @@ export async function jalankanPipeline(params: {
   const needDirectorCritique =
     hasUncertainCritiqueSlot ||
     reuseCountCritique > 1 ||
-    (!rerankChanged && avgEvidenceScore < 76);
+    (!rerankChanged && avgEvidenceScore < 74);
 
   let directorCritique: DirectorCritiqueResult | null = null;
   if (
@@ -3727,6 +3965,12 @@ export async function jalankanPipeline(params: {
       params.cliOverrides?.skip_loudness_audit || cfg.render_quality_preset === "cepat_720p"
     );
     const skipTwoPassLoudnorm = Boolean(params.cliOverrides?.skip_two_pass_loudnorm);
+    const skipAutoQcRepair = Boolean(
+      params.cliOverrides?.skip_auto_qc_repair || cfg.render_quality_preset === "cepat_720p"
+    );
+    const skipFullFrameScan = Boolean(
+      params.cliOverrides?.skip_full_frame_scan || cfg.render_quality_preset === "cepat_720p"
+    );
     report("Menyatukan video akhir & menyelaraskan suara...", 72);
     const exp = await eksporFinal(
       rencana,
@@ -3737,7 +3981,7 @@ export async function jalankanPipeline(params: {
         const mapped = Math.max(72, Math.min(97, Math.round(72 + (subPct / 100) * 25)));
         report(stepLabel || "Menyatukan video akhir & menyelaraskan suara...", mapped);
       },
-      { skipLoudnessAudit, skipTwoPassLoudnorm }
+      { skipLoudnessAudit, skipTwoPassLoudnorm, skipAutoQcRepair, skipFullFrameScan }
     );
     outputPath = exp.output_path;
     loudness = exp.loudness;

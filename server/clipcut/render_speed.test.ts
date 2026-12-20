@@ -12,7 +12,11 @@ import { buatKonfigurasiDefault, terapkanPresetKualitas } from './config.ts';
 import { defaultStudioSettings, normalizeStudioSettings } from './studio_manager.ts';
 import { computeBoundedFfmpegThreads } from './ffmpeg.ts';
 import { buildFastBatchAudioFilter } from './edl.ts';
-import { enqueueQueueJobs, initQueueWorker } from './queue_worker.ts';
+import {
+  enqueueQueueJobs,
+  initQueueWorker,
+  resolveSafeQueueMaxWorkers,
+} from './queue_worker.ts';
 
 test('default render quality preset adalah cepat_720p untuk batch cepat 20-30 video', () => {
   const cfg = buatKonfigurasiDefault();
@@ -70,6 +74,63 @@ test('enqueueQueueJobs menyimpan quality_override standar_1080p untuk Render HD 
     );
     assert.equal(res.added.length, 1);
     assert.equal(res.added[0].quality_override, 'standar_1080p');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('resolveSafeQueueMaxWorkers membatasi worker saat RAM atau CPU terbatas untuk mencegah 502/OOM', () => {
+  assert.equal(resolveSafeQueueMaxWorkers(3, 4, 1.1), 1);
+  assert.equal(resolveSafeQueueMaxWorkers(3, 2, 8.0), 1);
+  assert.equal(resolveSafeQueueMaxWorkers(3, 4, 3.2), 2);
+  assert.equal(resolveSafeQueueMaxWorkers(3, 8, 8.0), 3);
+  assert.equal(resolveSafeQueueMaxWorkers(1, 8, 8.0), 1);
+});
+
+test('initQueueWorker mendukung pause aman default dan autoResume saat restart jika sebelumnya running', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'clipcut-resume-'));
+  const tmpOut = path.join(tmpWs, 'out');
+  fs.mkdirSync(tmpOut, { recursive: true });
+  try {
+    const qFile = path.join(tmpWs, '_queue.json');
+    const sampleState = {
+      status: 'running',
+      pause_after_current: false,
+      anti_sleep: false,
+      active_job_id: 'j1',
+      jobs: [
+        {
+          id: 'j1',
+          order: 1,
+          proyek_key: 'camp1::vid1',
+          campaign_id: 'camp1',
+          campaign_title: 'Camp 1',
+          video_id: 'vid1',
+          video_title: 'Video 1',
+          mode: 'full_auto',
+          status: 'running',
+          step: 'Merender...',
+          progress_pct: 40,
+          created_at: new Date().toISOString(),
+          started_at: new Date().toISOString(),
+          finished_at: null,
+          duration_sec: null,
+          output_file: null,
+          error: null,
+        },
+      ],
+      updated_at: new Date().toISOString(),
+    };
+    fs.writeFileSync(qFile, JSON.stringify(sampleState), 'utf8');
+
+    // Without autoResume -> paused safely
+    const paused = initQueueWorker(tmpWs, tmpOut);
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.jobs[0].status, 'queued');
+
+    // Explicit user-paused state stays paused even with autoResume
+    const stayedPaused = initQueueWorker(tmpWs, tmpOut, { autoResume: true });
+    assert.equal(stayedPaused.status, 'paused');
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }

@@ -71,6 +71,7 @@ import {
 } from './clipcutQualityAudit';
 import {
   buildFourAnchorsAuditSummary,
+  buildSuggestedShotForAnchor,
   computeAlignedSlotClipOffset,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
@@ -293,9 +294,9 @@ export function buildLocalAutoPairPreview(
     );
   });
 
-  const detailPool = ledger.filter((e) => e.bucket === 'detail' && e.status !== 'consumed');
-  const demoPool = ledger.filter((e) => e.bucket === 'demo' && e.status !== 'consumed');
-  const umumPool = ledger.filter((e) => e.bucket === 'umum' && e.status !== 'consumed');
+  const detailPool = ledger.filter((e) => e.bucket === 'detail' && e.status === 'available');
+  const demoPool = ledger.filter((e) => e.bucket === 'demo' && e.status === 'available');
+  const umumPool = ledger.filter((e) => e.bucket === 'umum' && e.status === 'available');
   const allFootage = [...demoPool, ...detailPool, ...umumPool];
 
   const siapDibuat: AutoPairPlanItem[] = [];
@@ -389,14 +390,16 @@ export function buildLocalAutoPairPreview(
   const usableDetailPool = detailPool.filter(isLedgerUsable);
   const usableDemoPool = demoPool.filter(isLedgerUsable);
   const usableUmumPool = umumPool.filter(isLedgerUsable);
-  const hasHybridAvail = usableUmumPool.some((e) => e.media_role === 'hybrid') || umumPool.length > 0;
+  const hasHybridAvail = usableUmumPool.some((e) => e.media_role === 'hybrid');
   const allowPreflightOverride = Boolean((params as any)?.allow_preflight_override);
   const wajibKeduanya =
     modeUsed === 'multi_demo_detail' &&
     !hasHybridAvail &&
     !allowPreflightOverride &&
     params?.wajib_detail_dan_demo !== false;
-  const strictUniquePerScript = campaign.larang_pakai_ulang_ketat !== false;
+  const strictUniquePerScript =
+    campaign.pairing_policy === 'strict_unique' ||
+    (campaign.pairing_policy === undefined && campaign.larang_pakai_ulang_ketat === true);
 
   const maxVideos =
     typeof params?.maks_video === 'number' && params.maks_video > 0
@@ -502,23 +505,25 @@ export function buildLocalAutoPairPreview(
     const chosenUmum: LocalLedgerRecord[] = [];
 
     if (modeUsed === 'single_per_video' || (hasHybridAvail && allFootage.length === 1)) {
-      const poolSingle =
-        usableUmumPool.length > 0
-          ? [...usableUmumPool, ...usableDetailPool, ...usableDemoPool]
-          : allFootage;
+      const usableAll = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
+      const poolSingle = usableAll.length > 0 ? usableAll : allFootage;
       const clip = poolSingle[i % poolSingle.length];
       if (clip.bucket === 'detail') chosenDetail.push(clip);
       else if (clip.bucket === 'demo') chosenDemo.push(clip);
       else chosenUmum.push(clip);
-      if (poolSingle.length < voPool.length) sharedReuseCount++;
+    } else if (!strictUniquePerScript && (wajibKeduanya || usableDetailPool.length + usableDemoPool.length + usableUmumPool.length > 0)) {
+      // share_pool mode: give every script access to the combined Scene Library (demo + detail + umum)
+      const detSrc = usableDetailPool.slice(0, 12);
+      const demSrc = usableDemoPool.slice(0, 12);
+      const umSrc = (usableUmumPool.length > 0 ? usableUmumPool : umumPool).slice(0, 12);
+      chosenDetail.push(...detSrc);
+      chosenDemo.push(...demSrc);
+      chosenUmum.push(...umSrc);
     } else if (wajibKeduanya) {
       const detClip = detQueue.length > 0 ? detQueue.shift()! : usableDetailPool[i % usableDetailPool.length];
       const demClip = demQueue.length > 0 ? demQueue.shift()! : usableDemoPool[i % usableDemoPool.length];
       chosenDetail.push(detClip);
       chosenDemo.push(demClip);
-      if (usableDetailPool.length < voPool.length || usableDemoPool.length < voPool.length) {
-        sharedReuseCount++;
-      }
     } else if (strictUniquePerScript && !allowPreflightOverride) {
       const poolUnique = [...usableUmumPool, ...usableDemoPool, ...usableDetailPool];
       const clip = poolUnique[i];
@@ -530,13 +535,11 @@ export function buildLocalAutoPairPreview(
       const demSrc = usableDemoPool;
       if (detSrc.length > 0) chosenDetail.push(detSrc[i % detSrc.length]);
       if (demSrc.length > 0) chosenDemo.push(demSrc[i % demSrc.length]);
-      if (chosenDetail.length === 0 && chosenDemo.length === 0 && umumPool.length > 0) {
-        chosenUmum.push(umumPool[i % umumPool.length]);
-      } else if (umumPool.length > 0 && chosenDetail.length + chosenDemo.length < 2) {
-        chosenUmum.push(umumPool[i % umumPool.length]);
-      }
-      if (detSrc.length < voPool.length || demSrc.length < voPool.length) {
-        sharedReuseCount++;
+      const umSrc = usableUmumPool.length > 0 ? usableUmumPool : umumPool;
+      if (chosenDetail.length === 0 && chosenDemo.length === 0 && umSrc.length > 0) {
+        chosenUmum.push(umSrc[i % umSrc.length]);
+      } else if (umSrc.length > 0 && chosenDetail.length + chosenDemo.length < 2) {
+        chosenUmum.push(umSrc[i % umSrc.length]);
       }
     }
 
@@ -546,7 +549,9 @@ export function buildLocalAutoPairPreview(
     );
 
     const strategy: AutoPairPlanItem['pairing_strategy'] =
-      chosenDetail.length > 0 && chosenDemo.length > 0
+      !strictUniquePerScript && maxVideos > 1 && allFootage.length < maxVideos
+        ? 'shared_master_slice'
+        : chosenDetail.length > 0 && chosenDemo.length > 0
         ? 'balanced_demo_detail'
         : allFootage.length === 1
         ? 'shared_master_slice'
@@ -562,19 +567,37 @@ export function buildLocalAutoPairPreview(
       target_durasi: Number(targetDur.toFixed(2)),
       mode_used: modeUsed,
       pairing_strategy: strategy,
-      shared_entry_ids:
-        sharedReuseCount > 0 ? [...chosenDetail, ...chosenDemo, ...chosenUmum].map((e) => e.id) : undefined,
-      segment_slice_index: allFootage.length === 1 && voPool.length > 1 ? i : undefined,
-      segment_slice_total: allFootage.length === 1 && voPool.length > 1 ? voPool.length : undefined,
+      shared_entry_ids: undefined,
+      segment_slice_index: maxVideos > 1 ? i : undefined,
+      segment_slice_total: maxVideos > 1 ? maxVideos : undefined,
       virtual_punch_in_detail: false,
       existing_video_id: existing?.id,
       existing_video_title: existing?.title,
     });
   }
 
+  // Compute exact per-entry usage across all plans so only truly shared clips are marked.
+  const entryUseCount = new Map<string, number>();
+  for (const it of siapDibuat) {
+    const uniqueIds = new Set([...it.detail, ...it.demo, ...it.umum].map((e) => e.id));
+    for (const id of uniqueIds) {
+      entryUseCount.set(id, (entryUseCount.get(id) || 0) + 1);
+    }
+  }
+  sharedReuseCount = 0;
+  for (const it of siapDibuat) {
+    const sharedIds = Array.from(
+      new Set([...it.detail, ...it.demo, ...it.umum].map((e) => e.id))
+    ).filter((id) => (entryUseCount.get(id) || 0) >= 2);
+    if (sharedIds.length > 0) {
+      it.shared_entry_ids = sharedIds;
+      sharedReuseCount++;
+    }
+  }
+
   const hasPendingPairingTarget = maxVideos > 0;
   const dualRequiredCheck =
-    hasPendingPairingTarget && modeUsed === 'multi_demo_detail' && umumPool.length === 0;
+    hasPendingPairingTarget && modeUsed === 'multi_demo_detail' && !hasHybridAvail;
   const dualCheck = evaluateDualFootageRequirements({
     dualFootageRequired: dualRequiredCheck,
     sources: [...demoPool, ...detailPool].map((e) => ({
@@ -1905,15 +1928,55 @@ export function buildLocalRencanaForVideo(params: {
           if (subEv?.is_packing_hero || entry?.is_packing_hero || subEv?.affiliate_pillar === 'penutup') sc += 34;
           if (unit.isPackagingHero) sc += 20;
         } else {
+          // Soft upload-bucket prior: extracted scenes act as one unified Scene Library
           if (narrativeClass.preferredMode === 'detail') {
-            if (src.role === 'detail') sc += 36;
-            else if (src.role === 'demo') sc -= 12;
+            if (src.role === 'detail') sc += 10;
           } else if (narrativeClass.preferredMode === 'demo') {
-            if (src.role === 'demo') sc += 38;
-            else if (src.role === 'detail') sc -= 12;
-          } else if (preferDetail && src.role === 'detail') sc += 24;
-          else if (!preferDetail && src.role === 'demo') sc += 28;
-          else if (src.role === 'hybrid') sc += 22;
+            if (src.role === 'demo') sc += 10;
+          } else if (preferDetail && src.role === 'detail') sc += 6;
+          else if (!preferDetail && src.role === 'demo') sc += 6;
+          else if (src.role === 'hybrid') sc += 5;
+        }
+
+        // Timestamp slice rotation when multiple scripts share master footage
+        const sliceIdxLocal = video.segment_slice_index;
+        const sliceTotLocal = video.segment_slice_total;
+        if (sliceTotLocal && sliceTotLocal > 1 && sliceIdxLocal != null) {
+          const durVSlice = Math.max(0.5, src.durasi || 1);
+          const normIdx = ((sliceIdxLocal % sliceTotLocal) + sliceTotLocal) % sliceTotLocal;
+          const unitMidRatio = Math.min(0.999, Math.max(0, (unit.startSec + (unit.endSec - unit.startSec) * 0.5) / durVSlice));
+          const targetStart = normIdx / sliceTotLocal;
+          const targetEnd = (normIdx + 1) / sliceTotLocal;
+          if (unitMidRatio >= targetStart && unitMidRatio <= targetEnd) {
+            sc += 34;
+          } else {
+            const dist = unitMidRatio < targetStart ? targetStart - unitMidRatio : unitMidRatio - targetEnd;
+            sc -= Math.min(26, 10 + dist * 32);
+          }
+        }
+
+        // Cross-Script Hook Ledger: discourage reusing the exact same opening Hook moment across sibling scripts
+        if (i === 0 && typeof window !== 'undefined' && window.localStorage) {
+          try {
+            const rawLedger = window.localStorage.getItem(`clipcut_hook_ledger_${campaign.id}`);
+            if (rawLedger) {
+              const entries = JSON.parse(rawLedger) as Array<{
+                video_id: string;
+                video_file: string;
+                start_sec: number;
+                end_sec: number;
+              }>;
+              const hit = entries.some((h) => {
+                if (h.video_id === video.id) return false;
+                if (h.video_file !== src.file) return false;
+                const ov = Math.min(unit.endSec, h.end_sec) - Math.max(unit.startSec, h.start_sec);
+                return ov > 0.35 || Math.abs(unit.startSec - h.start_sec) < 0.8;
+              });
+              if (hit) sc -= 46;
+            }
+          } catch {
+            // ignore storage parse failure
+          }
         }
 
         if (src.durasi >= slotDur) sc += 12;
@@ -2072,7 +2135,9 @@ export function buildLocalRencanaForVideo(params: {
                 ? 'valid'
                 : 'perlu_perbaikan',
           unmatchedVisualGap: !contractEval.meetsContract,
+          hardContradiction: Boolean(contradiction.hardReject),
           contractGapHint: contractEval.gapHint || pillarAlign.missingRequirementHint || null,
+          contractReason: contractEval.reason || null,
         };
       });
 
@@ -2362,8 +2427,45 @@ export function buildLocalRencanaForVideo(params: {
         ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
         ...(picked.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
         ...(picked.contractGapHint ? { gap_hint: picked.contractGapHint } : {}),
+        scene_id: `v${src.id}_${sumberMulai.toFixed(1)}_${(sumberMulai + clipSpan).toFixed(1)}`,
+        ...((picked.hardContradiction || (picked.unmatchedVisualGap && picked.anchorType !== 'PENDUKUNG'))
+          ? {
+              footage_kurang: true,
+              missing_reason:
+                picked.contradictionReason ||
+                (picked as any).contractReason ||
+                `Visual belum memenuhi syarat struktur ${picked.anchorType}`,
+              suggested_shot_to_record:
+                picked.contractGapHint || buildSuggestedShotForAnchor(picked.anchorType),
+            }
+          : {}),
       });
     });
+
+    // Persist chosen Hook moment to campaign Cross-Script Hook Ledger
+    if (slots[0] && typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const key = `clipcut_hook_ledger_${campaign.id}`;
+        const existing = JSON.parse(window.localStorage.getItem(key) || '[]') as Array<{
+          video_id: string;
+          video_file: string;
+          start_sec: number;
+          end_sec: number;
+        }>;
+        const filtered = Array.isArray(existing)
+          ? existing.filter((e) => e.video_id !== video.id)
+          : [];
+        filtered.push({
+          video_id: video.id,
+          video_file: slots[0].video_file,
+          start_sec: Number(slots[0].sumber_mulai || 0),
+          end_sec: Number((slots[0].sumber_mulai || 0) + (slots[0].sumber_durasi || 2)),
+        });
+        window.localStorage.setItem(key, JSON.stringify(filtered.slice(-80)));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
 
     footageShortageReuse = evaluateTrueFootageShortage({
       totalUniqueSourceDuration,
@@ -4089,6 +4191,29 @@ export function generateLocalKandidatRanked(
           });
           score += Math.min(24, evHits * 8);
           if (matchedEv.polarity === clauseProfile.polarity) score += 18;
+        }
+
+        // Stage 4 structured guidance alignment (shot type, kinetic energy, product visibility)
+        const reqShotLocal = String(slot?.required_shot_type || '').toLowerCase();
+        const candShotLocal = String(matchedEv?.shot_type || entry?.shot_type || '').toLowerCase();
+        if (reqShotLocal && candShotLocal) {
+          const shotHit =
+            candShotLocal.includes(reqShotLocal) ||
+            (reqShotLocal.includes('close') && /close|macro|detail/.test(candShotLocal)) ||
+            (reqShotLocal.includes('medium') && /medium|mid|waist/.test(candShotLocal)) ||
+            (reqShotLocal.includes('wide') && /wide|full|establish/.test(candShotLocal)) ||
+            (reqShotLocal.includes('action') && /action|dynamic|motion/.test(candShotLocal));
+          if (shotHit) score += 16;
+        }
+        const candMotion = Number(matchedEv?.motion_score ?? entry?.motion_score ?? (role === 'demo' ? 0.55 : 0.35));
+        const stage4EnergyLocal = String((slot as any)?.target_energy || '').toLowerCase();
+        if (stage4EnergyLocal === 'high' && candMotion >= 0.45) score += 12;
+        else if (stage4EnergyLocal === 'low' && candMotion <= 0.42) score += 10;
+        else if (stage4EnergyLocal === 'medium' && candMotion >= 0.22 && candMotion <= 0.68) score += 8;
+        if (slot?.must_show_product === true) {
+          const prodVis = matchedEv?.has_product_visible ?? entry?.has_product_visible;
+          if (prodVis === true) score += 14;
+          else if (prodVis === false) score -= 28;
         }
 
         if (tokenHits > 0) score += Math.min(20, tokenHits * 7);

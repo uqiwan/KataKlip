@@ -1371,7 +1371,23 @@ function drawFrameOnCanvas(params: {
   ctx.fillRect(0, height * 0.6, width, height * 0.4);
 
   const frameOverlay = resolveLiveOverlaysAtTime(rencana, t, overlaySettings);
-  const matchingCue = srtCues.find((c) => t >= c.start && t <= c.end);
+  let matchingCue: AlignSrtCue | undefined;
+  if (srtCues.length > 0) {
+    let lo = 0;
+    let hi = srtCues.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const cue = srtCues[mid];
+      if (t < cue.start) {
+        hi = mid - 1;
+      } else if (t > cue.end) {
+        lo = mid + 1;
+      } else {
+        matchingCue = cue;
+        break;
+      }
+    }
+  }
   const subtitleText = overlaySettings.subAktif
     ? matchingCue?.text || frameOverlay.subtitleText || ''
     : '';
@@ -1719,6 +1735,7 @@ async function renderWithWebCodecs(params: {
 
   try {
     const totalFrames = Math.max(params.fps, Math.ceil(params.durationSec * params.fps));
+    let lastYieldAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
     for (let f = 0; f < totalFrames; f++) {
       if (codecError) throw codecError;
@@ -1752,16 +1769,20 @@ async function renderWithWebCodecs(params: {
 
       await waitForEncoderDrain(
         videoEncoder,
-        6,
+        10,
         5_000,
         () => codecError,
         'Video WebCodecs'
       );
 
-      if (f % 16 === 0 || f === totalFrames - 1) {
+      if (f % 24 === 0 || f === totalFrames - 1) {
         const pct = Math.min(86, Math.round((f / totalFrames) * 66) + 20);
         params.onProgress?.(pct, `Merender frame video (${f + 1}/${totalFrames})...`);
-        await new Promise((r) => setTimeout(r, 0));
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (now - lastYieldAt > 18 || f === totalFrames - 1) {
+          lastYieldAt = now;
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
     }
 
@@ -1978,6 +1999,8 @@ async function renderWithMediaRecorderFallback(params: {
     audioCtx.close().catch(() => {});
   }
 }
+
+let sessionWebCodecsWorkerDisabled = false;
 
 async function renderWithWebCodecsInWorker(params: {
   width: number;
@@ -2256,31 +2279,35 @@ export async function renderClipcutVideoLocally(
     onProgress?.(20, 'Memulai encoding video...');
 
     // Tier 1A: WebCodecs OffscreenCanvas Web Worker (keeps UI thread responsive)
-    try {
-      const mp4WorkerBlob = await renderWithWebCodecsInWorker({
-        width,
-        height,
-        fps,
-        durationSec,
-        rencana,
-        overlaySettings,
-        srtCues,
-        decoderPool,
-        mixedAudio,
-        qualityPreset,
-        onProgress,
-      });
-      onProgress?.(100, 'Render video lokal selesai!');
-      return {
-        blob: mp4WorkerBlob,
-        ext: 'mp4',
-        durationSec,
-        width,
-        height,
-        method: 'webcodecs_mp4',
-      };
-    } catch (workerErr) {
-      console.warn('[clipcutLocalRenderer] Worker render unavailable, using main-thread WebCodecs:', workerErr);
+    // Skip retrying worker for remaining videos in the session after a failure to avoid 8-10s timeout waste per video.
+    if (!sessionWebCodecsWorkerDisabled) {
+      try {
+        const mp4WorkerBlob = await renderWithWebCodecsInWorker({
+          width,
+          height,
+          fps,
+          durationSec,
+          rencana,
+          overlaySettings,
+          srtCues,
+          decoderPool,
+          mixedAudio,
+          qualityPreset,
+          onProgress,
+        });
+        onProgress?.(100, 'Render video lokal selesai!');
+        return {
+          blob: mp4WorkerBlob,
+          ext: 'mp4',
+          durationSec,
+          width,
+          height,
+          method: 'webcodecs_mp4',
+        };
+      } catch (workerErr) {
+        sessionWebCodecsWorkerDisabled = true;
+        console.warn('[clipcutLocalRenderer] Worker render unavailable, using main-thread WebCodecs:', workerErr);
+      }
     }
 
     // Tier 1B: Main-thread WebCodecs H.264 + AAC -> MP4 fallback

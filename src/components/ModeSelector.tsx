@@ -22,9 +22,10 @@ import {
   CREATIVE_MODE_HEADER,
   type CreativeModeCardConfig,
 } from '../utils/modeSelectorConfig';
+import { lazyWithRetry } from '../utils/lazyWithRetry';
 import type { ProjectHubModeFilter } from './UnifiedProjectHub';
 
-const UnifiedProjectHub = React.lazy(() =>
+const UnifiedProjectHub = lazyWithRetry(() =>
   import('./UnifiedProjectHub').then((m) => ({ default: m.UnifiedProjectHub }))
 );
 
@@ -122,46 +123,63 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({
 
   const pollTimerRef = useRef<number | null>(null);
   const isFetchingRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+  const activeHubModeRef = useRef<AppMode | null>(null);
+  activeHubModeRef.current = activeHubMode;
 
-  const fetchRecentAndQueue = useCallback(async (isCancelled?: () => boolean) => {
-    if (isFetchingRef.current) return;
-    isFetchingRef.current = true;
-    try {
-      const [projectsRes, queueRes] = await Promise.all([
-        clipcutApi.listProjectsWithVideos().catch(() => null),
-        clipcutApi.getQueue().catch(() => null),
-      ]);
-      if (isCancelled?.()) return;
-      if (Array.isArray(projectsRes?.projects)) {
-        setProjectsSummary(projectsRes.projects);
-      }
-      const jobs = Array.isArray(queueRes?.jobs) ? queueRes.jobs : [];
-      setQueueJobs(jobs);
+  const fetchRecentAndQueue = useCallback(
+    async (isCancelled?: () => boolean, opts?: { force?: boolean }) => {
+      if (isFetchingRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (!opts?.force && activeHubModeRef.current !== null) return;
+      const now = Date.now();
+      if (!opts?.force && now - lastFetchAtRef.current < 2500) return;
 
-      if (pollTimerRef.current !== null) {
-        window.clearTimeout(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-      const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
-      if (hasActive && !isCancelled?.()) {
-        pollTimerRef.current = window.setTimeout(() => {
+      isFetchingRef.current = true;
+      lastFetchAtRef.current = now;
+      try {
+        const [projectsRes, queueRes] = await Promise.all([
+          clipcutApi.listProjectsWithVideos().catch(() => null),
+          clipcutApi.getQueue().catch(() => null),
+        ]);
+        if (isCancelled?.()) return;
+        if (Array.isArray(projectsRes?.projects)) {
+          setProjectsSummary(projectsRes.projects);
+        }
+        const jobs = Array.isArray(queueRes?.jobs) ? queueRes.jobs : [];
+        if (queueRes) {
+          setQueueJobs(jobs);
+        }
+
+        if (pollTimerRef.current !== null) {
+          window.clearTimeout(pollTimerRef.current);
           pollTimerRef.current = null;
-          void fetchRecentAndQueue(isCancelled);
-        }, 2500);
+        }
+        const hasActive = jobs.some((j) => j.status === 'queued' || j.status === 'running');
+        if (hasActive && !isCancelled?.() && activeHubModeRef.current === null) {
+          pollTimerRef.current = window.setTimeout(() => {
+            pollTimerRef.current = null;
+            void fetchRecentAndQueue(isCancelled, { force: true });
+          }, 4500);
+        }
+      } catch {
+        // Ignore gracefully when backend is unavailable on initial screen
+      } finally {
+        isFetchingRef.current = false;
       }
-    } catch {
-      // Ignore gracefully when backend is unavailable on initial screen
-    } finally {
-      isFetchingRef.current = false;
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     let cancelled = false;
     const isCancelled = () => cancelled;
 
-    void fetchRecentAndQueue(isCancelled);
-    const onFocus = () => void fetchRecentAndQueue(isCancelled);
+    void fetchRecentAndQueue(isCancelled, { force: true });
+    const onFocus = () => {
+      if (Date.now() - lastFetchAtRef.current < 10_000) return;
+      void fetchRecentAndQueue(isCancelled);
+    };
     window.addEventListener('focus', onFocus);
     return () => {
       cancelled = true;
@@ -178,8 +196,7 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({
     setActiveHubMode(initialHubMode.mode);
     setHubModeFilter(initialHubMode.mode);
     setHubRefreshToken((t) => t + 1);
-    void fetchRecentAndQueue();
-  }, [initialHubMode, fetchRecentAndQueue]);
+  }, [initialHubMode]);
 
   useEffect(() => {
     if (!activeHubMode) return;

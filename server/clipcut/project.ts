@@ -233,6 +233,7 @@ export function muatInfoProyek(folderProyek: string): InfoProyek {
     "comment_starters",
     "media_roles",
     "larang_pakai_ulang_ketat",
+    "pairing_policy",
   ]);
   for (const [k, v] of Object.entries(data)) {
     if (!kunciMeta.has(k)) {
@@ -321,7 +322,16 @@ export function muatInfoProyek(folderProyek: string): InfoProyek {
         ? data.comment_starters
         : null,
     media_roles: mediaRoles,
-    larang_pakai_ulang_ketat: Boolean(data.larang_pakai_ulang_ketat),
+    larang_pakai_ulang_ketat:
+      data.pairing_policy !== undefined
+        ? data.pairing_policy === "strict_unique"
+        : Boolean(data.larang_pakai_ulang_ketat),
+    pairing_policy:
+      data.pairing_policy === "strict_unique" || data.pairing_policy === "share_pool"
+        ? data.pairing_policy
+        : data.larang_pakai_ulang_ketat
+          ? "strict_unique"
+          : "share_pool",
     gagaswara_blueprint: gagaswaraBlueprint,
   };
 }
@@ -788,6 +798,10 @@ export function susunRencana(params: {
       ...(p.anchor_status ? { anchor_status: p.anchor_status } : {}),
       ...(p.unmatched_visual_gap ? { unmatched_visual_gap: true } : {}),
       ...(p.gap_hint ? { gap_hint: p.gap_hint } : {}),
+      ...(p.footage_kurang ? { footage_kurang: true } : {}),
+      ...(p.missing_reason ? { missing_reason: p.missing_reason } : {}),
+      ...(p.suggested_shot_to_record ? { suggested_shot_to_record: p.suggested_shot_to_record } : {}),
+      ...(p.scene_id ? { scene_id: p.scene_id } : {}),
       ...(s.visual_hold_group_id ? { visual_hold_group_id: String(s.visual_hold_group_id) } : {}),
       ...(s.hold_with_prev ? { hold_with_prev: true } : {}),
       ...(typeof p.has_product_visible === "boolean"
