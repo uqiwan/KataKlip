@@ -23,6 +23,7 @@ import {
   shouldMergeSameVisualIdea,
   splitIntoVisualIdeaSentences,
 } from "../../src/utils/clipcutProEditorRules.ts";
+import { deriveSegmentSubtype } from "../../shared/clipcutBlueprintSync.ts";
 import {
   generateStoryBeatSheetWithGemini,
   isGeminiConfigured,
@@ -1905,6 +1906,30 @@ export async function analisisNarasi(params: {
       kata,
       peran_alur: peranSlot,
       metode_peran: metodePeran,
+      // Struktur asli tahap 4 dipertahankan di samping pilar kanonis:
+      // nama segmen + subtype + nama struktur tidak ditimpa classifier.
+      segmen_subtype: bpSeg
+        ? bpSeg.segment_subtype ||
+          deriveSegmentSubtype({
+            segmentName: bpSeg.original_segment_name || bpSeg.segment_name,
+            visualDirection: bpSeg.visual_direction,
+            spokenDialogue: bpSeg.spoken_dialogue,
+          })
+        : deriveSegmentSubtype({ segmentName: peranSlot }),
+      struktur_asli: {
+        nama_segmen: bpSeg
+          ? bpSeg.original_segment_name || bpSeg.segment_name
+          : null,
+        subtype: bpSeg
+          ? bpSeg.segment_subtype ||
+            deriveSegmentSubtype({
+              segmentName: bpSeg.original_segment_name || bpSeg.segment_name,
+              visualDirection: bpSeg.visual_direction,
+              spokenDialogue: bpSeg.spoken_dialogue,
+            })
+          : deriveSegmentSubtype({ segmentName: peranSlot }),
+        nama_struktur: blueprint?.structure_name || null,
+      },
       ...(bpSeg
         ? {
             segmen_nama: bpSeg.segment_name,

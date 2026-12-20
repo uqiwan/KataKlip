@@ -49,7 +49,7 @@ import {
   ukurLoudnessEbur128,
   ukurLoudnessTwoPass,
 } from "./ffmpeg.ts";
-import { renderCtaOverlayAssets } from "./cta_renderer.ts";
+import { renderCtaOverlayAssets, type RenderedCtaAssets } from "./cta_renderer.ts";
 import {
   bangunFileAss,
   bangunFilterOverlayVideo,
@@ -2513,6 +2513,326 @@ function seedByte(seed: string, slotIdx: number, byteIdx = 0): number {
   return h[byteIdx % h.length];
 }
 
+// ---------------------------------------------------------------------------
+// Render satu kali encode (Gelombang 2):
+// Overlay (hook/CTA/subtitle ASS/progress bar/watermark) dibakar saat render
+// potongan dengan pengaturan encoder final, lalu rakitan akhir hanya concat
+// stream-copy + audio. Jalur lama (potongan intermediate + encode ulang
+// seluruh durasi untuk overlay) tetap tersedia sebagai fallback otomatis.
+// ---------------------------------------------------------------------------
+
+export type JalurRender =
+  | "satu_encode"
+  | "lama_overlay_final"
+  | "lama_cta_ekor"
+  | "copy_tanpa_overlay";
+
+export function pilihJalurRender(params: {
+  adaOverlayFinal: boolean;
+  jumlahSlot: number;
+  paksaLama?: boolean;
+  /** Kill-switch eksplisit (env/config); true = jangan pakai jalur baru. */
+  nonaktifkanSatuEncode?: boolean;
+}): { jalur: JalurRender; alasan: string } {
+  if (!params.adaOverlayFinal) {
+    return { jalur: "copy_tanpa_overlay", alasan: "tidak ada overlay final" };
+  }
+  if (params.paksaLama) {
+    return { jalur: "lama_overlay_final", alasan: "dipaksa jalur lama (fallback)" };
+  }
+  if (params.nonaktifkanSatuEncode) {
+    return { jalur: "lama_overlay_final", alasan: "satu-encode dinonaktifkan via env/config" };
+  }
+  if (!Number.isFinite(params.jumlahSlot) || params.jumlahSlot < 1) {
+    return { jalur: "lama_overlay_final", alasan: "tidak ada slot" };
+  }
+  return { jalur: "satu_encode", alasan: "overlay dibakar per potongan, rakit concat copy" };
+}
+
+function parseWaktuAss(waktu: string): number | null {
+  const m = String(waktu || "").trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 100;
+}
+
+function formatWaktuAssPotongan(detik: number): string {
+  const d = Math.max(0, detik);
+  let cs = Math.round(d * 100);
+  const jam = Math.floor(cs / 360000);
+  cs %= 360000;
+  const menit = Math.floor(cs / 6000);
+  cs %= 6000;
+  const dtk = Math.floor(cs / 100);
+  cs %= 100;
+  return `${jam}:${String(menit).padStart(2, "0")}:${String(dtk).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+/**
+ * Sesuaikan tag animasi \t(a,b,...) pada teks ASS bila event terpotong di
+ * awal potongan: animasi yang sudah selesai diganti keadaan akhirnya,
+ * animasi yang sedang berjalan digeser waktunya (dan skala awal
+ * diinterpolasi) agar tidak mengulang dari awal di potongan berikutnya.
+ */
+function sesuaikanAnimasiAssTerpotong(teks: string, elapsedMs: number): string {
+  if (!(elapsedMs > 0)) return teks;
+  const hapusTagSejenis = (isi: string, tagAkhir: string): string => {
+    let out = isi;
+    for (const nama of [...tagAkhir.matchAll(/\\([a-zA-Z]+)/g)].map((x) => x[1])) {
+      out = out.replace(
+        new RegExp(`\\\\${nama}(?:&H[0-9A-Fa-f]+&|[-0-9.]+)?(?=\\\\|$)`, "g"),
+        ""
+      );
+    }
+    return out;
+  };
+  return teks.replace(/\{([^}]*)\}/g, (_blokUtuh, isi: string) => {
+    const transformRe = /\\t\((\d+),(\d+),([^)]*)\)/g;
+    let hasil = "";
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    let adaTransform = false;
+    while ((m = transformRe.exec(isi)) !== null) {
+      adaTransform = true;
+      hasil += isi.slice(cursor, m.index);
+      cursor = m.index + m[0].length;
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      const tagAkhir = m[3];
+      if (elapsedMs >= b) {
+        // Animasi selesai sebelum potongan mulai: pakai keadaan akhir,
+        // buang tag awal sejenis agar tidak membeku di nilai awal.
+        hasil = hapusTagSejenis(hasil, tagAkhir) + tagAkhir;
+      } else if (elapsedMs > a) {
+        // Sedang berjalan: geser jendela, interpolasi skala awal.
+        const progres = (elapsedMs - a) / Math.max(1, b - a);
+        for (const nama of ["fscx", "fscy"]) {
+          const akhirMatch = tagAkhir.match(new RegExp(`\\\\${nama}([-0-9.]+)`));
+          if (!akhirMatch) continue;
+          const nilaiAkhir = Number(akhirMatch[1]);
+          hasil = hasil.replace(
+            new RegExp(`\\\\${nama}([-0-9.]+)(?=\\\\|$)`),
+            (_cocok: string, nilaiAwal: string) =>
+              `\\${nama}${Math.round(Number(nilaiAwal) + (nilaiAkhir - Number(nilaiAwal)) * progres)}`
+          );
+        }
+        hasil += `\\t(0,${Math.max(1, Math.round(b - elapsedMs))},${tagAkhir})`;
+      } else {
+        hasil +=
+          `\\t(${Math.max(0, Math.round(a - elapsedMs))},` +
+          `${Math.max(1, Math.round(b - elapsedMs))},${tagAkhir})`;
+      }
+    }
+    if (!adaTransform) return `{${isi}}`;
+    hasil += isi.slice(cursor);
+    return `{${hasil}}`;
+  });
+}
+
+/**
+ * Pecah file ASS global menjadi ASS satu potongan: hanya event yang
+ * tumpang tindih jendela [mulai, akhir), waktunya digeser relatif ke awal
+ * potongan dan dipotong (clip) di batas potongan. Mengembalikan null bila
+ * tidak ada event pada potongan ini.
+ */
+export function pecahAssUntukPotongan(
+  assText: string,
+  mulai: number,
+  akhir: number
+): string | null {
+  if (!assText || !(akhir > mulai)) return null;
+  const baris = assText.split(/\r?\n/);
+  const header: string[] = [];
+  const events: string[] = [];
+  let diEvents = false;
+  for (const line of baris) {
+    if (/^\[Events\]/i.test(line.trim())) {
+      diEvents = true;
+      header.push(line);
+      continue;
+    }
+    if (!diEvents) {
+      header.push(line);
+      continue;
+    }
+    if (/^Format:/i.test(line.trim())) {
+      header.push(line);
+      continue;
+    }
+    const dialogue = line.match(/^Dialogue:\s?(.*)$/);
+    if (!dialogue) continue;
+    // 10 field; field Text boleh mengandung koma.
+    const fields: string[] = [];
+    let sisa = dialogue[1];
+    for (let i = 0; i < 9; i++) {
+      const koma = sisa.indexOf(",");
+      if (koma < 0) break;
+      fields.push(sisa.slice(0, koma));
+      sisa = sisa.slice(koma + 1);
+    }
+    if (fields.length < 9) continue;
+    fields.push(sisa);
+    const evMulai = parseWaktuAss(fields[1]);
+    const evAkhir = parseWaktuAss(fields[2]);
+    if (evMulai == null || evAkhir == null) continue;
+    if (evAkhir <= mulai || evMulai >= akhir) continue;
+    const clipMulai = Math.max(evMulai, mulai);
+    const clipAkhir = Math.min(evAkhir, akhir);
+    if (clipAkhir - clipMulai < 0.01) continue;
+    fields[1] = formatWaktuAssPotongan(clipMulai - mulai);
+    fields[2] = formatWaktuAssPotongan(clipAkhir - mulai);
+    fields[9] = sesuaikanAnimasiAssTerpotong(fields[9], (clipMulai - evMulai) * 1000);
+    events.push(`Dialogue: ${fields.join(",")}`);
+  }
+  if (!events.length) return null;
+  return header.join("\n") + "\n" + events.join("\n") + "\n";
+}
+
+function jendelaTumpangTindih(
+  mulai: number,
+  akhir: number,
+  winMulai: number,
+  winAkhir: number
+): boolean {
+  return akhir > winMulai && mulai < winAkhir;
+}
+
+/**
+ * Geser OverlayInfo global menjadi relatif terhadap satu potongan.
+ * Hook/CTA yang tidak tampil pada potongan dimatikan; yang tampil digeser
+ * (boleh negatif bila sudah mulai sebelum potongan, agar fase animasi
+ * drawtext/overlay tetap kontinu). Progress bar dimatikan di sini karena
+ * ditangani terpisah dengan posisi absolut.
+ */
+export function geserOverlayUntukPotongan(
+  overlayInfo: OverlayInfo,
+  mulaiPotongan: number,
+  durasiPotongan: number
+): { overlay: OverlayInfo; hookTampil: boolean; ctaTampil: boolean } {
+  const akhirPotongan = mulaiPotongan + Math.max(0, durasiPotongan);
+  const hookMulai = Number(overlayInfo.hook_mulai || 0);
+  const hookAkhir = Math.max(hookMulai, Number(overlayInfo.hook_akhir || 0));
+  const hookTampil = Boolean(
+    overlayInfo.hook_aktif &&
+      overlayInfo.hook_text &&
+      jendelaTumpangTindih(hookMulai, hookAkhir, mulaiPotongan, akhirPotongan)
+  );
+  const ctaMulai = Number(overlayInfo.cta_mulai || 0);
+  const ctaAkhir = Math.max(ctaMulai, Number(overlayInfo.cta_akhir || 0));
+  const ctaTampil = Boolean(
+    overlayInfo.cta_aktif &&
+      jendelaTumpangTindih(ctaMulai, ctaAkhir, mulaiPotongan, akhirPotongan)
+  );
+  const overlay: OverlayInfo = {
+    ...overlayInfo,
+    hook_aktif: hookTampil,
+    hook_mulai: hookMulai - mulaiPotongan,
+    hook_akhir: hookAkhir - mulaiPotongan,
+    cta_aktif: ctaTampil,
+    cta_mulai: ctaMulai - mulaiPotongan,
+    cta_akhir: ctaAkhir - mulaiPotongan,
+    progress_bar_aktif: false,
+    proof_callouts: (overlayInfo.proof_callouts || [])
+      .filter((pc) =>
+        jendelaTumpangTindih(Number(pc.mulai), Number(pc.akhir), mulaiPotongan, akhirPotongan)
+      )
+      .map((pc) => ({
+        ...pc,
+        mulai: Number(pc.mulai) - mulaiPotongan,
+        akhir: Number(pc.akhir) - mulaiPotongan,
+      })),
+  };
+  return { overlay, hookTampil, ctaTampil };
+}
+
+/** Filter progress bar satu potongan dengan posisi absolut pada timeline. */
+export function bangunFilterProgressBarPotongan(params: {
+  mulaiAbs: number;
+  durTotal: number;
+  lebar: number;
+  fps: number;
+  durasiPotongan: number;
+  warnaMerah?: boolean;
+}): string {
+  const skala = params.lebar / 1080;
+  const barH = Math.max(4, Math.round(6 * skala));
+  const barCol = params.warnaMerah ? "#FF3232@0.95" : "#FFE600@0.95";
+  const durTotal = Math.max(0.1, params.durTotal);
+  const durSrc = (Math.max(0.1, params.durasiPotongan) + 0.25).toFixed(3);
+  return (
+    `color=c=${barCol}:s=${params.lebar}x${barH}:r=${params.fps}:d=${durSrc}[v_pbar_src];` +
+    `[__CUR__][v_pbar_src]overlay=x='-W+W*min((t+${params.mulaiAbs.toFixed(3)})/${durTotal.toFixed(3)}\\,1)':y=0:shortest=1[v_prog]`
+  );
+}
+
+export interface OverlayPotonganSpec {
+  /** OverlayInfo yang sudah digeser relatif ke potongan. */
+  overlayInfo: OverlayInfo;
+  hookTampil: boolean;
+  ctaTampil: boolean;
+  /** Path absolut ASS khusus potongan ini, atau null. */
+  assPath: string | null;
+  ctaAssets: RenderedCtaAssets | null;
+  /** Jendela input PNG CTA relatif potongan. */
+  ctaWinStartLocal: number;
+  ctaWinDur: number;
+  progress: { mulaiAbs: number; durTotal: number } | null;
+  durasiPotongan: number;
+  /** Hash semua hal overlay yang relevan; masuk kunci cache potongan. */
+  kunci: string;
+}
+
+/**
+ * Hash overlay per potongan untuk kunci cache: perubahan subtitle/hook/CTA/
+ * watermark/progress/font harus membatalkan cache potongan lama.
+ */
+export function hitungKunciOverlayPotongan(params: {
+  overlayGeser: OverlayInfo;
+  assPotonganText: string | null;
+  ctaHash: string;
+  progress: { mulaiAbs: number; durTotal: number } | null;
+  cfg: KonfigurasiData;
+}): string {
+  const o = params.overlayGeser;
+  const relevan = {
+    v: 1,
+    hook: [o.hook_aktif, o.hook_text, o.hook_mulai, o.hook_akhir, o.hook_warna_tekanan,
+      o.hook_animasi_mode || "", o.hook_gaya_teks || "", o.hook_pos_x ?? null,
+      o.hook_pos_y ?? null, o.hook_scale ?? null, o.hook_kata_penekanan || []],
+    cta: [o.cta_aktif, o.cta_mulai, o.cta_akhir, o.cta_instruksi_text || "",
+      o.cta_alasan_text || "", o.cta_alasan_aktif !== false, o.cta_gaya_visual || "",
+      o.cta_warna_tema || "", o.cta_animasi || "", o.cta_posisi || "",
+      o.cta_pos_x ?? null, o.cta_pos_y ?? null, o.cta_scale ?? null,
+      o.cta_posisi_kiri, o.cta_jenis],
+    sub: [o.subtitle_aktif, o.subtitle_ukuran_font ?? null, o.subtitle_pos_x ?? null,
+      o.subtitle_pos_y ?? null],
+    proof: o.proof_callouts || [],
+    wm: [o.watermark_text || "", o.watermark_posisi || "", o.watermark_opasitas ?? null],
+    font: o.font_gaya || "",
+    ass: params.assPotonganText
+      ? crypto.createHash("sha256").update(params.assPotonganText).digest("hex")
+      : "",
+    ctaAset: params.ctaHash,
+    progress: params.progress
+      ? [Number(params.progress.mulaiAbs.toFixed(3)), Number(params.progress.durTotal.toFixed(3))]
+      : null,
+    cfg: [
+      params.cfg.platform_target || "",
+      params.cfg.subtitle_posisi || "",
+      params.cfg.subtitle_margin_bawah || 0,
+      params.cfg.hook_posisi || "",
+      params.cfg.font_overlay || "",
+      params.cfg.font_gaya || "",
+      Boolean(params.cfg.hook_animasi_ketik),
+      params.cfg.hook_text_durasi_maks || 0,
+      params.cfg.cta_animasi || "",
+      params.cfg.watermark_text || "",
+      params.cfg.watermark_posisi || "",
+      params.cfg.watermark_opasitas ?? null,
+    ],
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(relevan)).digest("hex").slice(0, 24);
+}
+
 function kunciCachePotongan(params: {
   videoPath: string;
   sumberMulai: number;
@@ -2547,6 +2867,10 @@ function kunciCachePotongan(params: {
   motionSpeed?: number | null;
   speedRampKey?: string | null;
   requiresRoiPunchIn?: boolean;
+  /** Hash overlay yang dibakar ke potongan (jalur satu-encode). */
+  overlayKey?: string | null;
+  /** Identitas encoder final (tanpa threads) untuk jalur satu-encode. */
+  encoderKey?: string | null;
 }): string {
   const st = fs.existsSync(params.videoPath) ? fs.statSync(params.videoPath) : null;
   const isHook =
@@ -2621,6 +2945,9 @@ function kunciCachePotongan(params: {
     asm: params.butuhDetik >= 2.2 ? 1 : 0,
     vt: params.useVideoToolbox,
     im: params.isIntermediate ? 1 : 0,
+    // Hanya diisi jalur satu-encode agar kunci cache jalur lama tidak berubah.
+    ...(params.overlayKey ? { ov: params.overlayKey } : {}),
+    ...(params.encoderKey ? { enc: params.encoderKey } : {}),
   });
   return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 24);
 }
@@ -2835,6 +3162,8 @@ async function renderPotongan(params: {
   requiresRoiPunchIn?: boolean;
   /** Jumlah render potongan yang berjalan paralel; membagi thread encoder. */
   activeWorkers?: number;
+  /** Overlay yang dibakar pada encode potongan ini (jalur satu-encode). */
+  overlaySeg?: OverlayPotonganSpec | null;
 }): Promise<void> {
   const {
     fileVideo,
@@ -2878,6 +3207,7 @@ async function renderPotongan(params: {
     jenisBidikan = null,
     requiresRoiPunchIn = false,
     activeWorkers = 1,
+    overlaySeg = null,
   } = params;
 
   const rawMz = Number(manualZoom);
@@ -3076,6 +3406,70 @@ async function renderPotongan(params: {
       fs.existsSync(pipVideoPath)
   );
 
+  // Jalur satu-encode: overlay potongan ditempel di ujung graf dasar
+  // (yang berakhir [vout]) dalam proses ffmpeg yang sama, sehingga encode
+  // potongan ini adalah encode final. Input PNG CTA menyusul input dasar.
+  const overlayInputArgs = (): string[] => {
+    if (!overlaySeg?.ctaTampil || !overlaySeg.ctaAssets) return [];
+    const args: string[] = [];
+    const pushPng = (pngPath: string) => {
+      args.push(
+        "-loop", "1",
+        "-framerate", String(cfg.fps),
+        "-itsoffset", overlaySeg.ctaWinStartLocal.toFixed(3),
+        "-t", overlaySeg.ctaWinDur.toFixed(3),
+        "-i", pngPath
+      );
+    };
+    pushPng(overlaySeg.ctaAssets.cardPngPath);
+    if (overlaySeg.ctaAssets.shimmerPngPath) pushPng(overlaySeg.ctaAssets.shimmerPngPath);
+    if (overlaySeg.ctaAssets.cursorPngPath) pushPng(overlaySeg.ctaAssets.cursorPngPath);
+    return args;
+  };
+
+  const grafDenganOverlay = (
+    baseGraph: string,
+    encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>
+  ): string => {
+    if (!overlaySeg) return baseGraph;
+    const baseInputCount = hasSecondaryClip ? 2 : 1;
+    const assets = overlaySeg.ctaTampil ? overlaySeg.ctaAssets : null;
+    const { filterChain, outputLabel } = bangunFilterOverlayVideo({
+      overlayInfo: overlaySeg.overlayInfo,
+      assFilename: overlaySeg.assPath,
+      cfg,
+      ctaAssets: assets,
+      ctaCardInpIdx: assets ? baseInputCount : null,
+      ctaShimmerInpIdx: assets?.shimmerPngPath ? baseInputCount + 1 : null,
+      ctaCursorInpIdx: assets?.cursorPngPath
+        ? baseInputCount + (assets.shimmerPngPath ? 2 : 1)
+        : null,
+    });
+    let cur = "[v_seg_ov]";
+    const parts: string[] = [baseGraph.replace(/\[vout\]$/, "[v_seg_ov]")];
+    if (filterChain && outputLabel) {
+      parts.push(filterChain.replace("[0:v]", cur));
+      cur = outputLabel;
+    }
+    if (overlaySeg.progress) {
+      parts.push(
+        bangunFilterProgressBarPotongan({
+          mulaiAbs: overlaySeg.progress.mulaiAbs,
+          durTotal: overlaySeg.progress.durTotal,
+          lebar: cfg.lebar,
+          fps: cfg.fps,
+          durasiPotongan: overlaySeg.durasiPotongan,
+          warnaMerah: overlaySeg.overlayInfo.hook_warna_tekanan === "merah",
+        }).replace("[__CUR__]", cur)
+      );
+      cur = "[v_prog]";
+    }
+    parts.push(
+      `${cur}setsar=1,${encoder.needsVaapiUpload ? "format=nv12,hwupload" : "format=yuv420p"}[vout]`
+    );
+    return parts.join(";");
+  };
+
   try {
   if (hasSecondaryClip && pipVideoPath) {
     if (efekLayoutAktif === "split_before_after") {
@@ -3101,9 +3495,10 @@ async function renderPotongan(params: {
         Math.max(0, pipStart).toFixed(3),
         "-i",
         pipVideoPath,
+        ...overlayInputArgs(),
         "-an",
         "-filter_complex",
-        filterSplit,
+        grafDenganOverlay(filterSplit, e),
         "-map",
         "[vout]",
         "-frames:v",
@@ -3140,9 +3535,10 @@ async function renderPotongan(params: {
       Math.max(0, pipStart).toFixed(3),
       "-i",
       pipVideoPath,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      filterPip,
+      grafDenganOverlay(filterPip, e),
       "-map",
       "[vout]",
       "-frames:v",
@@ -3275,9 +3671,10 @@ async function renderPotongan(params: {
       effMulaiSumber.toFixed(3),
       "-i",
       fileVideo,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      filterCmp,
+      grafDenganOverlay(filterCmp, e),
       "-map",
       "[vout]",
       "-frames:v",
@@ -3320,9 +3717,10 @@ async function renderPotongan(params: {
         effMulaiSumber.toFixed(3),
         "-i",
         fileVideo,
+        ...overlayInputArgs(),
         "-an",
         "-filter_complex",
-        adaptFilterForEncoder(filterManualBlur, e),
+        overlaySeg ? grafDenganOverlay(filterManualBlur, e) : adaptFilterForEncoder(filterManualBlur, e),
         "-map",
         "[vout]",
         "-frames:v",
@@ -3470,9 +3868,10 @@ async function renderPotongan(params: {
       effMulaiSumber.toFixed(3),
       "-i",
       fileVideo,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      adaptFilterForEncoder(filterBoomCrop, e),
+      overlaySeg ? grafDenganOverlay(filterBoomCrop, e) : adaptFilterForEncoder(filterBoomCrop, e),
       "-map",
       "[vout]",
       "-frames:v",
@@ -3489,27 +3888,54 @@ async function renderPotongan(params: {
   ];
   const vf = vfParts.join(",");
 
-  await runEncodeWithFallback((e) => [
-    "-y",
-    ...e.hwaccelInputArgs,
-    "-ss",
-    effMulaiSumber.toFixed(3),
-    "-i",
-    fileVideo,
-    "-an",
-    "-vf",
-    adaptFilterForEncoder(vf, e),
-    "-frames:v",
-    String(jumlahFrame),
-    ...e.videoCodecArgs,
-    outPath,
-  ]);
+  await runEncodeWithFallback((e) =>
+    overlaySeg
+      ? [
+          "-y",
+          ...e.hwaccelInputArgs,
+          "-ss",
+          effMulaiSumber.toFixed(3),
+          "-i",
+          fileVideo,
+          ...overlayInputArgs(),
+          "-an",
+          "-filter_complex",
+          grafDenganOverlay(`[0:v]${vf}[vout]`, e),
+          "-map",
+          "[vout]",
+          "-frames:v",
+          String(jumlahFrame),
+          ...e.videoCodecArgs,
+          outPath,
+        ]
+      : [
+          "-y",
+          ...e.hwaccelInputArgs,
+          "-ss",
+          effMulaiSumber.toFixed(3),
+          "-i",
+          fileVideo,
+          "-an",
+          "-vf",
+          adaptFilterForEncoder(vf, e),
+          "-frames:v",
+          String(jumlahFrame),
+          ...e.videoCodecArgs,
+          outPath,
+        ]
+  );
   } catch (segErr: any) {
+    // Pada jalur satu-encode, kegagalan tidak boleh ditelan filter aman
+    // tanpa overlay; lempar agar rakitan jatuh ke jalur lama secara utuh.
+    if (overlaySeg) throw segErr;
     console.warn(`[edl] Segmen ${slotIdx} memakai filter aman cadangan:`, segErr?.message || segErr);
     await runSafeSegmentFallback();
   }
 
   if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 512) {
+    if (overlaySeg) {
+      throw new Error(`Potongan ${slotIdx} jalur satu-encode kosong/gagal ditulis.`);
+    }
     await runSafeSegmentFallback();
   }
 }
@@ -3762,6 +4188,8 @@ async function rakitDariRencanaInternal(params: {
   bgmOverride?: string | null;
   skipTwoPassLoudnorm?: boolean;
   onProgress?: (subPct: number, stepLabel: string) => void;
+  /** Internal: paksa jalur lama (fallback dari jalur satu-encode). */
+  paksaLama?: boolean;
 }): Promise<{
   outputPath: string;
   cacheHit: number;
@@ -3769,6 +4197,8 @@ async function rakitDariRencanaInternal(params: {
   encodePasses: number;
   fastCopyAssembly: boolean;
   phaseTimingsMs: Record<string, number>;
+  jalurRender: JalurRender;
+  fallbackAlasan: string | null;
 }> {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
   const phaseTimingsMs: Record<string, number> = {};
@@ -3830,15 +4260,48 @@ async function rakitDariRencanaInternal(params: {
     prevCumFrames = cumFrames;
   }
 
+  // Untuk fallback otomatis: jalur yang terpilih & file cache potongan
+  // satu-encode yang mungkin perlu dibuang bila jalur baru gagal.
+  let jalurTerpilih: JalurRender | null = null;
+  const daftarCacheSatuEncode: string[] = [];
+
   try {
     emitProg(0.02, "Memeriksa & menormalkan resolusi footage...");
     const uniqueSrcPaths = [...new Set(slots.map((s) => path.resolve(s.video_path)))];
+    // Pemakaian per sumber: normalisasi penuh hanya bila menguntungkan
+    // (banyak slot dari sumber sama), selain itu filter potongan menangani
+    // sumber besar/fps tinggi langsung.
+    const pemakaianSumber = new Map<
+      string,
+      { jumlahSlot: number; totalDurasiSlotDetik: number; durasiSumberDetik: number }
+    >();
+    slots.forEach((s, idx) => {
+      const key = path.resolve(s.video_path);
+      const cur = pemakaianSumber.get(key) || {
+        jumlahSlot: 0,
+        totalDurasiSlotDetik: 0,
+        durasiSumberDetik: Number(
+          (rencana.video_sumber || []).find(
+            (v) => Number(v.id) === Number(s.video_id) || path.resolve(v.path) === key
+          )?.durasi || 0
+        ),
+      };
+      cur.jumlahSlot++;
+      cur.totalDurasiSlotDetik += (slotFrameTargets[idx] || 0) / cfg.fps;
+      pemakaianSumber.set(key, cur);
+    });
     const sourceResolvedMap = new Map<string, { path: string; info: InfoVideo }>();
     let inspectedCount = 0;
     const inspectConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
     await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
       const rawInfo = await deteksiInfoVideo(vp);
-      const norm = await ensureNormalizedSourceForRender(vp, rawInfo, folderProyek, cfg);
+      const norm = await ensureNormalizedSourceForRender(
+        vp,
+        rawInfo,
+        folderProyek,
+        cfg,
+        pemakaianSumber.get(vp)
+      );
       sourceResolvedMap.set(vp, { path: norm.path, info: norm.info });
       inspectedCount++;
       emitProg(
@@ -3943,11 +4406,106 @@ async function rakitDariRencanaInternal(params: {
       }
     }
 
+    const envSatuEncode = String(process.env.KATAKLIP_RENDER_SATU_ENCODE || "").trim().toLowerCase();
+    const keputusanJalur = pilihJalurRender({
+      adaOverlayFinal: willReencodeFinalVideo,
+      jumlahSlot: slots.length,
+      paksaLama: Boolean(params.paksaLama),
+      nonaktifkanSatuEncode:
+        envSatuEncode === "0" ||
+        envSatuEncode === "false" ||
+        (cfg as unknown as Record<string, unknown>).render_satu_encode === false,
+    });
+    let jalurRender: JalurRender = keputusanJalur.jalur;
+    jalurTerpilih = jalurRender;
+    const satuEncode = jalurRender === "satu_encode";
+    // Identitas encoder final tanpa threads (threads dibagi antar-worker).
+    const encoderKeySatuEncode = enc.videoCodecArgs
+      .filter((arg, idx, arr) => arg !== "-threads" && arr[idx - 1] !== "-threads")
+      .join(" ");
+
+    // Spec overlay per editorial shot untuk jalur satu-encode.
+    const overlaySpecs: Array<OverlayPotonganSpec | null> = editorialShots.map(() => null);
+    if (satuEncode) {
+      const assGlobalText = assFilename
+        ? fs.readFileSync(path.join(folderTemp, assFilename), "utf8")
+        : null;
+      let ctaHash = "drawtext";
+      if (ctaAssets) {
+        const h = crypto.createHash("sha256");
+        for (const png of [ctaAssets.cardPngPath, ctaAssets.shimmerPngPath, ctaAssets.cursorPngPath]) {
+          if (png && fs.existsSync(png)) h.update(fs.readFileSync(png));
+        }
+        h.update(
+          JSON.stringify([ctaAssets.x, ctaAssets.y, ctaAssets.width, ctaAssets.height, ctaAssets.dimBackdrop])
+        );
+        ctaHash = h.digest("hex");
+      }
+      let accFramesSpec = 0;
+      editorialShots.forEach((shot, shotPos) => {
+        const mulaiAbs = accFramesSpec / cfg.fps;
+        const durasiPotongan = shot.frames / cfg.fps;
+        accFramesSpec += shot.frames;
+        const { overlay: overlayGeser, hookTampil, ctaTampil } = geserOverlayUntukPotongan(
+          overlayInfo,
+          mulaiAbs,
+          durasiPotongan
+        );
+        const assPotonganText = assGlobalText
+          ? pecahAssUntukPotongan(assGlobalText, mulaiAbs, mulaiAbs + durasiPotongan)
+          : null;
+        // ASS adalah sumber kebenaran hook animasi; tanpa event ASS pada
+        // potongan ini jangan munculkan hook drawtext cadangan.
+        if (assGlobalText && cfg.hook_animasi_ketik && !assPotonganText) {
+          overlayGeser.hook_aktif = false;
+        }
+        let assPath: string | null = null;
+        if (assPotonganText) {
+          assPath = path.join(folderTemp, `ass_seg_${String(shotPos).padStart(3, "0")}.ass`);
+          fs.writeFileSync(assPath, assPotonganText, "utf8");
+        }
+        const progress = overlayInfo.progress_bar_aktif
+          ? { mulaiAbs, durTotal: durTotalVideo }
+          : null;
+        const ctaWinStartLocal = ctaTampil
+          ? Math.max(0, Math.min(durasiPotongan, overlayGeser.cta_mulai - 0.15))
+          : 0;
+        const ctaWinDur = ctaTampil
+          ? Math.max(
+              0.5,
+              Math.min(
+                durasiPotongan - ctaWinStartLocal + 0.25,
+                overlayGeser.cta_akhir + 0.35 - ctaWinStartLocal
+              )
+            )
+          : 0.5;
+        overlaySpecs[shotPos] = {
+          overlayInfo: overlayGeser,
+          hookTampil,
+          ctaTampil,
+          assPath,
+          ctaAssets: ctaTampil ? ctaAssets : null,
+          ctaWinStartLocal,
+          ctaWinDur,
+          progress,
+          durasiPotongan,
+          kunci: hitungKunciOverlayPotongan({
+            overlayGeser,
+            assPotonganText,
+            ctaHash: ctaTampil ? ctaHash : "",
+            progress,
+            cfg,
+          }),
+        };
+      });
+    }
+
     const hasGlobalWm = Boolean(String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "").trim());
     const hasGlobalHook = Boolean(overlayInfo.hook_aktif && overlayInfo.hook_text);
     const hasGlobalProgBar = Boolean(overlayInfo.progress_bar_aktif);
     const isCtaOnlyTailOverlay = Boolean(
-      willReencodeFinalVideo &&
+      !satuEncode &&
+        willReencodeFinalVideo &&
         ctaAssets &&
         !assFilename &&
         !hasGlobalHook &&
@@ -3974,8 +4532,9 @@ async function rakitDariRencanaInternal(params: {
       }
     }
     const useWindowedCtaComposite = ctaTailSplitShotIdx >= 1;
-    let fastCopyAssembly = !willReencodeFinalVideo;
-    let encodePasses = willReencodeFinalVideo ? 2 : 1;
+    if (useWindowedCtaComposite) jalurRender = "lama_cta_ekor";
+    let fastCopyAssembly = satuEncode || !willReencodeFinalVideo;
+    let encodePasses = satuEncode || !willReencodeFinalVideo ? 1 : 2;
 
     const daftar: string[] = new Array(editorialShots.length).fill("");
     let cacheHit = 0;
@@ -4105,9 +4664,14 @@ async function rakitDariRencanaInternal(params: {
           lumaAvg: s.luma_avg ?? null,
           colorContLuma: s.color_continuity_luma_delta ?? 0,
           colorContWarmth: s.color_continuity_warmth_delta ?? 0,
+          // Satu-encode: potongan adalah encode final (bukan intermediate),
+          // kunci cache memasukkan overlay + identitas encoder final.
           isIntermediate:
+            !satuEncode &&
             willReencodeFinalVideo &&
             (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
+          overlayKey: satuEncode ? overlaySpecs[shotPos]?.kunci || "" : null,
+          encoderKey: satuEncode ? encoderKeySatuEncode : null,
           manualZoom: s.manual_zoom ?? 1,
           manualPanX: s.manual_pan_x ?? 0.5,
           manualPanY: s.manual_pan_y ?? 0.5,
@@ -4118,6 +4682,9 @@ async function rakitDariRencanaInternal(params: {
           requiresRoiPunchIn,
         });
         const cachedPath = path.join(folderCachePotongan, `${key}.mp4`);
+        if (satuEncode && cfg.gunakan_cache && cfg.cache_potongan) {
+          daftarCacheSatuEncode.push(cachedPath);
+        }
         if (
           cfg.gunakan_cache &&
           cfg.cache_potongan &&
@@ -4168,8 +4735,10 @@ async function rakitDariRencanaInternal(params: {
               colorContLuma: s.color_continuity_luma_delta ?? 0,
               colorContWarmth: s.color_continuity_warmth_delta ?? 0,
               isIntermediate:
+                !satuEncode &&
                 willReencodeFinalVideo &&
                 (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
+              overlaySeg: satuEncode ? overlaySpecs[shotPos] : null,
               manualZoom: s.manual_zoom ?? 1,
               manualPanX: s.manual_pan_x ?? 0.5,
               manualPanY: s.manual_pan_y ?? 0.5,
@@ -4629,7 +5198,7 @@ async function rakitDariRencanaInternal(params: {
       "-i",
       "audio_final.m4a",
     ];
-    if (ctaAssets) {
+    if (ctaAssets && !satuEncode) {
       const cMulaiNum = Math.max(0, Number(overlayInfo.cta_mulai || 0));
       const cAkhirNum = Math.max(cMulaiNum + 0.5, Number(overlayInfo.cta_akhir || durTotalVideo));
       const ctaWinStart = cMulaiNum > 0.5 ? Math.max(0, cMulaiNum - 0.15) : 0;
@@ -4681,7 +5250,21 @@ async function rakitDariRencanaInternal(params: {
       });
 
     try {
-      if (useWindowedCtaComposite && ctaAssets && finalOverlayVf && finalVOutLbl) {
+      if (satuEncode) {
+        // Overlay sudah dibakar per potongan: rakit concat stream-copy + audio.
+        await runFinalProgressCmd([
+          ...cmd,
+          "-map",
+          "0:v",
+          "-map",
+          "1:a",
+          "-c:v",
+          "copy",
+          ...tailArgs,
+        ]);
+        fastCopyAssembly = true;
+        encodePasses = 1;
+      } else if (useWindowedCtaComposite && ctaAssets && finalOverlayVf && finalVOutLbl) {
         // Smart Windowed Tail Composite:
         // Copy untouched head segments (zero second encode!), composite CTA ONLY on the tail window,
         // then stream-copy join head + tail with audio_final.m4a.
@@ -4849,6 +5432,7 @@ async function rakitDariRencanaInternal(params: {
         encodePasses = 1;
       }
     } catch (assembleErr: any) {
+      if (satuEncode) throw assembleErr;
       console.warn(
         `[edl] Assembly kompleks gagal (${assembleErr?.message || assembleErr}), menjalankan assembly cadangan aman...`
       );
@@ -4890,6 +5474,35 @@ async function rakitDariRencanaInternal(params: {
     if (!probed || !(probed.lebar > 0 && probed.tinggi > 0) || !(probedDur >= 0.1)) {
       throw new Error("File video MP4 hasil render tidak valid atau durasi terpotong.");
     }
+    // Durasi kontainer bisa ditopang audio walau frame video hilang
+    // (mis. cache potongan korup pada concat stream-copy). Periksa stream
+    // video itu sendiri; kegagalan di jalur satu-encode memicu fallback lama.
+    try {
+      const { stdout } = await jalankanPerintah("ffprobe", [
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=duration,nb_frames",
+        "-of", "json",
+        tmpOutputAbs,
+      ]);
+      const streamVideo = JSON.parse(stdout || "{}")?.streams?.[0] || {};
+      const nbFrames = Number(streamVideo.nb_frames || 0);
+      const durStreamVideo = Number(streamVideo.duration || 0);
+      const toleransiFrame = Math.max(2, Math.round(cfg.fps * 0.1));
+      if (nbFrames > 0 && Math.abs(nbFrames - targetTotalFrames) > toleransiFrame) {
+        throw new Error(
+          `Jumlah frame video hasil render tidak sesuai (${nbFrames}/${targetTotalFrames}).`
+        );
+      }
+      if (!(nbFrames > 0) && durStreamVideo > 0 && Math.abs(durStreamVideo - durTotalVideo) > 0.25) {
+        throw new Error(
+          `Durasi stream video hasil render tidak sesuai (${durStreamVideo.toFixed(2)}/${durTotalVideo.toFixed(2)}s).`
+        );
+      }
+    } catch (probeErr: any) {
+      if (/tidak sesuai/.test(String(probeErr?.message || ""))) throw probeErr;
+      // Probe tambahan gagal: jangan gagalkan render yang lolos cek dasar.
+    }
 
     try {
       fs.renameSync(tmpOutputAbs, outputAbs);
@@ -4918,7 +5531,28 @@ async function rakitDariRencanaInternal(params: {
       encodePasses,
       fastCopyAssembly,
       phaseTimingsMs,
+      jalurRender,
+      fallbackAlasan: null,
     };
+  } catch (rakitErr: any) {
+    // Fallback otomatis: jalur satu-encode gagal di titik mana pun ->
+    // ulangi utuh dengan jalur lama (potongan intermediate + overlay final).
+    if (jalurTerpilih === "satu_encode" && !params.paksaLama) {
+      console.warn(
+        `[edl] Jalur satu-encode gagal (${rakitErr?.message || rakitErr}), fallback ke jalur lama...`
+      );
+      // Buang cache potongan ber-overlay agar tidak meracuni percobaan berikut.
+      for (const f of daftarCacheSatuEncode) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      const hasilLama = await rakitDariRencanaInternal({ ...params, paksaLama: true });
+      return { ...hasilLama, fallbackAlasan: String(rakitErr?.message || rakitErr) };
+    }
+    throw rakitErr;
   } finally {
     try {
       if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
@@ -4970,7 +5604,7 @@ export async function eksporPreviewCepat(
     cache_hit: res.cacheHit,
     total_potongan: res.totalPotongan,
     resolusi: "360x640",
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x jalur=${res.jalurRender}`,
   };
 }
 
@@ -5000,6 +5634,8 @@ export async function eksporFinal(
   encode_passes?: number;
   fast_copy_assembly?: boolean;
   phase_timings_ms?: Record<string, number>;
+  render_path?: JalurRender;
+  render_fallback_reason?: string | null;
 }> {
   const t0 = Date.now();
   const cfgFinal = cfgDariRencana(rencana);
@@ -5059,6 +5695,9 @@ export async function eksporFinal(
   }
 
   rencana.ringkasan = rencana.ringkasan || {};
+  (rencana.ringkasan as Record<string, unknown>).render_jalur = res.jalurRender;
+  (rencana.ringkasan as Record<string, unknown>).encode_passes = res.encodePasses;
+  (rencana.ringkasan as Record<string, unknown>).render_fallback_alasan = res.fallbackAlasan;
   rencana.ringkasan.post_render_qc = postQc.report;
   rencana.ringkasan.editing_telemetry = buildEditingTelemetry(
     rencana.slot,
@@ -5095,10 +5734,12 @@ export async function eksporFinal(
     total_potongan: res.totalPotongan,
     loudness,
     resolusi: `${cfgFinal.lebar}x${cfgFinal.tinggi}`,
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0} jalur=${res.jalurRender}${res.fallbackAlasan ? " fallback=1" : ""}`,
     post_render_qc: postQc.report,
     encode_passes: res.encodePasses,
     fast_copy_assembly: res.fastCopyAssembly,
+    render_path: res.jalurRender,
+    render_fallback_reason: res.fallbackAlasan,
     phase_timings_ms: {
       ...res.phaseTimingsMs,
       qc_loudness: Math.max(0, Date.now() - tQc0),

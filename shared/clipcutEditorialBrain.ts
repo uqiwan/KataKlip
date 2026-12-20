@@ -412,6 +412,13 @@ export interface UnifiedBeamCandidate {
   hardContradiction?: boolean;
   /** Polaritas semantik event: problem | process | payoff | neutral. */
   polarity?: string | null;
+  /**
+   * Syarat keras kontrak semantik slot anchor (Hook/Solusi/Detail/CTA).
+   * false = kandidat gagal syarat keras; pada slot anchor ketat kandidat seperti
+   * ini tidak boleh menang hanya karena tajam/bergerak selama ada kandidat lolos.
+   */
+  hardGatePass?: boolean;
+  hardGateFailures?: string[];
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -429,6 +436,10 @@ export interface UnifiedBeamSlotMeta {
   allowProductAbsent?: boolean;
   /** Intent ilustrasi klausa slot (pain_state/demonstration/payoff_state/...). */
   clauseIntent?: string | null;
+  /** Anchor struktur slot: HOOK | SOLUSI_PRODUK | DETAIL_PRODUK | CTA | PENDUKUNG. */
+  anchorType?: FourAnchorType | string | null;
+  /** true bila syarat keras anchor wajib ditegakkan sebagai gate (bukan bonus kecil). */
+  hardGateStrict?: boolean;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -623,15 +634,30 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot
         ? nonUnusableOnly.filter((c) => !c.hardContradiction && !c.unmatchedVisualGap)
         : nonUnusableOnly.filter((c) => !c.hardContradiction);
+    // Syarat keras anchor (Gelombang 2): gate menentukan, bukan bonus kecil.
+    // Kandidat gagal syarat keras disingkirkan selama ada kandidat lolos —
+    // ketajaman/gerakan tidak bisa mengalahkan kegagalan kontrak anchor.
+    const hardGateStrict = Boolean(slotMeta.hardGateStrict);
+    const hardGatePassing = hardGateStrict
+      ? nonUnusableOnly.filter((c) => c.hardGatePass !== false && !c.hardContradiction)
+      : [];
     const allMatrixCands =
-      contractValidOnly.length > 0
-        ? contractValidOnly
-        : nonUnusableOnly.length > 0
-          ? nonUnusableOnly
-          : rawCands;
+      hardGatePassing.length > 0
+        ? hardGatePassing
+        : contractValidOnly.length > 0
+          ? contractValidOnly
+          : nonUnusableOnly.length > 0
+            ? nonUnusableOnly
+            : rawCands;
     // Honest shortage policy: NEVER silently hide a missing-class or contradictory slot.
     // Flag it in unusableFallbackSlots whenever no contract-valid candidate exists.
-    if (nonUnusableOnly.length === 0 || (contractValidOnly.length === 0 && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot))) {
+    // Slot anchor ketat tanpa satu pun kandidat lolos syarat keras dinyatakan gap,
+    // bukan dipaksa diam-diam seolah valid.
+    if (
+      nonUnusableOnly.length === 0 ||
+      (hardGateStrict && hardGatePassing.length === 0) ||
+      (contractValidOnly.length === 0 && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot))
+    ) {
       unusableFallbackSlots.push(i);
     }
 
@@ -707,6 +733,11 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           adj -= 1.8;
         } else if (cand.unmatchedVisualGap && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot)) {
           adj -= 0.85;
+        }
+        // Penalti menentukan untuk kegagalan syarat keras anchor: jauh di atas
+        // bonus tajam/bergerak/kontinuitas mana pun di beam ini.
+        if (slotMeta.hardGateStrict && cand.hardGatePass === false) {
+          adj -= 1.35;
         }
 
         if (emergency) {
@@ -2122,6 +2153,18 @@ export interface VisualRequirementContract {
   forbidden_visuals?: string[];
   /** Intent klausa narasi slot (mis. pain_state) untuk menilai polaritas visual. */
   clauseIntent?: string | null;
+  /** Anchor struktur slot (HOOK/SOLUSI_PRODUK/DETAIL_PRODUK/CTA/PENDUKUNG). */
+  anchorType?: FourAnchorType | string | null;
+  /** Nama segmen asli tahap 4, dipertahankan di samping pilar kanonis. */
+  originalSegmentName?: string | null;
+  /** Subtype struktur asli (problem/demo/benefit/before/after/dll). */
+  segmentSubtype?: string | null;
+  /** Nama struktur skrip asli tahap 4 (mis. "Before-After-Bridge"). */
+  structureName?: string | null;
+  /** Panduan visual tahap 4 untuk segmen ini. */
+  visualDirection?: string | null;
+  /** Teks narasi VO slot ini. */
+  narrationText?: string | null;
 }
 
 export interface ContractMatchCandidate {
@@ -2149,6 +2192,15 @@ export interface ContractMatchCandidate {
   eventLabel?: string | null;
   visualSummary?: string | null;
   polarity?: string | null;
+  /** Bukti tambahan untuk syarat keras anchor. */
+  emptyMomentType?: EmptyMomentType | string | null;
+  hasProductVisible?: boolean | null;
+  hasMeaningfulActivity?: boolean | null;
+  visibleTextOcr?: string[] | null;
+  sceneClass?: string | null;
+  unitPillar?: string | null;
+  freezeRatio?: number | null;
+  humanPresence?: string | null;
 }
 
 export interface ContractMatchResult {
@@ -2156,8 +2208,11 @@ export interface ContractMatchResult {
   score: number;
   meetsContract: boolean;
   matchedParts: string[];
+  matchedActions: string[];
   reason: string;
   gapHint: string | null;
+  /** Hasil syarat keras anchor (gate menentukan untuk slot anchor ketat). */
+  hardGate: HardGateResult;
 }
 
 function normalizeContractToken(raw: string): string {
@@ -2181,7 +2236,8 @@ export function evaluateContractVisualMatch(
   cand: ContractMatchCandidate
 ): ContractMatchResult {
   const pillar = String(contract.pillar || 'penjelasan_produk');
-  const strict = contract.strictness === 'strict';
+  const hardGate = evaluateSlotHardRequirements(contract, cand);
+  const strict = hardGate.strict;
   const actPhase = normalizeActivityTemporalPhase(cand.activityPhase);
   const unboxStage = normalizeUnboxingStage(cand.unboxingStage);
   const shot = String(cand.shotType || '').toLowerCase();
@@ -2197,8 +2253,10 @@ export function evaluateContractVisualMatch(
       score: -0.55,
       meetsContract: false,
       matchedParts: [],
+      matchedActions: [],
       reason: 'Ditolak: model meninggalkan frame / mengakhiri aktivitas',
       gapHint: 'Butuh rekaman model masuk frame / aktif berinteraksi, bukan berjalan pergi.',
+      hardGate,
     };
   }
 
@@ -2224,13 +2282,14 @@ export function evaluateContractVisualMatch(
       matchedParts.push(part);
     }
   }
-  let matchedActions = 0;
+  const matchedActionList: string[] = [];
   for (const act of reqActions) {
     const words = act.split(' ').filter((w) => w.length >= 3);
     if (candCorpus.includes(act) || (words.length > 0 && words.some((w) => candCorpus.includes(w)))) {
-      matchedActions++;
+      matchedActionList.push(act);
     }
   }
+  const matchedActions = matchedActionList.length;
 
   // Forbidden visual check
   const forbiddenHits = (contract.forbidden_visuals || [])
@@ -2241,6 +2300,8 @@ export function evaluateContractVisualMatch(
       score: -0.45,
       meetsContract: false,
       matchedParts,
+      matchedActions: matchedActionList,
+      hardGate,
       reason: `Kontradiksi kontrak (${forbiddenHits[0]})`,
       gapHint: contract.required_visual_proof
         ? `Visual terpilih bertentangan; butuh: ${contract.required_visual_proof}`
@@ -2396,12 +2457,25 @@ export function evaluateContractVisualMatch(
     }
   }
 
+  // Syarat keras anchor adalah gate menentukan: kegagalan menekan skor ke
+  // wilayah negatif dan membatalkan meetsContract, berapa pun tajam/bergeraknya.
+  if (strict && !hardGate.pass) {
+    score = Math.min(score, 0.05) - 0.3;
+    gapHint =
+      hardGate.failures.map((f) => f.pesan).join(' ') ||
+      gapHint ||
+      'Visual belum memenuhi syarat keras struktur slot ini.';
+    reason = hardGate.failures[0]?.pesan || reason;
+  }
   const clamped = Number(Math.max(-0.55, Math.min(0.65, score)).toFixed(4));
-  const meetsContract = !strict || (clamped >= 0.12 && gapHint === null);
+  const meetsContract =
+    !strict || (hardGate.pass && clamped >= 0.12 && gapHint === null);
   return {
     score: clamped,
     meetsContract,
     matchedParts,
+    matchedActions: matchedActionList,
+    hardGate,
     reason: reason || `Evaluasi kontrak ${pillar}`,
     gapHint: meetsContract ? null : gapHint,
   };
@@ -2522,6 +2596,854 @@ export function buildFourAnchorsAuditSummary(
     ringkasan,
     slot_bermasalah: slotBermasalah,
     pesan: Array.from(pesanSet),
+  };
+}
+
+
+/**
+ * ─── Gelombang 2: Kontrak Semantik per Slot + QC Coverage Pra-Render ───
+ *
+ * Satu core bersama server+lokal:
+ * 1. Struktur asli tahap 4 (nama segmen/subtype/nama struktur) dipertahankan
+ *    di samping pilar kanonis dalam kontrak slot.
+ * 2. Syarat keras slot anchor ditegakkan sebagai GATE: kandidat yang gagal
+ *    tidak boleh menang hanya karena tajam/bergerak selama ada kandidat lolos;
+ *    bila tidak ada yang lolos, slot dinyatakan gap (bukan dipaksa diam-diam).
+ * 3. Skor keselarasan terpisah per komponen dan bisa diaudit per slot.
+ * 4. QC coverage pra-render per segmen yang tidak memblokir diam-diam.
+ */
+
+export interface HardGateFailure {
+  code: string;
+  pesan: string;
+  shot_disarankan: string;
+}
+
+export interface HardGateResult {
+  pass: boolean;
+  /** true bila slot ini anchor ketat sehingga kegagalan bersifat menentukan. */
+  strict: boolean;
+  anchor: FourAnchorType;
+  failures: HardGateFailure[];
+  satisfied: string[];
+}
+
+export function resolveContractAnchor(
+  contract: VisualRequirementContract
+): FourAnchorType {
+  const raw = String(contract.anchorType || '').trim().toUpperCase();
+  if (
+    raw === 'HOOK' ||
+    raw === 'SOLUSI_PRODUK' ||
+    raw === 'DETAIL_PRODUK' ||
+    raw === 'CTA' ||
+    raw === 'PENDUKUNG'
+  ) {
+    return raw as FourAnchorType;
+  }
+  const pillar = String(contract.pillar || '').toLowerCase();
+  if (pillar === 'hook') return 'HOOK';
+  if (pillar === 'solusi_produk') return 'SOLUSI_PRODUK';
+  if (pillar === 'penutup') return 'CTA';
+  if (pillar === 'penjelasan_produk') return 'DETAIL_PRODUK';
+  return 'PENDUKUNG';
+}
+
+/**
+ * Membangun kontrak semantik satu slot dari pilar kanonis + struktur asli
+ * tahap 4 + panduan visual + narasi. Kontrak dari AI (visual_contract beat)
+ * digabung, tetapi identitas struktur asli dan keketatan anchor tidak ditimpa.
+ */
+export function buildSlotSemanticContract(params: {
+  slotIdx: number;
+  totalSlots: number;
+  pillar: string;
+  peranAlur?: string | null;
+  segmenNama?: string | null;
+  segmentSubtype?: string | null;
+  structureName?: string | null;
+  fasePacing?: string | null;
+  teks?: string | null;
+  visualDirection?: string | null;
+  requiredParts?: string[];
+  requiredActions?: string[];
+  preferredShotScale?: string | null;
+  clauseIntent?: string | null;
+  requireBrandVisible?: boolean | null;
+  aiContract?: VisualRequirementContract | null;
+}): VisualRequirementContract {
+  const ai = params.aiContract || null;
+  const anchorType = resolveFourAnchorType({
+    slotIdx: params.slotIdx,
+    totalSlots: params.totalSlots,
+    pillar: params.pillar,
+    peranAlur: params.peranAlur,
+    segmenNama: params.segmenNama,
+    fasePacing: params.fasePacing,
+    teks: params.teks,
+  });
+  const subtype = String(
+    params.segmentSubtype || ai?.segmentSubtype || ''
+  ).trim().toLowerCase() || null;
+  const detailLikeSubtype =
+    !subtype || subtype === 'detail' || subtype === 'lainnya' || subtype === 'benefit';
+  const requiredParts =
+    params.requiredParts && params.requiredParts.length > 0
+      ? params.requiredParts
+      : ai?.required_parts || [];
+  const requiredActions =
+    params.requiredActions && params.requiredActions.length > 0
+      ? params.requiredActions
+      : ai?.required_actions || [];
+  const forbidden = Array.from(
+    new Set([...(ai?.forbidden_visuals || []), 'exit_winddown', 'empty_transition'])
+  );
+  return {
+    pillar: params.pillar,
+    strictness: anchorType !== 'PENDUKUNG' ? 'strict' : ai?.strictness || 'flexible',
+    required_visual_proof: ai?.required_visual_proof || null,
+    required_parts: requiredParts,
+    required_actions: requiredActions,
+    preferred_shot_scale:
+      params.preferredShotScale ||
+      ai?.preferred_shot_scale ||
+      (anchorType === 'DETAIL_PRODUK' && detailLikeSubtype ? 'close-up' : 'any'),
+    unboxing_stage_needed:
+      ai?.unboxing_stage_needed ||
+      (anchorType === 'SOLUSI_PRODUK' ? 'full_unboxing_sequence' : 'none'),
+    hook_scroll_stop_criteria: ai?.hook_scroll_stop_criteria || [],
+    require_brand_visible:
+      anchorType === 'SOLUSI_PRODUK'
+        ? true
+        : params.requireBrandVisible ?? ai?.require_brand_visible ?? false,
+    forbidden_visuals: forbidden,
+    clauseIntent: params.clauseIntent ?? ai?.clauseIntent ?? null,
+    anchorType,
+    originalSegmentName:
+      String(params.segmenNama || ai?.originalSegmentName || '').trim() || null,
+    segmentSubtype: subtype,
+    structureName:
+      String(params.structureName || ai?.structureName || '').trim() || null,
+    visualDirection:
+      String(params.visualDirection || ai?.visualDirection || '').trim() || null,
+    narrationText: String(params.teks || ai?.narrationText || '').trim() || null,
+  };
+}
+
+function matchRequiredTokens(required: string[], corpus: string): string[] {
+  const out: string[] = [];
+  for (const raw of required) {
+    const token = normalizeContractToken(raw);
+    if (token.length < 2) continue;
+    const words = token.split(' ').filter((w) => w.length >= 3);
+    if (
+      corpus.includes(token) ||
+      (words.length > 0 && words.every((w) => corpus.includes(w)))
+    ) {
+      out.push(token);
+    }
+  }
+  return out;
+}
+
+/** Shot spesifik yang perlu direkam untuk kontrak ini (pesan QC/gap). */
+export function buildSuggestedShotForContract(
+  contract: VisualRequirementContract,
+  failures?: HardGateFailure[]
+): string {
+  if (failures && failures.length > 0) {
+    return failures.map((f) => f.shot_disarankan).join(' ');
+  }
+  const anchor = resolveContractAnchor(contract);
+  const parts = (contract.required_parts || []).filter(Boolean);
+  const actions = (contract.required_actions || []).filter(Boolean);
+  const partText = parts.length > 0 ? ` ${parts.join(', ')}` : '';
+  const actionText = actions.length > 0 ? ` sambil ${actions.join(', ')}` : '';
+  switch (anchor) {
+    case 'HOOK':
+      return 'Rekam 2-3 detik pembuka penghenti scroll: gerakan cepat kontras, ekspresi kuat, masalah nyata, atau model masuk frame langsung beraksi (tanpa frame kosong/transisi).';
+    case 'SOLUSI_PRODUK':
+      return 'Rekam unboxing/reveal atau pemakaian pertama produk dengan merek/nametag terbaca jelas dan terang (≥2,5 detik).';
+    case 'DETAIL_PRODUK':
+      return `Rekam close-up/macro jarak dekat${partText || ' bagian spesifik produk'}${actionText} sebagai aksi pembuktian bahan/jahitan/kekuatan (≥2,5 detik, cahaya cukup).`;
+    case 'CTA':
+      return 'Rekam produk dalam keadaan terbaik: sedang dipakai/digunakan dengan nyaman, tampilan lengkap, atau deretan varian warna/ukuran (bukan adegan masalah).';
+    default:
+      return buildSuggestedShotForAnchor(anchor);
+  }
+}
+
+/**
+ * Syarat keras slot anchor. Mengembalikan kegagalan eksplisit per syarat;
+ * pemanggil (beam/planner) wajib memperlakukannya sebagai gate menentukan
+ * untuk slot ketat, dan menyatakan gap bila tak ada kandidat yang lolos.
+ */
+export function evaluateSlotHardRequirements(
+  contract: VisualRequirementContract,
+  cand: ContractMatchCandidate
+): HardGateResult {
+  const anchor = resolveContractAnchor(contract);
+  const strict = anchor !== 'PENDUKUNG' || contract.strictness === 'strict';
+  const subtype = String(contract.segmentSubtype || '').trim().toLowerCase();
+  const actPhase = normalizeActivityTemporalPhase(cand.activityPhase);
+  const unboxStage = normalizeUnboxingStage(cand.unboxingStage);
+  const shot = String(cand.shotType || '').toLowerCase();
+  const cat = String(cand.contentCategory || '').toLowerCase();
+  const role = String(cand.role || '').toLowerCase();
+  const motion = Number(cand.motionScore ?? 0.35);
+  const brandVis = Number(cand.brandVisibilityScore ?? 0);
+  const macroQ = Number(cand.macroDetailQuality ?? 0);
+  const stopScore = Number(cand.scrollStopScore ?? (cand.isScrollStopper ? 0.82 : 0));
+  const sceneClass = String(cand.sceneClass || '').trim().toUpperCase();
+  const corpus = [
+    ...(cand.visibleParts || []),
+    ...(cand.visibleObjects || []),
+    ...(cand.visibleActions || []),
+    ...(cand.visualTags || []),
+    cand.eventLabel || '',
+    cand.visualSummary || '',
+  ]
+    .map(normalizeContractToken)
+    .filter(Boolean)
+    .join(' ');
+  const matchedParts = matchRequiredTokens(contract.required_parts || [], corpus);
+  const matchedActions = matchRequiredTokens(contract.required_actions || [], corpus);
+  const brandReadable =
+    Boolean(cand.isPackagingHero) ||
+    brandVis >= 0.45 ||
+    (Array.isArray(cand.visibleTextOcr) && cand.visibleTextOcr.length > 0) ||
+    /\b(label|merek|brand|logo|nametag|name tag)\b/.test(corpus);
+  const inUse =
+    Boolean(cand.isProductInUse) || cat === 'demo_pemakaian';
+  const problemEvidence = cand.polarity === 'problem' || cat === 'masalah';
+  const payoffEvidence =
+    cand.polarity === 'payoff' || cat === 'hasil' || inUse || Boolean(cand.hasColorVariants);
+  const processEvidence =
+    cand.polarity === 'process' ||
+    inUse ||
+    Boolean(cand.isActionPeak) ||
+    (Array.isArray(cand.visibleActions) && cand.visibleActions.length > 0) ||
+    (role === 'demo' && motion >= 0.3);
+
+  const failures: HardGateFailure[] = [];
+  const satisfied: string[] = [];
+  const fail = (code: string, pesan: string) =>
+    failures.push({
+      code,
+      pesan,
+      shot_disarankan: buildSuggestedShotForContract(contract),
+    });
+
+  // Syarat universal: tanpa frame kosong/transisi/setup kamera.
+  const emptyType = normalizeEmptyMomentType(cand.emptyMomentType);
+  const textBlob = `${cand.eventLabel || ''} ${cand.visualSummary || ''}`;
+  const emptyTextHit =
+    EMPTY_SCENE_TEXT_RE.test(textBlob) &&
+    !(cand.hasProductVisible === true && cand.hasMeaningfulActivity === true) &&
+    !brandReadable;
+  if (actPhase === 'exit_winddown') {
+    fail('exit_winddown', 'Model meninggalkan frame / mengakhiri rekaman, bukan adegan yang membuktikan narasi.');
+  } else if (emptyType !== 'none') {
+    fail('frame_kosong', 'Frame kosong/transisi/setup kamera tanpa subjek yang membuktikan narasi.');
+  } else if (sceneClass === 'BUANG') {
+    fail('kelas_buang', 'Kelas adegan BUANG tidak layak tayang untuk slot ini.');
+  } else if (emptyTextHit) {
+    fail('frame_kosong', 'Adegan terindikasi kosong/transisi tanpa produk atau aktivitas berarti.');
+  } else {
+    satisfied.push('tanpa frame kosong/transisi');
+  }
+
+  if (anchor === 'HOOK') {
+    const problemHook =
+      problemEvidence &&
+      (subtype === 'problem' ||
+        subtype === 'before' ||
+        contract.clauseIntent === 'pain_state');
+    const stopEvidence =
+      Boolean(cand.isScrollStopper) ||
+      stopScore >= 0.6 ||
+      Boolean(cand.isActionPeak) ||
+      actPhase === 'entry_approach' ||
+      problemHook ||
+      (motion >= 0.55 && cand.hasMeaningfulActivity !== false) ||
+      (sceneClass === 'HOOK' && motion >= 0.35);
+    if (stopEvidence) {
+      satisfied.push(
+        problemHook && !cand.isScrollStopper
+          ? 'hook masalah nyata penghenti scroll'
+          : 'hook penghenti scroll'
+      );
+    } else {
+      fail(
+        'hook_tanpa_scroll_stopper',
+        'Belum ada klip Hook scroll-stopper yang terbukti menghentikan scroll (aksi puncak/model masuk frame beraksi/masalah nyata).'
+      );
+    }
+  } else if (anchor === 'SOLUSI_PRODUK') {
+    const revealEvidence =
+      unboxStage !== 'none' ||
+      Boolean(cand.isUnboxingReveal) ||
+      Boolean(cand.isPackagingHero) ||
+      cat === 'kemasan' ||
+      inUse;
+    if (revealEvidence) {
+      satisfied.push(
+        unboxStage !== 'none' || cand.isUnboxingReveal
+          ? 'unboxing/reveal produk'
+          : inUse
+            ? 'pemakaian pertama produk'
+            : 'reveal kemasan produk'
+      );
+    } else {
+      fail(
+        'solusi_tanpa_reveal',
+        'Segmen Solusi belum menampilkan unboxing/reveal/pemakaian pertama produk.'
+      );
+    }
+    if (brandReadable) {
+      satisfied.push('merek/nametag terbaca');
+    } else {
+      fail(
+        'solusi_merek_tidak_terbaca',
+        'Merek/nametag produk belum terbaca pada segmen Solusi.'
+      );
+    }
+  } else if (anchor === 'DETAIL_PRODUK') {
+    if (subtype === 'problem' || subtype === 'before') {
+      if (problemEvidence) satisfied.push('kondisi masalah/before terlihat');
+      else
+        fail(
+          'problem_tanpa_bukti_masalah',
+          'Segmen masalah/before belum menampilkan kondisi masalah yang dibahas narasi.'
+        );
+    } else if (subtype === 'demo' || subtype === 'tutorial') {
+      if (processEvidence && !problemEvidence) satisfied.push('proses demo/pemakaian terlihat');
+      else
+        fail(
+          'demo_tanpa_proses',
+          'Segmen demo/tutorial belum menampilkan proses pemakaian/aksi nyata produk.'
+        );
+    } else if (subtype === 'after') {
+      if (payoffEvidence && !problemEvidence) satisfied.push('hasil/after terlihat');
+      else
+        fail('after_tanpa_hasil', 'Segmen after belum menampilkan hasil akhir/keadaan terbaik produk.');
+    } else if (subtype === 'benefit') {
+      const benefitEvidence =
+        payoffEvidence || shot === 'close-up' || macroQ >= 0.45 || matchedParts.length > 0;
+      if (benefitEvidence && !problemEvidence) satisfied.push('bukti manfaat terlihat');
+      else
+        fail(
+          'benefit_tanpa_bukti',
+          'Segmen benefit/manfaat belum menampilkan bukti hasil, pemakaian, atau detail pendukung klaim.'
+        );
+    } else if (subtype === 'testimoni') {
+      const humanEvidence =
+        (cand.humanPresence != null && cand.humanPresence !== 'none') ||
+        inUse ||
+        role === 'demo';
+      if (humanEvidence) satisfied.push('model/pengguna terlihat');
+      else
+        fail('testimoni_tanpa_model', 'Segmen testimoni belum menampilkan model/pengguna produk.');
+    } else {
+      const closeEvidence =
+        shot === 'close-up' ||
+        macroQ >= 0.45 ||
+        cat === 'detail_produk' ||
+        (role === 'detail' && macroQ >= 0.35);
+      if (closeEvidence) satisfied.push('close-up/macro jarak dekat');
+      else
+        fail(
+          'detail_bukan_closeup',
+          'Segmen Detail belum berupa close-up/macro jarak dekat bagian produk.'
+        );
+      const requiredParts = (contract.required_parts || []).filter(Boolean);
+      if (requiredParts.length > 0) {
+        if (matchedParts.length > 0)
+          satisfied.push(`bagian spesifik terlihat: ${matchedParts.join(', ')}`);
+        else
+          fail(
+            'detail_bagian_tidak_terlihat',
+            `Bagian spesifik "${requiredParts.join(', ')}" yang dibahas narasi belum terlihat.`
+          );
+      } else if (
+        (Array.isArray(cand.visibleParts) && cand.visibleParts.length > 0) ||
+        cat === 'detail_produk' ||
+        macroQ >= 0.55 ||
+        matchedActions.length > 0
+      ) {
+        satisfied.push('bagian spesifik produk terlihat');
+      } else {
+        fail(
+          'detail_bagian_tidak_terlihat',
+          'Bagian spesifik produk yang dibahas belum teridentifikasi pada close-up ini.'
+        );
+      }
+      const proofEvidence =
+        matchedActions.length > 0 ||
+        (Array.isArray(cand.visibleActions) && cand.visibleActions.length > 0) ||
+        Boolean(cand.isActionPeak) ||
+        (inUse && motion >= 0.3) ||
+        macroQ >= 0.6 ||
+        matchedParts.length > 0;
+      if (proofEvidence) satisfied.push('aksi/bukti pembuktian terlihat');
+      else
+        fail(
+          'detail_tanpa_aksi_pembuktian',
+          'Close-up belum disertai aksi pembuktian (tarik/oles/tekan/uji) atau makro kuat bahan/jahitan/kekuatan.'
+        );
+    }
+  } else if (anchor === 'CTA') {
+    if (problemEvidence) {
+      fail('cta_adegan_masalah', 'CTA memakai adegan masalah; penutup wajib keadaan terbaik/dipakai/varian.');
+    } else {
+      const bestEvidence =
+        Boolean(cand.hasColorVariants) ||
+        inUse ||
+        Boolean(cand.isPackingHero) ||
+        Boolean(cand.isPackagingHero) ||
+        cat === 'hasil' ||
+        sceneClass === 'CTA' ||
+        String(cand.unitPillar || '').toLowerCase() === 'penutup';
+      if (bestEvidence) {
+        satisfied.push(
+          cand.hasColorVariants
+            ? 'varian produk terlihat'
+            : inUse
+              ? 'produk dipakai dalam keadaan terbaik'
+              : 'produk keadaan terbaik/hero penutup'
+        );
+      } else {
+        fail(
+          'cta_bukan_keadaan_terbaik',
+          'CTA belum menampilkan produk keadaan terbaik, sedang dipakai, atau varian warna/ukuran.'
+        );
+      }
+    }
+  }
+
+  return { pass: failures.length === 0, strict, anchor, failures, satisfied };
+}
+
+export interface SlotAlignmentAudit {
+  /** Skor total 0..1 (rata-rata tertimbang komponen + penalti). */
+  total: number;
+  komponen: {
+    panduan_visual: number | null;
+    narasi: number | null;
+    struktur: number | null;
+    coverage_bagian_aksi: number | null;
+    kontrak_khusus: number | null;
+    timing: number | null;
+    kualitas: number | null;
+    kontinuitas: number | null;
+  };
+  /** Penalti terpisah, selalu <= 0. */
+  penalti: number;
+  syarat_keras: {
+    anchor: FourAnchorType;
+    ketat: boolean;
+    lolos: boolean;
+    kegagalan: string[];
+    terpenuhi: string[];
+  };
+  bagian_cocok: string[];
+  aksi_cocok: string[];
+  alasan_pilihan: string[];
+  struktur_asli: {
+    nama_segmen: string | null;
+    subtype: string | null;
+    nama_struktur: string | null;
+  };
+  pilar_kanonis: string;
+}
+
+const ALIGNMENT_WEIGHTS: Record<keyof SlotAlignmentAudit['komponen'], number> = {
+  panduan_visual: 0.18,
+  narasi: 0.18,
+  struktur: 0.16,
+  coverage_bagian_aksi: 0.16,
+  kontrak_khusus: 0.14,
+  timing: 0.06,
+  kualitas: 0.12,
+  kontinuitas: 0.08,
+};
+
+function clamp01(v: number | null | undefined): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  return Number(Math.max(0, Math.min(1, v)).toFixed(4));
+}
+
+function alignmentTotal(
+  komponen: SlotAlignmentAudit['komponen'],
+  penalti: number
+): number {
+  let weighted = 0;
+  let weightSum = 0;
+  (Object.keys(ALIGNMENT_WEIGHTS) as Array<keyof typeof ALIGNMENT_WEIGHTS>).forEach(
+    (key) => {
+      const value = komponen[key];
+      if (value == null) return;
+      weighted += value * ALIGNMENT_WEIGHTS[key];
+      weightSum += ALIGNMENT_WEIGHTS[key];
+    }
+  );
+  const base = weightSum > 0 ? weighted / weightSum : 0;
+  return Number(Math.max(0, Math.min(1, base + penalti)).toFixed(4));
+}
+
+/**
+ * Skor keselarasan terpisah & bisa diaudit per slot. Komponen yang tidak
+ * punya bukti (mis. tanpa panduan visual tahap 4) bernilai null, bukan 0,
+ * agar audit tidak menghukum slot atas data yang memang tidak ada.
+ */
+export function buildSlotAlignmentAudit(params: {
+  contract: VisualRequirementContract;
+  contractEval: ContractMatchResult;
+  /** Skor evaluatePillarVisualAlignment [-0.45..0.55]. */
+  pillarScore?: number | null;
+  /** Kecocokan panduan visual tahap 4, 0..1 (null bila tak ada panduan). */
+  panduanVisualScore?: number | null;
+  /** Kecocokan narasi VO (embedding/token), 0..1. */
+  narrationScore?: number | null;
+  /** Coverage bagian/aksi 0..1; dihitung dari kontrak bila tidak diberikan. */
+  coverageScore?: number | null;
+  /** Ketepatan timing apex vs stres vokal, 0..1. */
+  timingScore?: number | null;
+  /** Kualitas teknis (tajam/makro/gerak), 0..1. */
+  qualityScore?: number | null;
+  continuityScore?: number | null;
+  /** Penalti tambahan ternormalisasi 0..0.6 (kontradiksi, anti-match, dll). */
+  penaltyNorm?: number | null;
+  extraReasons?: string[];
+}): SlotAlignmentAudit {
+  const { contract, contractEval } = params;
+  const gate = contractEval.hardGate;
+  const requiredCount =
+    (contract.required_parts || []).length +
+    (contract.required_actions || []).length;
+  const matchedCount =
+    contractEval.matchedParts.length + contractEval.matchedActions.length;
+  const coverage =
+    params.coverageScore != null
+      ? clamp01(params.coverageScore)
+      : requiredCount > 0
+        ? clamp01(matchedCount / requiredCount)
+        : null;
+  const komponen: SlotAlignmentAudit['komponen'] = {
+    panduan_visual: contract.visualDirection
+      ? clamp01(params.panduanVisualScore)
+      : null,
+    narasi: clamp01(params.narrationScore),
+    struktur:
+      params.pillarScore != null
+        ? clamp01((params.pillarScore + 0.45) / 1.0)
+        : gate.strict
+          ? gate.pass
+            ? 0.75
+            : 0.25
+          : null,
+    coverage_bagian_aksi: coverage,
+    kontrak_khusus: clamp01((contractEval.score + 0.55) / 1.2),
+    timing: clamp01(params.timingScore),
+    kualitas: clamp01(params.qualityScore),
+    kontinuitas: clamp01(params.continuityScore),
+  };
+  const penalti = Number(
+    Math.max(
+      -0.6,
+      -Math.abs(Number(params.penaltyNorm || 0)) -
+        (gate.strict && !gate.pass ? 0.3 : 0)
+    ).toFixed(4)
+  );
+  const alasan = Array.from(
+    new Set(
+      [
+        ...gate.satisfied.map((s) => `Syarat keras terpenuhi: ${s}`),
+        contractEval.matchedParts.length > 0
+          ? `Bagian cocok: ${contractEval.matchedParts.join(', ')}`
+          : null,
+        contractEval.matchedActions.length > 0
+          ? `Aksi cocok: ${contractEval.matchedActions.join(', ')}`
+          : null,
+        contractEval.reason || null,
+        ...(params.extraReasons || []),
+        ...gate.failures.map((f) => `Syarat keras gagal: ${f.pesan}`),
+      ].filter(Boolean) as string[]
+    )
+  ).slice(0, 8);
+  return {
+    total: alignmentTotal(komponen, penalti),
+    komponen,
+    penalti,
+    syarat_keras: {
+      anchor: gate.anchor,
+      ketat: gate.strict,
+      lolos: gate.pass,
+      kegagalan: gate.failures.map((f) => f.code),
+      terpenuhi: gate.satisfied,
+    },
+    bagian_cocok: contractEval.matchedParts,
+    aksi_cocok: contractEval.matchedActions,
+    alasan_pilihan: alasan,
+    struktur_asli: {
+      nama_segmen: contract.originalSegmentName || null,
+      subtype: contract.segmentSubtype || null,
+      nama_struktur: contract.structureName || null,
+    },
+    pilar_kanonis: String(contract.pillar || ''),
+  };
+}
+
+/** Skor kontinuitas sederhana antar slot terpilih (0..1). */
+export function computeContinuityScore(
+  prev: {
+    videoId?: number | string | null;
+    shotType?: string | null;
+    lumaAvg?: number | null;
+    warmthScore?: number | null;
+  } | null,
+  curr: {
+    videoId?: number | string | null;
+    shotType?: string | null;
+    lumaAvg?: number | null;
+    warmthScore?: number | null;
+  }
+): number | null {
+  if (!prev) return null;
+  let score = 0.78;
+  if (prev.videoId != null && curr.videoId != null) {
+    score += prev.videoId === curr.videoId ? 0.06 : 0.02;
+  }
+  if (prev.shotType && curr.shotType) {
+    score += prev.shotType === curr.shotType ? -0.08 : 0.08;
+  }
+  if (prev.lumaAvg != null && curr.lumaAvg != null) {
+    const diff = Math.abs(prev.lumaAvg - curr.lumaAvg);
+    if (diff > 0.3) score -= 0.2;
+    else if (diff > 0.18) score -= 0.08;
+  }
+  if (prev.warmthScore != null && curr.warmthScore != null) {
+    if (Math.abs(prev.warmthScore - curr.warmthScore) > 0.48) score -= 0.12;
+  }
+  return clamp01(score);
+}
+
+/** Mengisi komponen kontinuitas setelah urutan slot final diketahui. */
+export function applyContinuityToAlignmentAudit(
+  audit: SlotAlignmentAudit,
+  continuityScore: number | null
+): SlotAlignmentAudit {
+  if (continuityScore == null) return audit;
+  const komponen = { ...audit.komponen, kontinuitas: clamp01(continuityScore) };
+  return { ...audit, komponen, total: alignmentTotal(komponen, audit.penalti) };
+}
+
+export type CoverageQcStatus =
+  | 'lolos'
+  | 'peringatan'
+  | 'perlu_swap'
+  | 'perlu_footage';
+
+export interface CoverageQcCandidateInput {
+  /** Kunci unik event/unit; kandidat berbeda dihitung dari kunci ini. */
+  key: string;
+  durationSec: number;
+  hardGatePass?: boolean | null;
+  usable?: boolean | null;
+}
+
+export interface CoverageQcSlotInput {
+  slotIndex: number;
+  /** Kunci segmen tahap 4; slot tanpa segmen dikelompokkan per slot. */
+  segmentKey?: string | number | null;
+  segmentLabel?: string | null;
+  anchor?: FourAnchorType | string | null;
+  segmentSubtype?: string | null;
+  requiredDurationSec: number;
+  chosenKey?: string | null;
+  chosenGatePass?: boolean | null;
+  candidates: CoverageQcCandidateInput[];
+  suggestedShot?: string | null;
+}
+
+export interface CoverageQcSegment {
+  segment_key: string;
+  label: string;
+  anchor: string | null;
+  subtype: string | null;
+  slot_indices: number[];
+  status: CoverageQcStatus;
+  kebutuhan_durasi_detik: number;
+  kandidat_layak_berbeda: number;
+  durasi_layak_detik: number;
+  slot_terpilih_gagal_syarat: number[];
+  pesan: string;
+  shot_disarankan: string | null;
+}
+
+export interface CoverageQcReport {
+  status: CoverageQcStatus;
+  skor: number;
+  /** QC tidak pernah memblokir diam-diam: pengguna boleh lanjut dengan peringatan. */
+  memblokir_render: false;
+  dapat_dilanjutkan: true;
+  ringkasan: string;
+  segmen: CoverageQcSegment[];
+  slot_bermasalah: number[];
+  pesan: string[];
+}
+
+/**
+ * QC coverage sebelum render: per segmen, apakah ada kandidat layak yang
+ * berbeda (lolos syarat keras) dengan durasi cukup untuk kebutuhan slot.
+ * Status: lolos / peringatan / perlu_swap (ada kandidat layak lain) /
+ * perlu_footage (tidak ada kandidat layak atau durasi layak jauh kurang).
+ */
+export function evaluateCoverageQc(
+  slots: CoverageQcSlotInput[]
+): CoverageQcReport {
+  const groups = new Map<string, CoverageQcSlotInput[]>();
+  for (const slot of slots) {
+    const key =
+      slot.segmentKey != null
+        ? `segmen:${slot.segmentKey}`
+        : `slot:${slot.slotIndex}`;
+    const arr = groups.get(key) || [];
+    arr.push(slot);
+    groups.set(key, arr);
+  }
+
+  const segmen: CoverageQcSegment[] = [];
+  for (const [key, group] of groups) {
+    const first = group[0];
+    const label =
+      first.segmentLabel ||
+      (first.anchor ? String(first.anchor) : `Slot ${first.slotIndex + 1}`);
+    const required = group.reduce(
+      (acc, s) => acc + Math.max(0, Number(s.requiredDurationSec || 0)),
+      0
+    );
+    const eligibleByKey = new Map<string, number>();
+    for (const slot of group) {
+      for (const cand of slot.candidates || []) {
+        if (cand.usable === false || cand.hardGatePass === false) continue;
+        const dur = Math.max(0, Number(cand.durationSec || 0));
+        eligibleByKey.set(
+          cand.key,
+          Math.max(eligibleByKey.get(cand.key) || 0, dur)
+        );
+      }
+    }
+    const eligibleDistinct = eligibleByKey.size;
+    const eligibleDur = Array.from(eligibleByKey.values()).reduce(
+      (a, b) => a + b,
+      0
+    );
+    const failedChosen = group
+      .filter((s) => s.chosenGatePass === false)
+      .map((s) => s.slotIndex);
+    const suggestedShot =
+      group.map((s) => s.suggestedShot).find(Boolean) || null;
+
+    let status: CoverageQcStatus;
+    let pesan: string;
+    const coverageText = `kandidat layak berbeda ${eligibleDistinct}, durasi layak ${eligibleDur.toFixed(1)} dtk dari kebutuhan ${required.toFixed(1)} dtk`;
+    if (eligibleDistinct === 0) {
+      status = 'perlu_footage';
+      pesan = `${label}: tidak ada kandidat yang lolos syarat keras (${coverageText}). Perlu footage baru.`;
+    } else if (required > 0 && eligibleDur < required * 0.5) {
+      status = 'perlu_footage';
+      pesan = `${label}: durasi kandidat layak jauh kurang (${coverageText}). Perlu footage tambahan.`;
+    } else if (failedChosen.length > 0) {
+      status = 'perlu_swap';
+      pesan = `${label}: slot ${failedChosen.map((i) => i + 1).join(', ')} terpilih belum lolos syarat keras, tetapi ada kandidat layak lain (${coverageText}). Tukar klip slot tersebut.`;
+    } else if (
+      (required > 0 && eligibleDur < required * 0.85) ||
+      (eligibleDistinct < group.length && eligibleDur < required * 1.1)
+    ) {
+      status = 'peringatan';
+      pesan = `${label}: coverage tipis (${coverageText}); render bisa lanjut, tetapi variasi/durasi cadangan terbatas.`;
+    } else {
+      status = 'lolos';
+      pesan = `${label}: coverage cukup (${coverageText}).`;
+    }
+
+    segmen.push({
+      segment_key: key,
+      label,
+      anchor: first.anchor ? String(first.anchor) : null,
+      subtype: first.segmentSubtype || null,
+      slot_indices: group.map((s) => s.slotIndex),
+      status,
+      kebutuhan_durasi_detik: Number(required.toFixed(3)),
+      kandidat_layak_berbeda: eligibleDistinct,
+      durasi_layak_detik: Number(eligibleDur.toFixed(3)),
+      slot_terpilih_gagal_syarat: failedChosen,
+      pesan,
+      shot_disarankan:
+        status === 'perlu_footage' || status === 'perlu_swap'
+          ? suggestedShot
+          : null,
+    });
+  }
+
+  const rank: Record<CoverageQcStatus, number> = {
+    lolos: 0,
+    peringatan: 1,
+    perlu_swap: 2,
+    perlu_footage: 3,
+  };
+  const statusScore: Record<CoverageQcStatus, number> = {
+    lolos: 100,
+    peringatan: 75,
+    perlu_swap: 45,
+    perlu_footage: 15,
+  };
+  const worst = segmen.reduce<CoverageQcStatus>(
+    (acc, s) => (rank[s.status] > rank[acc] ? s.status : acc),
+    'lolos'
+  );
+  const totalDur = segmen.reduce((a, s) => a + s.kebutuhan_durasi_detik, 0);
+  const skor =
+    segmen.length === 0
+      ? 100
+      : Math.round(
+          totalDur > 0
+            ? segmen.reduce(
+                (a, s) => a + statusScore[s.status] * s.kebutuhan_durasi_detik,
+                0
+              ) / totalDur
+            : segmen.reduce((a, s) => a + statusScore[s.status], 0) /
+                segmen.length
+        );
+  const slotBermasalah = Array.from(
+    new Set(
+      segmen
+        .filter((s) => s.status === 'perlu_swap' || s.status === 'perlu_footage')
+        .flatMap((s) =>
+          s.slot_terpilih_gagal_syarat.length > 0
+            ? s.slot_terpilih_gagal_syarat
+            : s.slot_indices
+        )
+    )
+  ).sort((a, b) => a - b);
+  const pesan = segmen
+    .filter((s) => s.status !== 'lolos')
+    .map((s) =>
+      s.shot_disarankan ? `${s.pesan} ${s.shot_disarankan}` : s.pesan
+    );
+  return {
+    status: worst,
+    skor,
+    memblokir_render: false,
+    dapat_dilanjutkan: true,
+    ringkasan:
+      worst === 'lolos'
+        ? 'QC coverage lolos: semua segmen punya kandidat layak berbeda dengan durasi cukup.'
+        : `QC coverage: ${worst.replace('_', ' ')} pada ${segmen.filter((s) => s.status !== 'lolos').length} segmen. Render tidak diblokir; pengguna dapat lanjut dengan peringatan atau merekam/menukar klip yang disarankan.`,
+    segmen,
+    slot_bermasalah: slotBermasalah,
+    pesan,
   };
 }
 

@@ -98,9 +98,14 @@ async function main(): Promise<void> {
         cache_misses: number;
         encode_passes: number;
       };
+      const ringkasan = (res.rencana?.ringkasan || {}) as Record<string, unknown>;
       console.log(
         `Run ${run}: total ${(wallMs / 1000).toFixed(2)}s, output=${res.output_path ? "ok" : "-"}, ` +
-          `cache hit/miss=${report.cache_hits}/${report.cache_misses}, encode=${report.encode_passes}x`
+          `cache hit/miss=${report.cache_hits}/${report.cache_misses}, encode=${report.encode_passes}x, ` +
+          `jalur=${String(ringkasan.render_jalur || "-")}` +
+          (ringkasan.render_fallback_alasan
+            ? ` (fallback: ${String(ringkasan.render_fallback_alasan)})`
+            : "")
       );
       for (const st of report.stages) {
         const arr = stageRuns.get(st.stage) || [];

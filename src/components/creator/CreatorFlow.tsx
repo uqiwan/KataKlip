@@ -49,7 +49,7 @@ import type { BatchVoIssuesState } from '../BatchVoReadinessBanner';
 import type { GlobalWorkflowNavProps } from '../GlobalWorkflowNav';
 import { useRegisterProcessOverlay } from '../../contexts/ProcessOverlayContext';
 import {
-  isWorkflowStepClickable,
+  isWorkflowStepUnlocked,
   resolveWorkflowStepClick,
   type StepNavNumber,
 } from '../../utils/stepNavState';
@@ -181,7 +181,7 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
   const [isAnalyzingBrief, setIsAnalyzingBrief] = useState(false);
   const [isGeneratingScript, setIsGeneratingScript] = useState(false);
   const [isRefiningScript, setIsRefiningScript] = useState(false);
-  const [hasValidAnalysisInput, setHasValidAnalysisInput] = useState(false);
+  const [, setHasValidAnalysisInput] = useState(false);
   const analysisTriggerRef = useRef<(() => void) | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
   const generateAbortRef = useRef<AbortController | null>(null);
@@ -213,7 +213,7 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
     onConsumeRequestedHistoryProject?.();
   }, [requestedHistoryProject, onConsumeRequestedHistoryProject]);
 
-  // Jump cleanly to Step 5 (Edit Video) when requested externally by batch/single ClipCut export
+  // Jump cleanly to Step 5 (Visual & Render) when requested externally by batch/single ClipCut export
   useEffect(() => {
     if (!externalStepTarget) return;
     const current = latestProjectRef.current;
@@ -226,7 +226,7 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
     }));
   }, [externalStepTarget]);
 
-  // Navigate to Step 1 (Scan Input) whenever user selects "Riwayat" from Account Menu
+  // Navigate to Step 1 (Ide/Produk) whenever user selects "Riwayat" from Account Menu
   useEffect(() => {
     if (!historyJumpToken || historyJumpToken <= 0) return;
     if (latestProjectRef.current.currentStep !== 1) {
@@ -836,10 +836,6 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
     onExitCreator,
   ]);
 
-  const hasValidInputsCombined =
-    hasValidAnalysisInput ||
-    combineCreatorSourcesContext(project.inputSources).validSources.length > 0;
-
   const maxUnlockedStep: StepNavNumber = isPrompterUnlocked
     ? 5
     : isBriefUnlocked
@@ -852,6 +848,9 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
 
   workflowNavCallbacksRef.current = {
     handleStepClick: (targetStep: StepNavNumber) => {
+      // Stepper pasif: hanya navigasi ke tahap yang sudah tercapai.
+      // Kemajuan tahap hanya lewat CTA primer di dalam layar (Buat Brief,
+      // Lanjut ke Skrip, Susun Skrip, Generate Voice Over, render di ClipCut).
       const current = latestProjectRef.current.currentStep;
       const outcome = resolveWorkflowStepClick({
         clickedStep: targetStep,
@@ -859,191 +858,65 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
         maxUnlockedStep,
       });
 
+      if (outcome === 'stay') return;
+
       if (outcome === 'blocked_locked') {
+        const lockedHint: Record<StepNavNumber, string> = {
+          1: 'Isi ide/bahan terlebih dahulu.',
+          2: 'Brief belum ada. Isi ide lalu ketuk "Buat Brief" di tahap Ide/Produk.',
+          3: 'Skrip terkunci. Selesaikan Brief lalu ketuk "Lanjut ke Skrip".',
+          4: 'Suara belum tersedia. Susun skrip dulu lewat "Susun Skrip Final".',
+          5: 'Visual & Render belum tersedia. Selesaikan tahap Suara terlebih dahulu.',
+        };
+        onShowToast(lockedHint[targetStep], 'info');
         return;
       }
 
-      if (outcome === 'navigate_back' || outcome === 'navigate_forward_unlocked') {
-        if (targetStep === 5) {
-          onEnterEditVideo?.(latestProjectRef.current);
-        }
-        setStep(targetStep);
-        return;
+      // outcome === 'navigate'
+      if (targetStep === 5) {
+        onEnterEditVideo?.(latestProjectRef.current);
       }
-
-      if (outcome === 'advance_from_current') {
-        if (current === 1) {
-          if (isBriefUnlocked && !hasValidAnalysisInput) {
-            setStep(2);
-            return;
-          }
-          if (!isAnalyzingBrief) {
-            if (analysisTriggerRef.current) {
-              analysisTriggerRef.current();
-            } else {
-              void handleAnalyzeInputs();
-            }
-          }
-          return;
-        }
-        if (current === 2) {
-          const briefSnap = latestProjectRef.current.brief;
-          const hasTopic = Boolean(
-            briefSnap.topicAndCore.mainTopic.trim() || briefSnap.topicAndCore.workingTitle.trim()
-          );
-          if (!hasTopic) {
-            onShowToast('Isi topik utama pada brief sebelum lanjut ke Atur Skrip.', 'error');
-            return;
-          }
-          setStep(3);
-          return;
-        }
-        if (current === 3) {
-          if (isPrompterUnlocked) {
-            setStep(4);
-            return;
-          }
-          if (!hasApiKey) {
-            onRequireApiKey();
-            onShowToast('Atur API Key terlebih dahulu untuk menyusun skrip.', 'info');
-            return;
-          }
-          if (!isGeneratingScript) {
-            void handleGenerateScript();
-          }
-          return;
-        }
-        if (current === 4) {
-          if (latestProjectRef.current.scriptVersions.length === 0) return;
-          onEnterEditVideo?.(latestProjectRef.current);
-          setStep(5);
-          return;
-        }
-      }
-
-      if (outcome === 'run_current_step_action') {
-        if (current === 1) {
-          if (!isAnalyzingBrief) {
-            if (analysisTriggerRef.current) {
-              analysisTriggerRef.current();
-            } else {
-              void handleAnalyzeInputs();
-            }
-          }
-          return;
-        }
-        if (current === 2) {
-          setStep(3);
-          return;
-        }
-        if (current === 3) {
-          if (!hasApiKey) {
-            onRequireApiKey();
-            onShowToast('Atur API Key terlebih dahulu untuk menyusun skrip.', 'info');
-            return;
-          }
-          if (!isGeneratingScript) {
-            void handleGenerateScript();
-          }
-          return;
-        }
-        if (current === 4) {
-          if (latestProjectRef.current.scriptVersions.length === 0) return;
-          onEnterEditVideo?.(latestProjectRef.current);
-          setStep(5);
-          return;
-        }
-        if (current === 5) {
-          onEnterEditVideo?.(latestProjectRef.current);
-        }
-      }
+      setStep(targetStep);
     },
   };
 
-  const creatorWorkflowNavConfig = useMemo<GlobalWorkflowNavProps>(
-    () => ({
+  const creatorWorkflowNavConfig = useMemo<GlobalWorkflowNavProps>(() => {
+    const stepMeta: Array<{
+      step: StepNavNumber;
+      label: string;
+      lockedTitle: string;
+      isBusy?: boolean;
+      busyLabel?: string;
+    }> = [
+      { step: 1, label: 'Ide/Produk', lockedTitle: 'Ide/Produk', isBusy: isAnalyzingBrief, busyLabel: 'Membuat brief...' },
+      { step: 2, label: 'Brief', lockedTitle: 'Brief terkunci. Buat brief dari tahap Ide/Produk terlebih dahulu.' },
+      { step: 3, label: 'Skrip', lockedTitle: 'Skrip terkunci. Selesaikan Brief terlebih dahulu.', isBusy: isGeneratingScript, busyLabel: 'Membuat skrip...' },
+      { step: 4, label: 'Suara', lockedTitle: 'Suara belum tersedia. Susun skrip terlebih dahulu.' },
+      { step: 5, label: 'Visual & Render', lockedTitle: 'Visual & Render belum tersedia. Selesaikan tahap Suara terlebih dahulu.', isBusy: isEnteringEditVideo, busyLabel: 'Menyiapkan...' },
+    ];
+    return {
       ariaLabel: 'Tahapan Alur Konten Kreator',
       mode: 'creator',
       currentStep: project.currentStep,
-      steps: [
-        {
-          step: 1,
-          testId: 'creator-nav-step-1',
-          onClick: () => workflowNavCallbacksRef.current.handleStepClick(1),
-          disabled: !isWorkflowStepClickable(1, project.currentStep, maxUnlockedStep),
-          isBusy: isAnalyzingBrief,
-          busyLabel: 'Memindai...',
-          title:
-            project.currentStep === 1
-              ? hasValidInputsCombined
-                ? 'Scan Input dan racik brief'
-                : 'Tambahkan bahan atau tulis ide terlebih dahulu'
-              : 'Kembali ke tahap Scan Input',
-        },
-        {
-          step: 2,
-          testId: 'creator-nav-step-2',
-          onClick: () => workflowNavCallbacksRef.current.handleStepClick(2),
-          disabled: !isWorkflowStepClickable(2, project.currentStep, maxUnlockedStep),
-          title:
-            project.currentStep === 1
-              ? isBriefUnlocked && !hasValidAnalysisInput
-                ? 'Lanjut ke Racik Brief'
-                : 'Validasi bahan dan lanjut ke Racik Brief'
-              : 'Lihat / Edit Racik Brief',
-        },
-        {
-          step: 3,
-          testId: 'creator-nav-step-3',
-          onClick: () => workflowNavCallbacksRef.current.handleStepClick(3),
-          disabled: !isWorkflowStepClickable(3, project.currentStep, maxUnlockedStep),
-          isBusy: isGeneratingScript,
-          busyLabel: 'Membuat...',
-          title: !isWorkflowStepClickable(3, project.currentStep, maxUnlockedStep)
-            ? 'Selesaikan Racik Brief terlebih dahulu'
-            : !hasApiKey && project.currentStep === 3
-            ? 'Atur API Key untuk membuat skrip'
-            : 'Atur Skrip & Susun Skrip Final',
-        },
-        {
-          step: 4,
-          testId: 'creator-nav-step-4',
-          onClick: () => workflowNavCallbacksRef.current.handleStepClick(4),
-          disabled: !isWorkflowStepClickable(4, project.currentStep, maxUnlockedStep),
-          title: !isWorkflowStepClickable(4, project.currentStep, maxUnlockedStep)
-            ? 'Susun skrip di Atur Skrip terlebih dahulu'
-            : project.currentStep === 3 && !isPrompterUnlocked
-            ? 'Validasi pengaturan & buat Hasil Skrip'
-            : project.currentStep === 4
-            ? 'Lanjut ke Edit Video Otomatis 9:16'
-            : 'Lihat Hasil Skrip',
-        },
-        {
-          step: 5,
-          testId: 'creator-nav-step-5',
-          onClick: () => workflowNavCallbacksRef.current.handleStepClick(5),
-          disabled: !isWorkflowStepClickable(5, project.currentStep, maxUnlockedStep),
-          isBusy: isEnteringEditVideo,
-          busyLabel: 'Menyiapkan...',
-          title: !isWorkflowStepClickable(5, project.currentStep, maxUnlockedStep)
-            ? 'Hasil Skrip belum tersedia. Selesaikan Atur Skrip terlebih dahulu.'
-            : 'Edit Video Otomatis 9:16',
-        },
-      ],
-    }),
-    [
-      project.currentStep,
-      maxUnlockedStep,
-      isAnalyzingBrief,
-      hasValidInputsCombined,
-      hasValidAnalysisInput,
-      isBriefUnlocked,
-      isGeneratingScript,
-      hasApiKey,
-      isPrompterUnlocked,
-      isEnteringEditVideo,
-    ]
-  );
+      steps: stepMeta.map((meta) => {
+        const unlocked = isWorkflowStepUnlocked(meta.step, maxUnlockedStep);
+        return {
+          step: meta.step,
+          testId: `creator-nav-step-${meta.step}`,
+          onClick: () => workflowNavCallbacksRef.current.handleStepClick(meta.step),
+          disabled: false,
+          locked: !unlocked,
+          isBusy: meta.isBusy,
+          busyLabel: meta.busyLabel,
+          title: !unlocked
+            ? meta.lockedTitle
+            : meta.step === project.currentStep
+              ? `Tahap aktif: ${meta.label}`
+              : `Ke tahap ${meta.label}`,
+        };
+      }) as GlobalWorkflowNavProps['steps'],
+    };
+  }, [project.currentStep, maxUnlockedStep, isAnalyzingBrief, isGeneratingScript, isEnteringEditVideo]);
 
   useEffect(() => {
     if (!onWorkflowNavChange) return;
@@ -1169,6 +1042,30 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
 
       {/* STEP 3 */}
       {project.currentStep === 3 && isScriptStepUnlocked && (
+        <>
+        <details
+          data-testid="creator-brief-summary"
+          className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#141A29] px-4 py-3"
+        >
+          <summary className="text-xs font-bold text-[#0F1E45] dark:text-white cursor-pointer">
+            Ringkasan Brief
+            {project.brief.topicAndCore.workingTitle || project.brief.topicAndCore.mainTopic
+              ? ` · ${project.brief.topicAndCore.workingTitle || project.brief.topicAndCore.mainTopic}`
+              : ''}
+          </summary>
+          <div className="mt-2 space-y-1.5 text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+            {project.brief.topicAndCore.mainTopic && (
+              <p><span className="font-semibold">Topik:</span> {project.brief.topicAndCore.mainTopic}</p>
+            )}
+            <button
+              type="button"
+              onClick={() => setStep(2)}
+              className="font-bold text-violet-600 dark:text-violet-400 hover:underline cursor-pointer"
+            >
+              Edit brief
+            </button>
+          </div>
+        </details>
         <CreatorScriptPage
           settings={project.scriptSettings}
           brief={project.brief}
@@ -1189,9 +1086,10 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
             project.scriptVersions.length > 0 ? () => setStep(4) : undefined
           }
         />
+        </>
       )}
 
-      {/* STEP 4 */}
+      {/* STEP 4 SUARA: hasil skrip + panel VO */}
       {project.currentStep === 4 && isPrompterUnlocked && (
         <CreatorPrompterPage
           project={project}
@@ -1238,7 +1136,7 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
         />
       )}
 
-      {/* STEP 5: EDIT VIDEO OTOMATIS (ClipCut 9:16 Embedded) */}
+      {/* STEP 5 VISUAL & RENDER: ClipCut 9:16 Embedded (ekspor final di hasil) */}
       {project.currentStep === 5 && isPrompterUnlocked && renderStep5Workspace && (
         <React.Fragment key={`creator-step5-${project.projectId}`}>
           {renderStep5Workspace(project, () => setStep(4))}

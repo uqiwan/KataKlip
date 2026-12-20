@@ -378,9 +378,8 @@ export const CreatorScriptPage: React.FC<CreatorScriptPageProps> = ({
   const [activeTab, setActiveTab] = useState<CreatorScriptStudioTab>('foundation');
   const [showFormatExtras, setShowFormatExtras] = useState<boolean>(false);
   const [showRetentionNotes, setShowRetentionNotes] = useState<boolean>(false);
-  const [showProductionExtras, setShowProductionExtras] = useState<boolean>(() =>
-    Boolean(settings.productionSupport?.sponsorEnabled || settings.productionSupport?.seoEnabled)
-  );
+  // Field ahli tertutup bawaan; isi tersimpan tetap dipertahankan.
+  const [showProductionExtras, setShowProductionExtras] = useState<boolean>(false);
 
   // Popover & Modal / Sheet states
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
@@ -597,7 +596,7 @@ export const CreatorScriptPage: React.FC<CreatorScriptPageProps> = ({
         settings.foundation.audienceCharacteristics ||
         '',
     });
-    onShowToast?.('Info audiens diambil dari Racik Brief.', 'info');
+    onShowToast?.('Info audiens diambil dari Brief.', 'info');
   };
 
   const navigateToField = (tab: CreatorScriptStudioTab, fieldId: string, openOptional = false) => {
@@ -1298,7 +1297,7 @@ export const CreatorScriptPage: React.FC<CreatorScriptPageProps> = ({
                             onClick={handleFillAudienceFromBrief}
                             className="min-h-8 px-2.5 rounded-lg border border-violet-200 dark:border-violet-800/70 text-[11px] font-bold text-violet-700 dark:text-violet-300 bg-violet-50/75 dark:bg-violet-950/50 hover:bg-violet-100/80 cursor-pointer whitespace-nowrap"
                           >
-                            Ambil dari Racik Brief
+                            Ambil dari Brief
                           </button>
                         )}
                       </div>
@@ -1389,13 +1388,13 @@ export const CreatorScriptPage: React.FC<CreatorScriptPageProps> = ({
               data-testid="creator-panel-content"
               className="p-4 sm:p-5 divide-y divide-slate-100 dark:divide-zinc-800/80 animate-in fade-in duration-150"
             >
-              {/* Konteks Bahan dari Racik Brief */}
+              {/* Konteks Bahan dari Brief */}
               <div className="pb-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
                     <ListTree className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
                     <span className="text-xs sm:text-[13px] font-bold text-[#0F1E45] dark:text-white truncate">
-                      Bahan Pokok dari Racik Brief
+                      Bahan Pokok dari Brief
                     </span>
                   </div>
                   {onBackToBrief && (

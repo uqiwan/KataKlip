@@ -26,7 +26,76 @@ export type BlueprintSrtMethod =
   | "client_fallback"
   | "unknown";
 
+/**
+ * Subtype struktur asli tahap 4 (sebelum dipetakan ke pilar kanonis).
+ * Nama segmen asli selalu dipertahankan apa adanya di `original_segment_name`;
+ * subtype ini hanya label turunan deterministik agar kontrak semantik per slot
+ * tetap membedakan mis. PROBLEM vs DEMO vs VALUE yang sama-sama masuk pilar
+ * penjelasan_produk, atau BEFORE vs AFTER.
+ */
+export type BlueprintSegmentSubtype =
+  | "hook"
+  | "problem"
+  | "before"
+  | "solusi"
+  | "unboxing"
+  | "demo"
+  | "tutorial"
+  | "detail"
+  | "benefit"
+  | "after"
+  | "testimoni"
+  | "perbandingan"
+  | "objection"
+  | "promo"
+  | "cta"
+  | "penutup"
+  | "transisi"
+  | "lainnya";
+
+export function deriveSegmentSubtype(params: {
+  segmentName?: string | null;
+  visualDirection?: string | null;
+  spokenDialogue?: string | null;
+}): BlueprintSegmentSubtype {
+  const name = String(params.segmentName || "").toLowerCase();
+  // Nama segmen adalah sumber utama; panduan visual/dialog hanya cadangan
+  // bila nama generik ("Segmen 3") tidak memberi sinyal apa pun.
+  const fromName = subtypeFromText(name);
+  if (fromName !== "lainnya") return fromName;
+  if (name.trim() && !/^(segmen|segment|bagian|part)\s*\d*$/.test(name.trim())) return "lainnya";
+  const fallback = `${String(params.visualDirection || "").toLowerCase()} ${String(
+    params.spokenDialogue || ""
+  ).toLowerCase()}`;
+  return subtypeFromText(fallback);
+}
+
+function subtypeFromText(text: string): BlueprintSegmentSubtype {
+  const t = ` ${text.replace(/[_-]+/g, " ")} `;
+  if (/\b(before|sebelum|kondisi awal|awal mula)\b/.test(t)) return "before";
+  if (/\b(after|sesudah|transformasi|hasil akhir|hasilnya)\b/.test(t)) return "after";
+  if (/\b(unbox|unboxing|buka kemasan|pembukaan paket)\b/.test(t)) return "unboxing";
+  if (/\b(hook|pembuka|teaser|stop scroll|scroll stopper)\b/.test(t)) return "hook";
+  if (/\b(problem|masalah|pain|keluhan|kendala)\b/.test(t)) return "problem";
+  if (/\b(cta|call to action|ajakan|checkout|keranjang)\b/.test(t)) return "cta";
+  if (/\b(closing|penutup|outro)\b/.test(t)) return "penutup";
+  if (/\b(testimoni|testimonial|review jujur|kata mereka|pengalaman)\b/.test(t)) return "testimoni";
+  if (/\b(perbandingan|compare|versus|vs|banding)\b/.test(t)) return "perbandingan";
+  if (/\b(objection|keberatan|ragu|faq|tanya jawab|pertanyaan)\b/.test(t)) return "objection";
+  if (/\b(promo|diskon|harga|penawaran|flash sale)\b/.test(t)) return "promo";
+  if (/\b(tutorial|cara pakai|cara menggunakan|langkah|step)\b/.test(t)) return "tutorial";
+  if (/\b(demo|demonstrasi|praktik|uji|pembuktian|bukti)\b/.test(t)) return "demo";
+  if (/\b(detail|fitur|spesifikasi|tekstur|bahan|jahitan|close up|makro|macro)\b/.test(t)) return "detail";
+  if (/\b(benefit|manfaat|value|keunggulan|kelebihan|keinginan|alasan)\b/.test(t)) return "benefit";
+  if (/\b(solusi|perkenalan|reveal|kenalin|produk)\b/.test(t)) return "solusi";
+  if (/\b(transisi|transition|bridge|jembatan)\b/.test(t)) return "transisi";
+  return "lainnya";
+}
+
 export interface StructuredSegmentSpec {
+  /** Nama segmen asli tahap 4, dipertahankan apa adanya di samping pilar kanonis. */
+  original_segment_name: string | null;
+  segment_subtype: BlueprintSegmentSubtype;
   pillar: BlueprintSegmentPillar;
   required_shot_type: BlueprintShotType;
   required_unboxing_stage: BlueprintUnboxingStage;
@@ -248,6 +317,12 @@ export function inferStructuredSegmentSpec(params: {
       : null;
 
   return {
+    original_segment_name: String(params.segmentName || "").trim() || null,
+    segment_subtype: deriveSegmentSubtype({
+      segmentName: params.segmentName,
+      visualDirection: params.visualDirection,
+      spokenDialogue: params.spokenDialogue,
+    }),
     pillar,
     required_shot_type,
     required_unboxing_stage,

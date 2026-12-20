@@ -2376,12 +2376,12 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
           {isAnalyzingBrief ? (
             <>
               <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-              <span>Memindai...</span>
+              <span>Membuat brief...</span>
             </>
           ) : (
             <>
               <Sparkles className="w-4 h-4 shrink-0" />
-              <span>Scan &amp; Racik Brief</span>
+              <span>Buat Brief</span>
               <ArrowRight className="w-4 h-4 shrink-0 hidden sm:inline" />
             </>
           )}

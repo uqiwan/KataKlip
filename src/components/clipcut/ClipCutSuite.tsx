@@ -806,11 +806,11 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         id: 'setup' as const,
         num: '1',
         mobileLabel: 'Siapkan Video',
-        label: '5.1 Siapkan Video',
+        label: 'Visual · Siapkan Video',
         unlocked: true,
         completed: stageAvailability.results && effectiveStep !== 'setup',
         active: effectiveStep === 'setup',
-        hint: 'Pilih gaya edit & unggah footage',
+        hint: 'Unggah footage campuran; gaya & ember di Lanjutan',
       },
       {
         id: 'results' as const,
@@ -818,8 +818,8 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         mobileLabel: renderableVideosCount > 0 ? `Hasil (${renderableVideosCount})` : 'Hasil & Render',
         label:
           renderableVideosCount > 0
-            ? `5.2 Hasil & Render (${renderableVideosCount})`
-            : '5.2 Hasil & Render',
+            ? `Selesai · Hasil & Render (${renderableVideosCount})`
+            : 'Selesai · Hasil & Render',
         unlocked: stageAvailability.results,
         completed: effectiveStep === 'editor',
         active: effectiveStep === 'results' || effectiveStep === 'editor',
@@ -835,7 +835,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
 
     return (
       <nav
-        aria-label="Tahapan Edit Video"
+        aria-label="Tahapan Visual & Render"
         className="grid grid-cols-2 gap-1 w-full"
       >
         {steps.map((item) => (

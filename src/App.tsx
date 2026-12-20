@@ -28,7 +28,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { GlobalWorkflowNav, type GlobalWorkflowNavProps } from './components/GlobalWorkflowNav';
 import { GLOBAL_THEME_SURFACES } from './utils/globalDesignTokens';
 import {
-  isWorkflowStepClickable,
+  isWorkflowStepUnlocked,
   resolveWorkflowStepClick,
   type StepNavNumber,
 } from './utils/stepNavState';
@@ -2992,7 +2992,7 @@ export default function App() {
   const [extractWarning, setExtractWarning] = useState<string | undefined>(undefined);
 
   // Synchronization state for Floating Action Bar (Step 1 Analyze trigger)
-  const [isInputValid, setIsInputValid] = useState<boolean>(false);
+  const [, setIsInputValid] = useState<boolean>(false);
   const analyzeTriggerRef = React.useRef<(() => void) | null>(null);
 
   // History State
@@ -4928,207 +4928,80 @@ export default function App() {
   const affiliateNavCallbacksRef = React.useRef({
     handleStepClick: (_targetStep: StepNavNumber) => {},
   });
-  const isAffiliateAuthLocked = !apiKey && !serverHasKey;
-  const isAffiliateBriefValid = Boolean(productBrief.name);
 
   affiliateNavCallbacksRef.current = {
     handleStepClick: (targetStep: StepNavNumber) => {
+      // Stepper pasif: hanya navigasi ke tahap yang sudah tercapai.
+      // Kemajuan tahap hanya lewat CTA primer di dalam layar (Buat Brief,
+      // Lanjut ke Skrip, Buat Skrip, Generate Voice Over, render di ClipCut).
       const outcome = resolveWorkflowStepClick({
         clickedStep: targetStep,
         currentStep,
         maxUnlockedStep: affiliateMaxUnlockedStep,
       });
 
+      if (outcome === 'stay') return;
+
       if (outcome === 'blocked_locked') {
+        const lockedHint: Record<StepNavNumber, string> = {
+          1: 'Isi ide/produk terlebih dahulu.',
+          2: 'Brief belum ada. Isi produk lalu ketuk "Buat Brief" di tahap Ide/Produk.',
+          3: 'Skrip terkunci. Selesaikan Brief lalu ketuk "Lanjut ke Skrip".',
+          4: 'Suara belum tersedia. Buat skrip dulu lewat "Buat Skrip Sekarang".',
+          5: 'Visual & Render belum tersedia. Selesaikan tahap Suara terlebih dahulu.',
+        };
+        showToast(lockedHint[targetStep], 'info');
         return;
       }
 
-      if (outcome === 'navigate_back' || outcome === 'navigate_forward_unlocked') {
-        if (targetStep === 5) {
-          handleEnterAffiliateStep5();
-          return;
-        }
-        setCurrentStep(targetStep);
+      // outcome === 'navigate'
+      if (targetStep === 5) {
+        // Masuk layar Visual & Render; sinkronisasi kampanye di dalamnya
+        // terproteksi fingerprint (tanpa perubahan = tanpa resync).
+        handleEnterAffiliateStep5();
         return;
       }
-
-      if (outcome === 'advance_from_current') {
-        if (currentStep === 1) {
-          if (isBriefUnlocked && !isInputValid) {
-            setCurrentStep(2);
-            return;
-          }
-          if (!isAnalyzing) {
-            if (analyzeTriggerRef.current) {
-              analyzeTriggerRef.current();
-            } else {
-              showToast('Harap isi sumber informasi produk terlebih dahulu.', 'error');
-            }
-          }
-          return;
-        }
-        if (currentStep === 2) {
-          if (isConfigUnlocked) {
-            setCurrentStep(3);
-            return;
-          }
-          if (isAffiliateBriefValid) {
-            handleApproveBrief();
-          } else {
-            showToast('Nama produk wajib diisi di brief sebelum lanjut ke Atur Skrip.', 'error');
-          }
-          return;
-        }
-        if (currentStep === 3) {
-          if (isScriptsUnlocked) {
-            setCurrentStep(4);
-            return;
-          }
-          if (isAffiliateAuthLocked) {
-            setApiKeyModalOpen(true);
-            showToast('Atur API Key terlebih dahulu untuk menyusun skrip.', 'info');
-            return;
-          }
-          if (!isGenerating) {
-            void handleGenerateScripts();
-          }
-          return;
-        }
-        if (currentStep === 4) {
-          handleEnterAffiliateStep5();
-          return;
-        }
-      }
-
-      if (outcome === 'run_current_step_action') {
-        if (currentStep === 1) {
-          if (!isAnalyzing) {
-            if (analyzeTriggerRef.current) {
-              analyzeTriggerRef.current();
-            } else {
-              showToast('Harap isi sumber informasi produk terlebih dahulu.', 'error');
-            }
-          }
-          return;
-        }
-        if (currentStep === 2) {
-          if (isAffiliateBriefValid) {
-            handleApproveBrief();
-          } else {
-            showToast('Nama produk wajib diisi di brief sebelum lanjut ke Atur Skrip.', 'error');
-          }
-          return;
-        }
-        if (currentStep === 3) {
-          if (isAffiliateAuthLocked) {
-            setApiKeyModalOpen(true);
-            showToast('Atur API Key terlebih dahulu untuk menyusun skrip.', 'info');
-            return;
-          }
-          if (!isGenerating) {
-            void handleGenerateScripts();
-          }
-          return;
-        }
-        if (currentStep === 4) {
-          handleEnterAffiliateStep5();
-          return;
-        }
-        if (currentStep === 5) {
-          void syncAffiliateToStep5(true);
-        }
-      }
+      setCurrentStep(targetStep);
     },
   };
 
-  const affiliateWorkflowNavConfig = React.useMemo<GlobalWorkflowNavProps>(
-    () => ({
+  const affiliateWorkflowNavConfig = React.useMemo<GlobalWorkflowNavProps>(() => {
+    const stepMeta: Array<{
+      step: StepNavNumber;
+      label: string;
+      lockedTitle: string;
+      isBusy?: boolean;
+      busyLabel?: string;
+    }> = [
+      { step: 1, label: 'Ide/Produk', lockedTitle: 'Ide/Produk', isBusy: isAnalyzing, busyLabel: 'Membuat brief...' },
+      { step: 2, label: 'Brief', lockedTitle: 'Brief terkunci. Buat brief dari tahap Ide/Produk terlebih dahulu.' },
+      { step: 3, label: 'Skrip', lockedTitle: 'Skrip terkunci. Selesaikan Brief terlebih dahulu.', isBusy: isGenerating, busyLabel: 'Membuat skrip...' },
+      { step: 4, label: 'Suara', lockedTitle: 'Suara belum tersedia. Buat skrip terlebih dahulu.' },
+      { step: 5, label: 'Visual & Render', lockedTitle: 'Visual & Render belum tersedia. Selesaikan tahap Suara terlebih dahulu.', isBusy: affiliateStep5State.isSyncing, busyLabel: 'Menyiapkan...' },
+    ];
+    return {
       ariaLabel: 'Tahapan Alur Affiliator KataKlip',
       mode: 'affiliate',
       currentStep,
-      steps: [
-        {
-          step: 1,
-          testId: 'affiliate-nav-step-1',
-          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(1),
-          disabled: !isWorkflowStepClickable(1, currentStep, affiliateMaxUnlockedStep),
-          isBusy: isAnalyzing,
-          busyLabel: 'Memindai...',
-          title:
-            currentStep === 1
-              ? isInputValid
-                ? 'Klik untuk memindai input dan meracik brief'
-                : 'Harap isi sumber informasi produk terlebih dahulu'
-              : 'Kembali ke tahap Scan Input',
-        },
-        {
-          step: 2,
-          testId: 'affiliate-nav-step-2',
-          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(2),
-          disabled: !isWorkflowStepClickable(2, currentStep, affiliateMaxUnlockedStep),
-          title:
-            currentStep === 1
-              ? isBriefUnlocked && !isInputValid
-                ? 'Lanjut ke Racik Brief'
-                : 'Validasi sumber produk dan racik brief'
-              : currentStep === 2
-              ? 'Klik untuk menyetujui brief dan lanjut ke Atur Skrip'
-              : 'Lihat Racik Brief',
-        },
-        {
-          step: 3,
-          testId: 'affiliate-nav-step-3',
-          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(3),
-          disabled: !isWorkflowStepClickable(3, currentStep, affiliateMaxUnlockedStep),
-          isBusy: isGenerating,
-          busyLabel: 'Membuat...',
-          title: !isWorkflowStepClickable(3, currentStep, affiliateMaxUnlockedStep)
-            ? 'Atur Skrip terkunci. Selesaikan Racik Brief terlebih dahulu.'
-            : currentStep === 3
-            ? isAffiliateAuthLocked
-              ? 'Pasang API Key untuk menyusun skrip'
-              : 'Klik untuk menyusun skrip video'
-            : 'Lihat Atur Skrip',
-        },
-        {
-          step: 4,
-          testId: 'affiliate-nav-step-4',
-          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(4),
-          disabled: !isWorkflowStepClickable(4, currentStep, affiliateMaxUnlockedStep),
-          title: !isWorkflowStepClickable(4, currentStep, affiliateMaxUnlockedStep)
-            ? 'Hasil Skrip belum tersedia. Selesaikan Atur Skrip terlebih dahulu.'
-            : currentStep === 3 && !isScriptsUnlocked
-            ? 'Validasi pengaturan & buat Hasil Skrip'
-            : currentStep === 4
-            ? 'Lanjut ke Edit Video Otomatis 9:16'
-            : 'Lihat Hasil Skrip',
-        },
-        {
-          step: 5,
-          testId: 'affiliate-nav-step-5',
-          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(5),
-          disabled: !isWorkflowStepClickable(5, currentStep, affiliateMaxUnlockedStep),
-          isBusy: affiliateStep5State.isSyncing,
-          busyLabel: 'Menyiapkan...',
-          title: !isWorkflowStepClickable(5, currentStep, affiliateMaxUnlockedStep)
-            ? 'Edit Video belum tersedia. Selesaikan Hasil Skrip terlebih dahulu.'
-            : 'Edit Video Otomatis 9:16',
-        },
-      ],
-    }),
-    [
-      currentStep,
-      affiliateMaxUnlockedStep,
-      isAnalyzing,
-      isInputValid,
-      isBriefUnlocked,
-      isConfigUnlocked,
-      isGenerating,
-      isAffiliateAuthLocked,
-      isScriptsUnlocked,
-      affiliateStep5State.isSyncing,
-    ]
-  );
+      steps: stepMeta.map((meta) => {
+        const unlocked = isWorkflowStepUnlocked(meta.step, affiliateMaxUnlockedStep);
+        return {
+          step: meta.step,
+          testId: `affiliate-nav-step-${meta.step}`,
+          onClick: () => affiliateNavCallbacksRef.current.handleStepClick(meta.step),
+          disabled: false,
+          locked: !unlocked,
+          isBusy: meta.isBusy,
+          busyLabel: meta.busyLabel,
+          title: !unlocked
+            ? meta.lockedTitle
+            : meta.step === currentStep
+              ? `Tahap aktif: ${meta.label}`
+              : `Ke tahap ${meta.label}`,
+        };
+      }) as GlobalWorkflowNavProps['steps'],
+    };
+  }, [currentStep, affiliateMaxUnlockedStep, isAnalyzing, isGenerating, affiliateStep5State.isSyncing]);
 
   const activeWorkflowNav: GlobalWorkflowNavProps | null =
     appMode === 'creator'
@@ -5892,7 +5765,7 @@ export default function App() {
               }}
             />
           )}
-          {/* TAHAP 1: GERBANG PROYEK TUNGGAL -> SUMBER INFO PRODUK + RIWAYAT SKRIP */}
+          {/* TAHAP 1 IDE/PRODUK: GERBANG PROYEK TUNGGAL -> SUMBER INFO PRODUK + RIWAYAT SKRIP */}
           {currentStep === 1 && (
             <div className="animate-page-enter flex-1 flex flex-col">
               {!affiliateProjectConfig.confirmed ? (
@@ -5987,7 +5860,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAHAP 2: PRODUCT BRIEF TERVERIFIKASI (Muncul setelah analisis) */}
+          {/* TAHAP 2 BRIEF: PRODUCT BRIEF TERVERIFIKASI (Muncul setelah analisis) */}
           {currentStep === 2 && isBriefUnlocked && (
             <div className="animate-page-enter flex-1 flex flex-col">
               <ErrorBoundary onReset={() => setCurrentStep(1)}>
@@ -6012,9 +5885,32 @@ export default function App() {
             </div>
           )}
 
-          {/* TAHAP 3: PENGATURAN GENERATOR (Muncul setelah user klik 'Setujui Brief') */}
+          {/* TAHAP 3 SKRIP: PENGATURAN GENERATOR (setelah 'Lanjut ke Skrip') */}
           {currentStep === 3 && isConfigUnlocked && (
-            <div className="animate-page-enter flex-1 flex flex-col">
+            <div className="animate-page-enter flex-1 flex flex-col gap-3">
+              {/* Ringkasan brief lipat: konteks tanpa memenuhi layar Skrip */}
+              <details
+                data-testid="affiliate-brief-summary"
+                className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#141A29] px-4 py-3"
+              >
+                <summary className="text-xs font-bold text-[#0F1E45] dark:text-white cursor-pointer">
+                  Ringkasan Brief{productBrief.name ? ` · ${productBrief.name}` : ''}
+                </summary>
+                <div className="mt-2 space-y-1.5 text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+                  {productBrief.description && <p>{productBrief.description}</p>}
+                  {productBrief.audience && <p><span className="font-semibold">Audiens:</span> {productBrief.audience}</p>}
+                  {(productBrief.features?.length ?? 0) > 0 && (
+                    <p><span className="font-semibold">Fitur:</span> {productBrief.features.slice(0, 5).join(' · ')}</p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setCurrentStep(2)}
+                    className="font-bold text-blue-600 dark:text-sky-400 hover:underline cursor-pointer"
+                  >
+                    Edit brief
+                  </button>
+                </div>
+              </details>
               <ErrorBoundary onReset={() => setCurrentStep(2)}>
                 <React.Suspense
                   fallback={
@@ -6039,7 +5935,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAHAP 4: SKRIP (Muncul saat streaming atau skrip sudah siap) */}
+          {/* TAHAP 4 SUARA: hasil skrip + panel VO (streaming/siap) */}
           {currentStep === 4 && isScriptsUnlocked && (
             <div className="animate-page-enter flex-1 flex flex-col gap-3.5">
 
@@ -6184,7 +6080,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAHAP 5: EDIT VIDEO OTOMATIS (ClipCut 9:16 Embedded) */}
+          {/* TAHAP 5 VISUAL & RENDER: ClipCut 9:16 Embedded (ekspor final di hasil) */}
           {currentStep === 5 && isScriptsUnlocked && (
             <ErrorBoundary onReset={() => setCurrentStep(4)}>
               <React.Suspense

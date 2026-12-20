@@ -9,6 +9,7 @@ import {
   computeSlotColorContinuityAdjustments,
 } from '../../shared/clipcutCameraMotion';
 import {
+  deriveSegmentSubtype,
   detectOverlayTruncation,
   evaluateDurationAlignment,
   evaluatePanduanVisualPreflight,
@@ -70,8 +71,14 @@ import {
   realignCuesToSpeechIntervals,
 } from './clipcutQualityAudit';
 import {
+  applyContinuityToAlignmentAudit,
   buildFourAnchorsAuditSummary,
+  buildSlotAlignmentAudit,
+  buildSlotSemanticContract,
   buildSuggestedShotForAnchor,
+  buildSuggestedShotForContract,
+  computeContinuityScore,
+  evaluateCoverageQc,
   computeAlignedSlotClipOffset,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
@@ -85,8 +92,11 @@ import {
   runUnifiedEditorialBeamSearch,
   scoreCandidateWithManualFeedback,
   snapCutTimeToBgmBeats,
+  type CoverageQcCandidateInput,
+  type CoverageQcSlotInput,
   type FourAnchorType,
   type ManualSwapFeedbackRule,
+  type SlotAlignmentAudit,
   type UnifiedBeamCandidate,
   type UnifiedBeamSlotMeta,
   type VisualRequirementContract,
@@ -1237,6 +1247,8 @@ export function buildLocalRencanaForVideo(params: {
   const manualFeedbackRules = loadLocalManualSwapFeedback();
   const totalUniqueSourceDuration = videoSumber.reduce((acc, v) => acc + Math.max(0, Number(v.durasi || 0)), 0);
   let footageShortageReuse = false;
+  // Pool kandidat per segmen tahap 4 untuk QC coverage pra-render final.
+  const qcPoolBySegmentLocal = new Map<string, CoverageQcCandidateInput[]>();
 
   const slots: SlotRencana[] = [];
 
@@ -1606,6 +1618,10 @@ export function buildLocalRencanaForVideo(params: {
       anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
       unmatchedVisualGap?: boolean;
       contractGapHint?: string | null;
+      contractReason?: string | null;
+      alignmentAudit: SlotAlignmentAudit;
+      segmenSubtype: string;
+      suggestedShot: string;
     }
 
     const slotMetaList: UnifiedBeamSlotMeta[] = [];
@@ -1707,7 +1723,25 @@ export function buildLocalRencanaForVideo(params: {
         slotPillar === 'penutup' ||
         (slotPillar === 'penjelasan_produk' && (preferDetail || role === 'bukti'));
 
+      const segmenSubtype =
+        seg?.segment_subtype ||
+        deriveSegmentSubtype({
+          segmentName: seg?.original_segment_name || seg?.segment_name || role,
+          visualDirection: seg?.visual_direction,
+          spokenDialogue: seg?.spoken_dialogue || joinedText,
+        });
+      const groupAnchor = resolveFourAnchorType({
+        slotIdx: i,
+        totalSlots: groups.length,
+        pillar: slotPillar,
+        peranAlur: role,
+        segmenNama: seg?.segment_name || role,
+        fasePacing: faseInit,
+        teks: joinedText,
+      });
       slotMetaList.push({
+        anchorType: groupAnchor,
+        hardGateStrict: groupAnchor !== 'PENDUKUNG',
         isPriorityHeroSlot: isHookBeat || isSolusiBeat || slotPillar === 'solusi_produk' || slotPillar === 'penutup',
         isOpeningMicroCut: i === 0 || Boolean(grp.isHookSubSlot),
         isSegmentSwitch: i > 0 && grp.segIdx >= 0 && groups[i - 1]?.segIdx !== grp.segIdx,
@@ -1854,29 +1888,30 @@ export function buildLocalRencanaForVideo(params: {
         });
         sc += Math.round(pillarAlign.score * 115);
 
-        const anchorType = resolveFourAnchorType({
+        const anchorType = groupAnchor;
+
+        const slotContract: VisualRequirementContract = buildSlotSemanticContract({
           slotIdx: i,
           totalSlots: groups.length,
           pillar: slotPillar,
           peranAlur: role,
           segmenNama: seg?.segment_name || role,
+          segmentSubtype: segmenSubtype,
+          structureName: blueprint?.structure_name || null,
           fasePacing: faseInit,
           teks: joinedText,
-        });
-
-        const slotContract: VisualRequirementContract = sbRow?.visual_contract || {
-          pillar: slotPillar,
-          strictness: anchorType !== 'PENDUKUNG' ? 'strict' : 'flexible',
-          required_parts: slotTokens.filter((t) =>
+          visualDirection: seg?.visual_direction || storyMetaphor || '',
+          requiredParts: slotTokens.filter((t) =>
             /jahitan|kerah|kancing|resleting|saku|tekstur|serat|bahan|pipet|tutup|label|logo|warna|ukuran|size|lengan|tali|sol/.test(
               t
             )
           ),
-          preferred_shot_scale: preferDetail || anchorType === 'DETAIL_PRODUK' ? 'close-up' : 'any',
-          unboxing_stage_needed: slotPillar === 'solusi_produk' ? 'full_unboxing_sequence' : 'none',
-          require_brand_visible: slotPillar === 'solusi_produk' || isSolusiBeat,
-        };
-        slotContract.clauseIntent = clauseProfile.intent;
+          preferredShotScale:
+            preferDetail || anchorType === 'DETAIL_PRODUK' ? 'close-up' : null,
+          clauseIntent: clauseProfile.intent,
+          requireBrandVisible: slotPillar === 'solusi_produk' || isSolusiBeat,
+          aiContract: sbRow?.visual_contract || null,
+        });
         const contractEval = evaluateContractVisualMatch(slotContract, {
           polarity: subEv?.polarity || null,
           shotType: unit.shotType,
@@ -1902,8 +1937,50 @@ export function buildLocalRencanaForVideo(params: {
           visualTags: [...(subEv?.visual_tags || []), ...(entry?.visual_tags || [])],
           eventLabel: subEv?.event_label,
           visualSummary: entry?.visual_summary,
+          emptyMomentType: subEv?.empty_moment_type || entry?.empty_moment_type || null,
+          hasProductVisible: subEv?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasMeaningfulActivity:
+            subEv?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+          visibleTextOcr: unit.ocrList,
+          sceneClass: (subEv as any)?.scene_class || (entry as any)?.scene_class || null,
+          unitPillar: subEv?.affiliate_pillar || null,
+          humanPresence: subEv?.human_presence || entry?.human_presence || null,
         });
         sc += Math.round(contractEval.score * 125);
+        // Gate menentukan: kegagalan syarat keras anchor tidak bisa ditebus
+        // bonus tajam/bergerak/OCR di jalur lokal ini.
+        if (contractEval.hardGate.strict && !contractEval.hardGate.pass) {
+          sc -= 150;
+        }
+        const alignmentAudit = buildSlotAlignmentAudit({
+          contract: slotContract,
+          contractEval,
+          pillarScore: pillarAlign.score,
+          panduanVisualScore: seg?.visual_direction
+            ? Math.min(1, conceptHits / 4)
+            : null,
+          narrationScore: Math.min(1, conceptHits / 5),
+          timingScore:
+            apexSyncOffsetMs != null
+              ? Math.max(0, 1 - Math.abs(apexSyncOffsetMs) / 600)
+              : unit.isActionPeak
+                ? 0.7
+                : null,
+          qualityScore: Math.max(
+            0,
+            Math.min(
+              1,
+              0.5 * (subEv?.sharpness_score ?? entry?.sharpness_score ?? 0.45) +
+                0.3 *
+                  (subEv?.macro_detail_quality ??
+                    entry?.macro_detail_quality ??
+                    subEv?.sharpness_score ??
+                    0.45) +
+                0.2 * Math.min(1, (subEv?.motion_score ?? entry?.motion_score ?? 0.35) / 0.6)
+            )
+          ),
+          extraReasons: [pillarAlign.reason],
+        });
 
         if (seg?.required_shot_type && unit.shotType === seg.required_shot_type) {
           sc += 28;
@@ -2149,14 +2226,35 @@ export function buildLocalRencanaForVideo(params: {
                 : 'perlu_perbaikan',
           unmatchedVisualGap: !contractEval.meetsContract,
           hardContradiction: Boolean(contradiction.hardReject),
+          hardGatePass: contractEval.hardGate.pass,
+          hardGateFailures: contractEval.hardGate.failures.map((f) => f.code),
           polarity: subEv?.polarity || null,
           contractGapHint: contractEval.gapHint || pillarAlign.missingRequirementHint || null,
           contractReason: contractEval.reason || null,
+          alignmentAudit,
+          segmenSubtype,
+          suggestedShot: buildSuggestedShotForContract(
+            slotContract,
+            contractEval.hardGate.failures
+          ),
         };
       });
 
       slotCands.sort((a, b) => b.rawScore - a.rawScore);
       scoredMatrix.push(slotCands);
+    });
+
+    groups.forEach((grp, i) => {
+      const key = grp.segIdx >= 0 ? `segmen:${grp.segIdx}` : `slot:${i}`;
+      qcPoolBySegmentLocal.set(
+        key,
+        (scoredMatrix[i] || []).map((c) => ({
+          key: `unit:${c.unitId}`,
+          durationSec: Math.max(0, c.unit.endSec - c.unit.startSec),
+          hardGatePass: c.hardGatePass ?? null,
+          usable: !c.isUnusable,
+        }))
+      );
     });
 
     const beamSelection = runUnifiedEditorialBeamSearch({
@@ -2237,7 +2335,13 @@ export function buildLocalRencanaForVideo(params: {
           // semantik untuk slot ini (urutan skor), bukan jendela bersih pertama
           // di mana saja dalam file yang bisa tidak membuktikan narasi.
           let switched = false;
-          for (const alt of scoredMatrix[i] || []) {
+          // Kandidat lolos syarat keras didahulukan: swap tabrakan tidak
+          // boleh menurunkan slot anchor yang sudah valid menjadi gagal gate.
+          const altPool = [...(scoredMatrix[i] || [])].sort(
+            (a, b) =>
+              Number(b.hardGatePass !== false) - Number(a.hardGatePass !== false)
+          );
+          for (const alt of altPool) {
             if (alt.unitId === picked.unitId || alt.isUnusable) continue;
             const altSrc = alt.unit.src;
             const altMaxStart = Math.max(0, altSrc.durasi - clipSpan);
@@ -2454,6 +2558,10 @@ export function buildLocalRencanaForVideo(params: {
         affiliate_pillar: slotPillar,
         anchor_type: picked.anchorType,
         anchor_status: picked.anchorStatus,
+        segmen_subtype: picked.segmenSubtype,
+        struktur_asli: picked.alignmentAudit.struktur_asli,
+        skor_keselarasan: picked.alignmentAudit,
+        syarat_keras: picked.alignmentAudit.syarat_keras,
         stt_confidence_high: audioConfidenceHigh,
         ...(seg?.required_shot_type ? { required_shot_type: seg.required_shot_type } : {}),
         ...(seg?.required_unboxing_stage ? { required_unboxing_stage: seg.required_unboxing_stage } : {}),
@@ -2473,7 +2581,9 @@ export function buildLocalRencanaForVideo(params: {
                 (picked as any).contractReason ||
                 `Visual belum memenuhi syarat struktur ${picked.anchorType}`,
               suggested_shot_to_record:
-                picked.contractGapHint || buildSuggestedShotForAnchor(picked.anchorType),
+                picked.suggestedShot ||
+                picked.contractGapHint ||
+                buildSuggestedShotForAnchor(picked.anchorType),
             }
           : {}),
       });
@@ -2542,10 +2652,12 @@ export function buildLocalRencanaForVideo(params: {
     const ritme = campaign.ritme_editing || 'standar';
     const rawSegs = blueprint?.segments?.length
       ? blueprint.segments.map((s) => ({
-          name: s.segment_name,
+          name: s.original_segment_name || s.segment_name,
           text: s.spoken_dialogue,
           visual: s.visual_direction,
           overlay: s.overlay_text,
+          subtype: s.segment_subtype || null,
+          pillar: s.pillar || null,
         }))
       : splitIntoVisualIdeaSentences(scriptText || 'Narasi video produk')
           .slice(0, 12)
@@ -2554,9 +2666,13 @@ export function buildLocalRencanaForVideo(params: {
             text: line,
             visual: '',
             overlay: '',
+            subtype: null as string | null,
+            pillar: null as string | null,
           }));
 
-    const safeSegs = rawSegs.length ? rawSegs : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '' }];
+    const safeSegs = rawSegs.length
+      ? rawSegs
+      : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '', subtype: null as string | null, pillar: null as string | null }];
     const weights = safeSegs.map((s, idx) => {
       const role = inferRoleFromIndex(idx, safeSegs.length, s.name, s.text);
       const budget = computeDynamicPacingBudget({
@@ -2643,6 +2759,10 @@ export function buildLocalRencanaForVideo(params: {
       anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
       unmatchedVisualGap?: boolean;
       contractGapHint?: string | null;
+      alignmentAudit: SlotAlignmentAudit;
+      segmenSubtype: string;
+      suggestedShot: string;
+      slotPillarFb: string;
     }
 
     const fbSlotMeta: UnifiedBeamSlotMeta[] = [];
@@ -2704,15 +2824,38 @@ export function buildLocalRencanaForVideo(params: {
       });
       const fbStressRel = Math.max(0.08, Math.min(span - 0.08, fbStress.vocalStressTime - segStart));
 
+      const slotPillarFb =
+        seg.pillar ||
+        (isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk');
+      const segmenSubtypeFb =
+        seg.subtype ||
+        deriveSegmentSubtype({
+          segmentName: seg.name,
+          visualDirection: seg.visual,
+          spokenDialogue: seg.text,
+        });
+      const fbAnchor = resolveFourAnchorType({
+        slotIdx: i,
+        totalSlots: safeSegs.length,
+        pillar: slotPillarFb,
+        peranAlur: role,
+        segmenNama: seg.name,
+        fasePacing: fase,
+        teks: seg.text,
+      });
       fbSlotMeta.push({
+        anchorType: fbAnchor,
+        hardGateStrict: fbAnchor !== 'PENDUKUNG',
         isPriorityHeroSlot: isHookFb || isSolusiFb || role === 'cta',
         isOpeningMicroCut: isHookFb,
         isSegmentSwitch: true,
         preferDetail: isSolusiFb || role === 'bukti' || role === 'cta',
         preferDemo: !isSolusiFb && role === 'demo',
-        pillar: isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk',
+        pillar: slotPillarFb,
+        isCorePillar: fbAnchor !== 'PENDUKUNG',
         segmentIndex: i,
         allowProductAbsent: false,
+        clauseIntent: clauseProfile.intent,
       });
 
       const fbCands: FbBeamCand[] = expandedFbUnits.map((unit) => {
@@ -2797,6 +2940,92 @@ export function buildLocalRencanaForVideo(params: {
           sc += Math.round(fbModality.deltaNorm * 135);
         }
 
+        // Kontrak semantik + syarat keras yang sama dengan jalur SRT/server.
+        const fbContract: VisualRequirementContract = buildSlotSemanticContract({
+          slotIdx: i,
+          totalSlots: safeSegs.length,
+          pillar: slotPillarFb,
+          peranAlur: role,
+          segmenNama: seg.name,
+          segmentSubtype: segmenSubtypeFb,
+          structureName: blueprint?.structure_name || null,
+          fasePacing: fase,
+          teks: seg.text,
+          visualDirection: seg.visual || storyMetaphorFb || '',
+          requiredParts: slotTokens.filter((t) =>
+            /jahitan|kerah|kancing|resleting|saku|tekstur|serat|bahan|pipet|tutup|label|logo|warna|ukuran|size|lengan|tali|sol/.test(
+              t
+            )
+          ),
+          preferredShotScale: fbAnchor === 'DETAIL_PRODUK' ? 'close-up' : null,
+          clauseIntent: clauseProfile.intent,
+          requireBrandVisible: slotPillarFb === 'solusi_produk' || isSolusiFb,
+          aiContract: sbRowFb?.visual_contract || null,
+        });
+        const fbContractEval = evaluateContractVisualMatch(fbContract, {
+          polarity: ev?.polarity || null,
+          shotType: unit.shotType,
+          role: src.role,
+          contentCategory: fbCategory,
+          activityPhase: ev?.activity_phase || null,
+          unboxingStage: ev?.unboxing_stage || null,
+          isScrollStopper: unit.isScrollStopper,
+          scrollStopScore: ev?.scroll_stop_score ?? null,
+          isActionPeak: unit.isActionPeak,
+          isPackagingHero: unit.isPackagingHero,
+          isUnboxingReveal: Boolean(ev?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isPackingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero),
+          isProductInUse: Boolean(ev?.is_product_in_use),
+          hasColorVariants: Boolean(ev?.has_color_variants),
+          brandVisibilityScore: unit.brandVis,
+          macroDetailQuality: ev?.macro_detail_quality ?? entry?.macro_detail_quality,
+          motionScore: ev?.motion_score ?? entry?.motion_score,
+          sharpnessScore: ev?.sharpness_score ?? entry?.sharpness_score,
+          visibleParts: ev?.visible_parts,
+          visibleObjects: ev?.visible_objects || entry?.visible_objects,
+          visibleActions: ev?.visible_actions || entry?.visible_actions,
+          visualTags: fbTags,
+          eventLabel: ev?.event_label,
+          visualSummary: entry?.visual_summary,
+          emptyMomentType: ev?.empty_moment_type || entry?.empty_moment_type || null,
+          hasProductVisible: ev?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasMeaningfulActivity:
+            ev?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+          visibleTextOcr: unit.ocrList,
+          sceneClass: (ev as any)?.scene_class || (entry as any)?.scene_class || null,
+          unitPillar: ev?.affiliate_pillar || null,
+          humanPresence: ev?.human_presence || entry?.human_presence || null,
+        });
+        sc += Math.round(fbContractEval.score * 125);
+        if (fbContractEval.hardGate.strict && !fbContractEval.hardGate.pass) {
+          sc -= 150;
+        }
+        const fbAlignmentAudit = buildSlotAlignmentAudit({
+          contract: fbContract,
+          contractEval: fbContractEval,
+          panduanVisualScore: seg.visual ? Math.min(1, hits / 4) : null,
+          narrationScore: Math.min(1, hits / 5),
+          timingScore:
+            fbAligned.apexSyncOffsetMs != null
+              ? Math.max(0, 1 - Math.abs(fbAligned.apexSyncOffsetMs) / 600)
+              : unit.isActionPeak
+                ? 0.7
+                : null,
+          qualityScore: Math.max(
+            0,
+            Math.min(
+              1,
+              0.5 * (ev?.sharpness_score ?? entry?.sharpness_score ?? 0.45) +
+                0.3 *
+                  (ev?.macro_detail_quality ??
+                    entry?.macro_detail_quality ??
+                    ev?.sharpness_score ??
+                    0.45) +
+                0.2 * Math.min(1, (ev?.motion_score ?? entry?.motion_score ?? 0.35) / 0.6)
+            )
+          ),
+        });
+
         if (manualFeedbackRules.length > 0) {
           const fbManual = scoreCandidateWithManualFeedback({
             rules: manualFeedbackRules,
@@ -2876,11 +3105,41 @@ export function buildLocalRencanaForVideo(params: {
           vocalStressTime: fbStress.vocalStressTime,
           vocalStressWord: fbStress.vocalStressWord,
           apexSyncOffsetMs: fbAligned.apexSyncOffsetMs,
+          hardGatePass: fbContractEval.hardGate.pass,
+          hardGateFailures: fbContractEval.hardGate.failures.map((f) => f.code),
+          unmatchedVisualGap: !fbContractEval.meetsContract,
+          anchorType: fbAnchor,
+          anchorStatus:
+            fbAnchor === 'PENDUKUNG'
+              ? 'fleksibel'
+              : fbContractEval.meetsContract
+                ? 'valid'
+                : 'perlu_perbaikan',
+          contractGapHint: fbContractEval.gapHint,
+          alignmentAudit: fbAlignmentAudit,
+          segmenSubtype: segmenSubtypeFb,
+          suggestedShot: buildSuggestedShotForContract(
+            fbContract,
+            fbContractEval.hardGate.failures
+          ),
+          slotPillarFb,
         } as FbBeamCand;
       });
 
       fbCands.sort((a, b) => b.rawScore - a.rawScore);
       fbScoredMatrix.push(fbCands);
+    });
+
+    fbScoredMatrix.forEach((cands, i) => {
+      qcPoolBySegmentLocal.set(
+        `segmen:${i}`,
+        cands.map((c) => ({
+          key: `unit:${c.unitId}`,
+          durationSec: Math.max(0, c.unit.endSec - c.unit.startSec),
+          hardGatePass: c.hardGatePass ?? null,
+          usable: !c.isUnusable,
+        }))
+      );
     });
 
     const fbBeamSelection = runUnifiedEditorialBeamSearch({
@@ -3014,17 +3273,27 @@ export function buildLocalRencanaForVideo(params: {
         vocal_stress_time: chosen.vocalStressTime,
         ...(chosen.vocalStressWord ? { vocal_stress_word: chosen.vocalStressWord } : {}),
         ...(chosen.apexSyncOffsetMs != null ? { apex_sync_offset_ms: chosen.apexSyncOffsetMs } : {}),
-        affiliate_pillar: classifyAffiliateStoryPillar({
-          text: chosen.seg.text,
-          roleOrSegment: chosen.seg.name || chosen.role,
-          fasePacing: chosen.fase,
-          isFirstSlot: i === 0,
-          isLastSlot: i === safeSegs.length - 1,
-          productName: campaign.nama_produk || campaign.title,
-          indexRatio: i / Math.max(1, safeSegs.length - 1),
-        }).pillar,
+        affiliate_pillar: chosen.slotPillarFb as AffiliateStoryPillar,
+        anchor_type: chosen.anchorType,
+        anchor_status: chosen.anchorStatus,
+        segmen_subtype: chosen.segmenSubtype,
+        struktur_asli: chosen.alignmentAudit.struktur_asli,
+        skor_keselarasan: chosen.alignmentAudit,
+        syarat_keras: chosen.alignmentAudit.syarat_keras,
         sentence_complete: !isDanglingTailWord(chosen.seg.text.trim().split(/\s+/).pop() || ''),
         ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
+        ...(chosen.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
+        ...(chosen.contractGapHint ? { gap_hint: chosen.contractGapHint } : {}),
+        ...((chosen.unmatchedVisualGap && chosen.anchorType !== 'PENDUKUNG')
+          ? {
+              footage_kurang: true,
+              missing_reason:
+                chosen.contractGapHint ||
+                `Visual belum memenuhi syarat struktur ${chosen.anchorType}`,
+              suggested_shot_to_record:
+                chosen.suggestedShot || buildSuggestedShotForAnchor(chosen.anchorType),
+            }
+          : {}),
       });
     });
 
@@ -3530,11 +3799,67 @@ export function buildLocalRencanaForVideo(params: {
     warnings: syncWarningsLocal,
   };
 
+  // Kontinuitas audit diisi setelah urutan slot final (termasuk auto-repair).
+  audited.rencana.slot.forEach((slot, idx) => {
+    if (slot.skor_keselarasan && idx > 0) {
+      const prev = audited.rencana.slot[idx - 1];
+      slot.skor_keselarasan = applyContinuityToAlignmentAudit(
+        slot.skor_keselarasan,
+        computeContinuityScore(
+          {
+            videoId: prev.video_id,
+            shotType: prev.jenis_bidikan,
+            lumaAvg: prev.luma_avg,
+          },
+          {
+            videoId: slot.video_id,
+            shotType: slot.jenis_bidikan,
+            lumaAvg: slot.luma_avg,
+          }
+        )
+      );
+      slot.syarat_keras = slot.skor_keselarasan.syarat_keras;
+    }
+  });
+  // QC coverage pra-render (tidak memblokir): per segmen tahap 4.
+  const qcCoveragePraRenderLocal = evaluateCoverageQc(
+    audited.rencana.slot.map((slot, idx): CoverageQcSlotInput => {
+      const segmentKey = slot.segmen_indeks ?? null;
+      const poolKey =
+        segmentKey != null ? `segmen:${segmentKey}` : `slot:${idx}`;
+      return {
+        slotIndex: idx,
+        segmentKey,
+        segmentLabel:
+          slot.segmen_nama || slot.peran_alur || slot.anchor_type || `Slot ${idx + 1}`,
+        anchor: slot.anchor_type || null,
+        segmentSubtype: slot.segmen_subtype || null,
+        requiredDurationSec: Math.max(0, Number(slot.durasi || 0)),
+        chosenGatePass:
+          slot.syarat_keras?.lolos ??
+          (slot.unmatched_visual_gap ? false : null),
+        candidates: qcPoolBySegmentLocal.get(poolKey) || [],
+        suggestedShot: slot.suggested_shot_to_record || null,
+      };
+    })
+  );
+
   audited.rencana.ringkasan = {
     ...(audited.rencana.ringkasan || {}),
     stt_confidence_high: audioConfidenceHigh,
     blueprint_sync_audit: blueprintSyncAuditLocal,
     panduan_visual_preflight: panduanVisualPreflightLocal,
+    qc_coverage_pra_render: qcCoveragePraRenderLocal,
+    ...(qcCoveragePraRenderLocal.pesan.length > 0
+      ? {
+          missing_clip_hints: Array.from(
+            new Set([
+              ...((audited.rencana.ringkasan?.missing_clip_hints as string[]) || []),
+              ...qcCoveragePraRenderLocal.pesan,
+            ])
+          ),
+        }
+      : {}),
     editing_telemetry: buildEditingTelemetry(
       audited.rencana.slot,
       audited.rencana.video_sumber
@@ -4124,6 +4449,27 @@ export function generateLocalKandidatRanked(
   const overlapSec = (a1: number, d1: number, a2: number, d2: number) =>
     Math.max(0, Math.min(a1 + d1, a2 + d2) - Math.max(a1, a2));
 
+  // Kontrak semantik slot ini: kandidat swap dinilai syarat keras yang sama
+  // dengan planner, agar modal swap tidak menawarkan klip gagal gate di atas
+  // klip yang lolos hanya karena tajam/bergerak.
+  const slotContractRanked = buildSlotSemanticContract({
+    slotIdx,
+    totalSlots: Math.max(1, slots.length),
+    pillar:
+      slot?.affiliate_pillar ||
+      (isHookSlot ? 'hook' : isSolusiSlot ? 'solusi_produk' : 'penjelasan_produk'),
+    peranAlur: slot?.peran_alur,
+    segmenNama: slot?.segmen_nama || slotRole,
+    segmentSubtype: slot?.segmen_subtype || null,
+    structureName: slot?.struktur_asli?.nama_struktur || rencana.struktur_nama || null,
+    fasePacing: slot?.fase_pacing,
+    teks: slot?.teks_asli || '',
+    visualDirection: slot?.arahan_visual || '',
+    requiredParts: slot?.label_bukti || [],
+    clauseIntent: clauseProfile.intent,
+    requireBrandVisible: isSolusiSlot,
+  });
+
   const scored: Array<{ score: number; item: KandidatItem }> = [];
 
   const usableEntryCheck = (entry?: LocalLedgerRecord) =>
@@ -4325,6 +4671,44 @@ export function generateLocalKandidatRanked(
                   ? 'Sudut detail'
                   : 'Momen alternatif';
 
+      const gateEvalRanked = evaluateContractVisualMatch(slotContractRanked, {
+        polarity: matchedEv?.polarity || null,
+        shotType,
+        role,
+        contentCategory: matchedEv?.content_category || unitCat,
+        activityPhase: matchedEv?.activity_phase || null,
+        unboxingStage: matchedEv?.unboxing_stage || null,
+        isScrollStopper: Boolean(matchedEv?.is_scroll_stopper || entry?.is_scroll_stopper),
+        scrollStopScore: matchedEv?.scroll_stop_score ?? null,
+        isPackagingHero: candPkgHero,
+        isUnboxingReveal: Boolean(matchedEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+        isPackingHero: Boolean(matchedEv?.is_packing_hero || entry?.is_packing_hero),
+        isProductInUse: Boolean(matchedEv?.is_product_in_use),
+        hasColorVariants: Boolean(matchedEv?.has_color_variants),
+        brandVisibilityScore: candBrandVis,
+        macroDetailQuality: matchedEv?.macro_detail_quality ?? entry?.macro_detail_quality,
+        motionScore: matchedEv?.motion_score ?? entry?.motion_score,
+        sharpnessScore: matchedEv?.sharpness_score ?? entry?.sharpness_score,
+        visibleParts: matchedEv?.visible_parts,
+        visibleActions: matchedEv?.visible_actions || entry?.visible_actions,
+        visualTags: [...(matchedEv?.visual_tags || []), ...(entry?.visual_tags || [])],
+        eventLabel: matchedEv?.event_label,
+        visualSummary: entry?.visual_summary,
+        emptyMomentType: matchedEv?.empty_moment_type || entry?.empty_moment_type || null,
+        hasProductVisible: matchedEv?.has_product_visible ?? entry?.has_product_visible ?? null,
+        hasMeaningfulActivity:
+          matchedEv?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+        visibleTextOcr: candOcr,
+        sceneClass: (matchedEv as any)?.scene_class || (entry as any)?.scene_class || null,
+        unitPillar: matchedEv?.affiliate_pillar || null,
+        humanPresence: matchedEv?.human_presence || entry?.human_presence || null,
+      });
+      if (!isBadCand && gateEvalRanked.hardGate.strict && !gateEvalRanked.hardGate.pass) {
+        score -= 160;
+      } else if (!isBadCand && gateEvalRanked.hardGate.pass) {
+        score += Math.round(gateEvalRanked.score * 40);
+      }
+
       scored.push({
         score,
         item: {
@@ -4348,6 +4732,11 @@ export function generateLocalKandidatRanked(
           ...(candOcr.length ? { visible_text_ocr: candOcr } : {}),
           ...(candPkgHero ? { is_packaging_hero: true } : {}),
           ...(candBrandVis > 0 ? { brand_visibility_score: Number(candBrandVis.toFixed(3)) } : {}),
+          syarat_keras_lolos: gateEvalRanked.hardGate.pass,
+          skor_keselarasan_total: buildSlotAlignmentAudit({
+            contract: slotContractRanked,
+            contractEval: gateEvalRanked,
+          }).total,
         } as KandidatItem,
       });
     }

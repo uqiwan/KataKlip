@@ -59,6 +59,7 @@ import {
   type ManualSwapFeedbackRule,
 } from "../../shared/clipcutEditorialBrain.ts";
 import {
+  deriveSegmentSubtype,
   detectOverlayTruncation,
   evaluateDurationAlignment,
   evaluatePanduanVisualPreflight,
@@ -104,8 +105,14 @@ import {
   expandSharedSemanticTokens,
 } from "../../src/utils/clipcutProEditorRules.ts";
 import {
+  applyContinuityToAlignmentAudit,
+  buildSlotAlignmentAudit,
+  buildSlotSemanticContract,
   buildSuggestedShotForAnchor,
+  buildSuggestedShotForContract,
   computeAlignedSlotClipOffset,
+  computeContinuityScore,
+  evaluateCoverageQc,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
   evaluatePillarVisualAlignment,
@@ -114,7 +121,9 @@ import {
   resolveFourAnchorType,
   resolvePreferredUnitFocus,
   runUnifiedEditorialBeamSearch,
+  type CoverageQcSlotInput,
   type FourAnchorType,
+  type SlotAlignmentAudit,
   type UnifiedBeamCandidate,
   type UnifiedBeamSlotMeta,
   type VisualRequirementContract,
@@ -255,6 +264,11 @@ interface ScoredCandidate {
   verifier_verdict?: "COCOK" | "RAGU" | "SALAH";
   verifier_score?: number;
   verifier_reason?: string | null;
+  hard_gate_pass?: boolean;
+  hard_gate_failures?: string[];
+  skor_keselarasan?: SlotAlignmentAudit;
+  segmen_subtype?: string | null;
+  struktur_asli?: SlotAlignmentAudit["struktur_asli"];
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
@@ -1807,18 +1821,36 @@ export function skorUnitDasar(params: {
     teks: slotTextStr,
   });
 
-  // Narrative VisualRequirementContract matching (4 Critical Visual Anchors = strict, supporting = flexible)
-  const slotContract: VisualRequirementContract = slotInfo.visual_contract || {
+  // Kontrak semantik per slot (core bersama): struktur asli tahap 4 +
+  // pilar kanonis + panduan visual + narasi; anchor ketat = syarat keras.
+  const segmenSubtype =
+    slotInfo.segmen_subtype ||
+    slotInfo.struktur_asli?.subtype ||
+    deriveSegmentSubtype({
+      segmentName: slotInfo.segmen_nama || slotInfo.peran_alur,
+      visualDirection: arahanVisual,
+      spokenDialogue: slotTextStr,
+    });
+  const slotContract: VisualRequirementContract = buildSlotSemanticContract({
+    slotIdx,
+    totalSlots: Math.max(slotIdx + 1, Number(totalSlots || slotInfo.total_slots || slotIdx + 1)),
     pillar: slotPillar,
-    strictness: anchorType !== "PENDUKUNG" ? "strict" : "flexible",
-    required_parts: Array.isArray(slotInfo.label_bukti)
+    peranAlur: slotInfo.peran_alur,
+    segmenNama: slotInfo.segmen_nama || segLabel,
+    segmentSubtype: segmenSubtype,
+    structureName: slotInfo.struktur_asli?.nama_struktur || null,
+    fasePacing,
+    teks: slotTextStr,
+    visualDirection: arahanVisual,
+    requiredParts: Array.isArray(slotInfo.label_bukti)
       ? slotInfo.label_bukti.map((x: unknown) => String(x))
       : [],
-    preferred_shot_scale: intent.preferCloseupShot || anchorType === "DETAIL_PRODUK" ? "close-up" : "any",
-    unboxing_stage_needed: slotPillar === "solusi_produk" ? "full_unboxing_sequence" : "none",
-    require_brand_visible: slotPillar === "solusi_produk" || isSolutionOrProductBeat,
-  };
-  slotContract.clauseIntent = clauseProfile.intent;
+    preferredShotScale:
+      intent.preferCloseupShot || anchorType === "DETAIL_PRODUK" ? "close-up" : null,
+    clauseIntent: clauseProfile.intent,
+    requireBrandVisible: slotPillar === "solusi_produk" || isSolutionOrProductBeat,
+    aiContract: slotInfo.visual_contract || null,
+  });
   const contractEval = evaluateContractVisualMatch(slotContract, {
     polarity: unit.polarity || null,
     shotType: jenisBidikan,
@@ -1844,8 +1876,59 @@ export function skorUnitDasar(params: {
     visualTags: unit.visual_tags,
     eventLabel: unit.event_label,
     visualSummary: unit.visual_summary,
+    emptyMomentType: unit.empty_moment_type,
+    hasProductVisible: unit.has_product_visible,
+    hasMeaningfulActivity: unit.has_meaningful_activity,
+    visibleTextOcr: unitOcrTexts,
+    sceneClass: unit.scene_class,
+    unitPillar: unit.affiliate_pillar,
+    freezeRatio: unit.freeze_ratio,
+    humanPresence: unit.human_presence,
   });
   dasar += contractEval.score;
+  // Gate menentukan: kegagalan syarat keras anchor tidak bisa ditebus
+  // ketajaman/gerakan (bonus-bonus itu jauh lebih kecil dari penalti ini).
+  const hardGate = contractEval.hardGate;
+  if (hardGate.strict && !hardGate.pass) {
+    dasar -= 1.1;
+  }
+  const alignmentAudit = buildSlotAlignmentAudit({
+    contract: slotContract,
+    contractEval,
+    pillarScore: pillarAlignment.score,
+    panduanVisualScore: arahanVisual
+      ? Math.min(1, matchedArahan.length / Math.max(1, Math.min(4, arahanTokens.length)))
+      : null,
+    narrationScore:
+      typeof semanticSim === "number"
+        ? Math.max(0, Math.min(1, (semanticSim - 0.2) / 0.6))
+        : Math.min(1, matchedCues.length / Math.max(1, Math.min(5, slotVisualTokens.length))),
+    timingScore:
+      apexSyncOffsetMs != null
+        ? Math.max(0, 1 - Math.abs(apexSyncOffsetMs) / 600)
+        : unit.is_action_peak
+          ? 0.7
+          : null,
+    qualityScore: Math.max(
+      0,
+      Math.min(
+        1,
+        0.5 * unit.kontras_ketajaman +
+          0.3 * (unit.macro_detail_quality ?? unit.kontras_ketajaman) +
+          0.2 * Math.min(1, gerakan / 0.6) -
+          ((unit.freeze_ratio ?? 0) >= 0.5 ? 0.15 : 0)
+      )
+    ),
+    penaltyNorm:
+      (contradictionUnit.penaltyNorm || 0) +
+      (modalityMatch.deltaNorm < 0 ? Math.abs(modalityMatch.deltaNorm) : 0),
+    extraReasons: [
+      pillarAlignment.reason,
+      ...(modalityMatch.deltaNorm > 0 && modalityMatch.reason
+        ? [modalityMatch.reason]
+        : []),
+    ],
+  });
 
   if (slotPillar === "hook") {
     if (unit.is_scroll_stopper || unit.affiliate_pillar === "hook") dasar += 0.14;
@@ -1951,7 +2034,9 @@ export function skorUnitDasar(params: {
                   pillarAlignment.missingRequirementHint ||
                   `Visual belum memenuhi syarat struktur ${anchorType}`,
                 suggested_shot_to_record:
-                  contractEval.gapHint || buildSuggestedShotForAnchor(anchorType),
+                  buildSuggestedShotForContract(slotContract, hardGate.failures) ||
+                  contractEval.gapHint ||
+                  buildSuggestedShotForAnchor(anchorType),
               }
             : {}),
         }
@@ -1962,13 +2047,20 @@ export function skorUnitDasar(params: {
           footage_kurang: true,
           missing_reason: contradictionUnit.reason || "Visual bertentangan dengan narasi",
           suggested_shot_to_record:
-            contractEval.gapHint || buildSuggestedShotForAnchor(anchorType),
+            buildSuggestedShotForContract(slotContract, hardGate.failures) ||
+            contractEval.gapHint ||
+            buildSuggestedShotForAnchor(anchorType),
         }
       : {}),
     ...(unit.has_product_visible !== undefined ? { has_product_visible: unit.has_product_visible } : {}),
+    hard_gate_pass: hardGate.pass,
+    hard_gate_failures: hardGate.failures.map((f) => f.code),
+    skor_keselarasan: alignmentAudit,
+    segmen_subtype: segmenSubtype,
+    struktur_asli: alignmentAudit.struktur_asli,
     skor_detail: {
-      total: Number(Math.max(0.05, dasar).toFixed(4)),
-      dasar: Number(Math.max(0.05, dasar).toFixed(4)),
+      total: Number(Math.max(-2, dasar).toFixed(4)),
+      dasar: Number(Math.max(-2, dasar).toFixed(4)),
       daya_tarik: dayaTarik,
       narasi,
       kejelasan,
@@ -1976,6 +2068,17 @@ export function skorUnitDasar(params: {
       informasi,
       bukti,
       produk: Number(Math.min(0.95, (bukti + kejelasan) / 2).toFixed(3)),
+      // Komponen keselarasan terpisah (audit per slot, 0..1; -1 = tak ada bukti)
+      selaras_total: alignmentAudit.total,
+      selaras_panduan_visual: alignmentAudit.komponen.panduan_visual ?? -1,
+      selaras_narasi: alignmentAudit.komponen.narasi ?? -1,
+      selaras_struktur: alignmentAudit.komponen.struktur ?? -1,
+      selaras_coverage: alignmentAudit.komponen.coverage_bagian_aksi ?? -1,
+      selaras_kontrak: alignmentAudit.komponen.kontrak_khusus ?? -1,
+      selaras_timing: alignmentAudit.komponen.timing ?? -1,
+      selaras_kualitas: alignmentAudit.komponen.kualitas ?? -1,
+      selaras_penalti: alignmentAudit.penalti,
+      syarat_keras_lolos: hardGate.pass ? 1 : 0,
     },
     alasan: `Segmen ${segLabel}${roleTag} (${jenisBidikan}${peakTag}, gerak=${gerakan.toFixed(2)}, tajam=${unit.kontras_ketajaman.toFixed(2)}${cueNote})${summaryNote}: skor=${dasar.toFixed(3)}`,
   };
@@ -2104,7 +2207,7 @@ export function pilihKlipGlobalOptimal(params: {
       const dirDelta = directorBonuses?.get(`${slotIdx}:${u.unit}`) ?? 0;
       if (dirDelta !== 0) {
         scored.skor_detail.total = Number(
-          Math.max(0.05, scored.skor_detail.total + dirDelta).toFixed(4)
+          Math.max(-2, scored.skor_detail.total + dirDelta).toFixed(4)
         );
       }
       const hookLedgerUsed = params.hookLedgerUsed || [];
@@ -2118,7 +2221,7 @@ export function pilihKlipGlobalOptimal(params: {
         });
         if (collidedSiblingHook) {
           scored.skor_detail.total = Number(
-            Math.max(0.04, scored.skor_detail.total - 0.34).toFixed(4)
+            Math.max(-2, scored.skor_detail.total - 0.34).toFixed(4)
           );
           scored.alasan = `${scored.alasan} [hook-rotasi-lintas-skrip]`;
         }
@@ -2138,7 +2241,7 @@ export function pilihKlipGlobalOptimal(params: {
         });
         if (fb.delta !== 0) {
           scored.skor_detail.total = Number(
-            Math.max(0.03, scored.skor_detail.total + fb.delta).toFixed(4)
+            Math.max(-2, scored.skor_detail.total + fb.delta).toFixed(4)
           );
           if (fb.reason) scored.alasan = `${scored.alasan} [${fb.reason}]`;
         }
@@ -2148,11 +2251,11 @@ export function pilihKlipGlobalOptimal(params: {
         const nearStart = sameVideo && Math.abs(scored.mulai - priorSig.sumber_mulai) <= 1.25;
         if (nearStart) {
           scored.skor_detail.total = Number(
-            Math.max(0.02, scored.skor_detail.total - (slotIdx === 0 ? 0.36 : 0.22)).toFixed(4)
+            Math.max(-2, scored.skor_detail.total - (slotIdx === 0 ? 0.36 : 0.22)).toFixed(4)
           );
         } else if (sameVideo && slotIdx === 0 && durasiVideo.length > 1) {
           scored.skor_detail.total = Number(
-            Math.max(0.02, scored.skor_detail.total - 0.14).toFixed(4)
+            Math.max(-2, scored.skor_detail.total - 0.14).toFixed(4)
           );
         }
       }
@@ -2165,7 +2268,7 @@ export function pilihKlipGlobalOptimal(params: {
         const amp = rerollSeed ? (slotIdx === 0 ? 0.065 : 0.04) : slotIdx === 0 ? 0.012 : 0.006;
         const jit = ((h[0] % 11) - 5) * amp;
         scored.skor_detail.total = Number(
-          Math.max(0.02, scored.skor_detail.total + jit).toFixed(4)
+          Math.max(-2, scored.skor_detail.total + jit).toFixed(4)
         );
       }
       return scored;
@@ -2210,6 +2313,15 @@ export function pilihKlipGlobalOptimal(params: {
       slotPillarCur === "solusi_produk" ||
       slotPillarCur === "penutup" ||
       Boolean(s.intent_visual?.wajib_visual_jelas);
+    const anchorCur = resolveFourAnchorType({
+      slotIdx: i,
+      totalSlots: slots.length,
+      pillar: slotPillarCur,
+      peranAlur: s.peran_alur,
+      segmenNama: s.segmen_nama,
+      fasePacing: s.fase_pacing,
+      teks: String(s.teks_asli || ""),
+    });
     return {
       isPriorityHeroSlot: isPriorityHeroSlot(i),
       isOpeningMicroCut: i > 0 && (s.fase_pacing === "opening" || s.peran_alur === "Hook"),
@@ -2232,6 +2344,8 @@ export function pilihKlipGlobalOptimal(params: {
         String(s.segmen_nama || s.peran_alur || ""),
         String(s.arahan_visual || s.visual_cue || "")
       ).intent,
+      anchorType: anchorCur,
+      hardGateStrict: anchorCur !== "PENDUKUNG",
     };
   });
 
@@ -2269,6 +2383,8 @@ export function pilihKlipGlobalOptimal(params: {
         isClosingHero: Boolean(unitObj?.is_packing_hero || unitObj?.is_product_in_use || unitObj?.has_color_variants),
         unmatchedVisualGap: Boolean(cand.unmatched_visual_gap),
         hardContradiction: Boolean(cand.hard_contradiction),
+        hardGatePass: cand.hard_gate_pass,
+        hardGateFailures: cand.hard_gate_failures,
         polarity: unitObj?.polarity || null,
         cand,
         candIdx,
@@ -2343,7 +2459,7 @@ export function pilihKlipGlobalOptimal(params: {
           base.pakai_ulang_slot = true;
           base.level = 2;
           base.variasi_ulang = lowestOverlap > 0.35 ? "zoom_ketat" : variasiPool[(prevUse - 1) % variasiPool.length];
-          base.skor_detail.total = Number(Math.max(0.05, base.skor_detail.total - 0.25 * prevUse).toFixed(4));
+          base.skor_detail.total = Number(Math.max(-2, base.skor_detail.total - 0.25 * prevUse).toFixed(4));
         } else {
           // Clean non-overlapping slice of a longer clip: NOT a shortage reuse
           base.pakai_ulang_slot = false;
@@ -2354,7 +2470,7 @@ export function pilihKlipGlobalOptimal(params: {
         base.pakai_ulang_slot = true;
         base.level = 2;
         base.variasi_ulang = "zoom_ketat";
-        base.skor_detail.total = Number(Math.max(0.05, base.skor_detail.total - 0.25 * prevUse).toFixed(4));
+        base.skor_detail.total = Number(Math.max(-2, base.skor_detail.total - 0.25 * prevUse).toFixed(4));
       }
     } else if (rerollSeed || (seedAntiDup && slots[i].fase_pacing !== "opening" && slots[i].peran_alur !== "Hook")) {
       const unitObj = unitById.get(base.unit);
@@ -2420,13 +2536,19 @@ export function pilihKlipGlobalOptimal(params: {
         // Keep opening hook slot untouched unless there are only 2 slots
         if (i === 0 && chosenPerSlot.length > 2) continue;
         const slotPillar = slots[i]?.affiliate_pillar;
+        // Kuota peran tidak boleh mengalahkan syarat keras anchor:
+        // kandidat swap wajib lolos gate bila slot ini anchor ketat.
         const cand = scoredMatrix[i]?.find(
           (c) =>
             c.kategori_media === missingRole &&
+            c.hard_gate_pass !== false &&
             !unitById.get(c.unit)?.is_unusable &&
             !chosenPerSlot.some((other, j) => j !== i && other.unit === c.unit)
         ) || scoredMatrix[i]?.find(
-          (c) => c.kategori_media === missingRole && !unitById.get(c.unit)?.is_unusable
+          (c) =>
+            c.kategori_media === missingRole &&
+            c.hard_gate_pass !== false &&
+            !unitById.get(c.unit)?.is_unusable
         );
         if (!cand) continue;
 
@@ -2470,7 +2592,10 @@ export function pilihKlipGlobalOptimal(params: {
           if (cur.kategori_media === role) continue;
           if (chosenPerSlot.filter((c) => c.kategori_media === otherRole).length <= 1) continue;
           const cand = scoredMatrix[i]?.find(
-            (c) => c.kategori_media === role && !unitById.get(c.unit)?.is_unusable
+            (c) =>
+              c.kategori_media === role &&
+              c.hard_gate_pass !== false &&
+              !unitById.get(c.unit)?.is_unusable
           );
           if (!cand) continue;
           const delta = cand.skor_detail.total - cur.skor_detail.total;
@@ -3447,6 +3572,8 @@ async function jalankanPipelineInternal(params: {
           const altCand = scoredMatrix[idx]?.find(
             (c) =>
               c.video === adj.suggested_alt_video_id &&
+              // Swap direktur tidak boleh menurunkan slot lolos syarat keras menjadi gagal.
+              !(chosenPerSlot[idx]?.hard_gate_pass && c.hard_gate_pass === false) &&
               (adj.suggested_alt_start == null || Math.abs(c.mulai - adj.suggested_alt_start) <= 1.2)
           );
           const prevSlot = idx > 0 ? chosenPerSlot[idx - 1] : null;
@@ -3507,6 +3634,7 @@ async function jalankanPipelineInternal(params: {
     const nextSlot = i + 1 < chosenPerSlot.length ? chosenPerSlot[i + 1] : null;
     const better = scoredMatrix[i]?.find((cand) => {
       if (cand.unit === cur.unit) return false;
+      if (cur.hard_gate_pass && cand.hard_gate_pass === false) return false;
       if (prevSlot && (prevSlot.unit === cand.unit || (prevSlot.video === cand.video && durasiVideo.length > 1))) {
         return false;
       }
@@ -3695,6 +3823,10 @@ async function jalankanPipelineInternal(params: {
         ...(alt.brand_focus_box ? { brand_focus_box: alt.brand_focus_box } : {}),
         ...(alt.scene_class ? { scene_class: alt.scene_class } : {}),
         ...(alt.source_sha256 ? { source_sha256: alt.source_sha256 } : {}),
+        ...(alt.hard_gate_pass != null ? { syarat_keras_lolos: alt.hard_gate_pass } : {}),
+        ...(alt.skor_keselarasan
+          ? { skor_keselarasan_total: alt.skor_keselarasan.total }
+          : {}),
         alasan: `Cocok untuk ${peranSlot} · ${angleDiff} (${alt.jenis_bidikan}${apexLabel})${evLabel}`,
       };
     });
@@ -3752,6 +3884,70 @@ async function jalankanPipelineInternal(params: {
     analyzedUnits.some((u) => u.video === idx && !u.is_unusable)
   ).length;
 
+  // QC coverage pra-render (tidak memblokir): per segmen tahap 4, kandidat
+  // layak berbeda yang lolos syarat keras + kecukupan durasinya.
+  const unitDurById = new Map(analyzedUnits.map((u) => [u.unit, Math.max(0, u.durasi)]));
+  pilihan.forEach((picked: any, i: number) => {
+    if (picked?.skor_keselarasan && i > 0) {
+      const prev = pilihan[i - 1];
+      picked.skor_keselarasan = applyContinuityToAlignmentAudit(
+        picked.skor_keselarasan,
+        computeContinuityScore(
+          {
+            videoId: prev?.video,
+            shotType: prev?.jenis_bidikan,
+            lumaAvg: prev?.luma_avg,
+            warmthScore: prev?.warmth_score,
+          },
+          {
+            videoId: picked.video,
+            shotType: picked.jenis_bidikan,
+            lumaAvg: picked.luma_avg,
+            warmthScore: picked.warmth_score,
+          }
+        )
+      );
+    }
+  });
+  const qcCoverageInputs: CoverageQcSlotInput[] = slots.map((slotInfo: any, i: number) => {
+    const picked: any = pilihan[i] || {};
+    return {
+      slotIndex: i,
+      segmentKey: slotInfo.segmen_indeks ?? null,
+      segmentLabel:
+        slotInfo.segmen_nama || slotInfo.peran_alur || picked.anchor_type || `Slot ${i + 1}`,
+      anchor: picked.anchor_type || null,
+      segmentSubtype: picked.segmen_subtype || slotInfo.segmen_subtype || null,
+      requiredDurationSec: Math.max(0, Number(slotInfo.akhir) - Number(slotInfo.mulai)),
+      chosenKey: picked.unit != null ? `unit:${picked.unit}` : null,
+      chosenGatePass: picked.hard_gate_pass ?? null,
+      candidates: (scoredMatrix[i] || []).map((c) => ({
+        key: `unit:${c.unit}`,
+        durationSec: unitDurById.get(c.unit) ?? c.panjang,
+        hardGatePass: c.hard_gate_pass ?? null,
+        usable: !analyzedUnits.find((u) => u.unit === c.unit)?.is_unusable,
+      })),
+      suggestedShot: picked.suggested_shot_to_record || null,
+    };
+  });
+  const qcCoveragePraRender = evaluateCoverageQc(qcCoverageInputs);
+  // Gap bukti visual final: slot anchor ketat yang terpilih gagal syarat
+  // keras dinyatakan gap secara eksplisit (bukan diam-diam dianggap valid).
+  visualEvidenceGapSlots = Array.from(
+    new Set([
+      ...visualEvidenceGapSlots,
+      ...pilihan
+        .map((picked: any, i: number) =>
+          picked?.hard_gate_pass === false &&
+          picked?.anchor_type &&
+          picked.anchor_type !== "PENDUKUNG"
+            ? i
+            : -1
+        )
+        .filter((i: number) => i >= 0),
+    ])
+  ).sort((a, b) => a - b);
+
   const rencana = susunRencana({
     infoProyek,
     cfg,
@@ -3776,6 +3972,7 @@ async function jalankanPipelineInternal(params: {
             affiliate_compliance_warning: `${visualEvidenceGapSlots.length} slot kekurangan bukti visual yang sesuai struktur/panduan (bukan kekurangan durasi footage); klip cadangan dipakai. Rekam shot yang membuktikan slot tersebut.`,
           }
         : {}),
+      qc_coverage_pra_render: qcCoveragePraRender,
       stt_confidence_high: slots.every((s) => s.stt_confidence_high !== false),
       wajib_dua_kategori: isStrictDualMode || hasExplicitDualRoles,
       demo_tersedia: demoVideoIds.length,
@@ -3801,7 +3998,9 @@ async function jalankanPipelineInternal(params: {
                   : []),
               ]
             : [];
-        const allHints = [...roleHints, ...gapHints];
+        const allHints = Array.from(
+          new Set([...roleHints, ...gapHints, ...qcCoveragePraRender.pesan])
+        );
         return allHints.length > 0 ? { missing_clip_hints: allHints } : {};
       })(),
       narrative_genre: slots[0]?.narrative_genre || "affiliate_persuasion",

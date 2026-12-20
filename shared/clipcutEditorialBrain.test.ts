@@ -7,6 +7,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildFourAnchorsAuditSummary,
+  buildSlotAlignmentAudit,
+  buildSlotSemanticContract,
+  evaluateCoverageQc,
+  evaluateSlotHardRequirements,
   computeAlignedSlotClipOffset,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
@@ -20,6 +24,10 @@ import {
   snapCutTimeToBgmBeats,
 } from './clipcutEditorialBrain.ts';
 import { classifyAffiliateStoryPillar } from '../src/utils/clipcutProEditorRules.ts';
+import {
+  deriveSegmentSubtype,
+  inferStructuredSegmentSpec,
+} from './clipcutBlueprintSync.ts';
 import { generateTimelineSlotsContactStrip } from '../server/clipcut/ffmpeg.ts';
 import {
   buildLocalRencanaForVideo,
@@ -1540,3 +1548,396 @@ test('Fase 6: Four Critical Visual Anchors (HOOK, SOLUSI_PRODUK, DETAIL_PRODUK, 
 
 
 
+
+test('Gelombang 2: struktur asli tahap 4 dipertahankan di samping pilar kanonis', () => {
+  assert.equal(deriveSegmentSubtype({ segmentName: 'PROBLEM' }), 'problem');
+  assert.equal(deriveSegmentSubtype({ segmentName: 'Before (Kondisi Awal)' }), 'before');
+  assert.equal(deriveSegmentSubtype({ segmentName: 'After (Transformasi)' }), 'after');
+  assert.equal(deriveSegmentSubtype({ segmentName: 'DEMO' }), 'demo');
+  assert.equal(deriveSegmentSubtype({ segmentName: 'VALUE' }), 'benefit');
+
+  const spec = inferStructuredSegmentSpec({
+    segmentName: 'Before (Kondisi Awal)',
+    visualDirection: 'Tunjukkan kondisi awal sebelum pakai produk',
+    spokenDialogue: 'Dulu kulitku kusam banget.',
+    index: 1,
+    total: 4,
+  });
+  assert.equal(spec.original_segment_name, 'Before (Kondisi Awal)');
+  assert.equal(spec.segment_subtype, 'before');
+  assert.equal(spec.pillar, 'penjelasan_produk');
+
+  const contract = buildSlotSemanticContract({
+    slotIdx: 1,
+    totalSlots: 4,
+    pillar: 'penjelasan_produk',
+    segmenNama: 'Before (Kondisi Awal)',
+    segmentSubtype: 'before',
+    structureName: 'Before-After-Bridge',
+    teks: 'Dulu kulitku kusam banget.',
+    visualDirection: 'Kondisi awal kusam tanpa produk',
+  });
+  assert.equal(contract.pillar, 'penjelasan_produk');
+  assert.equal(contract.originalSegmentName, 'Before (Kondisi Awal)');
+  assert.equal(contract.segmentSubtype, 'before');
+  assert.equal(contract.structureName, 'Before-After-Bridge');
+  assert.equal(contract.anchorType, 'DETAIL_PRODUK');
+  assert.equal(contract.strictness, 'strict');
+});
+
+test('Gelombang 2: syarat keras anchor Hook/Solusi/Detail/CTA + subtype struktur lain', () => {
+  const hook = buildSlotSemanticContract({
+    slotIdx: 0, totalSlots: 4, pillar: 'hook', segmenNama: 'HOOK', teks: 'Stop!',
+  });
+  // Tajam + bergerak tetapi frame transisi kosong: tetap gagal.
+  const hookEmpty = evaluateSlotHardRequirements(hook, {
+    shotType: 'action', motionScore: 0.9, sharpnessScore: 0.95,
+    isScrollStopper: true, emptyMomentType: 'empty_transition',
+    hasProductVisible: false, hasMeaningfulActivity: false,
+  });
+  assert.equal(hookEmpty.pass, false);
+  assert.ok(hookEmpty.failures.some((f) => f.code === 'frame_kosong'));
+  const hookOk = evaluateSlotHardRequirements(hook, {
+    shotType: 'action', motionScore: 0.7, isScrollStopper: true,
+    activityPhase: 'entry_approach', hasProductVisible: true,
+    hasMeaningfulActivity: true,
+  });
+  assert.equal(hookOk.pass, true);
+
+  const solusi = buildSlotSemanticContract({
+    slotIdx: 1, totalSlots: 4, pillar: 'solusi_produk', segmenNama: 'Solusi',
+    teks: 'Kenalin produk ini.',
+  });
+  const unboxNoBrand = evaluateSlotHardRequirements(solusi, {
+    unboxingStage: 'opening_process', isUnboxingReveal: true,
+    brandVisibilityScore: 0.1, visibleTextOcr: [],
+  });
+  assert.equal(unboxNoBrand.pass, false);
+  assert.ok(unboxNoBrand.failures.some((f) => f.code === 'solusi_merek_tidak_terbaca'));
+  const unboxBrand = evaluateSlotHardRequirements(solusi, {
+    unboxingStage: 'product_reveal', isUnboxingReveal: true,
+    brandVisibilityScore: 0.8, visibleTextOcr: ['Lumina'],
+  });
+  assert.equal(unboxBrand.pass, true);
+  const firstUseBrand = evaluateSlotHardRequirements(solusi, {
+    isProductInUse: true, contentCategory: 'demo_pemakaian',
+    visibleTextOcr: ['Lumina'], brandVisibilityScore: 0.5,
+  });
+  assert.equal(firstUseBrand.pass, true);
+
+  const detail = buildSlotSemanticContract({
+    slotIdx: 2, totalSlots: 4, pillar: 'penjelasan_produk', segmenNama: 'DETAIL',
+    segmentSubtype: 'detail', teks: 'Jahitannya kuat, lihat tarik bahannya.',
+    requiredParts: ['jahitan'], requiredActions: ['tarik'],
+  });
+  const detailWideSharp = evaluateSlotHardRequirements(detail, {
+    shotType: 'wide', role: 'demo', motionScore: 0.8, sharpnessScore: 0.95,
+    macroDetailQuality: 0.2, visibleParts: ['lengan'],
+  });
+  assert.equal(detailWideSharp.pass, false);
+  const detailOk = evaluateSlotHardRequirements(detail, {
+    shotType: 'close-up', role: 'detail', macroDetailQuality: 0.8,
+    visibleParts: ['jahitan'], visibleActions: ['tarik bahan'],
+  });
+  assert.equal(detailOk.pass, true);
+
+  const cta = buildSlotSemanticContract({
+    slotIdx: 3, totalSlots: 4, pillar: 'penutup', segmenNama: 'CTA', teks: 'Checkout!',
+  });
+  const ctaProblem = evaluateSlotHardRequirements(cta, {
+    contentCategory: 'masalah', polarity: 'problem', isProductInUse: true,
+    motionScore: 0.8, sharpnessScore: 0.9,
+  });
+  assert.equal(ctaProblem.pass, false);
+  assert.ok(ctaProblem.failures.some((f) => f.code === 'cta_adegan_masalah'));
+  const ctaVariants = evaluateSlotHardRequirements(cta, {
+    hasColorVariants: true, eventLabel: 'pilihan warna lengkap',
+  });
+  assert.equal(ctaVariants.pass, true);
+
+  // Subtype struktur tahap sebelumnya di dalam pilar penjelasan.
+  const problemSeg = buildSlotSemanticContract({
+    slotIdx: 1, totalSlots: 5, pillar: 'penjelasan_produk', segmenNama: 'PROBLEM',
+    segmentSubtype: 'problem', teks: 'Kulit kusam bikin minder.',
+  });
+  assert.equal(
+    evaluateSlotHardRequirements(problemSeg, { polarity: 'payoff', contentCategory: 'hasil' }).pass,
+    false
+  );
+  assert.equal(
+    evaluateSlotHardRequirements(problemSeg, { polarity: 'problem', contentCategory: 'masalah' }).pass,
+    true
+  );
+  const demoSeg = buildSlotSemanticContract({
+    slotIdx: 2, totalSlots: 5, pillar: 'penjelasan_produk', segmenNama: 'DEMO',
+    segmentSubtype: 'demo', teks: 'Oleskan merata seperti ini.',
+  });
+  assert.equal(
+    evaluateSlotHardRequirements(demoSeg, { polarity: 'problem', contentCategory: 'masalah' }).pass,
+    false
+  );
+  assert.equal(
+    evaluateSlotHardRequirements(demoSeg, {
+      polarity: 'process', isProductInUse: true, visibleActions: ['mengoles'],
+    }).pass,
+    true
+  );
+});
+
+test('Gelombang 2: gate beam menentukan — gagal syarat keras tidak menang karena skor tinggi, gap dinyatakan jujur', () => {
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [
+      { isPriorityHeroSlot: true, pillar: 'penutup', isCorePillar: true, anchorType: 'CTA', hardGateStrict: true },
+    ],
+    scoredMatrix: [[
+      // Skor jauh lebih tinggi (tajam/bergerak) tetapi gagal syarat keras CTA.
+      { unitId: 1, videoId: 1, binKey: '1_b0', startSec: 0, durationSec: 2, score: 5.0, shotType: 'action', hardGatePass: false, hardGateFailures: ['cta_adegan_masalah'] },
+      { unitId: 2, videoId: 2, binKey: '2_b0', startSec: 0, durationSec: 2, score: 1.0, shotType: 'medium', hardGatePass: true },
+    ]],
+    videoCount: 2,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 2);
+  assert.deepEqual(beam.unusableFallbackSlots, []);
+
+  const gapBeam = runUnifiedEditorialBeamSearch({
+    slots: [
+      { isPriorityHeroSlot: true, pillar: 'solusi_produk', isCorePillar: true, anchorType: 'SOLUSI_PRODUK', hardGateStrict: true },
+    ],
+    scoredMatrix: [[
+      { unitId: 3, videoId: 1, binKey: '1_b0', startSec: 0, durationSec: 2, score: 4.0, shotType: 'medium', hardGatePass: false, hardGateFailures: ['solusi_merek_tidak_terbaca'] },
+    ]],
+    videoCount: 1,
+  });
+  // Tetap ada pilihan cadangan, tetapi slot dinyatakan gap secara eksplisit.
+  assert.equal(gapBeam.chosenPerSlot[0].candidate.unitId, 3);
+  assert.deepEqual(gapBeam.unusableFallbackSlots, [0]);
+  assert.equal(gapBeam.chosenPerSlot[0].usedUnusableFallback, true);
+});
+
+test('Gelombang 2: skor keselarasan terpisah per komponen + penalti terpisah + alasan audit', () => {
+  const contract = buildSlotSemanticContract({
+    slotIdx: 2, totalSlots: 4, pillar: 'penjelasan_produk', segmenNama: 'DETAIL',
+    segmentSubtype: 'detail', structureName: 'Hook-Solusi-Detail-CTA',
+    teks: 'Jahitan kerah rapi dan kuat.',
+    visualDirection: 'Close-up jahitan kerah sambil ditarik',
+    requiredParts: ['jahitan', 'kerah'], requiredActions: ['tarik'],
+  });
+  const evalOk = evaluateContractVisualMatch(contract, {
+    shotType: 'close-up', role: 'detail', macroDetailQuality: 0.85,
+    visibleParts: ['jahitan', 'kerah'], visibleActions: ['tarik bahan'],
+  });
+  const audit = buildSlotAlignmentAudit({
+    contract,
+    contractEval: evalOk,
+    pillarScore: 0.4,
+    panduanVisualScore: 0.9,
+    narrationScore: 0.8,
+    timingScore: 0.95,
+    qualityScore: 0.85,
+    continuityScore: 0.7,
+  });
+  assert.equal(audit.komponen.panduan_visual, 0.9);
+  assert.equal(audit.komponen.narasi, 0.8);
+  assert.equal(audit.komponen.coverage_bagian_aksi, 1);
+  assert.ok(audit.komponen.struktur != null && audit.komponen.struktur > 0.8);
+  assert.ok(audit.komponen.kontrak_khusus != null && audit.komponen.kontrak_khusus > 0.7);
+  assert.equal(audit.penalti, 0);
+  assert.equal(audit.syarat_keras.lolos, true);
+  assert.deepEqual(audit.bagian_cocok, ['jahitan', 'kerah']);
+  assert.equal(audit.struktur_asli.nama_segmen, 'DETAIL');
+  assert.equal(audit.pilar_kanonis, 'penjelasan_produk');
+  assert.ok(audit.alasan_pilihan.length > 0);
+  assert.ok(audit.total > 0.75);
+
+  const evalBad = evaluateContractVisualMatch(contract, {
+    shotType: 'wide', role: 'demo', macroDetailQuality: 0.15,
+    visibleParts: ['lengan'], sharpnessScore: 0.95, motionScore: 0.9,
+  });
+  assert.equal(evalBad.meetsContract, false);
+  assert.equal(evalBad.hardGate.pass, false);
+  const auditBad = buildSlotAlignmentAudit({
+    contract, contractEval: evalBad, pillarScore: -0.2,
+    panduanVisualScore: 0.1, narrationScore: 0.2, qualityScore: 0.95,
+  });
+  assert.ok(auditBad.penalti <= -0.3);
+  assert.ok(auditBad.total < audit.total - 0.3);
+  assert.ok(auditBad.alasan_pilihan.some((r) => r.includes('Syarat keras gagal')));
+});
+
+test('Gelombang 2: QC coverage pra-render per segmen (lolos/peringatan/perlu swap/perlu footage, tidak memblokir)', () => {
+  const report = evaluateCoverageQc([
+    {
+      slotIndex: 0, segmentKey: 0, segmentLabel: 'HOOK', anchor: 'HOOK',
+      requiredDurationSec: 2,
+      chosenKey: 'unit:1', chosenGatePass: true,
+      candidates: [
+        { key: 'unit:1', durationSec: 3, hardGatePass: true },
+        { key: 'unit:1', durationSec: 3, hardGatePass: true },
+        { key: 'unit:2', durationSec: 2.5, hardGatePass: true },
+        { key: 'unit:3', durationSec: 4, hardGatePass: false },
+      ],
+    },
+    {
+      slotIndex: 1, segmentKey: 1, segmentLabel: 'Solusi', anchor: 'SOLUSI_PRODUK',
+      requiredDurationSec: 3,
+      chosenKey: 'unit:9', chosenGatePass: false,
+      candidates: [
+        { key: 'unit:9', durationSec: 4, hardGatePass: false },
+        { key: 'unit:10', durationSec: 3.5, hardGatePass: true },
+      ],
+      suggestedShot: 'Rekam unboxing dengan merek terbaca jelas.',
+    },
+    {
+      slotIndex: 2, segmentKey: 2, segmentLabel: 'DETAIL', anchor: 'DETAIL_PRODUK',
+      requiredDurationSec: 3,
+      chosenKey: 'unit:20', chosenGatePass: false,
+      candidates: [{ key: 'unit:20', durationSec: 5, hardGatePass: false }],
+      suggestedShot: 'Rekam close-up makro jahitan sambil ditarik (≥2,5 detik).',
+    },
+    {
+      slotIndex: 3, segmentKey: 3, segmentLabel: 'CTA', anchor: 'CTA',
+      requiredDurationSec: 4,
+      chosenKey: 'unit:30', chosenGatePass: true,
+      candidates: [{ key: 'unit:30', durationSec: 3, hardGatePass: true }],
+    },
+  ]);
+  const byLabel = new Map(report.segmen.map((s) => [s.label, s]));
+  assert.equal(byLabel.get('HOOK')?.status, 'lolos');
+  // Kandidat berbeda dihitung dari kunci unik, bukan jumlah baris pool.
+  assert.equal(byLabel.get('HOOK')?.kandidat_layak_berbeda, 2);
+  assert.equal(byLabel.get('Solusi')?.status, 'perlu_swap');
+  assert.equal(byLabel.get('DETAIL')?.status, 'perlu_footage');
+  assert.equal(byLabel.get('CTA')?.status, 'peringatan');
+  assert.equal(report.status, 'perlu_footage');
+  assert.equal(report.memblokir_render, false);
+  assert.equal(report.dapat_dilanjutkan, true);
+  assert.ok(report.slot_bermasalah.includes(1));
+  assert.ok(report.slot_bermasalah.includes(2));
+  assert.ok(report.pesan.some((p) => p.includes('close-up makro jahitan')));
+  assert.ok(report.ringkasan.includes('tidak diblokir'));
+});
+
+test('Gelombang 2: rencana lokal menyimpan struktur asli, audit keselarasan, dan QC coverage', () => {
+  const campaign = makeLocalCampaign();
+  const video = {
+    id: 'vid_g2',
+    title: 'Serum Lumina',
+    order: 1,
+    vo_file: 'vo.mp3',
+    skrip_file: 'skrip.txt',
+    detail_files: ['detail_pipet.mp4'],
+    demo_files: ['hook_masalah.mp4', 'unboxing_lumina.mp4', 'closing_glowing.mp4'],
+    umum_files: [],
+    detail_entry_ids: ['e_g2_detail'],
+    demo_entry_ids: ['e_g2_hook', 'e_g2_unbox', 'e_g2_close'],
+    umum_entry_ids: [],
+    script_text:
+      'Kulit kusam bikin minder? Kenalin Serum Lumina dari kemasan segelnya. Tekstur pipetnya ringan cepat meresap. Hasilnya glowing, checkout sekarang!',
+  } as unknown as LocalVideoRecord;
+
+  const entries = [
+    makeLocalEntry({
+      id: 'e_g2_hook', filename: 'hook_masalah.mp4', bucket: 'demo', durasi: 5,
+      visual_summary: 'model kaget melihat kulit kusam di cermin',
+      visual_events: [{
+        start_frac: 0, end_frac: 1, event_label: 'model kaget kulit kusam',
+        shot_type: 'action', polarity: 'problem', motion_score: 0.72,
+        sharpness_score: 0.8, activity_phase: 'entry_approach',
+        affiliate_pillar: 'hook', is_scroll_stopper: true, scroll_stop_score: 0.9,
+        has_product_visible: true, has_meaningful_activity: true, usable: true,
+      }],
+    }),
+    makeLocalEntry({
+      id: 'e_g2_unbox', filename: 'unboxing_lumina.mp4', bucket: 'demo', durasi: 5,
+      is_packaging_hero: true, is_unboxing_reveal: true,
+      brand_visibility_score: 0.9, visible_text_ocr: ['Lumina'],
+      visual_summary: 'unboxing kemasan segel merek Lumina terlihat',
+      visual_events: [{
+        start_frac: 0, end_frac: 1, event_label: 'buka segel kemasan merek Lumina',
+        shot_type: 'medium', polarity: 'process', motion_score: 0.55,
+        sharpness_score: 0.82, activity_phase: 'active_process',
+        unboxing_stage: 'full_unboxing_sequence', affiliate_pillar: 'solusi_produk',
+        is_unboxing_reveal: true, is_packaging_hero: true,
+        brand_visibility_score: 0.9, visible_text_ocr: ['Lumina'],
+        has_product_visible: true, has_meaningful_activity: true, usable: true,
+      }],
+    }),
+    makeLocalEntry({
+      id: 'e_g2_detail', filename: 'detail_pipet.mp4', bucket: 'detail', durasi: 5,
+      macro_detail_quality: 0.88,
+      visual_summary: 'close-up tekstur pipet serum',
+      visual_events: [{
+        start_frac: 0, end_frac: 1, event_label: 'close up tekstur pipet serum menetes',
+        shot_type: 'close-up', polarity: 'process', motion_score: 0.4,
+        sharpness_score: 0.88, macro_detail_quality: 0.88,
+        content_category: 'detail_produk', affiliate_pillar: 'penjelasan_produk',
+        visible_parts: ['pipet', 'tekstur'], visible_actions: ['menetes'],
+        has_product_visible: true, has_meaningful_activity: true, usable: true,
+      }],
+    }),
+    makeLocalEntry({
+      id: 'e_g2_close', filename: 'closing_glowing.mp4', bucket: 'demo', durasi: 5,
+      visual_summary: 'model memakai serum hasil glowing',
+      visual_events: [{
+        start_frac: 0, end_frac: 1, event_label: 'model memakai serum hasil glowing',
+        shot_type: 'medium', polarity: 'payoff', motion_score: 0.5,
+        sharpness_score: 0.82, activity_phase: 'climax_peak',
+        is_product_in_use: true, content_category: 'demo_pemakaian',
+        affiliate_pillar: 'penutup',
+        has_product_visible: true, has_meaningful_activity: true, usable: true,
+      }],
+    }),
+  ];
+
+  const srtText = [
+    '1\n00:00:00,000 --> 00:00:02,500\nKulit kusam bikin minder?',
+    '2\n00:00:02,500 --> 00:00:05,500\nKenalin Serum Lumina dari kemasan segelnya.',
+    '3\n00:00:05,500 --> 00:00:08,500\nTekstur pipetnya ringan cepat meresap.',
+    '4\n00:00:08,500 --> 00:00:11,500\nHasilnya glowing, checkout sekarang!',
+  ].join('\n\n');
+
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video,
+    voEntry: null,
+    voDuration: 11.5,
+    scriptText: video.script_text!,
+    srtText,
+    blueprint: {
+      version: 1,
+      source_origin: 'gagaswara_affiliate',
+      script_title: 'Serum Lumina',
+      structure_name: 'Problem-Solusi-Demo-CTA',
+      segments: [
+        { segment_index: 0, segment_name: 'PROBLEM', spoken_dialogue: 'Kulit kusam bikin minder?', visual_direction: 'Masalah kusam penghenti scroll' },
+        { segment_index: 1, segment_name: 'Solusi', spoken_dialogue: 'Kenalin Serum Lumina dari kemasan segelnya.', visual_direction: 'Unboxing kemasan merek terbaca' },
+        { segment_index: 2, segment_name: 'DEMO', spoken_dialogue: 'Tekstur pipetnya ringan cepat meresap.', visual_direction: 'Close-up tekstur pipet menetes' },
+        { segment_index: 3, segment_name: 'CTA', spoken_dialogue: 'Hasilnya glowing, checkout sekarang!', visual_direction: 'Produk dipakai hasil glowing' },
+      ],
+      cue_segment_map: [0, 1, 2, 3],
+    },
+    sourceEntries: entries,
+    bgmFiles: [],
+  });
+
+  assert.equal(rencana.slot.length, 4);
+  // Struktur asli dipertahankan di samping pilar kanonis.
+  assert.equal(rencana.slot[0].segmen_nama, 'PROBLEM');
+  assert.equal(rencana.slot[0].segmen_subtype, 'problem');
+  assert.equal(rencana.slot[0].struktur_asli?.nama_struktur, 'Problem-Solusi-Demo-CTA');
+  assert.equal(rencana.slot[2].segmen_subtype, 'demo');
+  assert.ok(rencana.slot[1].affiliate_pillar);
+  // Audit keselarasan per slot dengan komponen terpisah.
+  for (const slot of rencana.slot) {
+    assert.ok(slot.skor_keselarasan, 'skor_keselarasan harus ada');
+    assert.ok(slot.skor_keselarasan!.komponen.struktur != null);
+    assert.ok(slot.syarat_keras);
+    assert.ok(slot.skor_keselarasan!.alasan_pilihan.length > 0);
+  }
+  // QC coverage pra-render tersedia untuk UI dan tidak memblokir.
+  const qc = rencana.ringkasan?.qc_coverage_pra_render;
+  assert.ok(qc, 'qc_coverage_pra_render harus ada di ringkasan');
+  assert.equal(qc.memblokir_render, false);
+  assert.equal(qc.dapat_dilanjutkan, true);
+  assert.ok(Array.isArray(qc.segmen) && qc.segmen.length >= 1);
+});

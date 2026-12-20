@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { FourAnchorsAuditSummary, FourAnchorType } from '../../shared/clipcutEditorialBrain';
+import type { FourAnchorsAuditSummary, FourAnchorType, SlotAlignmentAudit } from '../../shared/clipcutEditorialBrain';
 
 export type FootageMode = 'single_per_video' | 'multi_demo_detail';
 export type AssetBucket = 'vo' | 'detail' | 'demo' | 'umum' | 'bgm';
@@ -668,6 +668,16 @@ export interface SlotRencana {
   verifier_score?: number;
   verifier_reason?: string | null;
   availability_status?: 'tersedia' | 'footage_kurang';
+  /** Struktur asli tahap 4 di samping pilar kanonis (affiliate_pillar). */
+  segmen_subtype?: string | null;
+  struktur_asli?: {
+    nama_segmen: string | null;
+    subtype: string | null;
+    nama_struktur: string | null;
+  };
+  /** Skor keselarasan terpisah per komponen + alasan pilihan (audit). */
+  skor_keselarasan?: SlotAlignmentAudit;
+  syarat_keras?: SlotAlignmentAudit['syarat_keras'];
 }
 
 export interface OverlayInfo {
@@ -890,6 +900,8 @@ export interface KandidatItem {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  syarat_keras_lolos?: boolean;
+  skor_keselarasan_total?: number;
 }
 
 export type SmartMediaKind = 'audio' | 'video' | 'script' | 'unsupported';
@@ -1011,6 +1023,9 @@ export type FasePacing = 'opening' | 'body' | 'closing';
 export interface GagaswaraBlueprintSegment {
   segment_index: number;
   segment_name: string;
+  /** Nama segmen asli tahap 4 + subtype, di samping pilar kanonis. */
+  original_segment_name?: string | null;
+  segment_subtype?: string;
   time_range?: string;
   spoken_dialogue: string;
   visual_direction: string;

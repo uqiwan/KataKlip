@@ -675,9 +675,8 @@ const GeneratorConfigPanelComponent: React.FC<GeneratorConfigPanelProps> = ({
   const [showAllAngles, setShowAllAngles] = useState<boolean>(false);
   const [angleQuery, setAngleQuery] = useState<string>('');
   const [isStyleSheetOpen, setIsStyleSheetOpen] = useState<boolean>(false);
-  const [showExtraInstructions, setShowExtraInstructions] = useState<boolean>(() =>
-    Boolean(config.extraInstructions?.trim())
-  );
+  // Field ahli tertutup bawaan; isi tersimpan tetap dipertahankan.
+  const [showExtraInstructions, setShowExtraInstructions] = useState<boolean>(false);
 
   const isAuthLocked = !hasApiKey;
 
@@ -1007,7 +1006,7 @@ const GeneratorConfigPanelComponent: React.FC<GeneratorConfigPanelProps> = ({
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs sm:text-sm font-bold text-[#0F1E45] dark:text-white">
-                    Atur Detail Lanjutan
+                    Atur detail
                   </div>
                 </div>
               </div>

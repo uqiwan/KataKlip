@@ -822,6 +822,16 @@ export function susunRencana(params: {
       ...(typeof s.must_show_product === "boolean" ? { must_show_product: s.must_show_product } : {}),
       ...(typeof s.target_duration_sec === "number" ? { target_duration_sec: s.target_duration_sec } : {}),
       ...(s.audio_note ? { audio_note: String(s.audio_note) } : {}),
+      ...((p.segmen_subtype || s.segmen_subtype)
+        ? { segmen_subtype: p.segmen_subtype || s.segmen_subtype }
+        : {}),
+      ...((p.struktur_asli || s.struktur_asli)
+        ? { struktur_asli: p.struktur_asli || s.struktur_asli }
+        : {}),
+      ...(p.skor_keselarasan ? { skor_keselarasan: p.skor_keselarasan } : {}),
+      ...(p.skor_keselarasan?.syarat_keras
+        ? { syarat_keras: p.skor_keselarasan.syarat_keras }
+        : {}),
       ...(typeof s.sentence_complete === "boolean"
         ? { sentence_complete: s.sentence_complete }
         : { sentence_complete: true }),

@@ -723,7 +723,7 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
       "-select_streams",
       "v:0",
       "-show_entries",
-      "stream=width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation",
+      "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation",
       "-of",
       "json",
       videoPath,
@@ -741,7 +741,7 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_tags=rotate",
+        "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_tags=rotate",
         "-of",
         "json",
         videoPath,
@@ -813,6 +813,9 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
   const fpsVal = parseRate(st.avg_frame_rate) || parseRate(st.r_frame_rate) || 30;
 
   return {
+    // codec_name tidak ada di tipe InfoVideo; ditempel untuk keputusan
+    // normalisasi sumber (codec bermasalah) tanpa mengubah tipe bersama.
+    ...({ codec_name: String(st.codec_name || "").trim().toLowerCase() } as Record<string, string>),
     lebar: w,
     tinggi: h,
     fps: Number(Math.max(1, Math.min(240, fpsVal)).toFixed(2)),
@@ -4529,13 +4532,37 @@ const activeNormalizedSourceJobs = new Map<
   Promise<{ path: string; info: InfoVideo; normalized: boolean }>
 >();
 
-export async function ensureNormalizedSourceForRender(
-  videoPath: string,
+export interface PemakaianSumberRender {
+  jumlahSlot: number;
+  totalDurasiSlotDetik: number;
+  durasiSumberDetik: number;
+}
+
+const CODEC_BERMASALAH_NORMALISASI = new Set([
+  "av1", "vp9", "prores", "dnxhd", "mjpeg", "mpeg2video", "vc1", "wmv3",
+  "theora", "huffyuv", "ffv1", "rawvideo",
+]);
+
+/**
+ * Keputusan normalisasi penuh satu sumber sebelum render potongan.
+ * Sumber besar/fps tinggi TIDAK lagi dinormalisasi penuh secara default:
+ * filter potongan sudah menurunkan fps + skala saat encode potongan.
+ * Normalisasi hanya untuk HDR/10-bit, codec/pix_fmt bermasalah, atau bila
+ * menguntungkan karena sumber yang sama dipakai banyak slot berulang
+ * (total durasi slot jauh melebihi durasi sumber).
+ */
+export function putuskanNormalisasiSumber(
   infoVideo: InfoVideo,
-  folderProyek: string,
-  cfg: KonfigurasiData
-): Promise<{ path: string; info: InfoVideo; normalized: boolean }> {
-  const absV = path.resolve(videoPath);
+  cfg: KonfigurasiData,
+  pemakaian?: PemakaianSumberRender | null
+): {
+  normalisasi: boolean;
+  alasan: string;
+  needsDownscale: boolean;
+  needsFpsCap: boolean;
+  needsHdrFix: boolean;
+  codecBermasalah: boolean;
+} {
   const srcFps = Number(infoVideo.fps || 30);
   const targetLong = Math.max(cfg.tinggi || 1280, cfg.lebar || 720);
   const targetShort = Math.min(cfg.tinggi || 1280, cfg.lebar || 720);
@@ -4546,11 +4573,53 @@ export async function ensureNormalizedSourceForRender(
   const needsDownscale = longSide > maxDimTarget * 1.15 || shortSide > maxShortTarget * 1.15;
   const needsFpsCap = srcFps > Math.max(35, (cfg.fps || 30) + 5);
   const needsHdrFix = Boolean(infoVideo.is_hdr && cfg.hdr_ke_sdr) || (infoVideo.bit_depth || 8) > 8;
-  const forceDenseKeyframe = false;
+  const codec = String(
+    (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+  ).toLowerCase();
+  const pixFmt = String(infoVideo.pix_fmt || "").toLowerCase();
+  const pixBermasalah =
+    pixFmt !== "" &&
+    !/^(yuv420p|yuvj420p|nv12|nv21|yuv420p10le|yuv420p10be|p010le|p010be)$/.test(pixFmt);
+  const codecBermasalah = CODEC_BERMASALAH_NORMALISASI.has(codec) || pixBermasalah;
 
-  if (!needsDownscale && !needsFpsCap && !needsHdrFix && !forceDenseKeyframe) {
-    return { path: absV, info: infoVideo, normalized: false };
+  if (needsHdrFix) {
+    return { normalisasi: true, alasan: "hdr_10bit", needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
   }
+  if (codecBermasalah) {
+    return { normalisasi: true, alasan: `codec_bermasalah:${codec || pixFmt}`, needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
+  }
+  const jumlahSlot = Number(pemakaian?.jumlahSlot || 0);
+  const totalSlot = Number(pemakaian?.totalDurasiSlotDetik || 0);
+  const durSumber = Number(pemakaian?.durasiSumberDetik || 0);
+  const rasioPakaiUlang = durSumber > 0 ? totalSlot / durSumber : 0;
+  if ((needsDownscale || needsFpsCap) && jumlahSlot >= 4 && rasioPakaiUlang >= 1.25) {
+    return { normalisasi: true, alasan: "menguntungkan_banyak_slot", needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
+  }
+  return {
+    normalisasi: false,
+    alasan: needsDownscale || needsFpsCap ? "besar_fps_ditangani_filter_potongan" : "sudah_sesuai",
+    needsDownscale,
+    needsFpsCap,
+    needsHdrFix,
+    codecBermasalah,
+  };
+}
+
+export async function ensureNormalizedSourceForRender(
+  videoPath: string,
+  infoVideo: InfoVideo,
+  folderProyek: string,
+  cfg: KonfigurasiData,
+  pemakaian?: PemakaianSumberRender | null
+): Promise<{ path: string; info: InfoVideo; normalized: boolean }> {
+  const absV = path.resolve(videoPath);
+  const targetLong = Math.max(cfg.tinggi || 1280, cfg.lebar || 720);
+  const targetShort = Math.min(cfg.tinggi || 1280, cfg.lebar || 720);
+  const maxDimTarget = Math.max(720, targetLong);
+  const maxShortTarget = Math.max(480, targetShort);
+  const keputusan = putuskanNormalisasiSumber(infoVideo, cfg, pemakaian);
+  const { needsDownscale, needsFpsCap, needsHdrFix } = keputusan;
+  const forceDenseKeyframe = false;
 
   let st: fs.Stats;
   try {
@@ -4597,6 +4666,12 @@ export async function ensureNormalizedSourceForRender(
     } catch {
       // rebuild below
     }
+  }
+
+  // Cache normalisasi yang sudah ada tetap dipakai (sudah terlanjur dibayar);
+  // yang dihindari adalah membuat normalisasi penuh baru yang tak perlu.
+  if (!keputusan.normalisasi) {
+    return { path: absV, info: infoVideo, normalized: false };
   }
 
   const inflight = activeNormalizedSourceJobs.get(key);

@@ -1630,7 +1630,7 @@ const CreatorBriefPageComponent: React.FC<CreatorBriefPageProps> = ({
             disabled={!metrics.hasTopic}
             className="interactive-press min-h-[42px] px-4 sm:px-6 rounded-xl bg-violet-600 hover:bg-violet-700 active:bg-violet-800 disabled:bg-slate-100 disabled:text-slate-400 disabled:border disabled:border-slate-200 dark:disabled:bg-zinc-800/90 dark:disabled:text-zinc-500 dark:disabled:border-zinc-700 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm shadow-violet-600/20 disabled:shadow-none cursor-pointer disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
           >
-            <span>Lanjut Atur Skrip</span>
+            <span>Lanjut ke Skrip</span>
             <ArrowRight className="w-4 h-4 shrink-0" />
           </button>
         )}

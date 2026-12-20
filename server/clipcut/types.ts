@@ -1,6 +1,7 @@
 import type {
   FourAnchorsAuditSummary,
   FourAnchorType,
+  SlotAlignmentAudit,
   VisualRequirementContract,
 } from "../../shared/clipcutEditorialBrain.ts";
 
@@ -105,6 +106,9 @@ export interface DirectorCritiqueResult {
 export interface GagaswaraBlueprintSegment {
   segment_index: number;
   segment_name: string;
+  /** Nama segmen asli tahap 4 + subtype, di samping pilar kanonis. */
+  original_segment_name?: string | null;
+  segment_subtype?: string;
   time_range?: string;
   spoken_dialogue: string;
   visual_direction: string;
@@ -536,6 +540,8 @@ export interface KandidatAlternatif {
   has_product_visible?: boolean | null;
   scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
   source_sha256?: string;
+  syarat_keras_lolos?: boolean;
+  skor_keselarasan_total?: number;
 }
 
 export interface SlotOverlay {
@@ -656,6 +662,16 @@ export interface SlotRencana {
   verifier_score?: number;
   verifier_reason?: string | null;
   availability_status?: "tersedia" | "footage_kurang";
+  /** Struktur asli tahap 4 di samping pilar kanonis (affiliate_pillar). */
+  segmen_subtype?: string | null;
+  struktur_asli?: {
+    nama_segmen: string | null;
+    subtype: string | null;
+    nama_struktur: string | null;
+  };
+  /** Skor keselarasan terpisah per komponen + alasan pilihan (audit). */
+  skor_keselarasan?: SlotAlignmentAudit;
+  syarat_keras?: SlotAlignmentAudit["syarat_keras"];
 }
 
 export interface OverlayInfo {

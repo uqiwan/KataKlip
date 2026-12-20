@@ -888,7 +888,7 @@ const InputPanelComponent: React.FC<InputPanelProps> = ({
           className="interactive-press min-h-[42px] px-4 sm:px-6 rounded-xl bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:bg-slate-100 disabled:text-slate-400 disabled:border disabled:border-slate-200 dark:disabled:bg-zinc-800/90 dark:disabled:text-zinc-500 dark:disabled:border-zinc-700 text-white text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 shadow-sm shadow-blue-600/20 disabled:shadow-none cursor-pointer disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
         >
           <Sparkles className="w-4 h-4 shrink-0" />
-          <span>{isAnalyzing ? 'Memindai...' : 'Scan & Racik Brief'}</span>
+          <span>{isAnalyzing ? 'Membuat brief...' : 'Buat Brief'}</span>
         </button>
       </div>
     </form>

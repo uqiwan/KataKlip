@@ -8,21 +8,22 @@ import {
   isStepAnimated,
   resolveWorkflowStepClick,
   isWorkflowStepClickable,
+  isWorkflowStepUnlocked,
   normalizeClipCutSubStage,
   resolveClipCutSmartLandingStage,
   resolveClipCutStageAvailability,
   type StepNavNumber,
 } from './stepNavState';
 
-test('step navigation defines 5 steps ending with Edit Video for step 5', () => {
+test('step navigation defines 5 one-path steps: Ide/Produk, Brief, Skrip, Suara, Visual & Render', () => {
   assert.deepEqual(
     STEP_NAV_ITEMS.map((item) => [item.step, item.label]),
     [
-      [1, 'Scan Input'],
-      [2, 'Racik Brief'],
-      [3, 'Atur Skrip'],
-      [4, 'Hasil Skrip'],
-      [5, 'Edit Video'],
+      [1, 'Ide/Produk'],
+      [2, 'Brief'],
+      [3, 'Skrip'],
+      [4, 'Suara'],
+      [5, 'Visual & Render'],
     ]
   );
   assert.equal(STEP_BUTTON_FILL_OPACITY, 0.2);
@@ -63,23 +64,35 @@ test('only the currently active step has animation enabled while previous steps 
   );
 });
 
-test('resolveWorkflowStepClick handles back, validation advance, unlocked jump, and locked stage blocking', () => {
-  // User on Step 1: can click Step 1 (current) or Step 2 (advance_from_current), Step 3/4/5 locked
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 1, currentStep: 1, maxUnlockedStep: 1 }), 'run_current_step_action');
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 2, currentStep: 1, maxUnlockedStep: 1 }), 'advance_from_current');
+test('resolveWorkflowStepClick is passive: navigate unlocked, stay on current, block locked without running actions', () => {
+  // User on Step 1, nothing else unlocked: current = stay, later steps locked
+  // (clicking them must only yield validation feedback, never an action).
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 1, currentStep: 1, maxUnlockedStep: 1 }), 'stay');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 2, currentStep: 1, maxUnlockedStep: 1 }), 'blocked_locked');
   assert.equal(resolveWorkflowStepClick({ clickedStep: 3, currentStep: 1, maxUnlockedStep: 1 }), 'blocked_locked');
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 4, currentStep: 1, maxUnlockedStep: 1 }), 'blocked_locked');
   assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 1, maxUnlockedStep: 1 }), 'blocked_locked');
+  // Locked steps stay clickable so the UI can show a validation toast.
   assert.equal(isWorkflowStepClickable(2, 1, 1), true);
-  assert.equal(isWorkflowStepClickable(3, 1, 1), false);
+  assert.equal(isWorkflowStepClickable(5, 1, 1), true);
+  assert.equal(isWorkflowStepUnlocked(1, 1), true);
+  assert.equal(isWorkflowStepUnlocked(2, 1), false);
 
-  // User on Step 4 with scripts unlocked -> clicking Step 5 advances directly to Edit Video
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 4, maxUnlockedStep: 5 }), 'advance_from_current');
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 4, currentStep: 4, maxUnlockedStep: 5 }), 'run_current_step_action');
+  // Brief unlocked (max 2): can navigate 1 <-> 2, step 3 still locked even
+  // though it is the immediate next step (advance only via in-screen CTA).
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 2, currentStep: 1, maxUnlockedStep: 2 }), 'navigate');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 1, currentStep: 2, maxUnlockedStep: 2 }), 'navigate');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 3, currentStep: 2, maxUnlockedStep: 2 }), 'blocked_locked');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 2, currentStep: 2, maxUnlockedStep: 2 }), 'stay');
 
-  // User returned to Step 1 after unlocking Step 5 -> can jump directly to Step 4/5
-  assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 1, maxUnlockedStep: 5 }), 'navigate_forward_unlocked');
-  assert.equal(isWorkflowStepClickable(5, 1, 5), true);
+  // Scripts ready (max 5) on step 4: step 5 is plain navigation, clicking
+  // the active step never re-runs its action.
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 4, maxUnlockedStep: 5 }), 'navigate');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 4, currentStep: 4, maxUnlockedStep: 5 }), 'stay');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 5, maxUnlockedStep: 5 }), 'stay');
+
+  // Returned to Step 1 after unlocking Step 5: can jump to any reached step.
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 5, currentStep: 1, maxUnlockedStep: 5 }), 'navigate');
+  assert.equal(resolveWorkflowStepClick({ clickedStep: 3, currentStep: 1, maxUnlockedStep: 5 }), 'navigate');
 });
 
 test('normalizeClipCutSubStage maps legacy 4-tab steps cleanly into 3 unified sub-stages', () => {

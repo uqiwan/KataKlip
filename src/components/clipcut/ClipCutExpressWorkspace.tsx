@@ -244,7 +244,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     }
   };
 
-  const [showMixedAiUpload, setShowMixedAiUpload] = useState(false);
+  // Satu area unggah campuran sebagai bawaan; ember Demo/Detail di Lanjutan.
+  const [showMixedAiUpload, setShowMixedAiUpload] = useState(true);
+  const [showBucketAdvanced, setShowBucketAdvanced] = useState(false);
   const autoRender = true;
   const [useAiVision, setUseAiVision] = useState(true);
   const [modeUpdating, setModeUpdating] = useState(false);
@@ -1753,6 +1755,82 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
               return (
                 <div className="space-y-3">
+                  <div className="flex items-center justify-center">
+                    <button
+                      type="button"
+                      data-testid="clipcut-toggle-mixed-ai-btn"
+                      onClick={() => setShowMixedAiUpload((v) => !v)}
+                      className={`text-[11px] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer ${accentTextClass}`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>
+                        {showMixedAiUpload
+                          ? 'Tutup unggah campuran'
+                          : 'Unggah campuran & pilah otomatis'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {showMixedAiUpload && (
+                    <div className="p-3 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40 space-y-2 animate-page-enter">
+                      <button
+                        type="button"
+                        data-testid="clipcut-express-pick-files"
+                        disabled={busy}
+                        onClick={() => openFilePicker(mixedFilesInputRef)}
+                        className={`interactive-press min-h-[42px] w-full px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+                      >
+                        {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                        <span>Pilih Video Campuran (.mp4 / .mov)</span>
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <SwitchField
+                          label="Analisis AI Visual Klip"
+                          checked={useAiVision}
+                          onChange={setUseAiVision}
+                          disabled={busy}
+                        />
+                        <button
+                          type="button"
+                          data-testid="clipcut-express-pick-folder"
+                          disabled={busy}
+                          onClick={() => openFolderPicker(mixedFolderInputRef)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                            isCreator
+                              ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
+                              : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
+                          }`}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                          <span>Pilih Folder Campuran</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-center">
+                    <button
+                      type="button"
+                      data-testid="clipcut-toggle-buckets-advanced"
+                      aria-expanded={showBucketAdvanced}
+                      onClick={() => setShowBucketAdvanced((v) => !v)}
+                      className={`text-[11px] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer ${accentTextClass}`}
+                    >
+                      <span>
+                        {showBucketAdvanced
+                          ? 'Tutup Lanjutan ember Demo/Detail'
+                          : 'Lanjutan: ember Demo/Detail'}
+                      </span>
+                      {showBucketAdvanced ? (
+                        <ChevronUp className="w-3 h-3" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" />
+                      )}
+                    </button>
+                  </div>
+
+                  {showBucketAdvanced && (
+                    <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
                     {renderUniformBucketCard({
                       title: 'Klip Demo',
@@ -1819,59 +1897,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     />
                   )}
 
-                  <div className="flex items-center justify-center">
-                    <button
-                      type="button"
-                      data-testid="clipcut-toggle-mixed-ai-btn"
-                      onClick={() => setShowMixedAiUpload((v) => !v)}
-                      className={`text-[11px] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer ${accentTextClass}`}
-                    >
-                      <Sparkles className="w-3 h-3" />
-                      <span>
-                        {showMixedAiUpload
-                          ? 'Tutup unggah campur AI'
-                          : 'Atau unggah campur & pilah otomatis dengan AI'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {showMixedAiUpload && (
-                    <div className="p-3 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40 space-y-2 animate-page-enter">
-                      <button
-                        type="button"
-                        data-testid="clipcut-express-pick-files"
-                        disabled={busy}
-                        onClick={() => openFilePicker(mixedFilesInputRef)}
-                        className={`interactive-press min-h-[42px] w-full px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-                      >
-                        {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                        <span>Pilih Video Campuran (.mp4 / .mov)</span>
-                      </button>
-
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <SwitchField
-                          label="Analisis AI Visual Klip"
-                          checked={useAiVision}
-                          onChange={setUseAiVision}
-                          disabled={busy}
-                        />
-                        <button
-                          type="button"
-                          data-testid="clipcut-express-pick-folder"
-                          disabled={busy}
-                          onClick={() => openFolderPicker(mixedFolderInputRef)}
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
-                            isCreator
-                              ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
-                              : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
-                          }`}
-                        >
-                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                          <span>Pilih Folder Campuran</span>
-                        </button>
-                      </div>
-                    </div>
+                    </>
                   )}
+
                 </div>
               );
             })()}
@@ -2220,9 +2248,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           </div>
       </SectionCard>
 
-      {/* Quick Edit Style Preset Selector — Appears automatically after footage is uploaded (right before Render) */}
+      {/* Gaya edit (Lanjutan): lipat bawaan, dibuka manual sebelum render */}
       {(() => {
-        const showExpandedPresets = footageItems.length > 0 || hasBatchReady || styleCardExpanded;
+        const showExpandedPresets = styleCardExpanded;
         return (
           <section
             data-testid="clipcut-quick-style-presets"
@@ -2258,7 +2286,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     <span>Atur detail</span>
                   </button>
                 )}
-                {footageItems.length === 0 && !hasBatchReady && (
+                {(
                   <button
                     type="button"
                     onClick={() => setStyleCardExpanded((v) => !v)}
