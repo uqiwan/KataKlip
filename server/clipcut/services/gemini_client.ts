@@ -2478,3 +2478,69 @@ export async function critiqueStoryboardWithGemini(params: {
 
 
 
+
+/**
+ * Pemanggil vision untuk verifier per slot (Gelombang 3).
+ *
+ * Satu panggilan untuk satu slot: frame awal/tengah/akhir (atau strip
+ * gabungannya) + prompt dari shared/slotVerifier.ts. Mengembalikan teks
+ * mentah jawaban model untuk diparse `parseSlotVerifierResponse`, atau null
+ * bila Gemini tidak terkonfigurasi / sedang cooldown rate-limit / gagal —
+ * pemanggil memperlakukan null sebagai "tidak dinilai", bukan error render.
+ * Keputusan aktif/tidak (flag KATAKLIP_SLOT_VERIFIER) dan cache ada di
+ * server/clipcut/services/slot_verifier.ts; fungsi ini tidak dipanggil
+ * sama sekali bila flag mati atau cache hit.
+ */
+export async function verifySlotFramesWithGemini(params: {
+  prompt: string;
+  frames: Array<{ mimeType: string; dataBase64: string }>;
+}): Promise<string | null> {
+  if (!isGeminiConfigured() || isGeminiRateLimitCoolingDown()) return null;
+  const frames = (params.frames || []).filter((f) => f && f.dataBase64);
+  if (frames.length === 0 || !params.prompt.trim()) return null;
+  try {
+    const ai = getGeminiClient();
+    const response = await withPromiseTimeout(
+      ai.models.generateContent({
+        model: CLIPCUT_DIRECTOR_MODEL,
+        contents: {
+          parts: [
+            ...frames.map((f) => ({
+              inlineData: { mimeType: f.mimeType || "image/jpeg", data: f.dataBase64 },
+            })),
+            { text: params.prompt },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              status: { type: Type.STRING },
+              skor: { type: Type.INTEGER },
+              alasan: { type: Type.STRING },
+              masalah: { type: Type.STRING },
+              catatan_frame: {
+                type: Type.OBJECT,
+                properties: {
+                  awal: { type: Type.STRING },
+                  tengah: { type: Type.STRING },
+                  akhir: { type: Type.STRING },
+                },
+              },
+            },
+            required: ["status", "skor", "alasan", "masalah"],
+          },
+        },
+      }),
+      25_000,
+      "verifier vision per slot"
+    );
+    const text = String(response.text ?? "").trim();
+    return text || null;
+  } catch (err) {
+    noteGeminiPossibleRateLimitError(err);
+    return null;
+  }
+}

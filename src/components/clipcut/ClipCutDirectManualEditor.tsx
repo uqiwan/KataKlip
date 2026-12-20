@@ -62,6 +62,7 @@ import {
   type DirectOverlayPatch,
 } from './ClipCutVerticalFocusModal';
 import { type ClipCutToastItem, ToastStack } from './ClipCutUiPrimitives';
+import { candidateAlignmentLabel } from './qcCoverageView';
 
 interface ClipCutDirectManualEditorProps {
   campaignId: string;
@@ -1673,6 +1674,19 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
                           {k.skor_bukti_klaim != null ? ` · Cocok ${k.skor_bukti_klaim}%` : ''}
                           {k.apex_terdeteksi ? ' · Momen Puncak' : ''}
                         </div>
+                        {(() => {
+                          const candScore = candidateAlignmentLabel(k);
+                          if (candScore.percent == null && !candScore.gagalSyarat) return null;
+                          return (
+                            <div
+                              className={`text-[11px] font-bold tabular-nums ${
+                                candScore.gagalSyarat ? 'text-rose-300' : 'text-emerald-300'
+                              }`}
+                            >
+                              Keselarasan {candScore.label}
+                            </div>
+                          );
+                        })()}
                         <div className="text-[11px] text-zinc-400 line-clamp-2 mt-0.5">
                           {k.alasan}
                         </div>

@@ -3,7 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { FourAnchorsAuditSummary, FourAnchorType, SlotAlignmentAudit } from '../../shared/clipcutEditorialBrain';
+import type {
+  CoverageQcReport,
+  FourAnchorsAuditSummary,
+  FourAnchorType,
+  SlotAlignmentAudit,
+} from '../../shared/clipcutEditorialBrain';
 
 export type FootageMode = 'single_per_video' | 'multi_demo_detail';
 export type AssetBucket = 'vo' | 'detail' | 'demo' | 'umum' | 'bgm';
@@ -677,6 +682,9 @@ export interface SlotRencana {
   };
   /** Skor keselarasan terpisah per komponen + alasan pilihan (audit). */
   skor_keselarasan?: SlotAlignmentAudit;
+  qc_verifier_status?: string;
+  qc_verifier_skor?: number | null;
+  qc_verifier_alasan?: string;
   syarat_keras?: SlotAlignmentAudit['syarat_keras'];
 }
 
@@ -768,7 +776,12 @@ export interface Rencana {
   video_sumber: Array<{ id: number; file: string; path: string; durasi: number; role?: string }>;
   slot: SlotRencana[];
   overlay?: OverlayInfo;
-  ringkasan?: Record<string, any>;
+  ringkasan?: Record<string, any> & {
+    /** QC coverage pra-render (server & lokal); tidak memblokir render. */
+    qc_coverage_pra_render?: CoverageQcReport;
+    /** Verifier vision per slot (opsional, flag server); tidak memblokir render. */
+    qc_verifier_slot?: Record<string, any>;
+  };
   struktur_sumber?: 'gagaswara' | 'manual';
   struktur_id?: string | null;
   struktur_nama?: string | null;

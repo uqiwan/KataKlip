@@ -44,6 +44,11 @@ import {
 } from 'lucide-react';
 import { clipcutApi } from '../../services/clipcutApi';
 import { BlueprintSyncPanel } from './BlueprintSyncPanel';
+import { QcCoveragePanel } from './QcCoveragePanel';
+import {
+  candidateAlignmentLabel,
+  summarizeQcCoverage,
+} from './qcCoverageView';
 import type {
   BlueprintSyncAudit,
   PanduanVisualPreflightReport,
@@ -1444,6 +1449,14 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const panduanVisualPreflight = rencana?.ringkasan?.panduan_visual_preflight as
     | PanduanVisualPreflightReport
     | undefined;
+  const qcCoverage = summarizeQcCoverage(rencana?.ringkasan?.qc_coverage_pra_render);
+  const qcCoverageNeedsAction = Boolean(
+    qcCoverage &&
+      (qcCoverage.status === 'perlu_swap' || qcCoverage.status === 'perlu_footage')
+  );
+  const hasSlotAlignment = Boolean(
+    rencana?.slot?.some((s) => s.skor_keselarasan || s.syarat_keras)
+  );
   const isWeakSlot = slotSeverity !== 'green';
   const missingSlotIndices = useMemo(
     () =>
@@ -1477,7 +1490,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   }, [rencana?.slot]);
   const hasSceneInfo = Boolean(hasSlotScore || missingHints.length > 0 || dualNeedsAction || selectedSlot);
   const hasQcDiagnostics = Boolean(
-    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0
+    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0 || qcCoverage || hasSlotAlignment
   );
   const infoText =
     selectedSlot?.verifier_reason ||
@@ -1605,7 +1618,8 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
           {(onRunQualityAudit || hasQcDiagnostics || hasSceneInfo) && (() => {
             const qcSkor = validasi?.qc_audit?.skor;
             const qcStatus = validasi?.qc_audit?.status;
-            const hasAttentionAlert = dualNeedsAction || isWeakSlot;
+            const hasAttentionAlert =
+              dualNeedsAction || isWeakSlot || qcCoverageNeedsAction;
             const badgeTone = qcPanelOpen
               ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-100'
               : qcStatus === 'siap_tayang'
@@ -1999,6 +2013,19 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                       <div className="text-[9px] text-zinc-400 truncate">
                         {alt.event_label || alt.jenis_bidikan || alt.alasan}
                       </div>
+                      {(() => {
+                        const altScore = candidateAlignmentLabel(alt);
+                        if (altScore.percent == null && !altScore.gagalSyarat) return null;
+                        return (
+                          <div
+                            className={`text-[9px] font-bold tabular-nums ${
+                              altScore.gagalSyarat ? 'text-rose-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            Keselarasan {altScore.label}
+                          </div>
+                        );
+                      })()}
                     </button>
                   ))}
                 </div>
@@ -2112,6 +2139,31 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                     {postQc.lulus ? `Lulus ${Math.round(postQc.skor)}%` : `Cek ${Math.round(postQc.skor)}%`}
                   </span>
                 </div>
+              )}
+              {qcCoverage && (
+                <button
+                  type="button"
+                  data-testid="clipcut-qc-coverage-strip-btn"
+                  onClick={() => setQcPanelOpen(true)}
+                  title="Lihat QC coverage pra-render & skor keselarasan per slot"
+                  className="w-full flex items-center justify-between gap-2 cursor-pointer hover:bg-white/5 rounded-lg px-1 py-0.5 -mx-1 transition-colors"
+                >
+                  <span className="text-zinc-400">QC Coverage</span>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      qcCoverage.tone === 'ok'
+                        ? 'text-emerald-300'
+                        : qcCoverage.tone === 'warn'
+                          ? 'text-amber-300'
+                          : qcCoverage.tone === 'swap'
+                            ? 'text-orange-300'
+                            : 'text-rose-300'
+                    }`}
+                  >
+                    {qcCoverage.statusLabel}
+                    {qcCoverage.skor != null ? ` · ${qcCoverage.skor}%` : ''}
+                  </span>
+                </button>
               )}
               {editingTelemetry && editingTelemetry.held_sentence_count ? (
                 <div className="flex items-center justify-between gap-2">
@@ -3565,7 +3617,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-[#141A29] border-t sm:border border-white/15 p-4 pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-4 shadow-2xl space-y-3 text-xs text-white animate-page-enter"
+            className="w-full sm:max-w-md max-h-[92dvh] overflow-y-auto overscroll-contain rounded-t-3xl sm:rounded-2xl bg-[#141A29] border-t sm:border border-white/15 p-4 pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-4 shadow-2xl space-y-3 text-xs text-white animate-page-enter"
           >
             <div className="sm:hidden flex justify-center -mt-1">
               <span className="w-10 h-1 rounded-full bg-white/20" />
@@ -3621,6 +3673,18 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                   </button>
                 )}
               </div>
+            )}
+
+            {(qcCoverage || hasSlotAlignment) && (
+              <QcCoveragePanel
+                rencana={rencana}
+                defaultExpanded={qcCoverageNeedsAction}
+                selectedSlotIdx={safeSelectedIdx}
+                onSelectSlot={(idx) => {
+                  onSelectSlot(idx);
+                  setQcPanelOpen(false);
+                }}
+              />
             )}
 
             {hasQcDiagnostics ? (

@@ -2156,10 +2156,10 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
         </div>
       </div>
 
-      {/* Menu 1: Project Belum Selesai (Default Tersembunyi, Smooth Auto-Scroll) */}
+      {/* Menu 1: Proyek Belum Selesai (Default Tersembunyi, Smooth Auto-Scroll) */}
       <section
         ref={savedProjectsSectionRef}
-        aria-label="Project Belum Selesai"
+        aria-label="Proyek Belum Selesai"
         data-testid="creator-saved-projects-section"
         className={`scroll-mt-[68px] rounded-2xl border overflow-hidden transition-all duration-200 ${
           openAccordion === 'savedProjects'
@@ -2195,7 +2195,7 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
               </div>
               <div className="min-w-0">
                 <h3 className="text-[13.5px] sm:text-sm font-bold tracking-tight truncate text-[#0F1E45] dark:text-white">
-                  Project Belum Selesai
+                  Proyek Belum Selesai
                 </h3>
                 <p className="text-[11.5px] truncate mt-0.5 text-slate-500 dark:text-zinc-400 tabular-nums">
                   {incompleteProjects.length} draf tersimpan · Lanjutkan pekerjaan sebelumnya
@@ -2223,8 +2223,8 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
               type="button"
               data-testid="creator-start-new-project-btn"
               onClick={onNewProject}
-              title="Mulai Project Baru"
-              aria-label="Mulai Project Baru"
+              title="Mulai Proyek Baru"
+              aria-label="Mulai Proyek Baru"
               className={`interactive-btn inline-flex items-center gap-1 h-7 px-2.5 rounded-lg text-[11px] font-semibold ${GLOBAL_THEME_SURFACES.secondaryBtn} text-violet-700 dark:text-violet-300 cursor-pointer shrink-0`}
             >
               <FilePlus2 className="w-3.5 h-3.5" />
@@ -2237,7 +2237,7 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
           <div className="p-3.5 sm:p-4 bg-white dark:bg-[#141A29] space-y-2.5 animate-in fade-in slide-in-from-top-1 duration-200">
             {incompleteProjects.length === 0 ? (
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-                Belum ada project yang tertunda. Project yang sudah selesai otomatis masuk ke Daftar Riwayat.
+                Belum ada proyek yang tertunda. Proyek yang sudah selesai otomatis masuk ke Daftar Riwayat.
               </p>
             ) : (
               <div data-testid="creator-incomplete-projects-list" className="divide-y divide-slate-100 dark:divide-zinc-800/90">
@@ -2303,8 +2303,8 @@ export const CreatorAnalysisPage: React.FC<CreatorAnalysisPageProps> = ({
                             data-testid={`creator-delete-project-${p.projectId}`}
                             onClick={() => setDeleteProjectConfirmId(p.projectId)}
                             className="interactive-btn w-8 h-8 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center cursor-pointer"
-                            title="Hapus project"
-                            aria-label={`Hapus project ${p.projectName}`}
+                            title="Hapus proyek"
+                            aria-label={`Hapus proyek ${p.projectName}`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>

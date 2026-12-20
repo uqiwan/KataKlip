@@ -12,7 +12,9 @@
  *   npm run benchmark:render -- --dir /path/proyek-nyata --runs 2
  *
  * Catatan: run pertama biasanya lebih lambat (cache dingin); bandingkan
- * median run berikutnya untuk melihat efek perubahan performa.
+ * median run berikutnya untuk melihat efek perubahan performa. Run identik
+ * kedua seharusnya menunjukkan cache_final=hit (encode=0x) selama rencana
+ * hasil pipeline tidak berubah antar-run.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -86,7 +88,12 @@ async function main(): Promise<void> {
     let lastMeta: Record<string, unknown> | undefined;
 
     for (let run = 1; run <= runs; run++) {
-      const outPath = path.join(projDir, `_benchmark_out_${run}.mp4`);
+      // Output di luar folder proyek: file hasil di dalam proyek akan ikut
+      // ter-scan sebagai footage pada run berikutnya dan mengubah rencana.
+      const outPath = path.join(
+        os.tmpdir(),
+        `kataklip-benchmark-out-${process.pid}-${run}.mp4`
+      );
       const t0 = Date.now();
       const res = await jalankanPipeline({ folderProyek: projDir, output: outPath });
       const wallMs = Date.now() - t0;
@@ -102,6 +109,7 @@ async function main(): Promise<void> {
       console.log(
         `Run ${run}: total ${(wallMs / 1000).toFixed(2)}s, output=${res.output_path ? "ok" : "-"}, ` +
           `cache hit/miss=${report.cache_hits}/${report.cache_misses}, encode=${report.encode_passes}x, ` +
+          `cache_final=${ringkasan.render_cache_final_hit ? "hit" : "miss"}, ` +
           `jalur=${String(ringkasan.render_jalur || "-")}` +
           (ringkasan.render_fallback_alasan
             ? ` (fallback: ${String(ringkasan.render_fallback_alasan)})`

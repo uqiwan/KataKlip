@@ -1105,7 +1105,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     <div ref={containerRef} className="flex-1 flex flex-col gap-4">
       <div className="space-y-4">
         <SectionCard
-        title={`Hasil & Render (${readyVideos.length})`}
+        title={`Selesai · Hasil & Render (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
             {approvedUnrenderedIds.length > 0 && (
@@ -1245,6 +1245,20 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           <span className="tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
             {completedOutputsCount} Video
           </span>
+        </div>
+
+        {/* Tujuan akhir tahap Selesai: hasil render siap dipakai */}
+        <div
+          data-testid="clipcut-results-selesai-strip"
+          className="mb-3 flex items-start gap-2 text-[11px] leading-relaxed text-slate-500 dark:text-zinc-400"
+        >
+          <CheckCircle2 className="w-3.5 h-3.5 mt-0.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <p>
+            <span className="font-bold text-slate-700 dark:text-zinc-200">Selesai.</span>{' '}
+            {readyVideos.length > 0
+              ? `${readyVideos.length} video final siap diputar dan diunduh sebagai MP4. Salin caption untuk unggahan, atau buat variasi bila ingin susunan klip berbeda — versi yang sudah jadi tetap tersimpan.`
+              : 'Begitu render selesai, video final muncul di sini untuk diputar, diunduh sebagai MP4, disalin caption-nya, atau dibuatkan variasi.'}
+          </p>
         </div>
 
         {/* Unified Live Render Queue Monitor (directly inside Hasil & Render — no separate page) */}
@@ -1686,23 +1700,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                               </button>
                             ))}
 
-                          {(v.has_output || v.has_rencana) &&
-                            v.status !== 'menunggu_bahan' &&
-                            !isRunning &&
-                            !isQueued && (
-                              <button
-                                type="button"
-                                data-testid={`clipcut-reroll-btn-${v.id}`}
-                                disabled={busyMode !== null}
-                                title="Render Variasi Baru dari susunan klip berbeda"
-                                onClick={() => void enqueue('reroll_auto', [v.id], true)}
-                                className={`interactive-press h-8 px-2 sm:px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 whitespace-nowrap`}
-                              >
-                                <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
-                                <span>Variasi</span>
-                              </button>
-                            )}
-
                           <button
                             type="button"
                             data-testid={`clipcut-edit-video-btn-${v.id}`}
@@ -1746,6 +1743,70 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                           )}
                         </div>
                       </div>
+
+                      {/* Aksi tujuan akhir (Selesai): putar, unduh MP4, caption, variasi */}
+                      {v.has_output && (
+                        <div
+                          data-testid={`clipcut-final-actions-${v.id}`}
+                          className="flex items-center gap-1.5 flex-wrap"
+                        >
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-play-btn-${v.id}`}
+                            aria-label={`Putar video final ${displayTitle}`}
+                            onClick={() => void openPreviewModal(v)}
+                            className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap`}
+                          >
+                            <Play className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                            <span>Putar</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-download-btn-${v.id}`}
+                            disabled={downloadingMap[v.id] !== undefined}
+                            title="Unduh video MP4 final"
+                            onClick={() => void handleDownloadVideoMp4(v)}
+                            className="interactive-press h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {downloadingMap[v.id] !== undefined ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {downloadingMap[v.id] !== undefined
+                                ? `Mengunduh ${downloadingMap[v.id]}%`
+                                : 'Unduh MP4'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-caption-btn-${v.id}`}
+                            title="Salin caption & hashtag untuk unggahan"
+                            onClick={() => void handleQuickCopyCaption(v)}
+                            className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap`}
+                          >
+                            <Copy className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                            <span>Caption</span>
+                          </button>
+                          {(v.has_output || v.has_rencana) &&
+                            v.status !== 'menunggu_bahan' &&
+                            !isRunning &&
+                            !isQueued && (
+                              <button
+                                type="button"
+                                data-testid={`clipcut-reroll-btn-${v.id}`}
+                                disabled={busyMode !== null}
+                                title="Buat variasi baru dari susunan klip berbeda (versi ini tetap tersimpan)"
+                                onClick={() => void enqueue('reroll_auto', [v.id], true)}
+                                className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 whitespace-nowrap`}
+                              >
+                                <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                                <span>Buat Variasi</span>
+                              </button>
+                            )}
+                        </div>
+                      )}
 
                       {/* Compact Error Strip Only */}
                       {isFailed && job?.error && (

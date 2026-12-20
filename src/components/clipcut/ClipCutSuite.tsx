@@ -32,6 +32,7 @@ import { GLOBAL_THEME_SURFACES } from '../../utils/globalDesignTokens';
 import {
   type ClipCutLegacyStep,
   type ClipCutSubStage,
+  getClipCutSubStageLabel,
   normalizeClipCutSubStage,
   resolveClipCutSmartLandingStage,
   resolveClipCutStageAvailability,
@@ -805,8 +806,8 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
       {
         id: 'setup' as const,
         num: '1',
-        mobileLabel: 'Siapkan Video',
-        label: 'Visual · Siapkan Video',
+        mobileLabel: getClipCutSubStageLabel('setup', { compact: true }),
+        label: getClipCutSubStageLabel('setup'),
         unlocked: true,
         completed: stageAvailability.results && effectiveStep !== 'setup',
         active: effectiveStep === 'setup',
@@ -815,16 +816,18 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
       {
         id: 'results' as const,
         num: '2',
-        mobileLabel: renderableVideosCount > 0 ? `Hasil (${renderableVideosCount})` : 'Hasil & Render',
-        label:
-          renderableVideosCount > 0
-            ? `Selesai · Hasil & Render (${renderableVideosCount})`
-            : 'Selesai · Hasil & Render',
+        mobileLabel: getClipCutSubStageLabel('results', {
+          compact: true,
+          readyCount: renderableVideosCount,
+        }),
+        label: getClipCutSubStageLabel('results', {
+          readyCount: renderableVideosCount,
+        }),
         unlocked: stageAvailability.results,
         completed: effectiveStep === 'editor',
         active: effectiveStep === 'results' || effectiveStep === 'editor',
         hint: stageAvailability.results
-          ? 'Pantau progres render, putar, edit manual, dan unduh MP4'
+          ? 'Selesai: pantau progres render, putar, unduh MP4, salin caption, atau buat variasi'
           : 'Unggah footage & rakit video di tahap Siapkan Video terlebih dahulu',
       },
     ];

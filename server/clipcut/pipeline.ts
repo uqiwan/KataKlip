@@ -68,6 +68,15 @@ import {
   type PreflightMediaClip,
 } from "../../shared/clipcutBlueprintSync.ts";
 import {
+  computeSwapBias,
+  emptySwapLearningState,
+  recordSwapLearningEvent,
+  sanitizeSwapLearningState,
+  type SwapLearningState,
+} from "../../shared/swapLearning.ts";
+import type { SlotVerifierSlotInput } from "../../shared/slotVerifier.ts";
+import { runServerSlotVerifier } from "./services/slot_verifier.ts";
+import {
   analyzeSourceVideoPeakEventsWithGemini,
   analyzeVideoStoryboardWithGemini,
   computeTextEmbeddingsWithGemini,
@@ -269,9 +278,14 @@ interface ScoredCandidate {
   skor_keselarasan?: SlotAlignmentAudit;
   segmen_subtype?: string | null;
   struktur_asli?: SlotAlignmentAudit["struktur_asli"];
+  /** QC verifier vision per slot (metadata saja, tidak memblokir render). */
+  qc_verifier_status?: string;
+  qc_verifier_skor?: number | null;
+  qc_verifier_alasan?: string;
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
+const SWAP_LEARNING_FILENAME = "swap_learning.json";
 const HOOK_LEDGER_FILENAME = "hook_ledger.json";
 
 interface HookLedgerEntry {
@@ -426,6 +440,94 @@ export function loadManualSwapFeedbackRules(folderAbs: string): ManualSwapFeedba
   return out.slice(-60);
 }
 
+/**
+ * Pembelajaran swap manual (Gelombang 3): state pola struktur/bagian/aksi
+ * dari swap pengguna, disimpan di `_cache/swap_learning.json` (dibaca juga
+ * dari cache bersama kampanye seperti manual_feedback). Biasnya kecil,
+ * ter-cap, dan hanya untuk kandidat lolos syarat keras — lihat
+ * shared/swapLearning.ts. State kosong = perilaku lama persis.
+ */
+export function loadSwapLearningState(folderAbs: string): SwapLearningState {
+  const paths = [path.join(folderAbs, "_cache", SWAP_LEARNING_FILENAME)];
+  const parentCache = path.join(resolveCampaignSharedCacheDir(folderAbs), SWAP_LEARNING_FILENAME);
+  if (!paths.includes(parentCache)) paths.push(parentCache);
+  let merged = emptySwapLearningState();
+  for (const fp of paths) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const parsed = sanitizeSwapLearningState(JSON.parse(fs.readFileSync(fp, "utf8")));
+      const known = new Set(merged.events.map((e) => e.id));
+      merged = {
+        version: 1,
+        enabled: merged.enabled && parsed.enabled,
+        events: [...merged.events, ...parsed.events.filter((e) => !known.has(e.id))],
+      };
+    } catch {
+      // abaikan file pembelajaran swap yang rusak
+    }
+  }
+  return sanitizeSwapLearningState(merged);
+}
+
+export function recordSwapLearningFromManualSwap(
+  folderAbs: string,
+  input: {
+    anchor_type?: string | null;
+    segmen_nama?: string | null;
+    segmen_subtype?: string | null;
+    struktur_nama?: string | null;
+    peran_alur?: string | null;
+    preferred_parts?: string[];
+    preferred_actions?: string[];
+    preferred_tags?: string[];
+    preferred_shot_type?: string | null;
+    preferred_video_file?: string;
+    rejected_parts?: string[];
+    rejected_actions?: string[];
+    rejected_tags?: string[];
+    rejected_shot_type?: string | null;
+    rejected_video_file?: string;
+    rejected_event_label?: string;
+  }
+): SwapLearningState | null {
+  try {
+    const current = loadSwapLearningState(folderAbs);
+    const next = recordSwapLearningEvent(current, {
+      pattern: {
+        anchor: input.anchor_type ?? null,
+        segmentName: input.segmen_nama ?? null,
+        segmentSubtype: input.segmen_subtype ?? null,
+        structureName: input.struktur_nama ?? null,
+        peranAlur: input.peran_alur ?? null,
+      },
+      preferred: {
+        parts: input.preferred_parts,
+        actions: input.preferred_actions,
+        tags: input.preferred_tags,
+        shotType: input.preferred_shot_type ?? null,
+        videoFile: input.preferred_video_file ?? null,
+      },
+      rejected: {
+        parts: input.rejected_parts,
+        actions: input.rejected_actions,
+        tags: [
+          ...(input.rejected_tags || []),
+          ...(input.rejected_event_label ? [input.rejected_event_label] : []),
+        ],
+        shotType: input.rejected_shot_type ?? null,
+        videoFile: input.rejected_video_file ?? null,
+      },
+    });
+    if (next === current) return null;
+    const cacheDir = path.join(folderAbs, "_cache");
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(path.join(cacheDir, SWAP_LEARNING_FILENAME), JSON.stringify(next, null, 2), "utf8");
+    return next;
+  } catch {
+    return null;
+  }
+}
+
 export function recordManualSwapFeedback(
   folderAbs: string,
   input: {
@@ -439,6 +541,18 @@ export function recordManualSwapFeedback(
     preferred_video_file?: string;
     preferred_tags?: string[];
     preferred_shot_type?: string | null;
+    // Pola struktur/bagian/aksi untuk pembelajaran swap (opsional; pemanggil
+    // lama tanpa field ini tetap tercatat dengan pola peran/tag/shot/file).
+    anchor_type?: string | null;
+    segmen_nama?: string | null;
+    segmen_subtype?: string | null;
+    struktur_nama?: string | null;
+    preferred_parts?: string[];
+    preferred_actions?: string[];
+    rejected_parts?: string[];
+    rejected_actions?: string[];
+    rejected_tags?: string[];
+    rejected_shot_type?: string | null;
   }
 ): ManualSwapFeedbackRule | null {
   const clauseKeywords = extractFeedbackKeywords(input.clause_text);
@@ -462,6 +576,27 @@ export function recordManualSwapFeedback(
     ...(input.preferred_shot_type ? { preferred_shot_type: input.preferred_shot_type } : {}),
     weight: 1.0,
   };
+
+  // Pembelajaran swap berpola struktur/bagian/aksi (aditif terhadap rule
+  // manual_feedback lama; kegagalannya tidak menggagalkan pencatatan rule).
+  recordSwapLearningFromManualSwap(folderAbs, {
+    anchor_type: input.anchor_type ?? null,
+    segmen_nama: input.segmen_nama ?? null,
+    segmen_subtype: input.segmen_subtype ?? null,
+    struktur_nama: input.struktur_nama ?? null,
+    peran_alur: input.peran_alur ?? null,
+    preferred_parts: input.preferred_parts,
+    preferred_actions: input.preferred_actions,
+    preferred_tags: input.preferred_tags,
+    preferred_shot_type: input.preferred_shot_type ?? null,
+    preferred_video_file: input.preferred_video_file,
+    rejected_parts: input.rejected_parts,
+    rejected_actions: input.rejected_actions,
+    rejected_tags: input.rejected_tags,
+    rejected_shot_type: input.rejected_shot_type ?? null,
+    rejected_video_file: input.rejected_video_file,
+    rejected_event_label: input.rejected_event_label,
+  });
 
   const cacheDir = path.join(folderAbs, "_cache");
   try {
@@ -2099,6 +2234,8 @@ export function pilihKlipGlobalOptimal(params: {
   semanticSimMatrix?: number[][] | null;
   directorBonuses?: Map<string, number> | null;
   manualFeedbackRules?: ManualSwapFeedbackRule[] | null;
+  /** Pembelajaran swap berpola struktur/bagian/aksi; kosong/nonaktif = tanpa bias. */
+  swapLearning?: SwapLearningState | null;
   videoFiles?: string[];
   productName?: string | null;
   durAudio?: number;
@@ -2244,6 +2381,42 @@ export function pilihKlipGlobalOptimal(params: {
             Math.max(-2, scored.skor_detail.total + fb.delta).toFixed(4)
           );
           if (fb.reason) scored.alasan = `${scored.alasan} [${fb.reason}]`;
+        }
+      }
+      // Bias pembelajaran swap: kecil, ter-cap, dan tepat 0 untuk kandidat
+      // yang gagal syarat keras pada slot anchor ketat (gate tetap menang;
+      // beam juga menyingkirkan kandidat gagal selama ada yang lolos).
+      const swapLearning = params.swapLearning;
+      if (swapLearning && swapLearning.enabled && swapLearning.events.length > 0) {
+        const swapBias = computeSwapBias(swapLearning, {
+          pattern: {
+            anchor: scored.anchor_type || null,
+            segmentName: slotInfo.segmen_nama || null,
+            segmentSubtype:
+              scored.segmen_subtype || slotInfo.segmen_subtype || null,
+            structureName:
+              scored.struktur_asli?.nama_struktur ||
+              slotInfo.struktur_asli?.nama_struktur ||
+              null,
+            peranAlur: slotInfo.peran_alur ? String(slotInfo.peran_alur) : null,
+          },
+          candidate: {
+            parts: u.visible_parts || [],
+            actions: u.visible_actions || [],
+            tags: [...(u.visual_tags || []), ...(u.tags_visual || [])],
+            shotType: u.jenis_bidikan,
+            videoFile: videoFiles[u.video]
+              ? path.basename(videoFiles[u.video])
+              : null,
+          },
+          hardGatePass: scored.hard_gate_pass ?? null,
+          strict: Boolean(scored.anchor_type && scored.anchor_type !== "PENDUKUNG"),
+        });
+        if (swapBias !== 0) {
+          scored.skor_detail.total = Number(
+            Math.max(-2, scored.skor_detail.total + swapBias).toFixed(4)
+          );
+          scored.alasan = `${scored.alasan} [bias swap ${swapBias > 0 ? "+" : ""}${swapBias.toFixed(3)}]`;
         }
       }
       if (priorSig) {
@@ -3379,6 +3552,7 @@ async function jalankanPipelineInternal(params: {
   }
 
   const manualFeedbackRules = loadManualSwapFeedbackRules(folderAbs);
+  const swapLearningState = loadSwapLearningState(folderAbs);
   const productCacheHint = { nama_produk: infoProyek.nama_produk };
   const hookLedgerUsed = loadCrossScriptHookLedger(folderAbs, productCacheHint);
   const currentVideoId = path.basename(folderAbs);
@@ -3400,6 +3574,7 @@ async function jalankanPipelineInternal(params: {
     virtualPunchInEnabled,
     semanticSimMatrix,
     manualFeedbackRules,
+    swapLearning: swapLearningState,
     videoFiles: videoSah,
     productName: infoProyek.nama_produk,
     durAudio,
@@ -3507,6 +3682,7 @@ async function jalankanPipelineInternal(params: {
         semanticSimMatrix,
         directorBonuses,
         manualFeedbackRules,
+        swapLearning: swapLearningState,
         videoFiles: videoSah,
         productName: infoProyek.nama_produk,
         durAudio,
@@ -3948,6 +4124,102 @@ async function jalankanPipelineInternal(params: {
     ])
   ).sort((a, b) => a - b);
 
+  // Verifier vision per slot (opsional, ter-cache, tidak memblokir):
+  // menilai frame awal/tengah/akhir klip terpilih terhadap narasi +
+  // panduan visual tahap 4 + struktur slot. Default MATI; aktif hanya bila
+  // KATAKLIP_SLOT_VERIFIER=1. Hasil masuk metadata QC qc_verifier_slot;
+  // verifier tidak menukar klip dan kegagalannya tidak menggagalkan render.
+  const tSlotVerifier0 = Date.now();
+  const slotVerifierInputs: SlotVerifierSlotInput[] = slots.map((slotInfo: any, i: number) => {
+    const picked: any = pilihan[i] || {};
+    const mulai = Math.max(0, Number(picked.mulai || 0));
+    const panjang = Math.max(0.2, Number(picked.panjang || 0.8));
+    const frameAt = (position: "awal" | "tengah" | "akhir", frac: number) => ({
+      position,
+      videoId: picked.video ?? null,
+      videoFile: videoSah[picked.video] ? path.basename(videoSah[picked.video]) : null,
+      sourceSha256: picked.source_sha256 || null,
+      timestampSec: Number((mulai + panjang * frac).toFixed(3)),
+    });
+    return {
+      slotIndex: i,
+      narration: String(slotInfo.teks_asli || ""),
+      visualDirection:
+        slotInfo.visual_contract?.visualDirection ||
+        slotInfo.visual_contract?.required_visual_proof ||
+        slotInfo.arahan_visual ||
+        slotInfo.visual_metaphor ||
+        null,
+      structure: {
+        anchor: picked.anchor_type || slotInfo.anchor_type || null,
+        segmentName: slotInfo.segmen_nama || null,
+        segmentSubtype: picked.segmen_subtype || slotInfo.segmen_subtype || null,
+        structureName:
+          picked.struktur_asli?.nama_struktur ||
+          slotInfo.struktur_asli?.nama_struktur ||
+          null,
+        peranAlur: slotInfo.peran_alur || null,
+      },
+      requiredParts: slotInfo.visual_contract?.required_parts || [],
+      requiredActions: slotInfo.visual_contract?.required_actions || [],
+      frames: [frameAt("awal", 0.12), frameAt("tengah", 0.5), frameAt("akhir", 0.88)],
+    };
+  });
+  const qcVerifierSlot = await runServerSlotVerifier({
+    slots: slotVerifierInputs,
+    folderCache,
+    frameProvider: async (slotInput) => {
+      const picked: any = pilihan[slotInput.slotIndex] || {};
+      const videoPath = videoSah[picked.video] || "";
+      if (!videoPath) return null;
+      const stripOut = path.join(
+        folderCache,
+        `_slot_verifier_${slotInput.slotIndex}_${Date.now()}.jpg`
+      );
+      try {
+        const strip = await generateTimelineSlotsContactStrip({
+          slots: [
+            {
+              slotIdx: slotInput.slotIndex,
+              videoPath,
+              timestampSec: slotInput.frames[1]?.timestampSec || 0,
+              timestampsSec: slotInput.frames.map((f) => f.timestampSec || 0),
+            },
+          ],
+          outJpgPath: stripOut,
+        });
+        if (!strip?.base64) return null;
+        return [
+          {
+            positions: ["awal", "tengah", "akhir"] as Array<"awal" | "tengah" | "akhir">,
+            mimeType: "image/jpeg",
+            dataBase64: strip.base64,
+          },
+        ];
+      } finally {
+        try {
+          fs.rmSync(stripOut, { force: true });
+        } catch {
+          // abaikan kegagalan bersih-bersih strip verifier
+        }
+      }
+    },
+  }).catch(() => null);
+  benchmark.recordStage("verify_slot_vision", Date.now() - tSlotVerifier0, {
+    aktif: qcVerifierSlot?.aktif ?? false,
+    panggilan_vision: qcVerifierSlot?.statistik.panggilan_vision ?? 0,
+    dari_cache: qcVerifierSlot?.statistik.dari_cache ?? 0,
+  });
+  if (qcVerifierSlot) {
+    qcVerifierSlot.slot.forEach((result) => {
+      const picked: any = pilihan[result.slot_index];
+      if (!picked) return;
+      picked.qc_verifier_status = result.status;
+      picked.qc_verifier_skor = result.skor;
+      picked.qc_verifier_alasan = result.alasan;
+    });
+  }
+
   const rencana = susunRencana({
     infoProyek,
     cfg,
@@ -3973,6 +4245,7 @@ async function jalankanPipelineInternal(params: {
           }
         : {}),
       qc_coverage_pra_render: qcCoveragePraRender,
+      ...(qcVerifierSlot ? { qc_verifier_slot: qcVerifierSlot } : {}),
       stt_confidence_high: slots.every((s) => s.stt_confidence_high !== false),
       wajib_dua_kategori: isStrictDualMode || hasExplicitDualRoles,
       demo_tersedia: demoVideoIds.length,

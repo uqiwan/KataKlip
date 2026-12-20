@@ -131,6 +131,16 @@ const slotGantiSchema = z.object({
   preferred_video_file: z.string().nullable().optional(),
   preferred_tags: z.array(z.string()).nullable().optional(),
   preferred_shot_type: z.string().nullable().optional(),
+  anchor_type: z.string().nullable().optional(),
+  segmen_nama: z.string().nullable().optional(),
+  segmen_subtype: z.string().nullable().optional(),
+  struktur_nama: z.string().nullable().optional(),
+  preferred_parts: z.array(z.string()).nullable().optional(),
+  preferred_actions: z.array(z.string()).nullable().optional(),
+  rejected_parts: z.array(z.string()).nullable().optional(),
+  rejected_actions: z.array(z.string()).nullable().optional(),
+  rejected_tags: z.array(z.string()).nullable().optional(),
+  rejected_shot_type: z.string().nullable().optional(),
 });
 
 const slotWaktuSchema = z.object({
@@ -1002,6 +1012,16 @@ export function createEditorMediaRouter(): Router {
           preferred_video_file: body.preferred_video_file ?? prefSrc?.file,
           preferred_tags: body.preferred_tags ?? undefined,
           preferred_shot_type: body.preferred_shot_type ?? undefined,
+          anchor_type: body.anchor_type ?? prevSlot?.anchor_type ?? null,
+          segmen_nama: body.segmen_nama ?? prevSlot?.segmen_nama ?? null,
+          segmen_subtype: body.segmen_subtype ?? prevSlot?.segmen_subtype ?? null,
+          struktur_nama: body.struktur_nama ?? prevSlot?.struktur_asli?.nama_struktur ?? null,
+          preferred_parts: body.preferred_parts ?? undefined,
+          preferred_actions: body.preferred_actions ?? undefined,
+          rejected_parts: body.rejected_parts ?? undefined,
+          rejected_actions: body.rejected_actions ?? undefined,
+          rejected_tags: body.rejected_tags ?? undefined,
+          rejected_shot_type: body.rejected_shot_type ?? undefined,
         });
         return validasiSinkronDanAlur(rencana);
       });

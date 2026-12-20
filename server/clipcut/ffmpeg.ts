@@ -1809,7 +1809,14 @@ export function daftarSemuaBgm(folderProyek: string, cfg: KonfigurasiData): stri
   return hasil;
 }
 
-let cachedCaps: FfmpegCapabilities | null = null;
+/** Kapabilitas tambahan lokal (filter scale GPU) tanpa mengubah tipe bersama. */
+export interface FfmpegCapabilitiesExt extends FfmpegCapabilities {
+  hasScaleVt: boolean;
+  hasScaleCuda: boolean;
+  hasScaleVaapi: boolean;
+}
+
+let cachedCaps: FfmpegCapabilitiesExt | null = null;
 
 export function markHardwareEncoderUnavailable(
   codec: "videotoolbox" | "nvenc" | "vaapi" = "videotoolbox"
@@ -1828,7 +1835,7 @@ export function markVideoToolboxUnavailable(): void {
   markHardwareEncoderUnavailable("videotoolbox");
 }
 
-export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilities> {
+export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilitiesExt> {
   if (cachedCaps) return cachedCaps;
   const ffmpegBin = resolveMediaBinary("ffmpeg");
   let encOut = "";
@@ -1948,6 +1955,9 @@ export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilities> {
     hasLibrsvg: dmxOut.includes("svg_pipe") || dmxOut.includes("librsvg"),
     hasAfftdn: fltOut.includes("afftdn"),
     hasSignalstats: fltOut.includes("signalstats"),
+    hasScaleVt: /\bscale_vt\b/.test(fltOut),
+    hasScaleCuda: /\bscale_cuda\b/.test(fltOut),
+    hasScaleVaapi: /\bscale_vaapi\b/.test(fltOut),
   };
   return cachedCaps;
 }
@@ -2156,6 +2166,142 @@ export async function pilihEncoderVideo(
   }
 
   return buildLibx264EncoderConfig(cfg, activeWorkers);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware decode + scale GPU terjaga (Gelombang 3)
+//
+// Decode GPU (-hwaccel) dan scale GPU (scale_vt/scale_cuda/scale_vaapi)
+// HANYA dipakai bila encoder hardware memang terpilih DAN graf filter
+// potongan sederhana (scale/crop statis). Graf kompleks — overlay ASS/
+// drawtext, blur, PiP/split, boomerang, tonemap HDR, crop animasi, eq warna,
+// transisi — tetap CPU persis seperti sebelumnya, karena filter-filter itu
+// tidak punya padanan GPU yang setara di semua platform dan memaksakannya
+// berisiko mengubah tampilan. Bitrate/preset encoder final tidak berubah.
+//
+// Bila proses GPU gagal, pemanggil mengulang potongan yang sama dengan
+// decode/filter CPU (encoder hardware yang sama); kegagalan dicatat di sini
+// agar potongan berikutnya tidak mencoba GPU lagi dalam proses yang sama.
+// Kill-switch: KATAKLIP_HWACCEL=0.
+// ---------------------------------------------------------------------------
+
+export type HwCodec = "videotoolbox" | "nvenc" | "vaapi";
+
+export function hwaccelDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_HWACCEL || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+const hwaccelDecodeGagal = new Set<HwCodec>();
+
+export function markHwaccelDecodeUnavailable(codec: HwCodec): void {
+  hwaccelDecodeGagal.add(codec);
+}
+
+export function isHwaccelDecodeUnavailable(codec: HwCodec): boolean {
+  return hwaccelDecodeGagal.has(codec);
+}
+
+/** Argumen input decode GPU (sebelum -i). Kosong bila kill-switch aktif. */
+export function bangunArgumenDecodeHwaccel(
+  codec: HwCodec | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  if (!codec || hwaccelDinonaktifkanDariEnv(env)) return [];
+  switch (codec) {
+    case "videotoolbox":
+      return ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"];
+    case "nvenc":
+      return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"];
+    case "vaapi":
+      return [
+        "-vaapi_device",
+        "/dev/dri/renderD128",
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "/dev/dri/renderD128",
+        "-hwaccel_output_format",
+        "vaapi",
+      ];
+  }
+}
+
+export function namaFilterScaleGpu(codec: HwCodec): string {
+  return codec === "videotoolbox"
+    ? "scale_vt"
+    : codec === "nvenc"
+      ? "scale_cuda"
+      : "scale_vaapi";
+}
+
+export interface KeputusanHwaccelPotongan {
+  pakai: boolean;
+  alasan: string;
+  /** Argumen input decode GPU; kosong bila CPU. */
+  inputArgs: string[];
+  /** Nama filter scale GPU bila pakai, selain itu null. */
+  filterScale: string | null;
+}
+
+/**
+ * Keputusan murni (dapat diuji unit tanpa GPU): bolehkah potongan ini
+ * memakai decode + scale GPU? Semua syarat harus lolos; satu saja gagal
+ * berarti jalur CPU lama yang sudah teruji.
+ */
+export function putuskanHwaccelPotongan(params: {
+  hwCodec: HwCodec | null | undefined;
+  isHardware: boolean;
+  env?: Record<string, string | undefined>;
+  /** Overlay (ASS/drawtext/CTA/progress) dibakar di potongan ini. */
+  adaOverlay: boolean;
+  hdr: boolean;
+  blur: boolean;
+  pipAtauSplit: boolean;
+  boomerang: boolean;
+  /** Crop animasi/eq warna/transisi/minterpolate/whip dsb. */
+  grafKompleks: boolean;
+  codecSumber: string;
+  bitDepth: number;
+  pixFmt: string;
+  /** Filter scale GPU tersedia di build ffmpeg ini (undefined = belum tahu, anggap ada; kegagalan proses jatuh ke fallback CPU). */
+  filterScaleTersedia?: boolean;
+  /** Decode GPU codec ini sudah pernah gagal dalam proses ini. */
+  decodePernahGagal?: boolean;
+}): KeputusanHwaccelPotongan {
+  const cpu = (alasan: string): KeputusanHwaccelPotongan => ({
+    pakai: false,
+    alasan,
+    inputArgs: [],
+    filterScale: null,
+  });
+  if (!params.isHardware || !params.hwCodec) return cpu("encoder_cpu");
+  if (hwaccelDinonaktifkanDariEnv(params.env ?? process.env)) return cpu("kill_switch_env");
+  if (params.decodePernahGagal ?? isHwaccelDecodeUnavailable(params.hwCodec)) {
+    return cpu("decode_gpu_pernah_gagal");
+  }
+  if (params.adaOverlay) return cpu("overlay_di_potongan");
+  if (params.hdr) return cpu("hdr_tonemap_cpu");
+  if (params.blur) return cpu("blur_cpu");
+  if (params.pipAtauSplit) return cpu("pip_split_cpu");
+  if (params.boomerang) return cpu("boomerang_cpu");
+  if (params.grafKompleks) return cpu("graf_kompleks_cpu");
+  const codec = String(params.codecSumber || "").toLowerCase();
+  if (codec !== "h264" && codec !== "hevc") return cpu(`codec_sumber_${codec || "tak_dikenal"}`);
+  if (params.bitDepth > 8) return cpu("bit_depth_di_atas_8");
+  const pix = String(params.pixFmt || "").toLowerCase();
+  if (pix && pix !== "yuv420p" && pix !== "yuvj420p" && pix !== "nv12") {
+    return cpu(`pix_fmt_${pix}`);
+  }
+  if (params.filterScaleTersedia === false) return cpu("filter_scale_gpu_tidak_ada");
+  return {
+    pakai: true,
+    alasan: "graf_sederhana_scale_crop",
+    inputArgs: bangunArgumenDecodeHwaccel(params.hwCodec, params.env ?? process.env),
+    filterScale: namaFilterScaleGpu(params.hwCodec),
+  };
 }
 
 export function jalankanPerintahBuffer(

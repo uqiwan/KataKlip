@@ -101,6 +101,8 @@ import {
   type UnifiedBeamSlotMeta,
   type VisualRequirementContract,
 } from '../../shared/clipcutEditorialBrain';
+import { computeSwapBias } from '../../shared/swapLearning';
+import { loadSwapLearningState } from '../services/swapLearningStore';
 
 const MANUAL_FEEDBACK_STORAGE_KEY = 'clipcut_manual_feedback_v1';
 
@@ -1245,6 +1247,8 @@ export function buildLocalRencanaForVideo(params: {
   const productBrandTokens = normalizeLocalProductTokens(campaign.nama_produk || campaign.title);
   const properBrandTokens = extractBrandProperTokens(campaign.nama_produk || campaign.title);
   const manualFeedbackRules = loadLocalManualSwapFeedback();
+  // Pembelajaran swap berpola struktur/bagian/aksi; kosong/nonaktif = bias 0.
+  const swapLearningState = loadSwapLearningState();
   const totalUniqueSourceDuration = videoSumber.reduce((acc, v) => acc + Math.max(0, Number(v.durasi || 0)), 0);
   let footageShortageReuse = false;
   // Pool kandidat per segmen tahap 4 untuk QC coverage pra-render final.
@@ -2157,6 +2161,27 @@ export function buildLocalRencanaForVideo(params: {
             sc += Math.round(fbRes.delta * 140);
           }
         }
+        if (swapLearningState.enabled && swapLearningState.events.length > 0) {
+          const swapBias = computeSwapBias(swapLearningState, {
+            pattern: {
+              anchor: slotContract.anchorType || null,
+              segmentName: slotContract.originalSegmentName || null,
+              segmentSubtype: slotContract.segmentSubtype || null,
+              structureName: slotContract.structureName || null,
+              peranAlur: role,
+            },
+            candidate: {
+              parts: subEv?.visible_parts || [],
+              actions: subEv?.visible_actions || [],
+              tags: unitTags,
+              shotType: unit.shotType,
+              videoFile: src.file,
+            },
+            hardGatePass: contractEval.hardGate.pass,
+            strict: contractEval.hardGate.strict,
+          });
+          if (swapBias !== 0) sc += Math.round(swapBias * 140);
+        }
 
         if (rerollOptions?.seed) {
           const priorSig = rerollPriorMap.get(i);
@@ -3040,6 +3065,27 @@ export function buildLocalRencanaForVideo(params: {
           if (fbManual.delta !== 0) {
             sc += Math.round(fbManual.delta * 135);
           }
+        }
+        if (swapLearningState.enabled && swapLearningState.events.length > 0) {
+          const swapBias = computeSwapBias(swapLearningState, {
+            pattern: {
+              anchor: fbContract.anchorType || null,
+              segmentName: fbContract.originalSegmentName || null,
+              segmentSubtype: fbContract.segmentSubtype || null,
+              structureName: fbContract.structureName || null,
+              peranAlur: role,
+            },
+            candidate: {
+              parts: ev?.visible_parts || entry?.visible_parts || [],
+              actions: ev?.visible_actions || entry?.visible_actions || [],
+              tags: fbTags,
+              shotType: unit.shotType,
+              videoFile: src.file,
+            },
+            hardGatePass: fbContractEval.hardGate.pass,
+            strict: fbContractEval.hardGate.strict,
+          });
+          if (swapBias !== 0) sc += Math.round(swapBias * 135);
         }
 
         if (isHookFb) {
@@ -4400,6 +4446,7 @@ export function generateLocalKandidatRanked(
   const prevSlot = slotIdx > 0 ? slots[slotIdx - 1] : null;
   const nextSlot = slotIdx + 1 < slots.length ? slots[slotIdx + 1] : null;
   const productBrandTokens = normalizeLocalProductTokens(rencana.produk?.nama_produk);
+  const swapLearningState = loadSwapLearningState();
 
   const properBrandTokens = extractBrandProperTokens(rencana.produk?.nama_produk);
   const slotClause = classifyClauseIllustration(slotTextLower, slotRole, slot?.arahan_visual || '');
@@ -4707,6 +4754,29 @@ export function generateLocalKandidatRanked(
         score -= 160;
       } else if (!isBadCand && gateEvalRanked.hardGate.pass) {
         score += Math.round(gateEvalRanked.score * 40);
+      }
+      // Bias swap kecil hanya di antara kandidat lolos gate (gagal gate = 0,
+      // jauh di bawah penalti gate -160 di atas).
+      if (!isBadCand && swapLearningState.enabled && swapLearningState.events.length > 0) {
+        const swapBias = computeSwapBias(swapLearningState, {
+          pattern: {
+            anchor: slotContractRanked.anchorType || null,
+            segmentName: slotContractRanked.originalSegmentName || null,
+            segmentSubtype: slotContractRanked.segmentSubtype || null,
+            structureName: slotContractRanked.structureName || null,
+            peranAlur: slot?.peran_alur || slotRole,
+          },
+          candidate: {
+            parts: matchedEv?.visible_parts || entry?.visible_parts || [],
+            actions: matchedEv?.visible_actions || entry?.visible_actions || [],
+            tags: [...(matchedEv?.visual_tags || []), ...(entry?.visual_tags || [])],
+            shotType,
+            videoFile: src.file,
+          },
+          hardGatePass: gateEvalRanked.hardGate.pass,
+          strict: gateEvalRanked.hardGate.strict,
+        });
+        if (swapBias !== 0) score += Math.round(swapBias * 60);
       }
 
       scored.push({

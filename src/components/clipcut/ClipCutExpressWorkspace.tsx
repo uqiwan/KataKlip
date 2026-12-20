@@ -835,25 +835,62 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     try {
       setStage('analyzing');
       setStagePct(5);
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const rel = (file as any).webkitRelativePath || file.name;
-        setStageMessage(`Mengunggah video (${i + 1}/${files.length}): ${file.name}`);
-        await clipcutApi.uploadSmartFile(
-          campaign.id,
-          batchId,
-          file,
-          rel,
-          true,
-          effectiveAiVision,
-          (filePct) => {
-            const overall = Math.round(((i + filePct / 100) / files.length) * 55);
-            setStagePct(Math.max(5, Math.min(58, overall)));
-          },
-          forcedBucket,
-          true
+      // Unggah paralel maks 2 file: progres per file diagregasi ke persen
+      // tahap yang sama; error pertama menghentikan pengambilan file baru
+      // (file yang sedang berjalan dibiarkan selesai, lalu error dilempar).
+      const progresPerFile = new Array<number>(files.length).fill(0);
+      const namaAktif = new Set<string>();
+      let selesaiCount = 0;
+      let nextIdx = 0;
+      let uploadError: any = null;
+      const segarkanProgresUpload = () => {
+        const totalPersen = progresPerFile.reduce((acc, p) => acc + p, 0);
+        const overall = Math.round((totalPersen / 100 / files.length) * 55);
+        setStagePct(Math.max(5, Math.min(58, overall)));
+        const aktif = [...namaAktif].join(', ');
+        setStageMessage(
+          `Mengunggah video (${selesaiCount}/${files.length} selesai)` +
+            (aktif ? `: ${aktif}` : '')
         );
-      }
+      };
+      segarkanProgresUpload();
+      const workerUpload = async () => {
+        while (!uploadError) {
+          const i = nextIdx++;
+          if (i >= files.length) break;
+          const file = files[i];
+          const rel = (file as any).webkitRelativePath || file.name;
+          namaAktif.add(file.name);
+          segarkanProgresUpload();
+          try {
+            await clipcutApi.uploadSmartFile(
+              campaign.id,
+              batchId,
+              file,
+              rel,
+              true,
+              effectiveAiVision,
+              (filePct) => {
+                progresPerFile[i] = Math.max(0, Math.min(100, filePct));
+                segarkanProgresUpload();
+              },
+              forcedBucket,
+              true
+            );
+            progresPerFile[i] = 100;
+            selesaiCount++;
+          } catch (err: any) {
+            if (!uploadError) uploadError = err;
+          } finally {
+            namaAktif.delete(file.name);
+            segarkanProgresUpload();
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(2, files.length) }, () => workerUpload())
+      );
+      if (uploadError) throw uploadError;
 
       setStage('analyzing');
       setStageMessage(
@@ -1365,8 +1402,12 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       {/* Main Card: Pola Footage & Unggah Klip */}
       <SectionCard title="Unggah Footage Video">
         <div className="space-y-4">
-          {/* Clean 2-Button Pattern Segmented Toggle */}
-          <div className="space-y-1.5" data-testid="clipcut-phase-pattern-select">
+          {/* Pola footage: keputusan lanjutan, bawaan sistem dipakai */}
+          <details className="group" data-testid="clipcut-pattern-advanced">
+            <summary className="cursor-pointer text-[11px] font-bold text-slate-500 dark:text-zinc-400 hover:text-[#0F1E45] dark:hover:text-white list-none">
+              Lanjutan: pola footage ({shootingMode === 'single_per_video' ? '1 Klip / Video' : 'Demo + Detail'})
+            </summary>
+          <div className="space-y-1.5 mt-2" data-testid="clipcut-phase-pattern-select">
             <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800" role="radiogroup" aria-label="Pola Video Produk">
               <button
                 type="button"
@@ -1423,6 +1464,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
               </div>
             )}
           </div>
+          </details>
 
           {/* Reuse Product Footage Banner (Batch 2+ without re-upload) */}
           {relatedProductClips.length > 0 && (

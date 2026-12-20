@@ -3,11 +3,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  FOLDER_SFX_DEFAULT,
   FOLDER_UTAMA,
   buatKonfigurasiDefault,
   terapkanPresetGayaEdit,
 } from "./config.ts";
-import { pruneCacheDirectoryLru } from "./utils/content_cache.ts";
+import {
+  cacheFinalDinonaktifkanDariEnv,
+  computeFileContentSha256,
+  hapusHasilCacheFinal,
+  hitungKunciCacheFinal,
+  pathFileCacheFinal,
+  pruneCacheDirectoryLru,
+  simpanHasilCacheFinal,
+} from "./utils/content_cache.ts";
 import {
   buildEditingTelemetry,
   computeVisualCutBoundaries,
@@ -35,15 +44,19 @@ import {
   buildLibx264EncoderConfig,
   buatSfx,
   cariBgm,
+  cariSfx,
   deteksiInfoVideo,
   deteksiKapabilitasFfmpeg,
   durasiFile,
   ensureNormalizedSourceForRender,
+  hwaccelDinonaktifkanDariEnv,
   jalankanPerintah,
   jalankanPerintahDenganProgress,
   kumpulkanSfxTransisi,
   markHardwareEncoderUnavailable,
+  markHwaccelDecodeUnavailable,
   pilihEncoderVideo,
+  putuskanHwaccelPotongan,
   siapkanSfxOverlay,
   siapkanSfxStorytelling,
   ukurLoudnessEbur128,
@@ -2525,7 +2538,8 @@ export type JalurRender =
   | "satu_encode"
   | "lama_overlay_final"
   | "lama_cta_ekor"
-  | "copy_tanpa_overlay";
+  | "copy_tanpa_overlay"
+  | "cache_final";
 
 export function pilihJalurRender(params: {
   adaOverlayFinal: boolean;
@@ -2871,6 +2885,8 @@ function kunciCachePotongan(params: {
   overlayKey?: string | null;
   /** Identitas encoder final (tanpa threads) untuk jalur satu-encode. */
   encoderKey?: string | null;
+  /** Mode decode/scale GPU (codec + kill-switch) untuk jalur non-satu-encode. */
+  hwaccelKey?: string | null;
 }): string {
   const st = fs.existsSync(params.videoPath) ? fs.statSync(params.videoPath) : null;
   const isHook =
@@ -2948,6 +2964,7 @@ function kunciCachePotongan(params: {
     // Hanya diisi jalur satu-encode agar kunci cache jalur lama tidak berubah.
     ...(params.overlayKey ? { ov: params.overlayKey } : {}),
     ...(params.encoderKey ? { enc: params.encoderKey } : {}),
+    ...(params.hwaccelKey ? { hw: params.hwaccelKey } : {}),
   });
   return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 24);
 }
@@ -3340,19 +3357,50 @@ async function renderPotongan(params: {
       ? flt.replace(/format=yuv420p(\[vout\])?$/i, "format=nv12,hwupload$1")
       : flt;
 
+  // buildArgs(encoder, pakaiHwaccel): pakaiHwaccel hanya true pada percobaan
+  // pertama graf sederhana. Urutan fallback per potongan:
+  //   GPU decode/scale -> CPU decode/filter (encoder hardware sama,
+  //   bitrate/preset sama) -> libx264 CPU (bila encoder hardware gagal).
   const runEncodeWithFallback = async (
-    buildArgs: (encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>) => string[]
+    buildArgs: (
+      encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>,
+      pakaiHwaccel: boolean
+    ) => string[],
+    hwaccelCodec?: "videotoolbox" | "nvenc" | "vaapi" | null
   ) => {
     try {
-      await jalankanPerintah("ffmpeg", buildArgs(enc));
+      await jalankanPerintah("ffmpeg", buildArgs(enc, Boolean(hwaccelCodec)));
+      return;
     } catch (err) {
+      if (hwaccelCodec) {
+        // Decode/scale GPU gagal: jangan tandai encoder tidak tersedia,
+        // cukup matikan hwaccel untuk sisa proses dan ulang potongan ini CPU.
+        markHwaccelDecodeUnavailable(hwaccelCodec);
+        console.warn(
+          `[edl] Hwaccel ${hwaccelCodec} gagal pada potongan ${slotIdx}, fallback CPU per potongan:`,
+          (err as Error)?.message || err
+        );
+        try {
+          await jalankanPerintah("ffmpeg", buildArgs(enc, false));
+          return;
+        } catch (cpuErr) {
+          if (!enc.useVideoToolbox && !enc.isHardware) throw cpuErr;
+          markHardwareEncoderUnavailable(enc.hwCodec || "videotoolbox");
+          const swBase = buildLibx264EncoderConfig(cfg, activeWorkers);
+          const swEnc = isIntermediate
+            ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
+            : swBase;
+          await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
+          return;
+        }
+      }
       if (!enc.useVideoToolbox && !enc.isHardware) throw err;
       markHardwareEncoderUnavailable(enc.hwCodec || "videotoolbox");
       const swBase = buildLibx264EncoderConfig(cfg, activeWorkers);
       const swEnc = isIntermediate
         ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
         : swBase;
-      await jalankanPerintah("ffmpeg", buildArgs(swEnc));
+      await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
     }
   };
 
@@ -3856,6 +3904,10 @@ async function renderPotongan(params: {
   if (colorFilter) cropChainParts.push(colorFilter.replace(/^,/, ""));
   if (transFilter) cropChainParts.push(transFilter.replace(/^,/, ""));
   cropChainParts.push("setsar=1", "format=yuv420p");
+  // Crop animasi (zoom/pan/punch/whip) memakai ekspresi waktu: graf kompleks,
+  // tidak eligible decode/scale GPU.
+  const grafCropAnimasi =
+    isWhipSlide || cropChainParts.some((p) => p.includes("min(t/") || p.includes("lt(t"));
 
   if (useBoomerang) {
     const filterBoomCrop =
@@ -3888,41 +3940,91 @@ async function renderPotongan(params: {
   ];
   const vf = vfParts.join(",");
 
-  await runEncodeWithFallback((e) =>
-    overlaySeg
-      ? [
-          "-y",
-          ...e.hwaccelInputArgs,
-          "-ss",
-          effMulaiSumber.toFixed(3),
-          "-i",
-          fileVideo,
-          ...overlayInputArgs(),
-          "-an",
-          "-filter_complex",
-          grafDenganOverlay(`[0:v]${vf}[vout]`, e),
-          "-map",
-          "[vout]",
-          "-frames:v",
-          String(jumlahFrame),
-          ...e.videoCodecArgs,
-          outPath,
-        ]
-      : [
-          "-y",
-          ...e.hwaccelInputArgs,
-          "-ss",
-          effMulaiSumber.toFixed(3),
-          "-i",
-          fileVideo,
-          "-an",
-          "-vf",
-          adaptFilterForEncoder(vf, e),
-          "-frames:v",
-          String(jumlahFrame),
-          ...e.videoCodecArgs,
-          outPath,
-        ]
+  // Decode + scale GPU hanya untuk graf sederhana tanpa overlay di potongan
+  // ini (jalur lama intermediate / copy tanpa overlay). Satu-encode dengan
+  // overlay, HDR, warna, transisi, crop animasi, dan slowmo interpolasi
+  // tetap CPU. Kegagalan proses GPU jatuh ke CPU per potongan di
+  // runEncodeWithFallback dengan encoder/bitrate yang sama.
+  const slowmoSederhana = slowmo === "" || /^setpts=PTS[/\*][\d.]+,$/.test(slowmo);
+  const keputusanHw = putuskanHwaccelPotongan({
+    hwCodec: enc.hwCodec ?? null,
+    isHardware: Boolean(enc.isHardware),
+    adaOverlay: Boolean(overlaySeg),
+    hdr: Boolean(hdrPrefix) || Boolean(infoVideo.is_hdr),
+    blur: false,
+    pipAtauSplit: false,
+    boomerang: false,
+    grafKompleks:
+      grafCropAnimasi || Boolean(colorFilter) || Boolean(transFilter) || !slowmoSederhana,
+    codecSumber: String(
+      (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+    ),
+    bitDepth: Number(infoVideo.bit_depth || 8),
+    pixFmt: String(infoVideo.pix_fmt || ""),
+    filterScaleTersedia:
+      enc.hwCodec === "videotoolbox"
+        ? caps.hasScaleVt
+        : enc.hwCodec === "nvenc"
+          ? caps.hasScaleCuda
+          : enc.hwCodec === "vaapi"
+            ? caps.hasScaleVaapi
+            : undefined,
+  });
+  const bangunVfGpu = (): string => {
+    // Dimensi "cover" yang sama seperti scale force_original_aspect_ratio=
+    // increase pada jalur CPU, dihitung dari dimensi sumber yang terdeteksi.
+    const iw = Math.max(2, Number(infoVideo.lebar || scaleW));
+    const ih = Math.max(2, Number(infoVideo.tinggi || scaleH));
+    const faktorCover = Math.max(scaleW / iw, scaleH / ih);
+    const coverW = Math.max(scaleW, Math.ceil((iw * faktorCover) / 2) * 2);
+    const coverH = Math.max(scaleH, Math.ceil((ih * faktorCover) / 2) * 2);
+    return [
+      `${slowmo}fps=${cfg.fps}`,
+      `${keputusanHw.filterScale}=${coverW}:${coverH}`,
+      "hwdownload",
+      "format=nv12",
+      // Sisa rantai CPU yang sama (crop statis, setsar, format akhir).
+      ...cropChainParts.slice(1),
+    ].join(",");
+  };
+
+  await runEncodeWithFallback(
+    (e, pakaiHwaccel) =>
+      overlaySeg
+        ? [
+            "-y",
+            ...e.hwaccelInputArgs,
+            "-ss",
+            effMulaiSumber.toFixed(3),
+            "-i",
+            fileVideo,
+            ...overlayInputArgs(),
+            "-an",
+            "-filter_complex",
+            grafDenganOverlay(`[0:v]${vf}[vout]`, e),
+            "-map",
+            "[vout]",
+            "-frames:v",
+            String(jumlahFrame),
+            ...e.videoCodecArgs,
+            outPath,
+          ]
+        : [
+            "-y",
+            ...(pakaiHwaccel ? keputusanHw.inputArgs : e.hwaccelInputArgs),
+            "-ss",
+            effMulaiSumber.toFixed(3),
+            "-i",
+            fileVideo,
+            "-an",
+            "-vf",
+            adaptFilterForEncoder(pakaiHwaccel ? bangunVfGpu() : vf, e),
+            "-frames:v",
+            String(jumlahFrame),
+            ...e.videoCodecArgs,
+            outPath,
+          ],
+    keputusanHw.pakai ? enc.hwCodec ?? null : null
   );
   } catch (segErr: any) {
     // Pada jalur satu-encode, kegagalan tidak boleh ditelan filter aman
@@ -4169,6 +4271,209 @@ function computeSafeSubConcurrency(requestedWorkers: number): number {
   return Math.max(2, req);
 }
 
+function resolveFinalCacheDir(folderProyek: string): string {
+  const folderAbs = path.resolve(folderProyek);
+  const parent = path.dirname(folderAbs);
+  if (path.basename(parent) === "videos") {
+    return path.join(path.dirname(parent), "_shared_cache", "final");
+  }
+  return path.join(folderAbs, "_cache", "final");
+}
+
+/** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
+const VERSI_RENDER_CACHE_FINAL = "g3-1";
+
+/**
+ * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
+ * bila cache dimatikan (cfg/env) atau aset wajib hilang — render biasa tetap
+ * berjalan dan akan melaporkan error asetnya sendiri.
+ */
+async function hitungKunciCacheFinalRender(params: {
+  rencana: Rencana;
+  folderProyek: string;
+  cfg: KonfigurasiData;
+  overlayInfo: OverlayInfo;
+  namaProyek: string;
+  bgmOverride?: string | null;
+  paksaLama?: boolean;
+  skipTwoPassLoudnorm?: boolean;
+}): Promise<{ kunci: string; cacheDir: string; encoderLabel: string } | null> {
+  const { rencana, folderProyek, cfg, overlayInfo, namaProyek } = params;
+  if (!cfg.gunakan_cache || cacheFinalDinonaktifkanDariEnv()) return null;
+  const cacheDir = resolveFinalCacheDir(folderProyek);
+  const enc = await pilihEncoderVideo(cfg, 1);
+
+  const gantiPathAset = new Map<string, string>();
+  const hashPerPath = new Map<string, string>();
+  const hashAsetFile = (rawPath: string): string => {
+    const abs = path.resolve(rawPath);
+    let h = hashPerPath.get(abs);
+    if (!h) {
+      h = computeFileContentSha256(abs, cacheDir);
+      hashPerPath.set(abs, h);
+    }
+    gantiPathAset.set(rawPath, `sha256:${h}`);
+    gantiPathAset.set(abs, `sha256:${h}`);
+    return h;
+  };
+
+  // Footage slot wajib ada; kandidat PiP/video sumber boleh hilang (render
+  // melewatinya), jadi ketiadaannya dicatat sebagai penanda eksplisit.
+  const hashFootage = new Set<string>();
+  for (const s of rencana.slot) {
+    if (!fs.existsSync(path.resolve(s.video_path))) return null;
+    hashFootage.add(hashAsetFile(s.video_path));
+    for (const alt of s.kandidat_alternatif || []) {
+      if (alt.video_path && fs.existsSync(path.resolve(alt.video_path))) {
+        hashFootage.add(hashAsetFile(alt.video_path));
+      } else if (alt.video_path) {
+        gantiPathAset.set(alt.video_path, `missing:${path.basename(alt.video_path)}`);
+        gantiPathAset.set(
+          path.resolve(alt.video_path),
+          `missing:${path.basename(alt.video_path)}`
+        );
+      }
+    }
+  }
+  for (const v of rencana.video_sumber || []) {
+    if (v.path && fs.existsSync(path.resolve(v.path))) {
+      hashFootage.add(hashAsetFile(v.path));
+    } else if (v.path) {
+      gantiPathAset.set(v.path, `missing:${path.basename(v.path)}`);
+      gantiPathAset.set(path.resolve(v.path), `missing:${path.basename(v.path)}`);
+    }
+  }
+
+  if (!fs.existsSync(path.resolve(rencana.audio))) return null;
+  const hashAudio = hashAsetFile(rencana.audio);
+
+  // BGM ter-resolve persis seperti jalur render di bawah.
+  let bgmPath =
+    cfg.bgm_aktif === false
+      ? null
+      : params.bgmOverride ||
+        overlayInfo.bgm_file ||
+        cariBgm(folderProyek, cfg, null, {
+          seed: cfg.anti_duplikat_seed || namaProyek,
+        });
+  if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
+  const hashBgm = bgmPath ? hashAsetFile(bgmPath) : null;
+  if (overlayInfo.bgm_file && !bgmPath) {
+    gantiPathAset.set(overlayInfo.bgm_file, "missing:bgm");
+  }
+
+  // SFX yang benar-benar dipakai mix audio (hanya bila aktif). File yang
+  // belum ada akan dibuat deterministik saat render; run berikutnya hash-nya
+  // ikut dan kunci stabil sesudah itu.
+  const hashSfx: Record<string, string | null> = {};
+  const hashSfxTransisi: string[] = [];
+  if (cfg.sfx_aktif !== false) {
+    for (const nama of [
+      "sfx_awal",
+      "sfx_ketik",
+      "sfx_ting",
+      "sfx_hook_pop",
+      "sfx_cta_whoosh",
+      "sfx_cta_click",
+      "sfx_cta_sparkle",
+      "sfx_riser",
+      "sfx_sub_drop",
+    ]) {
+      const p = cariSfx(nama, folderProyek, FOLDER_UTAMA);
+      hashSfx[nama] = p ? hashAsetFile(p) : null;
+    }
+    const terlihat = new Set<string>();
+    for (const dir of [folderProyek, FOLDER_SFX_DEFAULT, FOLDER_UTAMA]) {
+      if (!dir || !fs.existsSync(dir)) continue;
+      for (const nama of fs.readdirSync(dir).sort()) {
+        const low = nama.toLowerCase();
+        if (!low.startsWith("sfx_transisi")) continue;
+        if (![".wav", ".mp3", ".m4a"].includes(path.extname(low))) continue;
+        if (terlihat.has(low)) continue;
+        terlihat.add(low);
+        hashSfxTransisi.push(hashAsetFile(path.join(dir, nama)));
+      }
+    }
+  }
+
+  const envSatuEncode = String(process.env.KATAKLIP_RENDER_SATU_ENCODE || "")
+    .trim()
+    .toLowerCase();
+  // Jumlah worker adaptif (RAM/CPU) hanya membagi thread encoder; tidak
+  // mengubah kualitas/tampilan, jadi tidak boleh membatalkan cache final.
+  const rencanaUntukKunci = {
+    ...rencana,
+    pengaturan: { ...(rencana.pengaturan || {}) },
+  };
+  delete rencanaUntukKunci.pengaturan.jumlah_worker_render;
+  const cfgUntukKunci = { ...cfg } as Record<string, unknown>;
+  delete cfgUntukKunci.jumlah_worker_render;
+
+  const kunci = hitungKunciCacheFinal({
+    versiRender: VERSI_RENDER_CACHE_FINAL,
+    rencana: rencanaUntukKunci,
+    cfg: cfgUntukKunci,
+    hashAset: {
+      audio_vo: hashAudio,
+      bgm: hashBgm,
+      footage: [...hashFootage].sort(),
+      sfx: Object.entries(hashSfx).map(([k, v]) => `${k}=${v || "missing"}`),
+      sfx_transisi: hashSfxTransisi,
+    },
+    gantiPathAset,
+    encoderArgs: enc.videoCodecArgs,
+    hwCodec: enc.hwCodec ?? null,
+    opsiRender: {
+      lebar: cfg.lebar,
+      tinggi: cfg.tinggi,
+      fps: cfg.fps,
+      preset_kualitas: cfg.render_quality_preset || "",
+      paksa_lama: Boolean(params.paksaLama),
+      skip_two_pass_loudnorm: Boolean(params.skipTwoPassLoudnorm),
+      env_satu_encode: envSatuEncode,
+      hwaccel_env: hwaccelDinonaktifkanDariEnv() ? "cpu" : "auto",
+    },
+  });
+  return { kunci, cacheDir, encoderLabel: enc.label };
+}
+
+/** Validasi file cache final utuh sebelum dipakai; gagal = render biasa. */
+async function validasiFileCacheFinal(
+  fileCache: string,
+  cfg: KonfigurasiData,
+  durTotalVideo: number,
+  targetTotalFrames: number
+): Promise<boolean> {
+  try {
+    if (!fs.existsSync(fileCache) || fs.statSync(fileCache).size < 1024) return false;
+    const [info, dur] = await Promise.all([
+      deteksiInfoVideo(fileCache),
+      durasiFile(fileCache).catch(() => 0),
+    ]);
+    if (!info || info.lebar !== cfg.lebar || info.tinggi !== cfg.tinggi) return false;
+    if (!(dur >= 0.1) || Math.abs(dur - durTotalVideo) > 0.4) return false;
+    const { stdout } = await jalankanPerintah("ffprobe", [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=nb_frames",
+      "-of",
+      "json",
+      fileCache,
+    ]);
+    const nbFrames = Number(JSON.parse(stdout || "{}")?.streams?.[0]?.nb_frames || 0);
+    const toleransiFrame = Math.max(2, Math.round(cfg.fps * 0.1));
+    if (nbFrames > 0 && Math.abs(nbFrames - targetTotalFrames) > toleransiFrame) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function rakitDariRencana(
   params: Parameters<typeof rakitDariRencanaInternal>[0]
 ): ReturnType<typeof rakitDariRencanaInternal> {
@@ -4199,6 +4504,8 @@ async function rakitDariRencanaInternal(params: {
   phaseTimingsMs: Record<string, number>;
   jalurRender: JalurRender;
   fallbackAlasan: string | null;
+  cacheFinalHit: boolean;
+  cacheFinalKey: string | null;
 }> {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
   const phaseTimingsMs: Record<string, number> = {};
@@ -4239,6 +4546,87 @@ async function rakitDariRencanaInternal(params: {
     Math.ceil((durTotalTarget - 1e-6) * cfg.fps)
   );
   const durTotalVideo = Number((targetTotalFrames / cfg.fps).toFixed(6));
+
+  // Cache render final: rencana+aset+preset+overlay+encoder identik ->
+  // salin hasil akhir, lewati seluruh encode. Kegagalan apa pun di sini
+  // (kunci, validasi, salin) jatuh ke render biasa.
+  let cacheFinal: { kunci: string; cacheDir: string; encoderLabel: string } | null =
+    null;
+  const tCacheFinal0 = Date.now();
+  try {
+    cacheFinal = await hitungKunciCacheFinalRender({
+      rencana,
+      folderProyek,
+      cfg,
+      overlayInfo,
+      namaProyek,
+      bgmOverride,
+      paksaLama: params.paksaLama,
+      skipTwoPassLoudnorm: params.skipTwoPassLoudnorm,
+    });
+  } catch (cacheErr) {
+    console.warn(
+      "[edl] Kunci cache final gagal dihitung, render biasa:",
+      (cacheErr as Error)?.message || cacheErr
+    );
+    cacheFinal = null;
+  }
+  if (cacheFinal) {
+    const fileCache = pathFileCacheFinal(cacheFinal.cacheDir, cacheFinal.kunci);
+    if (fs.existsSync(fileCache)) {
+      const valid = await validasiFileCacheFinal(
+        fileCache,
+        cfg,
+        durTotalVideo,
+        targetTotalFrames
+      );
+      if (valid) {
+        try {
+          emitProg(0.5, "Hasil render identik ditemukan di cache final...");
+          fs.copyFileSync(fileCache, tmpOutputAbs);
+          try {
+            fs.renameSync(tmpOutputAbs, outputAbs);
+          } catch {
+            fs.copyFileSync(tmpOutputAbs, outputAbs);
+            try {
+              fs.unlinkSync(tmpOutputAbs);
+            } catch {
+              // ignore temp cleanup error
+            }
+          }
+          phaseTimingsMs.cache_final = Math.max(0, Date.now() - tCacheFinal0);
+          emitProg(1, "Video akhir selesai (cache final)");
+          return {
+            outputPath: outputAbs,
+            cacheHit: slots.length,
+            totalPotongan: slots.length,
+            encodePasses: 0,
+            fastCopyAssembly: true,
+            phaseTimingsMs,
+            jalurRender: "cache_final",
+            fallbackAlasan: null,
+            cacheFinalHit: true,
+            cacheFinalKey: cacheFinal.kunci,
+          };
+        } catch (copyErr) {
+          console.warn(
+            "[edl] Salin cache final gagal, render biasa:",
+            (copyErr as Error)?.message || copyErr
+          );
+          try {
+            if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        console.warn("[edl] File cache final tidak valid, dibuang dan render biasa.");
+        hapusHasilCacheFinal(cacheFinal.cacheDir, cacheFinal.kunci);
+      }
+    }
+    phaseTimingsMs.cache_final = Math.max(0, Date.now() - tCacheFinal0);
+    phaseMarkMs = Date.now();
+  }
 
   const allowJlCut = slots.every((s) => s.stt_confidence_high !== false);
   const visualBounds = computeVisualCutBoundaries(slots, durTotalVideo, { allowJlCut });
@@ -4672,6 +5060,11 @@ async function rakitDariRencanaInternal(params: {
             (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
           overlayKey: satuEncode ? overlaySpecs[shotPos]?.kunci || "" : null,
           encoderKey: satuEncode ? encoderKeySatuEncode : null,
+          // Hasil scale GPU/CPU bisa beda tipis: bedakan kunci cache-nya.
+          hwaccelKey:
+            !satuEncode && enc.isHardware && enc.hwCodec
+              ? `${enc.hwCodec}:${hwaccelDinonaktifkanDariEnv() ? "cpu" : "gpu"}`
+              : null,
           manualZoom: s.manual_zoom ?? 1,
           manualPanX: s.manual_pan_x ?? 0.5,
           manualPanY: s.manual_pan_y ?? 0.5,
@@ -5522,6 +5915,29 @@ async function rakitDariRencanaInternal(params: {
       });
     }
 
+    // Simpan salinan ke cache final untuk render identik berikutnya.
+    if (cacheFinal) {
+      const tersimpan = simpanHasilCacheFinal(
+        cacheFinal.cacheDir,
+        cacheFinal.kunci,
+        outputAbs,
+        {
+          lebar: cfg.lebar,
+          tinggi: cfg.tinggi,
+          fps: cfg.fps,
+          durasi_detik: durTotalVideo,
+          preset: cfg.render_quality_preset || "",
+          encoder: cacheFinal.encoderLabel,
+        }
+      );
+      if (tersimpan) {
+        pruneCacheDirectoryLru(cacheFinal.cacheDir, {
+          maxBytes: 2 * 1024 * 1024 * 1024,
+          extensions: [".mp4"],
+        });
+      }
+    }
+
     markPhase("rakit_final_qc");
     emitProg(1, "Video akhir selesai disatukan");
     return {
@@ -5533,6 +5949,8 @@ async function rakitDariRencanaInternal(params: {
       phaseTimingsMs,
       jalurRender,
       fallbackAlasan: null,
+      cacheFinalHit: false,
+      cacheFinalKey: cacheFinal?.kunci ?? null,
     };
   } catch (rakitErr: any) {
     // Fallback otomatis: jalur satu-encode gagal di titik mana pun ->
@@ -5604,7 +6022,7 @@ export async function eksporPreviewCepat(
     cache_hit: res.cacheHit,
     total_potongan: res.totalPotongan,
     resolusi: "360x640",
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x jalur=${res.jalurRender}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x jalur=${res.jalurRender} cache_final=${res.cacheFinalHit ? "hit" : "miss"}`,
   };
 }
 
@@ -5636,6 +6054,8 @@ export async function eksporFinal(
   phase_timings_ms?: Record<string, number>;
   render_path?: JalurRender;
   render_fallback_reason?: string | null;
+  cache_final_hit?: boolean;
+  cache_final_key?: string | null;
 }> {
   const t0 = Date.now();
   const cfgFinal = cfgDariRencana(rencana);
@@ -5698,6 +6118,8 @@ export async function eksporFinal(
   (rencana.ringkasan as Record<string, unknown>).render_jalur = res.jalurRender;
   (rencana.ringkasan as Record<string, unknown>).encode_passes = res.encodePasses;
   (rencana.ringkasan as Record<string, unknown>).render_fallback_alasan = res.fallbackAlasan;
+  (rencana.ringkasan as Record<string, unknown>).render_cache_final_hit = res.cacheFinalHit;
+  (rencana.ringkasan as Record<string, unknown>).render_cache_final_key = res.cacheFinalKey;
   rencana.ringkasan.post_render_qc = postQc.report;
   rencana.ringkasan.editing_telemetry = buildEditingTelemetry(
     rencana.slot,
@@ -5734,12 +6156,14 @@ export async function eksporFinal(
     total_potongan: res.totalPotongan,
     loudness,
     resolusi: `${cfgFinal.lebar}x${cfgFinal.tinggi}`,
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0} jalur=${res.jalurRender}${res.fallbackAlasan ? " fallback=1" : ""}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0} jalur=${res.jalurRender} cache_final=${res.cacheFinalHit ? "hit" : "miss"}${res.fallbackAlasan ? " fallback=1" : ""}`,
     post_render_qc: postQc.report,
     encode_passes: res.encodePasses,
     fast_copy_assembly: res.fastCopyAssembly,
     render_path: res.jalurRender,
     render_fallback_reason: res.fallbackAlasan,
+    cache_final_hit: res.cacheFinalHit,
+    cache_final_key: res.cacheFinalKey,
     phase_timings_ms: {
       ...res.phaseTimingsMs,
       qc_loudness: Math.max(0, Date.now() - tQc0),

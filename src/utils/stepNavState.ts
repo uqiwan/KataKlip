@@ -187,6 +187,32 @@ export type ClipCutSubStage = 'setup' | 'results' | 'editor';
 export type ClipCutLegacyStep = 'setup' | 'results' | 'express' | 'bank' | 'videos' | 'editor';
 
 /**
+ * Label sub-tahap tahap Visual & Render. Sub-tahap hasil ('results') adalah
+ * tujuan akhir alur, jadi labelnya selalu memuat kata "Selesai" — termasuk
+ * label ringkas untuk layar sempit — agar terbaca sebagai tahap selesai,
+ * bukan sekadar daftar render. Nilai sub-tahap tersimpan tidak berubah
+ * ('setup' | 'results' | 'editor'), sehingga state proyek lama tetap terbaca.
+ */
+export function getClipCutSubStageLabel(
+  stage: ClipCutSubStage,
+  opts?: { compact?: boolean; readyCount?: number }
+): string {
+  const compact = Boolean(opts?.compact);
+  const readyCount = Math.max(0, Math.floor(opts?.readyCount || 0));
+  switch (stage) {
+    case 'results': {
+      const base = compact ? 'Selesai · Hasil' : 'Selesai · Hasil & Render';
+      return readyCount > 0 ? `${base} (${readyCount})` : base;
+    }
+    case 'editor':
+      return compact ? 'Edit Manual' : 'Edit Manual Video';
+    case 'setup':
+    default:
+      return compact ? 'Siapkan Video' : 'Visual · Siapkan Video';
+  }
+}
+
+/**
  * Normalizes legacy 4-tab ClipCut step identifiers ('express', 'bank', 'videos', 'editor')
  * into the unified 3-sub-stage Step 5 navigation ('setup' | 'results' | 'editor').
  */

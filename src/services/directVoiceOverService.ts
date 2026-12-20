@@ -580,32 +580,65 @@ export async function directGenerateVoiceOver(
     };
   }
 
-  const audioBase64Chunks: string[] = [];
-  let modelUsed = models[0];
-
-  for (let i = 0; i < chunks.length; i++) {
-    if (params.signal?.aborted) {
-      const abortErr = new Error('Permintaan dibatalkan.');
-      abortErr.name = 'AbortError';
-      throw abortErr;
-    }
-
-    const chunkStyle =
-      i === 0
-        ? styleInstruction
-        : `${styleInstruction} Maintain consistent pitch, tempo, and vocal tone seamlessly continuing from the previous segment.`;
-
-    const synthesized = await synthesizeSpeechDirect({
-      text: chunks[i],
-      voiceName: selectedVoice,
-      styleInstruction: chunkStyle,
-      models,
-      apiKey: params.apiKey,
-      signal: params.signal,
-    });
-    audioBase64Chunks.push(synthesized.audioBase64);
-    modelUsed = synthesized.modelUsed;
+  // Paralel maks 2 chunk seperti jalur server; hasil disimpan per indeks
+  // agar urutan gabungan tetap. Error pertama membatalkan chunk lain yang
+  // sedang berjalan lewat AbortController gabungan, lalu error asli
+  // (bukan AbortError saudara) yang dilempar.
+  const audioBase64Chunks: string[] = new Array(chunks.length);
+  const modelPerChunk: string[] = new Array(chunks.length).fill(models[0]);
+  const gabungan = new AbortController();
+  const teruskanAbort = () => gabungan.abort();
+  if (params.signal?.aborted) {
+    gabungan.abort();
+  } else {
+    params.signal?.addEventListener('abort', teruskanAbort, { once: true });
   }
+  let nextIdx = 0;
+  let chunkError: any = null;
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(2, chunks.length) }, async () => {
+        while (!chunkError) {
+          const i = nextIdx++;
+          if (i >= chunks.length) break;
+          if (gabungan.signal.aborted) {
+            if (!chunkError) {
+              const abortErr = new Error('Permintaan dibatalkan.');
+              abortErr.name = 'AbortError';
+              chunkError = abortErr;
+            }
+            break;
+          }
+          const chunkStyle =
+            i === 0
+              ? styleInstruction
+              : `${styleInstruction} Maintain consistent pitch, tempo, and vocal tone seamlessly continuing from the previous segment.`;
+          try {
+            const synthesized = await synthesizeSpeechDirect({
+              text: chunks[i],
+              voiceName: selectedVoice,
+              styleInstruction: chunkStyle,
+              models,
+              apiKey: params.apiKey,
+              signal: gabungan.signal,
+            });
+            audioBase64Chunks[i] = synthesized.audioBase64;
+            modelPerChunk[i] = synthesized.modelUsed;
+          } catch (err: any) {
+            if (!chunkError) {
+              chunkError = err;
+              gabungan.abort();
+            }
+            break;
+          }
+        }
+      })
+    );
+  } finally {
+    params.signal?.removeEventListener('abort', teruskanAbort);
+  }
+  if (chunkError) throw chunkError;
+  const modelUsed = modelPerChunk[chunks.length - 1];
 
   return {
     audioBase64: concatenateWavBase64Strings(audioBase64Chunks, 120),

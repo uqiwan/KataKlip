@@ -108,6 +108,7 @@ import {
   type VisualRequirementContract,
 } from '../../shared/clipcutEditorialBrain';
 import { resolveDirectApiKeys } from './directVoiceOverService';
+import { recordSwapLearning } from './swapLearningStore';
 import {
   buildLocalAutoPairPreview,
   buildLocalRencanaForVideo,
@@ -5792,6 +5793,14 @@ Kembalikan JSON valid:
     preferred_video_file?: string | null;
     preferred_tags?: string[];
     preferred_shot_type?: string | null;
+    // Deskriptor pola pembelajaran swap (opsional; UI lama tanpa field ini
+    // tetap tercatat dari struktur slot + tag/shot/file pilihan).
+    preferred_parts?: string[];
+    preferred_actions?: string[];
+    rejected_parts?: string[];
+    rejected_actions?: string[];
+    rejected_tags?: string[];
+    rejected_shot_type?: string | null;
   }) {
     const rec = await resolveLocalRencanaRecord(payload.proyek);
     if (!rec) throw new Error('Rencana proyek tidak ditemukan.');
@@ -5838,6 +5847,40 @@ Kembalikan JSON valid:
     }
     if (payload.alasan) slot.alasan = payload.alasan;
     if (payload.preferred_shot_type) slot.jenis_bidikan = payload.preferred_shot_type;
+
+    // Pembelajaran swap berpola struktur/bagian/aksi (aditif terhadap
+    // manual_feedback lama; bias kecil ter-cap, gate tetap menang).
+    recordSwapLearning({
+      pattern: {
+        anchor: slot.anchor_type || null,
+        segmentName: slot.segmen_nama || slot.struktur_asli?.nama_segmen || null,
+        segmentSubtype: slot.segmen_subtype || slot.struktur_asli?.subtype || null,
+        structureName: slot.struktur_asli?.nama_struktur || null,
+        peranAlur: payload.peran_alur ?? slot.peran_alur ?? null,
+      },
+      preferred: {
+        // Fallback bagian/aksi = yang dituntut slot ini (audit keselarasan),
+        // agar pola tetap membawa konteks bagian/aksi walau UI belum
+        // mengirim deskriptor kandidat pilihan.
+        parts: payload.preferred_parts || slot.skor_keselarasan?.bagian_cocok || [],
+        actions: payload.preferred_actions || slot.skor_keselarasan?.aksi_cocok || [],
+        tags: payload.preferred_tags || [],
+        shotType: payload.preferred_shot_type ?? slot.jenis_bidikan ?? null,
+        videoFile: payload.preferred_video_file ?? src?.file ?? slot.video_file,
+      },
+      rejected: {
+        parts: payload.rejected_parts || [],
+        actions: payload.rejected_actions || [],
+        tags: [
+          ...(payload.rejected_tags || []),
+          ...(payload.rejected_event_label || prevEventLabel
+            ? [String(payload.rejected_event_label || prevEventLabel)]
+            : []),
+        ],
+        shotType: payload.rejected_shot_type ?? null,
+        videoFile: payload.rejected_video_file ?? prevVideoFile,
+      },
+    });
 
     recordLocalManualSwapFeedback({
       proyek_key: payload.proyek,
