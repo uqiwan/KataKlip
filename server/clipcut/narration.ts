@@ -2033,8 +2033,16 @@ export async function analisisNarasi(params: {
     }
   }
 
-  // Assign 4-Pillar Affiliate Story role & sentence completeness metadata
+  // Assign 4-Pillar Affiliate Story role & sentence completeness metadata.
+  // Blueprint pillar (tahap 4) adalah sumber kebenaran: classifier berbasis
+  // narasi hanya mengisi slot yang belum punya pilar dari blueprint.
   slots.forEach((s, idx) => {
+    if (s.affiliate_pillar) {
+      s.affiliate_pillar_source = s.affiliate_pillar_source || "blueprint";
+      const trimmedTeks = String(s.teks_asli || "").trim();
+      s.sentence_complete = /[.!?]["']?$/.test(trimmedTeks) || Boolean(s.dramatic_pause_after);
+      return;
+    }
     const pillarRes = classifyAffiliateStoryPillar({
       text: String(s.teks_asli || ""),
       roleOrSegment: String(s.segmen_nama || s.peran_alur || ""),
@@ -2045,6 +2053,7 @@ export async function analisisNarasi(params: {
       indexRatio: slots.length > 1 ? idx / (slots.length - 1) : 0,
     });
     s.affiliate_pillar = pillarRes.pillar;
+    s.affiliate_pillar_source = "classifier";
     const trimmedTeks = String(s.teks_asli || "").trim();
     s.sentence_complete = /[.!?]["']?$/.test(trimmedTeks) || Boolean(s.dramatic_pause_after);
   });
@@ -2124,8 +2133,13 @@ export async function analisisNarasi(params: {
   if (slots.length >= 2) {
     const mergedSlots = gabungkanSlotKontinuitasVisual(slots, cfg, silences);
     slots.splice(0, slots.length, ...mergedSlots);
-    // Re-classify 4 Affiliate Pillars cleanly after sentence blocks are finalized
+    // Isi pilar yang masih kosong setelah merge; pilar blueprint tetap dipertahankan.
     slots.forEach((s, idx) => {
+      if (s.affiliate_pillar) {
+        s.affiliate_pillar_source = s.affiliate_pillar_source || "blueprint";
+        s.sentence_complete = /[.!?]["']?$/.test(String(s.teks_asli || "").trim()) || Boolean(s.dramatic_pause_after);
+        return;
+      }
       const pillarRes = classifyAffiliateStoryPillar({
         text: String(s.teks_asli || ""),
         roleOrSegment: String(s.segmen_nama || s.peran_alur || ""),
@@ -2136,6 +2150,7 @@ export async function analisisNarasi(params: {
         indexRatio: slots.length > 1 ? idx / (slots.length - 1) : 0,
       });
       s.affiliate_pillar = pillarRes.pillar;
+      s.affiliate_pillar_source = "classifier";
       s.sentence_complete = /[.!?]["']?$/.test(String(s.teks_asli || "").trim()) || Boolean(s.dramatic_pause_after);
     });
   }

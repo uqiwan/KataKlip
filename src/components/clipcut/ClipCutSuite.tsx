@@ -1167,11 +1167,11 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                   type="button"
                   data-testid="clipcut-switcher-hub-btn"
                   onClick={onOpenProjectHub}
-                  title="Buka Pusat Projek"
+                  title="Buka Pusat Proyek"
                   className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
                 >
                   <FolderKanban className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Pusat Projek</span>
+                  <span className="hidden sm:inline">Pusat Proyek</span>
                 </button>
               )}
 

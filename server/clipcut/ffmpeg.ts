@@ -140,6 +140,30 @@ async function waitForUploadIdle(maxWaitMs = 45_000): Promise<void> {
   }
 }
 
+let activeRenderOps = 0;
+
+/** Tandai pipeline/render final aktif agar pekerjaan latar (proxy/normalisasi) mengalah. */
+export function beginRenderActivity(): () => void {
+  activeRenderOps++;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    activeRenderOps = Math.max(0, activeRenderOps - 1);
+  };
+}
+
+export function isRenderInProgress(): boolean {
+  return activeRenderOps > 0;
+}
+
+async function waitForBackgroundIdle(maxWaitMs = 30 * 60_000): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  while ((isRenderInProgress() || isUploadInProgress()) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 800));
+  }
+}
+
 function isExecutableBinaryFile(candidate: string): boolean {
   try {
     if (!candidate || !fs.existsSync(candidate)) return false;
@@ -4491,6 +4515,9 @@ export function jadwalkanProxyVideoProyek(
     void (async () => {
       for (const vp of unique) {
         if (getSourceProxyPathIfReady(vp, folderProyek)) continue;
+        // Proxy adalah pekerjaan latar: jangan berebut CPU dengan render/upload.
+        await waitForBackgroundIdle();
+        if (getSourceProxyPathIfReady(vp, folderProyek)) continue;
         await ensureSourceVideoProxy(vp, folderProyek).catch(() => null);
       }
     })();
@@ -4673,9 +4700,9 @@ export function jadwalkanNormalisasiSumberProyek(
   if (!unique.length || !folderProyek) return;
   setTimeout(() => {
     void (async () => {
-      await waitForUploadIdle(45_000);
+      await waitForBackgroundIdle();
       for (const vp of unique) {
-        await waitForUploadIdle(45_000);
+        await waitForBackgroundIdle();
         try {
           const info = await deteksiInfoVideo(vp);
           await ensureNormalizedSourceForRender(vp, info, folderProyek, cfg);

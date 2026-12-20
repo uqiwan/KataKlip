@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buatKonfigurasiDefault, terapkanPresetKualitas } from './config.ts';
 import { defaultStudioSettings, normalizeStudioSettings } from './studio_manager.ts';
-import { computeBoundedFfmpegThreads } from './ffmpeg.ts';
+import { buildIntermediateEncoderArgs, buildLibx264EncoderConfig, computeBoundedFfmpegThreads } from './ffmpeg.ts';
 import { buildFastBatchAudioFilter } from './edl.ts';
 import {
   enqueueQueueJobs,
@@ -39,6 +39,22 @@ test('computeBoundedFfmpegThreads membagi thread secara proporsional saat worker
   assert.equal(computeBoundedFfmpegThreads(2, 8), 4);
   assert.equal(computeBoundedFfmpegThreads(3, 8), 2);
   assert.equal(computeBoundedFfmpegThreads(12, 4), 1);
+});
+
+test('encoder libx264 meneruskan pembagian thread worker paralel ke argumen -threads', () => {
+  const cfg = buatKonfigurasiDefault();
+  const threadsOf = (args: string[]) => args[args.indexOf('-threads') + 1];
+  // Satu proses final: 0 = semua core. Worker paralel: thread dibatasi.
+  assert.equal(threadsOf(buildLibx264EncoderConfig(cfg, 1).videoCodecArgs), '0');
+  const parallel = Number(threadsOf(buildLibx264EncoderConfig(cfg, 4).videoCodecArgs));
+  assert.ok(parallel >= 1);
+  assert.equal(
+    threadsOf(buildIntermediateEncoderArgs(buildLibx264EncoderConfig(cfg, 4), cfg, 4)),
+    String(parallel)
+  );
+  // Konfigurasi eksplisit pengguna tetap menang.
+  cfg.ffmpeg_threads = 3;
+  assert.equal(threadsOf(buildLibx264EncoderConfig(cfg, 4).videoCodecArgs), '3');
 });
 
 test('buildFastBatchAudioFilter menggunakan 1-pass dynaudnorm dan alimiter tanpa 2-pass loudnorm', () => {

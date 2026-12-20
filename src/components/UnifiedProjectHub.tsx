@@ -27,7 +27,6 @@ import {
   Pin,
   PinOff,
   Plus,
-  RotateCcw,
   Search,
   Sparkles,
   Trash2,
@@ -107,7 +106,6 @@ export interface UnifiedProjectHubProps {
   onDeleteAffiliates?: (ids: string[]) => void;
   onDeleteCreator?: (id: string) => void;
   onDeleteCreators?: (ids: string[]) => void;
-  onOpenFreshReset?: () => void;
   onOpenClipcutVideo?: (
     campaignId: string,
     videoId: string | null,
@@ -255,7 +253,6 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
   onDeleteAffiliates,
   onDeleteCreator,
   onDeleteCreators,
-  onOpenFreshReset,
   onOpenClipcutVideo,
   onCampaignDeleted,
   onCloseOverlay,
@@ -1815,19 +1812,6 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
               )}
             </button>
           )}
-          {onOpenFreshReset && (
-            <button
-              type="button"
-              data-testid={`${testIdPrefix}-fresh-reset-btn`}
-              onClick={onOpenFreshReset}
-              title="Mulai Fresh / Reset Ruang Kerja"
-              aria-label="Mulai Fresh"
-              className={`h-9 w-9 sm:w-auto sm:px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-            >
-              <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="hidden md:inline">Fresh</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -2558,19 +2542,6 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                 <p className="text-[11px] text-slate-500 dark:text-zinc-400 text-center">
                   Tidak ada proyek draf kosong yang perlu dibersihkan.
                 </p>
-              )}
-              {onOpenFreshReset && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStorageModalOpen(false);
-                    onOpenFreshReset();
-                  }}
-                  className="w-full h-9 px-3 rounded-xl border border-rose-200 dark:border-rose-800/80 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Mulai Fresh / Reset Total</span>
-                </button>
               )}
             </div>
           </div>,

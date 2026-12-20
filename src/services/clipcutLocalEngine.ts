@@ -716,7 +716,8 @@ async function generateLocalStoryBeatSheetWithGemini(params: {
 
 async function computeLocalSemanticMatrices(params: {
   cues: Array<{ text: string }>;
-  segments: Array<{ spoken_dialogue?: string; visual_direction?: string }>;
+  segments: Array<{ spoken_dialogue?: string; visual_direction?: string; segment_name?: string }>;
+  cueSegmentMap?: number[];
   sourceEntries: LocalLedgerRecord[];
   storyBeats?: LocalStoryBeatRow[];
   storyBeatsSource?: 'segments' | 'cues';
@@ -726,7 +727,7 @@ async function computeLocalSemanticMatrices(params: {
   cueSimByKey: Array<Record<string, number>> | null;
   segSimByKey: Array<Record<string, number>> | null;
 }> {
-  const { cues, segments, sourceEntries, storyBeats = [], storyBeatsSource = 'segments' } = params;
+  const { cues, segments, sourceEntries, storyBeats = [], storyBeatsSource = 'segments', cueSegmentMap = [] } = params;
   if (resolveDirectApiKeys().length === 0 || sourceEntries.length === 0) {
     return { cueSim: null, segSim: null, cueSimByKey: null, segSimByKey: null };
   }
@@ -782,13 +783,34 @@ async function computeLocalSemanticMatrices(params: {
   }
 
   const storyByIdx = new Map<number, LocalStoryBeatRow>(storyBeats.map((b) => [b.slot_idx, b]));
+  // Panduan visual tahap 4 harus ikut ke query embedding per cue SRT,
+  // bukan hanya per segmen, agar keselarasan tidak hilang di jalur lokal.
+  const resolveCueSegment = (idx: number) => {
+    if (segments.length === 0) return undefined;
+    let segIdx: number;
+    if (cueSegmentMap.length === cues.length && cueSegmentMap[idx] != null) {
+      segIdx = Number(cueSegmentMap[idx]);
+    } else if (cueSegmentMap.length > 0) {
+      const mappedIdx = Math.min(
+        cueSegmentMap.length - 1,
+        Math.round((idx * (cueSegmentMap.length - 1)) / Math.max(1, cues.length - 1))
+      );
+      segIdx = Number(cueSegmentMap[mappedIdx]) || 0;
+    } else {
+      segIdx = Math.floor((idx / Math.max(1, cues.length)) * segments.length);
+    }
+    return segments[Math.max(0, Math.min(segments.length - 1, segIdx))];
+  };
   const cueTexts = cues.slice(0, 36).map((c, idx) => {
     const sb = storyBeatsSource === 'cues' ? storyByIdx.get(idx) : undefined;
     const vc = sb?.visual_contract;
+    const seg = resolveCueSegment(idx);
     return [
       vc?.required_visual_proof,
       ...(vc?.required_parts || []),
       ...(vc?.required_actions || []),
+      seg?.visual_direction,
+      seg?.segment_name,
       sb?.visual_metaphor,
       c.text,
       sb?.target_mood,
@@ -2179,6 +2201,7 @@ async function ensureRencanaForLocalVideo(
       sourceEntries,
       storyBeats: storyBeatSheet.beats,
       storyBeatsSource: storyBeatSheet.source,
+      cueSegmentMap: video.blueprint?.cue_segment_map || voEntry?.blueprint?.cue_segment_map || [],
     }).catch(() => ({ cueSim: null, segSim: null, cueSimByKey: null, segSimByKey: null }));
     cueSemanticSimMatrix = semMatrices.cueSim;
     segmentSemanticSimMatrix = semMatrices.segSim;

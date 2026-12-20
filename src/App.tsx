@@ -5686,7 +5686,6 @@ export default function App() {
                   savedProducts={savedProducts}
                   onStartNewBatchFromProduct={handleStartNewBatchFromProduct}
                   onDeleteSavedProduct={handleDeleteSavedProduct}
-                  onOpenFreshReset={() => setFreshResetModalOpen(true)}
                 />
               );
             })()}
@@ -5874,8 +5873,6 @@ export default function App() {
               waveNumber={activeWaveMeta.waveNumber}
               scriptCount={scripts.length > 0 ? scripts.length : null}
               onClickProject={openGlobalProjectHub}
-              onClickProduct={openGlobalProjectHub}
-              onClickWave={openGlobalProjectHub}
               onNewWave={() => {
                 const matchedProd =
                   (activeProductId
@@ -6611,7 +6608,6 @@ export default function App() {
               savedProducts={savedProducts}
               onStartNewBatchFromProduct={handleStartNewBatchFromProduct}
               onDeleteSavedProduct={handleDeleteSavedProduct}
-              onOpenFreshReset={() => setFreshResetModalOpen(true)}
             />
           </React.Suspense>
         </ErrorBoundary>

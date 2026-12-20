@@ -367,7 +367,7 @@ const HeaderComponent: React.FC<HeaderProps> = ({
           >
             <span className="flex items-center gap-3 min-w-0">
               <History className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
-              <span className="truncate whitespace-nowrap">Pusat Projek</span>
+              <span className="truncate whitespace-nowrap">Pusat Proyek</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
               {totalHistoryCount > 0 && (

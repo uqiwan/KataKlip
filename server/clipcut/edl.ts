@@ -30,6 +30,7 @@ import {
   type SlotSpeedRampProfile,
 } from "../../shared/clipcutCameraMotion.ts";
 import {
+  beginRenderActivity,
   buildIntermediateEncoderArgs,
   buildLibx264EncoderConfig,
   buatSfx,
@@ -2832,6 +2833,8 @@ async function renderPotongan(params: {
   speedRampAktif?: boolean | null;
   jenisBidikan?: string | null;
   requiresRoiPunchIn?: boolean;
+  /** Jumlah render potongan yang berjalan paralel; membagi thread encoder. */
+  activeWorkers?: number;
 }): Promise<void> {
   const {
     fileVideo,
@@ -2874,6 +2877,7 @@ async function renderPotongan(params: {
     speedRampAktif = null,
     jenisBidikan = null,
     requiresRoiPunchIn = false,
+    activeWorkers = 1,
   } = params;
 
   const rawMz = Number(manualZoom);
@@ -2915,11 +2919,11 @@ async function renderPotongan(params: {
           : focusY;
 
   const caps = await deteksiKapabilitasFfmpeg();
-  const baseEnc = await pilihEncoderVideo(cfg);
+  const baseEnc = await pilihEncoderVideo(cfg, activeWorkers);
   const enc = isIntermediate
     ? {
         ...baseEnc,
-        videoCodecArgs: buildIntermediateEncoderArgs(baseEnc, cfg),
+        videoCodecArgs: buildIntermediateEncoderArgs(baseEnc, cfg, activeWorkers),
       }
     : baseEnc;
   const jumlahFrame = Math.max(1, jumlahFrameOverride ?? Math.round(butuhDetik * cfg.fps));
@@ -3014,9 +3018,9 @@ async function renderPotongan(params: {
     } catch (err) {
       if (!enc.useVideoToolbox && !enc.isHardware) throw err;
       markHardwareEncoderUnavailable(enc.hwCodec || "videotoolbox");
-      const swBase = buildLibx264EncoderConfig(cfg);
+      const swBase = buildLibx264EncoderConfig(cfg, activeWorkers);
       const swEnc = isIntermediate
-        ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg) }
+        ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
         : swBase;
       await jalankanPerintah("ffmpeg", buildArgs(swEnc));
     }
@@ -3041,7 +3045,7 @@ async function renderPotongan(params: {
         : "";
 
   const runSafeSegmentFallback = async () => {
-    const swEnc = buildLibx264EncoderConfig(cfg);
+    const swEnc = buildLibx264EncoderConfig(cfg, activeWorkers);
     const safeVf = [
       `fps=${cfg.fps}`,
       `scale=${cfg.lebar}:${cfg.tinggi}:force_original_aspect_ratio=increase`,
@@ -3739,7 +3743,18 @@ function computeSafeSubConcurrency(requestedWorkers: number): number {
   return Math.max(2, req);
 }
 
-export async function rakitDariRencana(params: {
+export async function rakitDariRencana(
+  params: Parameters<typeof rakitDariRencanaInternal>[0]
+): ReturnType<typeof rakitDariRencanaInternal> {
+  const endRenderActivity = beginRenderActivity();
+  try {
+    return await rakitDariRencanaInternal(params);
+  } finally {
+    endRenderActivity();
+  }
+}
+
+async function rakitDariRencanaInternal(params: {
   rencana: Rencana;
   folderProyek: string;
   cfg: KonfigurasiData;
@@ -3753,8 +3768,16 @@ export async function rakitDariRencana(params: {
   totalPotongan: number;
   encodePasses: number;
   fastCopyAssembly: boolean;
+  phaseTimingsMs: Record<string, number>;
 }> {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
+  const phaseTimingsMs: Record<string, number> = {};
+  let phaseMarkMs = Date.now();
+  const markPhase = (stage: string) => {
+    const now = Date.now();
+    phaseTimingsMs[stage] = Math.max(0, now - phaseMarkMs);
+    phaseMarkMs = now;
+  };
   const namaProyek = rencana.proyek || path.basename(path.resolve(folderProyek));
   const outputAbs = pathOutputProyek(namaProyek, folderProyek, cfg.folder_output, output);
   const outputDir = path.dirname(outputAbs);
@@ -3824,6 +3847,7 @@ export async function rakitDariRencana(params: {
       );
     });
 
+    markPhase("normalisasi_sumber");
     const ctaAssets = overlayInfo.cta_aktif
       ? await renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
       : null;
@@ -3885,7 +3909,8 @@ export async function rakitDariRencana(params: {
     }
 
     const caps = await deteksiKapabilitasFfmpeg();
-    const enc = await pilihEncoderVideo(cfg);
+    // Encode final adalah satu proses: activeWorkers=1 agar memakai semua core.
+    const enc = await pilihEncoderVideo(cfg, 1);
 
     // Group consecutive held sentences (`hold_with_prev`) into single continuous EditorialShots
     // so FFmpeg decodes one uninterrupted source take with zero frame jump/splice across sentence boundaries.
@@ -3956,9 +3981,10 @@ export async function rakitDariRencana(params: {
     let cacheHit = 0;
     let completedSegs = 0;
 
+    const segmentConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
     await jalankanParalelTerbatas(
       editorialShots,
-      computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2)),
+      segmentConcurrency,
       async (shot, shotPos) => {
         const i = shot.firstIdx;
         const s = slots[i];
@@ -4130,6 +4156,7 @@ export async function rakitDariRencana(params: {
               kekuatanZoom: Number(s.kekuatan_zoom || 0),
               outPath: outP,
               cfg,
+              activeWorkers: segmentConcurrency,
               infoVideo: iv,
               transIn,
               efekLayoutAktif,
@@ -4195,6 +4222,7 @@ export async function rakitDariRencana(params: {
       }
     );
 
+    markPhase("render_potongan");
     const fileDaftar = path.join(folderTemp, "daftar.txt");
     fs.writeFileSync(
       fileDaftar,
@@ -4588,6 +4616,7 @@ export async function rakitDariRencana(params: {
       );
     }
 
+    markPhase("audio_mix");
     emitProg(0.56, "Merender video akhir...");
     const cmd: string[] = [
       "-y",
@@ -4880,6 +4909,7 @@ export async function rakitDariRencana(params: {
       });
     }
 
+    markPhase("rakit_final_qc");
     emitProg(1, "Video akhir selesai disatukan");
     return {
       outputPath: outputAbs,
@@ -4887,6 +4917,7 @@ export async function rakitDariRencana(params: {
       totalPotongan: slots.length,
       encodePasses,
       fastCopyAssembly,
+      phaseTimingsMs,
     };
   } finally {
     try {
@@ -4968,6 +4999,7 @@ export async function eksporFinal(
   post_render_qc?: ValidasiResult["post_render_qc"];
   encode_passes?: number;
   fast_copy_assembly?: boolean;
+  phase_timings_ms?: Record<string, number>;
 }> {
   const t0 = Date.now();
   const cfgFinal = cfgDariRencana(rencana);
@@ -4990,6 +5022,7 @@ export async function eksporFinal(
   });
 
   const attempt = Number(options?._postQcAttempt || 0);
+  const tQc0 = Date.now();
   const preRenderVal = validasiSinkronDanAlur(rencana);
   const isFast720p = cfgFinal.render_quality_preset === "cepat_720p";
   onProgress?.(96, "Memeriksa kualitas video hasil render (Auto-QC)...");
@@ -5066,6 +5099,10 @@ export async function eksporFinal(
     post_render_qc: postQc.report,
     encode_passes: res.encodePasses,
     fast_copy_assembly: res.fastCopyAssembly,
+    phase_timings_ms: {
+      ...res.phaseTimingsMs,
+      qc_loudness: Math.max(0, Date.now() - tQc0),
+    },
   };
 }
 

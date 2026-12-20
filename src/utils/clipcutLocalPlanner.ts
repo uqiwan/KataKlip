@@ -1126,8 +1126,11 @@ function buildExpandedLocalUnits(params: {
           return ov > sliceFracLen * 0.14 || (midFrac >= ev.start_frac - 0.03 && midFrac <= ev.end_frac + 0.03);
         });
         if (touchesBad) continue;
+        // Irisan generik yang cukup banyak menumpang event terlabel tidak boleh
+        // bersaing dengan unit event itu sendiri: label generiknya mengencerkan
+        // keselarasan dan jendelanya mulai sebelum aksi yang dimaksud.
         const alreadyCovered = addedWindows.some(
-          ([a, b]) => Math.min(b, wEnd) - Math.max(a, t) > Math.min(wEnd - t, b - a) * 0.55
+          ([a, b]) => Math.min(b, wEnd) - Math.max(a, t) > Math.min(wEnd - t, b - a) * 0.3
         );
         if (alreadyCovered) continue;
         const nearMatch = usableEventsIndexed.find(
@@ -1716,6 +1719,7 @@ export function buildLocalRencanaForVideo(params: {
         allowProductAbsent:
           seg?.must_show_product === false ||
           /\b(masalah|problem|pain)\b/i.test(String(role || '')),
+        clauseIntent: clauseProfile.intent,
       });
 
       const slotCands: BeamSlotCand[] = expandedUnits.map((unit) => {
@@ -1790,6 +1794,12 @@ export function buildLocalRencanaForVideo(params: {
             });
             if (antiHits > 0) sc -= antiHits * 55;
           }
+          // Kontradiksi polaritas adalah sinyal semantik kuat: narasi demo tidak
+          // boleh dijawab visual "sebelum pakai", CTA tidak boleh adegan masalah.
+          if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'problem') sc -= 72;
+          else if (clauseProfile.intent === 'payoff_state' && subEv.polarity === 'problem') sc -= 72;
+          else if (clauseProfile.intent === 'pain_state' && (subEv.polarity === 'process' || subEv.polarity === 'payoff')) sc -= 110;
+          else if (clauseProfile.intent === 'macro_proof' && subEv.polarity === 'problem') sc -= 42;
           if (clauseProfile.intent === 'pain_state' && subEv.polarity === 'problem') sc += 38;
           else if (clauseProfile.intent === 'payoff_state' && subEv.polarity === 'payoff') sc += 32;
           else if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'process') sc += 32;
@@ -1840,6 +1850,7 @@ export function buildLocalRencanaForVideo(params: {
           textBlob: `${subEv?.event_label || ''} ${entry?.visual_summary || ''} ${src.file}`,
           activityPhase: subEv?.activity_phase || null,
           unboxingStage: subEv?.unboxing_stage || null,
+          sceneClass: (subEv as any)?.scene_class || (entry as any)?.scene_class || null,
         });
         sc += Math.round(pillarAlign.score * 115);
 
@@ -1865,7 +1876,9 @@ export function buildLocalRencanaForVideo(params: {
           unboxing_stage_needed: slotPillar === 'solusi_produk' ? 'full_unboxing_sequence' : 'none',
           require_brand_visible: slotPillar === 'solusi_produk' || isSolusiBeat,
         };
+        slotContract.clauseIntent = clauseProfile.intent;
         const contractEval = evaluateContractVisualMatch(slotContract, {
+          polarity: subEv?.polarity || null,
           shotType: unit.shotType,
           role: src.role,
           contentCategory: unitCategory,
@@ -2136,6 +2149,7 @@ export function buildLocalRencanaForVideo(params: {
                 : 'perlu_perbaikan',
           unmatchedVisualGap: !contractEval.meetsContract,
           hardContradiction: Boolean(contradiction.hardReject),
+          polarity: subEv?.polarity || null,
           contractGapHint: contractEval.gapHint || pillarAlign.missingRequirementHint || null,
           contractReason: contractEval.reason || null,
         };
@@ -2184,10 +2198,10 @@ export function buildLocalRencanaForVideo(params: {
     };
 
     beamSelection.chosenPerSlot.forEach((choice, i) => {
-      const picked = choice.candidate;
-      const unit = picked.unit;
-      const src = unit.src;
-      const entry = unit.entry;
+      let picked = choice.candidate;
+      let unit = picked.unit;
+      let src = unit.src;
+      let entry = unit.entry;
       const grp = picked.grp;
       const seg = picked.seg;
       const endSec = picked.endSec;
@@ -2201,9 +2215,9 @@ export function buildLocalRencanaForVideo(params: {
       const narrativeClass = picked.narrativeClass;
       const clauseProfile = picked.clauseProfile;
 
-      const srcTotal = src.durasi;
-      const maxStart = Math.max(0, srcTotal - clipSpan);
-      const existingRanges = usedOffsetsByVideo.get(src.id) || [];
+      let srcTotal = src.durasi;
+      let maxStart = Math.max(0, srcTotal - clipSpan);
+      let existingRanges = usedOffsetsByVideo.get(src.id) || [];
 
       let sumberMulai = Math.max(0, Math.min(maxStart, picked.startSec));
       let usedEmergencyFallback = false;
@@ -2212,22 +2226,47 @@ export function buildLocalRencanaForVideo(params: {
         ([ra, rb]) => !(sumberMulai + clipSpan <= ra - SAFETY_BUFFER_SEC || sumberMulai >= rb + SAFETY_BUFFER_SEC)
       );
       if (collidesCur) {
+        // 1) Tetap di dalam event terpilih: identitas semantik tidak berubah.
         const unitSearchStart = Math.max(0, Math.min(maxStart, unit.startSec));
         const unitSearchEnd = Math.max(unitSearchStart, Math.min(maxStart, unit.endSec - clipSpan));
         const altInUnit = hasCleanWindow(src.id, srcTotal, clipSpan, unitSearchStart, unitSearchEnd);
         if (altInUnit !== null) {
           sumberMulai = altInUnit;
         } else {
-          const altAnywhere = hasCleanWindow(src.id, srcTotal, clipSpan, 0, maxStart);
-          if (altAnywhere !== null) {
-            sumberMulai = altAnywhere;
-          } else if (maxStart > 0.1) {
+          // 2) Keluar event hanya lewat kandidat alternatif yang sudah dinilai
+          // semantik untuk slot ini (urutan skor), bukan jendela bersih pertama
+          // di mana saja dalam file yang bisa tidak membuktikan narasi.
+          let switched = false;
+          for (const alt of scoredMatrix[i] || []) {
+            if (alt.unitId === picked.unitId || alt.isUnusable) continue;
+            const altSrc = alt.unit.src;
+            const altMaxStart = Math.max(0, altSrc.durasi - clipSpan);
+            const altStart = Math.max(0, Math.min(altMaxStart, alt.unit.startSec));
+            const altEnd = Math.max(altStart, Math.min(altMaxStart, alt.unit.endSec - clipSpan));
+            const altWindow = hasCleanWindow(altSrc.id, altSrc.durasi, clipSpan, altStart, altEnd);
+            if (altWindow === null) continue;
+            picked = alt;
+            unit = alt.unit;
+            src = altSrc;
+            entry = alt.unit.entry;
+            srcTotal = src.durasi;
+            maxStart = altMaxStart;
+            existingRanges = usedOffsetsByVideo.get(src.id) || [];
+            sumberMulai = altWindow;
+            switched = true;
+            break;
+          }
+          if (!switched) {
+            // 3) Tidak ada alternatif layak: pertahankan event terpilih dan cari
+            // offset tumpang-tindih paling kecil DI DALAM event itu, daripada
+            // melompat ke bagian file yang tidak selaras.
             usedEmergencyFallback = existingRanges.length > 0;
-            let bestOffset = 0;
+            let bestOffset = sumberMulai;
             let lowestPenalty = Infinity;
-            const step = Math.max(0.25, Math.min(0.6, Math.max(0.2, maxStart) / 10));
-            for (let cand = 0; cand <= maxStart + 0.01; cand += step) {
-              const clamped = Math.min(maxStart, cand);
+            const searchSpan = Math.max(0, unitSearchEnd - unitSearchStart);
+            const step = Math.max(0.15, Math.min(0.45, Math.max(0.15, searchSpan) / 12));
+            for (let cand = unitSearchStart; cand <= unitSearchEnd + 0.01; cand += step) {
+              const clamped = Math.min(unitSearchEnd, cand);
               const candEnd = clamped + clipSpan;
               const ov = existingRanges.reduce(
                 (acc, [ra, rb]) =>
@@ -2242,8 +2281,6 @@ export function buildLocalRencanaForVideo(params: {
               }
             }
             sumberMulai = Number(bestOffset.toFixed(3));
-          } else {
-            usedEmergencyFallback = existingRanges.length > 0;
           }
         }
       }
@@ -3608,7 +3645,13 @@ export function repairLocalRencanaQC(rencana: Rencana): string[] {
 
       const curVidDur = Number(videoMap.get(Number(target.video_id))?.durasi || 0);
       const tDur = Math.max(0.4, Number(target.sumber_durasi || target.durasi || 1.0));
-      for (let off = 0; off + tDur <= curVidDur + 0.01; off += 0.5) {
+      // Cari offset bersih terdekat dari jendela terpilih, bukan dari detik 0:
+      // melompat jauh keluar event membatalkan keselarasan semantik slot.
+      const curOff = Math.max(0, Number(target.sumber_mulai || 0));
+      const offsetCandidates: number[] = [];
+      for (let off = 0; off + tDur <= curVidDur + 0.01; off += 0.25) offsetCandidates.push(off);
+      offsetCandidates.sort((a, b) => Math.abs(a - curOff) - Math.abs(b - curOff));
+      for (const off of offsetCandidates) {
         if (!collides(idx, target.video_id, off, tDur)) {
           target.sumber_mulai = Number(off.toFixed(3));
           target.alasan = `Auto-QC: offset digeser ke ${off.toFixed(1)}s agar tidak berulang.`;

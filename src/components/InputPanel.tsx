@@ -409,9 +409,9 @@ const InputPanelComponent: React.FC<InputPanelProps> = ({
           })}
         </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+      <div className="grid grid-cols-1 gap-3.5 items-start">
         {/* Main Workspace Card (Compact Single Elevation, Fits Initial Viewport) */}
-        <div className={`lg:col-span-8 ${GLOBAL_THEME_SURFACES.card} p-3.5 sm:p-5 interactive-card`}>
+        <div className={`${GLOBAL_THEME_SURFACES.card} p-3.5 sm:p-5 interactive-card`}>
           <div className="space-y-3">
             {/* TAB 1: Foto Produk */}
             {activeTab === 'images' && (
@@ -828,7 +828,9 @@ const InputPanelComponent: React.FC<InputPanelProps> = ({
                 <div className="pt-3.5 space-y-2">
                   <div className="flex items-center gap-2 text-xs">
                     <span className="font-bold text-[#0F1E45] dark:text-white">Catatan Tambahan</span>
-                    <span className="text-slate-400 dark:text-zinc-500">· Opsional</span>
+                    <span className="text-slate-400 dark:text-zinc-500 tabular-nums">
+                      · {hasDescText ? `${textDescription.trim().length} kar.` : 'Opsional'}
+                    </span>
                   </div>
                   <textarea
                     rows={1}
@@ -854,56 +856,6 @@ const InputPanelComponent: React.FC<InputPanelProps> = ({
             )}
           </div>
         </div>
-
-        {/* Desktop Companion Panel: Live Source Summary */}
-        <aside
-          aria-label="Kesiapan sumber"
-          className={`hidden lg:flex lg:col-span-4 flex-col ${GLOBAL_THEME_SURFACES.card} p-5 gap-3`}
-        >
-          <div className="flex items-center gap-2 text-xs font-bold text-[#0F1E45] dark:text-white">
-            <CheckCircle2 className="w-4 h-4 text-blue-600 dark:text-sky-400 shrink-0" />
-            <span>Kesiapan Sumber</span>
-          </div>
-
-          <div className="divide-y divide-slate-100 dark:divide-zinc-800/80 text-xs">
-            <div className="py-2 first:pt-0 flex items-center justify-between gap-2">
-              <span className="text-slate-600 dark:text-zinc-400">Foto Produk</span>
-              <span
-                className={`font-semibold tabular-nums ${
-                  images.length > 0
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-400 dark:text-zinc-500'
-                }`}
-              >
-                {images.length > 0 ? `${images.length} foto` : '—'}
-              </span>
-            </div>
-            <div className="py-2 flex items-center justify-between gap-2">
-              <span className="text-slate-600 dark:text-zinc-400">Tautan Produk</span>
-              <span
-                className={`font-semibold truncate max-w-[140px] ${
-                  hasUrlText
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-400 dark:text-zinc-500'
-                }`}
-              >
-                {hasUrlText ? detectedMarketplace?.platform || 'Siap' : '—'}
-              </span>
-            </div>
-            <div className="py-2 last:pb-0 flex items-center justify-between gap-2">
-              <span className="text-slate-600 dark:text-zinc-400">Catatan Teks</span>
-              <span
-                className={`font-semibold tabular-nums ${
-                  hasDescText
-                    ? 'text-emerald-700 dark:text-emerald-400'
-                    : 'text-slate-400 dark:text-zinc-500'
-                }`}
-              >
-                {hasDescText ? `${textDescription.trim().length} kar.` : '—'}
-              </span>
-            </div>
-          </div>
-        </aside>
       </div>
 
       {bottomSection}

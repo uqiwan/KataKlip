@@ -410,6 +410,8 @@ export interface UnifiedBeamCandidate {
   isPackingHero?: boolean;
   unmatchedVisualGap?: boolean;
   hardContradiction?: boolean;
+  /** Polaritas semantik event: problem | process | payoff | neutral. */
+  polarity?: string | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -425,6 +427,8 @@ export interface UnifiedBeamSlotMeta {
   segmentIndex?: number | null;
   allowBackwardJump?: boolean;
   allowProductAbsent?: boolean;
+  /** Intent ilustrasi klausa slot (pain_state/demonstration/payoff_state/...). */
+  clauseIntent?: string | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -635,6 +639,20 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     for (let j = i + 1; j < nSlots; j++) {
       if (slots[j].isPriorityHeroSlot) futureHeroSlots++;
     }
+    // Polaritas yang dibutuhkan slot berikutnya: jangan rebut satu-satunya
+    // event demo/payoff/masalah untuk slot yang intent-nya berbeda.
+    const intentPolarity = (intent?: string | null): string | null =>
+      intent === 'pain_state'
+        ? 'problem'
+        : intent === 'demonstration' || intent === 'macro_proof'
+          ? 'process'
+          : intent === 'payoff_state'
+            ? 'payoff'
+            : null;
+    const currentPolarity = intentPolarity(slotMeta.clauseIntent);
+    const futureNeededPolarities = new Set(
+      slots.slice(i + 1).map((m) => intentPolarity(m.clauseIntent)).filter(Boolean) as string[]
+    );
 
     const nextBeams: BeamState[] = [];
     for (const beam of beams) {
@@ -699,6 +717,16 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           if (Number.isFinite(col.nearTimeDist) && col.nearTimeDist > 0) {
             adj += Math.min(0.18, col.nearTimeDist * 0.03);
           }
+        }
+
+        if (
+          cand.polarity &&
+          cand.polarity !== 'neutral' &&
+          futureNeededPolarities.has(cand.polarity) &&
+          currentPolarity !== cand.polarity &&
+          useCnt === 0
+        ) {
+          adj -= 0.85;
         }
 
         if (heroUnitIds.has(cand.unitId) && useCnt === 0) {
@@ -1895,6 +1923,8 @@ export interface PillarVisualAlignmentInput {
   textBlob?: string | null;
   activityPhase?: ActivityTemporalPhase | string | null;
   unboxingStage?: UnboxingStage | string | null;
+  /** Kelas adegan kanonis dari vision: HOOK | PRODUK_SOLUSI | DETAIL | CTA | BUANG. */
+  sceneClass?: string | null;
 }
 
 export interface PillarVisualAlignmentResult {
@@ -2045,6 +2075,31 @@ export function evaluatePillarVisualAlignment(
     }
   }
 
+  // Sinyal eksplisit scene_class vision terhadap pilar slot anchor.
+  const sceneClass = String(input.sceneClass || '').trim().toUpperCase();
+  if (sceneClass) {
+    const expectedSceneClass =
+      pillar === 'hook'
+        ? 'HOOK'
+        : pillar === 'solusi_produk'
+          ? 'PRODUK_SOLUSI'
+          : pillar === 'penutup'
+            ? 'CTA'
+            : pillar === 'penjelasan_produk' && input.prefersMode !== 'demo'
+              ? 'DETAIL'
+              : null;
+    if (sceneClass === 'BUANG') {
+      score -= 0.45;
+      reason = 'Kelas adegan BUANG tidak layak untuk slot ini';
+    } else if (expectedSceneClass && sceneClass === expectedSceneClass) {
+      score += 0.18;
+      reason = reason ? `${reason} + kelas adegan ${sceneClass} selaras` : `Kelas adegan ${sceneClass} selaras dengan struktur slot`;
+    } else if (expectedSceneClass) {
+      score -= 0.12;
+      reason = reason || `Kelas adegan ${sceneClass} belum selaras dengan struktur slot (${expectedSceneClass})`;
+    }
+  }
+
   const clamped = Number(Math.max(-0.45, Math.min(0.55, score)).toFixed(4));
   return {
     score: clamped,
@@ -2065,6 +2120,8 @@ export interface VisualRequirementContract {
   hook_scroll_stop_criteria?: string[];
   require_brand_visible?: boolean;
   forbidden_visuals?: string[];
+  /** Intent klausa narasi slot (mis. pain_state) untuk menilai polaritas visual. */
+  clauseIntent?: string | null;
 }
 
 export interface ContractMatchCandidate {
@@ -2091,6 +2148,7 @@ export interface ContractMatchCandidate {
   visualTags?: string[] | null;
   eventLabel?: string | null;
   visualSummary?: string | null;
+  polarity?: string | null;
 }
 
 export interface ContractMatchResult {
@@ -2199,7 +2257,8 @@ export function evaluateContractVisualMatch(
       Boolean(cand.isScrollStopper) ||
       stopScore >= 0.65 ||
       Boolean(cand.isActionPeak) ||
-      actPhase === 'entry_approach';
+      actPhase === 'entry_approach' ||
+      (contract.clauseIntent === 'pain_state' && cand.polarity === 'problem');
     if (cand.isScrollStopper || stopScore >= 0.7) {
       score += 0.36;
       reason = 'Hook scroll-stopper kuat menghentikan scroll';
@@ -2212,6 +2271,14 @@ export function evaluateContractVisualMatch(
     }
     if (cand.isActionPeak || motion >= 0.5) score += 0.14;
     if (shot === 'action' || shot === 'close-up') score += 0.06;
+    // Hook masalah nyata: visual problem yang selaras narasi pain adalah
+    // penghenti scroll yang sah, bukan kegagalan kontrak.
+    if (contract.clauseIntent === 'pain_state' && cand.polarity === 'problem') {
+      score += 0.3;
+      reason = 'Hook masalah nyata selaras narasi';
+    } else if (contract.clauseIntent === 'pain_state' && (cand.polarity === 'process' || cand.polarity === 'payoff')) {
+      score -= 0.18;
+    }
 
     if (!hasStopPower && motion < 0.28) {
       score -= 0.34;

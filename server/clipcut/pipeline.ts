@@ -20,6 +20,7 @@ import {
 } from "./utils/content_cache.ts";
 import {
   analisisSinyalUnitVideo,
+  beginRenderActivity,
   analisisStrukturBgm,
   cariBgm,
   deteksiAdeganVideo,
@@ -1792,6 +1793,7 @@ export function skorUnitDasar(params: {
     textBlob: [unit.event_label, unit.visual_summary, ...(unit.visual_tags || [])].filter(Boolean).join(" "),
     activityPhase: unit.activity_phase,
     unboxingStage: unit.unboxing_stage,
+    sceneClass: unit.scene_class,
   });
   dasar += pillarAlignment.score;
 
@@ -1816,7 +1818,9 @@ export function skorUnitDasar(params: {
     unboxing_stage_needed: slotPillar === "solusi_produk" ? "full_unboxing_sequence" : "none",
     require_brand_visible: slotPillar === "solusi_produk" || isSolutionOrProductBeat,
   };
+  slotContract.clauseIntent = clauseProfile.intent;
   const contractEval = evaluateContractVisualMatch(slotContract, {
+    polarity: unit.polarity || null,
     shotType: jenisBidikan,
     role: videoRole,
     contentCategory: unit.content_category,
@@ -2000,8 +2004,12 @@ export function pilihKlipGlobalOptimal(params: {
 }): {
   chosenPerSlot: ScoredCandidate[];
   scoredMatrix: ScoredCandidate[][];
+  /** Kekurangan DURASI footage unik terhadap durasi VO (bukan bukti visual). */
   footageShortageReuse: boolean;
   unusableFallbackSlots: number[];
+  /** Slot yang kekurangan bukti visual/kontrak struktur, terpisah dari durasi. */
+  visualEvidenceGapSlots: number[];
+  hasVisualEvidenceGap: boolean;
 } {
   const {
     slots,
@@ -2219,6 +2227,11 @@ export function pilihKlipGlobalOptimal(params: {
       allowProductAbsent:
         s.must_show_product === false ||
         /\b(masalah|problem|pain)\b/i.test(String(s.peran_alur || "")),
+      clauseIntent: classifyClauseIllustration(
+        String(s.teks_asli || ""),
+        String(s.segmen_nama || s.peran_alur || ""),
+        String(s.arahan_visual || s.visual_cue || "")
+      ).intent,
     };
   });
 
@@ -2256,6 +2269,7 @@ export function pilihKlipGlobalOptimal(params: {
         isClosingHero: Boolean(unitObj?.is_packing_hero || unitObj?.is_product_in_use || unitObj?.has_color_variants),
         unmatchedVisualGap: Boolean(cand.unmatched_visual_gap),
         hardContradiction: Boolean(cand.hard_contradiction),
+        polarity: unitObj?.polarity || null,
         cand,
         candIdx,
       };
@@ -2517,12 +2531,27 @@ export function pilihKlipGlobalOptimal(params: {
   return {
     chosenPerSlot,
     scoredMatrix,
-    footageShortageReuse: footageShortageReuse || unusableFallbackSlots.length > 0,
+    // Jangan campur kekurangan durasi dengan kekurangan bukti visual:
+    // footage bisa cukup panjang tetapi belum membuktikan struktur slot.
+    footageShortageReuse,
     unusableFallbackSlots,
+    visualEvidenceGapSlots: unusableFallbackSlots,
+    hasVisualEvidenceGap: unusableFallbackSlots.length > 0,
   };
 }
 
-export async function jalankanPipeline(params: {
+export async function jalankanPipeline(
+  params: Parameters<typeof jalankanPipelineInternal>[0]
+): ReturnType<typeof jalankanPipelineInternal> {
+  const endRenderActivity = beginRenderActivity();
+  try {
+    return await jalankanPipelineInternal(params);
+  } finally {
+    endRenderActivity();
+  }
+}
+
+async function jalankanPipelineInternal(params: {
   folderProyek: string;
   audio?: string | null;
   cfg?: KonfigurasiData | null;
@@ -2556,6 +2585,13 @@ export async function jalankanPipeline(params: {
     nama_produk: infoProyek.nama_produk,
   });
   const benchmark = new StageBenchmarkTracker(infoProyek.nama || path.basename(folderAbs));
+  // Penanda fase dinding berurutan: tiap mark mencatat durasi sejak mark sebelumnya.
+  let phaseMarkMs = Date.now();
+  const markPhase = (stage: string, meta?: Record<string, string | number | boolean | null>) => {
+    const now = Date.now();
+    benchmark.recordStage(stage, now - phaseMarkMs, meta);
+    phaseMarkMs = now;
+  };
   const sceneClassOverrides = loadSceneClassOverrides(sharedVideoCache);
   const cfg = params.cfg ? { ...params.cfg } : buatKonfigurasiDefault();
 
@@ -2638,6 +2674,7 @@ export async function jalankanPipeline(params: {
     ]);
 
   // 1-2. Analisis narasi, STT AI / Whisper lokal, pause/beat alignment & micro-cuts Hook
+  markPhase("vo_persiapan");
   report("Menyusun naskah & pembagian adegan...", 28);
   const transkripHolder: { meta: TranskripMeta | null } = { meta: null };
   const slots = await analisisNarasi({
@@ -2656,6 +2693,7 @@ export async function jalankanPipeline(params: {
   });
 
   // 3. Deteksi adegan (cached) + analisis sinyal visual nyata secara paralel terkendali
+  markPhase("analysis_narasi");
   report("Menganalisis adegan & kualitas gambar video...", 44);
   const adeganVideo: Array<Array<[number, number]>> = new Array(videoSah.length);
   const frameMetricsByVideo = new Map<number, FrameVisualMetric[]>();
@@ -2696,6 +2734,7 @@ export async function jalankanPipeline(params: {
   analyzedUnits.sort((a, b) => a.unit - b.unit);
 
   const peakEventsByVideo = new Map<number, PeakVisualEvent[]>();
+  markPhase("scene_metrics");
   if (isGeminiConfigured() && analyzedUnits.length > 0) {
     report("Mengenali momen puncak & aksi video dengan AI Vision...", 50);
     const extraPeakUnits: VisualUnitAnalysis[] = [];
@@ -3168,6 +3207,7 @@ export async function jalankanPipeline(params: {
 
   // 3.5 Semantic Embedding Matching (gemini-embedding-2) + 1x Holistic Director Storyboard Rerank
   let semanticSimMatrix: number[][] | null = null;
+  markPhase("vision");
   if (isGeminiConfigured() && analyzedUnits.length > 0 && slots.length > 0) {
     report("Menyelaraskan makna narasi & visual dengan AI...", 54);
     const slotQueries = slots.map((s) => {
@@ -3219,8 +3259,9 @@ export async function jalankanPipeline(params: {
   const currentVideoId = path.basename(folderAbs);
 
   // 4. Global optimization pemilihan klip + holistic director rerank + Layer-5 Director Critique
+  markPhase("embedding");
   report("Memilih klip terbaik untuk setiap adegan...", 58);
-  let { chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots } = pilihKlipGlobalOptimal({
+  let { chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots, visualEvidenceGapSlots } = pilihKlipGlobalOptimal({
     slots,
     analyzedUnits,
     durasiVideo,
@@ -3326,7 +3367,7 @@ export async function jalankanPipeline(params: {
 
     if (directorBonuses.size > 0) {
       rerankChanged = true;
-      ({ chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots } = pilihKlipGlobalOptimal({
+      ({ chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots, visualEvidenceGapSlots } = pilihKlipGlobalOptimal({
         slots,
         analyzedUnits,
         durasiVideo,
@@ -3728,9 +3769,11 @@ export async function jalankanPipeline(params: {
       platform_target: cfg.platform_target,
       footage_lebih_pendek_dari_vo: footageShortageReuse,
       unusable_fallback_slots: unusableFallbackSlots,
-      ...(unusableFallbackSlots.length > 0
+      kekurangan_bukti_visual: visualEvidenceGapSlots.length > 0,
+      bukti_visual_kurang_slots: visualEvidenceGapSlots,
+      ...(visualEvidenceGapSlots.length > 0
         ? {
-            affiliate_compliance_warning: `${unusableFallbackSlots.length} slot terpaksa memakai klip cadangan karena kekurangan footage produk tajam.`,
+            affiliate_compliance_warning: `${visualEvidenceGapSlots.length} slot kekurangan bukti visual yang sesuai struktur/panduan (bukan kekurangan durasi footage); klip cadangan dipakai. Rekam shot yang membuktikan slot tersebut.`,
           }
         : {}),
       stt_confidence_high: slots.every((s) => s.stt_confidence_high !== false),
@@ -4076,6 +4119,7 @@ export async function jalankanPipeline(params: {
     const skipFullFrameScan = Boolean(
       params.cliOverrides?.skip_full_frame_scan || cfg.render_quality_preset === "cepat_720p"
     );
+    markPhase("timeline_pemilihan_rerank");
     report("Menyatukan video akhir & menyelaraskan suara...", 72);
     const tRender0 = Date.now();
     const exp = await eksporFinal(
@@ -4094,7 +4138,13 @@ export async function jalankanPipeline(params: {
       total_potongan: exp.total_potongan,
       encode_passes: exp.encode_passes ?? 1,
       fast_copy_assembly: Boolean(exp.fast_copy_assembly),
+      ...(exp.phase_timings_ms
+        ? Object.fromEntries(
+            Object.entries(exp.phase_timings_ms).map(([k, v]) => [`fase_${k}_ms`, v])
+          )
+        : {}),
     });
+    phaseMarkMs = Date.now();
     benchmark.noteCacheHit(exp.cache_hit);
     benchmark.noteCacheMiss(Math.max(0, exp.total_potongan - exp.cache_hit));
     benchmark.noteRenderInfo({

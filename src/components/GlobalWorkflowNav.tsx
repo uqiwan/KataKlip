@@ -320,7 +320,7 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
             >
               <span className="inline-flex items-center gap-2 min-w-0">
                 <History className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                <span className="truncate whitespace-nowrap">Pusat Projek</span>
+                <span className="truncate whitespace-nowrap">Pusat Proyek</span>
               </span>
               <span className="text-[11px] font-bold text-slate-400 dark:text-zinc-500 tabular-nums shrink-0">
                 {historyCount}

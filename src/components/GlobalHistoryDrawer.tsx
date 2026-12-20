@@ -61,7 +61,6 @@ interface GlobalHistoryDrawerProps {
   savedProducts?: SavedProductProfile[];
   onStartNewBatchFromProduct?: (product: SavedProductProfile) => void;
   onDeleteSavedProduct?: (productId: string) => void;
-  onOpenFreshReset?: () => void;
 }
 
 export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
@@ -99,7 +98,6 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
   savedProducts = [],
   onStartNewBatchFromProduct,
   onDeleteSavedProduct,
-  onOpenFreshReset,
 }) => {
   const [activeTab, setActiveTab] = useState<ProjectHubModeFilter>('all');
   const [refreshToken, setRefreshToken] = useState(0);
@@ -199,7 +197,7 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
           </div>
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-extrabold text-[#0F1E45] dark:text-white tracking-tight truncate">
-              Pusat Projek
+              Pusat Proyek
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400 flex items-center gap-1.5 mt-0.5 truncate">
               {isCloudSynced ? (
@@ -264,7 +262,6 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
           onDeleteAffiliates={onDeleteAffiliates}
           onDeleteCreator={onDeleteCreator}
           onDeleteCreators={onDeleteCreators}
-          onOpenFreshReset={onOpenFreshReset}
           onOpenClipcutVideo={onOpenClipcutVideo}
           onCampaignDeleted={onClipcutCampaignDeleted}
           onCloseOverlay={onClose}
@@ -285,7 +282,7 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Pusat Projek"
+      aria-label="Pusat Proyek"
       data-testid="global-history-drawer-backdrop"
       className={`fixed inset-0 z-[80] flex bg-slate-950/45 backdrop-blur-[1px] animate-in fade-in duration-150 ${
         isMobileViewport ? 'items-end justify-center' : 'items-stretch justify-end'
