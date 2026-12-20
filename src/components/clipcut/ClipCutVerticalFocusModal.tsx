@@ -1535,19 +1535,19 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
       />
 
       {/* 1. COMPACT & CLEAN TOP HEADER */}
-      <header className="relative z-30 shrink-0 pt-[env(safe-area-inset-top)] px-2 sm:px-3 min-h-[calc(42px+env(safe-area-inset-top))] py-0.5 border-b border-white/10 bg-[#0E1320]/95 flex items-center justify-between gap-2">
+      <header className="relative z-30 shrink-0 pt-[env(safe-area-inset-top)] px-2 sm:px-3 min-h-[calc(46px+env(safe-area-inset-top))] py-1 border-b border-white/10 bg-[#0D1322]/96 backdrop-blur-md flex items-center justify-between gap-2">
         <div className="min-w-0 flex items-center gap-1.5">
           <button
             type="button"
             data-testid="clipcut-vertical-back-btn"
-            aria-label="Kembali ke Hasil Video"
-            title="Kembali ke Hasil Video"
+            aria-label="Kembali ke Hasil & Render"
+            title="Kembali ke Hasil & Render"
             onClick={() => {
               setHeaderMoreOpen(false);
               previewRef.current?.pause();
               onClose();
             }}
-            className="h-8 w-8 rounded-xl bg-white/5 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer border border-white/10 shrink-0"
+            className="h-9 w-9 rounded-xl bg-white/5 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer border border-white/10 shrink-0"
           >
             <ArrowLeft className="w-4 h-4" />
           </button>

@@ -2519,8 +2519,8 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 >
                   <span className="tabular-nums">
                     {renderableVideosCount > 0
-                      ? `Hasil (${renderableVideosCount})`
-                      : 'Pantau Antrean'}
+                      ? `Hasil & Render (${renderableVideosCount})`
+                      : 'Lihat Hasil & Render'}
                   </span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
@@ -2537,7 +2537,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                   }
                   void handleManualPairAndProcess();
                 }}
-                className={`interactive-press min-h-[42px] px-4 sm:px-5 rounded-xl text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shadow-xs ${
+                className={`interactive-press min-h-[40px] px-4 sm:px-5 rounded-xl text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer shadow-xs ${
                   isAnyBucketUploading && autoRunAfterUpload
                     ? 'bg-amber-600 hover:bg-amber-700'
                     : 'bg-emerald-600 hover:bg-emerald-700'

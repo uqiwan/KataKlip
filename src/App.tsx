@@ -378,7 +378,7 @@ export default function App() {
   }>({
     name: '',
     productName: '',
-    platform: 'tiktok',
+    platform: 'universal',
     preCampaignId: null,
     confirmed: false,
   });
@@ -4856,7 +4856,7 @@ export default function App() {
     setIsBriefApproved(false);
     setAffiliateProjectConfig({
       name: '',
-      platform: 'tiktok',
+      platform: 'universal',
       preCampaignId: null,
       confirmed: false,
     });
@@ -5912,10 +5912,10 @@ export default function App() {
                   existingProjects={affiliateSavedCampaigns.map((c) => ({
                     id: c.id,
                     title: c.nama_produk || c.title,
-                    subtitle: `${formatPlatformLabel(c.platform_target || 'tiktok')} · ${c.progres?.total_video || 0} video`,
+                    subtitle: `${formatPlatformLabel(c.platform_target || 'universal')} · ${c.progres?.total_video || 0} video`,
                     onSelect: () => {
                       const nextName = c.nama_produk || c.title;
-                      const nextPlatform = c.platform_target || 'tiktok';
+                      const nextPlatform = c.platform_target || 'universal';
                       if (c.gagaswara_project_id?.startsWith('aff:')) {
                         currentSessionIdRef.current = c.gagaswara_project_id.slice(4);
                       } else if (!currentSessionIdRef.current) {

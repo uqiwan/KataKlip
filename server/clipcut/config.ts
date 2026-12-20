@@ -20,7 +20,9 @@ import type {
 } from "./types.ts";
 
 export const FOLDER_UTAMA = process.cwd();
-export const CLIPCUT_ASSETS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
+export const CLIPCUT_ASSETS_DIR = (process.env.CLIPCUT_ASSETS_DIR || "").trim()
+  ? path.resolve((process.env.CLIPCUT_ASSETS_DIR || "").trim())
+  : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "assets");
 export const FOLDER_MEDIA_DEFAULT = path.join(os.homedir(), "Documents", "AffiliateMedia");
 export const FOLDER_WORKSPACE_FALLBACK = path.join(FOLDER_UTAMA, "clipcut_workspace");
 export const FOLDER_OUTPUT_FALLBACK = path.join(FOLDER_UTAMA, "clipcut_output");

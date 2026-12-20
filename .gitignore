@@ -35,3 +35,10 @@ android/.idea/
 *.aab
 *.jks
 *.keystore
+
+# Tauri desktop generated build & bundled sidecar artifacts
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/bin/
+src-tauri/resources/dist/
+src-tauri/resources/server/

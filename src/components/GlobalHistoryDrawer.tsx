@@ -199,7 +199,7 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
           </div>
           <div className="min-w-0">
             <h2 className="text-sm sm:text-base font-extrabold text-[#0F1E45] dark:text-white tracking-tight truncate">
-              Pusat Proyek &amp; Hasil Video
+              Pusat Projek
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400 flex items-center gap-1.5 mt-0.5 truncate">
               {isCloudSynced ? (
@@ -285,7 +285,7 @@ export const GlobalHistoryDrawer: React.FC<GlobalHistoryDrawerProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Pusat Proyek & Hasil Video"
+      aria-label="Pusat Projek"
       data-testid="global-history-drawer-backdrop"
       className={`fixed inset-0 z-[80] flex bg-slate-950/45 backdrop-blur-[1px] animate-in fade-in duration-150 ${
         isMobileViewport ? 'items-end justify-center' : 'items-stretch justify-end'

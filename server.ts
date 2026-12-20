@@ -100,16 +100,22 @@ const __dirname = path.dirname(__filename);
 
 function readServerAppVersion(): string {
   try {
-    const raw = JSON.parse(fsSync.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+    const pkgPath = (process.env.KATAKLIP_PACKAGE_JSON || '').trim() || path.join(__dirname, 'package.json');
+    const raw = JSON.parse(fsSync.readFileSync(pkgPath, 'utf8'));
     return typeof raw?.version === 'string' && raw.version.trim() ? raw.version.trim() : '0.0.0';
   } catch {
     return '0.0.0';
   }
 }
 
+function resolveDistDir(): string {
+  const override = (process.env.KATAKLIP_DIST_DIR || '').trim();
+  return override ? path.resolve(override) : path.resolve(__dirname, 'dist');
+}
+
 function readServerDistBuildTimestamp(): string | null {
   try {
-    const indexPath = path.join(__dirname, 'dist', 'index.html');
+    const indexPath = path.join(resolveDistDir(), 'index.html');
     if (!fsSync.existsSync(indexPath)) return null;
     const html = fsSync.readFileSync(indexPath, 'utf8');
     const match = html.match(/<meta\s+name=["']kataklip-build-id["']\s+content=["']([^"']+)["']/i);
@@ -125,8 +131,14 @@ const SERVER_BUILD_TIMESTAMP = readServerDistBuildTimestamp();
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const isProduction = process.env.NODE_ENV === 'production';
+const rawPort =
+  !isProduction &&
+  process.env.DEFAULT_APP_PORT &&
+  process.env.PORT === process.env.NGINX_PORT
+    ? process.env.DEFAULT_APP_PORT
+    : process.env.PORT || process.env.DEFAULT_APP_PORT || '3000';
+const PORT = parseInt(rawPort, 10) || 3000;
 
 // CORS & Security Headers (Support Android APK WebView & Web with Credentials + Range)
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -2048,7 +2060,7 @@ async function startServer() {
     viteDevServer = vite;
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = resolveDistDir();
     const compressibleExtMime: Record<string, string> = {
       '.js': 'application/javascript; charset=utf-8',
       '.mjs': 'application/javascript; charset=utf-8',

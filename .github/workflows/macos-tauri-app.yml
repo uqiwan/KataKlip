@@ -1,0 +1,75 @@
+name: Build macOS Desktop App (Tauri)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'src-tauri/**'
+      - 'scripts/prepare-tauri-resources.mjs'
+      - '.github/workflows/macos-tauri-app.yml'
+
+jobs:
+  build-macos-tauri:
+    name: Build KataKlip Studio (.app & .dmg)
+    runs-on: macos-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust cargo build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install npm dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build web production bundle
+        run: npm run build
+
+      - name: Bundle server, Node runtime & FFmpeg sidecars
+        run: npm run tauri:prepare
+
+      - name: Generate macOS app icons (.icns & PNG set)
+        run: |
+          ICON_SRC="scripts/assets/kataklip-app-icon.png"
+          if [ ! -f "$ICON_SRC" ]; then
+            ICON_SRC="public/icon-512.png"
+          fi
+          npx --yes @tauri-apps/cli@2 icon "$ICON_SRC" --output src-tauri/icons
+
+      - name: Build Tauri macOS .app and .dmg
+        run: npx --yes @tauri-apps/cli@2 build --bundles app,dmg
+
+      - name: Inspect generated macOS bundles
+        run: |
+          ls -lh src-tauri/target/release/bundle/dmg/ || true
+          ls -lh src-tauri/target/release/bundle/macos/ || true
+
+      - name: Upload macOS DMG & App artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KataKlip-Studio-macOS-dmg
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/macos/*.app
+          if-no-files-found: error
+          retention-days: 14

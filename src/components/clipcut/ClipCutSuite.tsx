@@ -10,6 +10,8 @@ import {
   FolderPlus,
   Loader2,
   Lock,
+  MoreHorizontal,
+  Settings,
   SlidersHorizontal,
 } from 'lucide-react';
 import { clipcutApi, subscribeLocalQueue } from '../../services/clipcutApi';
@@ -20,7 +22,6 @@ import type {
   QueueState,
 } from '../../types/clipcut';
 import {
-  getActiveClipcutEngineInfo,
   getRuntimeLocalFallbackReason,
   isLocalClipcutMode,
   setRuntimeLocalFallback,
@@ -42,7 +43,6 @@ import {
   ClipCutExpressWorkspace,
   type ClipCutExpressSyncInfo,
 } from './ClipCutExpressWorkspace';
-import { ClipCutQueuePanel } from './ClipCutQueuePanel';
 import { ClipCutSettingsModal } from './ClipCutSettingsModal';
 import { ClipCutDirectManualEditor } from './ClipCutDirectManualEditor';
 import {
@@ -90,10 +90,11 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   onStepStateChange,
   onRegisterBackHandler,
 }) => {
-  const [view, setView] = useState<'campaign' | 'queue'>('campaign');
   const [step, setStep] = useState<ClipCutSubStage>(() =>
     normalizeClipCutSubStage(initialTarget?.step, Boolean(initialTarget?.videoId))
   );
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const [defaultBankExpanded, setDefaultBankExpanded] = useState<boolean>(
     initialTarget?.step === 'bank'
   );
@@ -216,7 +217,6 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
       allowSmartLanding = false
     ) => {
       setActiveCampaignId(id);
-      setView('campaign');
       setStep(normalizeClipCutSubStage(explicitStep, Boolean(videoId)));
       setDefaultBankExpanded(explicitStep === 'bank');
       setActiveVideoId(videoId || null);
@@ -270,6 +270,26 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     },
     [openCampaign]
   );
+
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+    const onOutside = (e: MouseEvent | TouchEvent) => {
+      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setProjectMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('touchstart', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('touchstart', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [projectMenuOpen]);
 
   useEffect(() => {
     return subscribeRuntimeLocalFallback(() => {
@@ -674,9 +694,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   });
   const effectiveStep = stageAvailability.effectiveStage;
   effectiveStepRef.current = effectiveStep;
-  const isDeepEditorActive = Boolean(
-    isOpen && view === 'campaign' && campaignDetail && effectiveStep === 'editor'
-  );
+  const isDeepEditorActive = Boolean(isOpen && campaignDetail && effectiveStep === 'editor');
 
   useEffect(() => {
     if (!onStepStateChange) return;
@@ -724,11 +742,11 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         setCampaignModalOpen(false);
         return true;
       }
-      if (view === 'queue') {
-        setView('campaign');
+      if (projectMenuOpen) {
+        setProjectMenuOpen(false);
         return true;
       }
-      if (view === 'campaign' && effectiveStep === 'editor') {
+      if (effectiveStep === 'editor') {
         setStep('results');
         if (activeCampaignId) {
           void refreshCampaignDetail(activeCampaignId);
@@ -755,7 +773,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     };
   }, [
     isOpen,
-    view,
+    projectMenuOpen,
     effectiveStep,
     activeCampaignId,
     campaignDetail,
@@ -775,54 +793,39 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         : '1080p Standar';
 
   const renderProgressiveStepper = () => {
-    if (view !== 'campaign' || !campaignDetail) return null;
+    if (!campaignDetail) return null;
 
     const isCreator = modeAccent === 'creator';
     const activeBadgeCls = isCreator
       ? 'bg-violet-600 text-white'
       : 'bg-blue-600 text-white';
-    const activeCardCls = isCreator
-      ? 'bg-violet-50/90 dark:bg-violet-950/40 text-violet-800 dark:text-violet-200 border-violet-300 dark:border-violet-700'
-      : 'bg-blue-50/90 dark:bg-sky-950/40 text-[#0F1E45] dark:text-white border-blue-300 dark:border-sky-700';
     const completedBadgeCls = 'bg-emerald-600 text-white';
 
     const steps = [
       {
         id: 'setup' as const,
         num: '1',
-        mobileLabel: 'Footage',
-        label: 'Masukkan Footage',
+        mobileLabel: 'Siapkan Video',
+        label: '5.1 Siapkan Video',
         unlocked: true,
         completed: stageAvailability.results && effectiveStep !== 'setup',
         active: effectiveStep === 'setup',
-        hint: 'Pilih pola & unggah klip produk',
+        hint: 'Pilih gaya edit & unggah footage',
       },
       {
         id: 'results' as const,
         num: '2',
-        mobileLabel: renderableVideosCount > 0 ? `Hasil (${renderableVideosCount})` : 'Hasil',
+        mobileLabel: renderableVideosCount > 0 ? `Hasil (${renderableVideosCount})` : 'Hasil & Render',
         label:
           renderableVideosCount > 0
-            ? `Hasil Video (${renderableVideosCount})`
-            : 'Hasil Video',
+            ? `5.2 Hasil & Render (${renderableVideosCount})`
+            : '5.2 Hasil & Render',
         unlocked: stageAvailability.results,
         completed: effectiveStep === 'editor',
-        active: effectiveStep === 'results',
+        active: effectiveStep === 'results' || effectiveStep === 'editor',
         hint: stageAvailability.results
-          ? 'Pantau render & unduh MP4'
-          : 'Unggah footage & rakit video di Langkah 1 terlebih dahulu',
-      },
-      {
-        id: 'editor' as const,
-        num: '3',
-        mobileLabel: 'Edit',
-        label: 'Edit Manual',
-        unlocked: stageAvailability.editor,
-        completed: false,
-        active: effectiveStep === 'editor',
-        hint: stageAvailability.editor
-          ? 'Buka editor layar penuh hitam untuk ganti, pangkas, & atur klip manual'
-          : 'Buat atau pilih video terlebih dahulu untuk masuk editor manual',
+          ? 'Pantau progres render, putar, edit manual, dan unduh MP4'
+          : 'Unggah footage & rakit video di tahap Siapkan Video terlebih dahulu',
       },
     ];
 
@@ -833,7 +836,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     return (
       <nav
         aria-label="Tahapan Edit Video"
-        className="grid grid-cols-3 gap-1 w-full"
+        className="grid grid-cols-2 gap-1 w-full"
       >
         {steps.map((item) => (
           <button
@@ -848,18 +851,9 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                 notify(item.hint, 'info');
                 return;
               }
-              if (item.id === 'editor' && activeCampaignId && !activeVideoId) {
-                const targetVid =
-                  campaignDetail?.videos.find((v) => v.status !== 'menunggu_bahan') ||
-                  campaignDetail?.videos[0];
-                if (targetVid) {
-                  openVideoEditor(activeCampaignId, targetVid.id);
-                  return;
-                }
-              }
               setStep(item.id);
             }}
-            className={`min-h-[38px] px-1.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1.5 min-w-0 transition-all ${
+            className={`min-h-[38px] px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold inline-flex items-center justify-center gap-1.5 min-w-0 transition-all ${
               item.active
                 ? `${embeddedActiveCls} cursor-default`
                 : item.unlocked
@@ -929,7 +923,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         </div>
       ) : (
         <>
-          {view === 'campaign' && activeCampaignId && campaignDetail && (
+          {activeCampaignId && campaignDetail && (
             <>
               {effectiveStep === 'setup' && (
                 <div key="stage-setup" className="animate-page-enter flex-1 flex flex-col">
@@ -946,7 +940,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     onGoToResults={() => setStep('results')}
                     onOpenVideoEditor={(vid) => openVideoEditor(activeCampaignId, vid)}
                     onBatchCreated={() => {
-                      setView('queue');
+                      setStep('results');
                       void refreshCampaignDetail(activeCampaignId);
                       void refreshQueue();
                       void refreshHub();
@@ -983,7 +977,6 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     onRefreshQueue={() => void refreshQueue()}
                     onEditVideo={(vid) => openVideoEditor(activeCampaignId, vid)}
                     onGoToSetup={() => setStep('setup')}
-                    onGoToQueue={() => setView('queue')}
                     notify={notify}
                     modeAccent={modeAccent}
                     highlightedVideoId={lastRenderedVideoId}
@@ -1035,22 +1028,6 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                 );
               })()}
             </>
-          )}
-
-          {view === 'queue' && (
-            <ClipCutQueuePanel
-              queue={queue}
-              activeCampaignTitle={campaignDetail?.campaign.title ?? null}
-              onBackToCampaign={() => {
-                setView('campaign');
-                setStep('results');
-                if (activeCampaignId) {
-                  void refreshCampaignDetail(activeCampaignId);
-                }
-              }}
-              onOpenVideoEditor={(cid, vid) => openVideoEditor(cid, vid)}
-              notify={notify}
-            />
           )}
         </>
       )}
@@ -1114,68 +1091,52 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     </>
   );
 
-  const isEditorStage = view === 'campaign' && campaignDetail && effectiveStep === 'editor';
+  const isEditorStage = Boolean(campaignDetail && effectiveStep === 'editor');
   return (
     <div
       data-testid="clipcut-embedded-step5"
       className="animate-page-enter flex-1 flex flex-col gap-2.5 sm:gap-3.5"
     >
-      {/* Auto-fallback Mode Lokal notice when server lacks FFmpeg or custom URL unreachable */}
+      {/* Fallback notice shown ONLY when runtime automatically drops to local device mode */}
       {localFallbackReason && !isEditorStage && (
         <div
           data-testid="clipcut-local-fallback-banner"
-          className="px-3 py-2 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/80 text-[11px] font-semibold text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+          className="px-3.5 py-2.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/80 text-[11px] font-semibold text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
         >
           <span>{localFallbackReason}</span>
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="px-2 py-1 rounded-lg bg-white/80 dark:bg-zinc-900 border border-amber-300 dark:border-amber-700 text-[10px] font-extrabold cursor-pointer shrink-0"
+            className="min-h-[30px] px-2.5 rounded-lg bg-white/85 dark:bg-zinc-900 border border-amber-300 dark:border-amber-700 text-[10.5px] font-bold cursor-pointer shrink-0"
           >
             Setelan Server
           </button>
         </div>
       )}
 
-      {/* Compact Project Switcher Bar (Step 5) */}
-      {view === 'campaign' && campaignDetail && !isEditorStage && (() => {
+      {/* Calm Unified Context Bar (Active project + 1 compact options menu) */}
+      {campaignDetail && !isEditorStage && (() => {
         const activeCamp = campaignDetail.campaign;
         const switchOptions = campaignsList.some((c) => c.id === activeCamp.id)
           ? campaignsList
           : [activeCamp, ...campaignsList];
         const readyLabel =
           activeCamp.progres.total_video > 0
-            ? `${activeCamp.progres.selesai}/${activeCamp.progres.total_video} Siap`
-            : 'Draft Baru';
-        const engineInfo = getActiveClipcutEngineInfo();
+            ? `${activeCamp.progres.selesai}/${activeCamp.progres.total_video} selesai`
+            : 'Draft baru';
         return (
           <div
             data-testid="clipcut-project-switcher"
-            className="px-3 py-2 rounded-xl bg-white dark:bg-[#141A29] border border-slate-200/90 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 shadow-2xs"
+            className={`${GLOBAL_THEME_SURFACES.card} px-3.5 py-2.5 flex items-center justify-between gap-2.5`}
           >
             <div className="min-w-0 flex-1 flex items-center gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                  <span className="text-xs font-extrabold text-[#0F1E45] dark:text-white truncate">
-                    {activeCamp.nama_produk || activeCamp.title}
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-zinc-800 text-[10px] font-bold text-slate-600 dark:text-zinc-300 shrink-0 tabular-nums">
-                    {readyLabel}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid="clipcut-engine-mode-badge"
-                    onClick={() => setSettingsOpen(true)}
-                    title={engineInfo.description}
-                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 cursor-pointer transition-colors ${
-                      engineInfo.mode === 'server'
-                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60'
-                        : 'bg-amber-50 text-amber-700 border border-amber-200/80 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
-                    }`}
-                  >
-                    {engineInfo.label}
-                  </button>
-                </div>
+              <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                <span className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white truncate max-w-[200px] sm:max-w-xs">
+                  {activeCamp.nama_produk || activeCamp.title}
+                </span>
+                <span className="text-[11px] font-medium text-slate-400 dark:text-zinc-500 shrink-0 tabular-nums">
+                  · {readyLabel}
+                </span>
               </div>
 
               {switchOptions.length > 1 && (
@@ -1189,7 +1150,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     onSwitchCampaign?.(nextId);
                     void openCampaign(nextId, 'results', undefined, true);
                   }}
-                  className={`h-8 max-w-[180px] sm:max-w-[220px] px-2.5 rounded-lg text-[11px] font-bold cursor-pointer truncate ${GLOBAL_THEME_SURFACES.neutralInput}`}
+                  className={`hidden sm:block ml-auto h-9 max-w-[200px] px-2.5 rounded-xl text-[11px] font-semibold cursor-pointer truncate ${GLOBAL_THEME_SURFACES.neutralInput}`}
                 >
                   {switchOptions.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -1200,58 +1161,87 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-              <button
-                type="button"
-                data-testid="clipcut-switcher-settings-btn"
-                onClick={() => {
-                  setEditingCampaign(activeCamp);
-                  setCampaignModalOpen(true);
-                }}
-                title="Setelan Proyek & Terapkan Ulang"
-                className={`h-8 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Setelan Proyek</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="clipcut-switcher-new-project-btn"
-                onClick={() => {
-                  setEditingCampaign(null);
-                  setCampaignModalOpen(true);
-                }}
-                title="Buat Proyek Video Baru"
-                className={`h-8 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Proyek Baru</span>
-              </button>
-
+            <div className="relative flex items-center gap-1.5 shrink-0" ref={projectMenuRef}>
               {onOpenProjectHub && (
                 <button
                   type="button"
                   data-testid="clipcut-switcher-hub-btn"
                   onClick={onOpenProjectHub}
-                  title="Kelola Semua Proyek & Riwayat"
-                  className={`h-8 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer ${
-                    modeAccent === 'creator'
-                      ? 'bg-violet-50 dark:bg-violet-950/50 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300'
-                      : 'bg-blue-50 dark:bg-sky-950/50 border border-blue-200 dark:border-sky-800 text-[#1677FF] dark:text-sky-300'
-                  }`}
+                  title="Buka Pusat Projek"
+                  className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
                 >
-                  <FolderKanban className="w-3.5 h-3.5" />
-                  <span>Kelola Semua</span>
+                  <FolderKanban className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden sm:inline">Pusat Projek</span>
                 </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="clipcut-project-menu-btn"
+                aria-label="Opsi proyek dan studio"
+                aria-expanded={projectMenuOpen}
+                aria-haspopup="menu"
+                onClick={() => setProjectMenuOpen((v) => !v)}
+                className={`min-h-[36px] w-[36px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.mutedBtn}`}
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+
+              {projectMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Opsi proyek dan studio"
+                  className="absolute right-0 top-full mt-1.5 z-40 w-56 rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#141A29] shadow-2xl p-1.5 space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="clipcut-switcher-settings-btn"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      setEditingCampaign(activeCamp);
+                      setCampaignModalOpen(true);
+                    }}
+                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>Setelan Proyek</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="clipcut-switcher-new-project-btn"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      setEditingCampaign(null);
+                      setCampaignModalOpen(true);
+                    }}
+                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>Proyek Baru</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setProjectMenuOpen(false);
+                      setSettingsOpen(true);
+                    }}
+                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>Setelan Mesin &amp; Kualitas</span>
+                  </button>
+                </div>
               )}
             </div>
           </div>
         );
       })()}
 
-      {/* Single Integrated 3-Stage Segmented Stepper (collapsed on mobile during deep editor) */}
-      {view === 'campaign' && campaignDetail && (
+      {/* Clean 2-Stage Segmented Stepper (Edit Manual opens as focused overlay from any video row) */}
+      {campaignDetail && (
         <div
           data-testid="clipcut-progressive-stepper"
           className={`${isEditorStage ? 'hidden lg:block ' : ''}p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800`}

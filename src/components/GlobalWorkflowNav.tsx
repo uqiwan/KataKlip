@@ -6,11 +6,9 @@
 import React from 'react';
 import {
   ArrowLeft,
-  ArrowLeftRight,
   Check,
   ChevronRight,
   History,
-  LayoutGrid,
   Lock,
 } from 'lucide-react';
 import type { AppMode } from '../types/creator';
@@ -59,8 +57,6 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
   mode = 'affiliate',
   steps,
   variant = 'topbar',
-  onSwitchModeDirect,
-  onOpenModeSelector,
   onOpenHistory,
   historyCount = 0,
   isDeepEditorFocus = false,
@@ -68,8 +64,6 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
   onExitDeepEditor,
 }) => {
   const isCreator = mode === 'creator';
-  const oppositeMode: AppMode = isCreator ? 'affiliate' : 'creator';
-  const oppositeModeLabel = isCreator ? 'Affiliator' : 'Konten Kreator';
 
   const activeBadgeCls = isCreator
     ? 'bg-violet-600 text-white shadow-2xs'
@@ -105,7 +99,7 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
               className="min-h-[34px] px-2 -ml-1.5 rounded-lg text-xs font-bold text-[#0F1E45] dark:text-white hover:bg-slate-100 dark:hover:bg-zinc-800/70 inline-flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 whitespace-nowrap"
             >
               <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-              <span>Hasil Video</span>
+              <span>Hasil &amp; Render</span>
             </button>
 
             <div className="min-w-0 flex items-center gap-1.5 text-[11px] font-semibold">
@@ -315,57 +309,23 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
           </nav>
         </div>
 
-        {/* Quick Workspace Shortcuts Anchored Cleanly at Lower Rail */}
-        {(onOpenHistory || onSwitchModeDirect || onOpenModeSelector) && (
+        {/* Single Primary Workspace Shortcut at Lower Rail (Mode switch & Home live in Header) */}
+        {onOpenHistory && (
           <div className="pt-3 border-t border-slate-200/80 dark:border-zinc-800/90 space-y-1">
-            {onOpenHistory && (
-              <button
-                type="button"
-                data-testid="sidebar-history-btn"
-                onClick={onOpenHistory}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/55 hover:text-[#0F1E45] dark:hover:text-white cursor-pointer transition-colors"
-              >
-                <span className="inline-flex items-center gap-2 min-w-0">
-                  <History className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                  <span className="truncate whitespace-nowrap">Riwayat Skrip</span>
-                </span>
-                <span className="text-[11px] font-bold text-slate-400 dark:text-zinc-500 tabular-nums shrink-0">
-                  {historyCount}
-                </span>
-              </button>
-            )}
-
-            {onSwitchModeDirect && (
-              <button
-                type="button"
-                data-testid="sidebar-switch-mode-btn"
-                onClick={() => onSwitchModeDirect(oppositeMode)}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/55 hover:text-[#0F1E45] dark:hover:text-white cursor-pointer transition-colors"
-              >
-                <span className="inline-flex items-center gap-2 min-w-0">
-                  <ArrowLeftRight
-                    className={`w-3.5 h-3.5 shrink-0 ${
-                      isCreator
-                        ? 'text-blue-600 dark:text-sky-400'
-                        : 'text-violet-600 dark:text-violet-400'
-                    }`}
-                  />
-                  <span className="truncate whitespace-nowrap">Ke {oppositeModeLabel}</span>
-                </span>
-              </button>
-            )}
-
-            {onOpenModeSelector && (
-              <button
-                type="button"
-                data-testid="sidebar-home-btn"
-                onClick={onOpenModeSelector}
-                className="w-full min-h-[38px] px-2.5 py-1.5 rounded-xl flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-zinc-400 hover:bg-slate-100/80 dark:hover:bg-zinc-800/55 hover:text-[#0F1E45] dark:hover:text-white cursor-pointer transition-colors"
-              >
-                <LayoutGrid className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                <span className="truncate whitespace-nowrap">Pilih Jalur</span>
-              </button>
-            )}
+            <button
+              type="button"
+              data-testid="sidebar-history-btn"
+              onClick={onOpenHistory}
+              className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:bg-slate-100/80 dark:hover:bg-zinc-800/55 hover:text-[#0F1E45] dark:hover:text-white cursor-pointer transition-colors"
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <History className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
+                <span className="truncate whitespace-nowrap">Pusat Projek</span>
+              </span>
+              <span className="text-[11px] font-bold text-slate-400 dark:text-zinc-500 tabular-nums shrink-0">
+                {historyCount}
+              </span>
+            </button>
           </div>
         )}
       </div>

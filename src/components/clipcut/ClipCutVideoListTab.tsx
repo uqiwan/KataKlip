@@ -91,7 +91,6 @@ interface ClipCutVideoListTabProps {
   onRefreshQueue?: () => void;
   onEditVideo: (videoId: string) => void;
   onGoToSetup: () => void;
-  onGoToQueue?: () => void;
   notify: (msg: string, type?: 'success' | 'error' | 'info') => void;
   modeAccent?: 'affiliate' | 'creator';
   highlightedVideoId?: string | null;
@@ -105,7 +104,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
   onRefreshQueue,
   onEditVideo,
   onGoToSetup,
-  onGoToQueue,
   notify,
   modeAccent = 'affiliate',
   highlightedVideoId = null,
@@ -1053,6 +1051,45 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
       setSelectedVideoIds(new Set(selectableVideos.map((v) => v.id)));
     }
   };
+  const totalQueueScope =
+    runningCampaignJobs.length +
+    queuedCampaignJobs.length +
+    failedCampaignJobs.length +
+    completedCampaignJobs.length;
+
+  const { queueOverallPct, queueEtaLabel } = useMemo(() => {
+    if (totalQueueScope === 0) {
+      return { queueOverallPct: 0, queueEtaLabel: null as string | null };
+    }
+    const progressSum = campaignJobs.reduce((acc, j) => {
+      if (j.status === 'completed' || j.status === 'failed' || j.status === 'skipped') {
+        return acc + 100;
+      }
+      if (j.status === 'running') {
+        return acc + Math.max(2, Math.min(99, Number(j.progress_pct || 0)));
+      }
+      return acc;
+    }, 0);
+    const pct = Math.max(0, Math.min(100, Math.round(progressSum / Math.max(1, totalQueueScope))));
+
+    const remainingUnits =
+      queuedCampaignJobs.length +
+      runningCampaignJobs.reduce(
+        (acc, j) => acc + Math.max(0.05, 1 - Math.min(99, Number(j.progress_pct || 0)) / 100),
+        0
+      );
+    const avgSec = 28;
+    const etaSec = remainingUnits > 0 ? Math.round(remainingUnits * avgSec) : 0;
+    const etaText =
+      etaSec <= 0
+        ? null
+        : etaSec < 60
+          ? `~${etaSec} dtk`
+          : `~${Math.ceil(etaSec / 60)} mnt`;
+    return { queueOverallPct: pct, queueEtaLabel: etaText };
+  }, [campaignJobs, totalQueueScope, queuedCampaignJobs.length, runningCampaignJobs]);
+
+  const activeRunningJob = runningCampaignJobs[0] || null;
   const hasSecondaryStatusItems =
     runningCampaignJobs.length > 0 ||
     queuedCampaignJobs.length > 0 ||
@@ -1068,10 +1105,9 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     <div ref={containerRef} className="flex-1 flex flex-col gap-4">
       <div className="space-y-4">
         <SectionCard
-        title={`Hasil Video (${readyVideos.length})`}
+        title={`Hasil & Render (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
-
             {approvedUnrenderedIds.length > 0 && (
               <button
                 type="button"
@@ -1126,21 +1162,19 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
               </button>
             )}
 
-            {videos.length > 1 && (
+            {reorderMode && (
               <button
                 type="button"
                 data-testid="clipcut-toggle-reorder-btn"
-                onClick={() => setReorderMode((prev) => !prev)}
+                onClick={() => setReorderMode(false)}
                 className={`min-h-[36px] px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors ${
-                  reorderMode
-                    ? isCreator
-                      ? 'bg-violet-50 dark:bg-violet-950/60 border border-violet-300 dark:border-violet-700 text-violet-700 dark:text-violet-300'
-                      : 'bg-blue-50 dark:bg-sky-950/60 border border-blue-300 dark:border-sky-700 text-[#1677FF] dark:text-sky-300'
-                    : GLOBAL_THEME_SURFACES.mutedBtn
+                  isCreator
+                    ? 'bg-violet-50 dark:bg-violet-950/60 border border-violet-300 dark:border-violet-700 text-violet-700 dark:text-violet-300'
+                    : 'bg-blue-50 dark:bg-sky-950/60 border border-blue-300 dark:border-sky-700 text-[#1677FF] dark:text-sky-300'
                 }`}
               >
                 <ArrowUpDown className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{reorderMode ? 'Selesai' : 'Urutkan'}</span>
+                <span>Selesai Urutkan</span>
               </button>
             )}
 
@@ -1173,166 +1207,174 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           </div>
         }
       >
-        {/* Explorer Hierarchy Breadcrumb: Project › Produk › Gelombang › Skrip › VO › Video */}
+        {/* Clean Unboxed Typographic Breadcrumb */}
         <div
           data-testid="clipcut-results-breadcrumb"
-          className="mb-3 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-900/50 flex items-center gap-1.5 flex-wrap text-[11px] font-semibold text-slate-600 dark:text-zinc-300"
+          className="mb-3 flex items-center gap-1.5 flex-wrap text-[11px] font-medium text-slate-500 dark:text-zinc-400"
         >
-          <span className="inline-flex items-center gap-1 text-[#0F1E45] dark:text-white min-w-0 max-w-[160px] truncate">
-            <FolderKanban className="w-3.5 h-3.5 shrink-0 text-[#1677FF] dark:text-sky-400" />
+          <span className="inline-flex items-center gap-1 font-semibold text-[#0F1E45] dark:text-zinc-200 min-w-0 max-w-[160px] truncate">
+            <FolderKanban className="w-3 h-3 shrink-0 opacity-70" />
             <span className="truncate">{campaign.project_name || campaign.title}</span>
           </span>
           {(campaign.nama_produk || campaign.title) &&
             (campaign.nama_produk || campaign.title).toLowerCase() !==
               (campaign.project_name || campaign.title).toLowerCase() && (
               <>
-                <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-                <span className="inline-flex items-center gap-1 text-[#1677FF] dark:text-sky-400 min-w-0 max-w-[170px] truncate">
-                  <Package className="w-3.5 h-3.5 shrink-0" />
+                <ChevronRight className="w-3 h-3 text-slate-300 dark:text-zinc-600 shrink-0" />
+                <span className="inline-flex items-center gap-1 min-w-0 max-w-[160px] truncate">
+                  <Package className="w-3 h-3 shrink-0 opacity-70" />
                   <span className="truncate">{campaign.nama_produk || campaign.title}</span>
                 </span>
               </>
             )}
           {campaign.wave_code && (
             <>
-              <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-sky-300 font-extrabold tabular-nums shrink-0">
-                <Layers className="w-3 h-3 shrink-0" />
-                <span>{campaign.wave_code}</span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
+              <span className={`font-bold tabular-nums shrink-0 ${accentTextClass}`}>
+                {campaign.wave_code}
               </span>
             </>
           )}
-          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-          <span className="inline-flex items-center gap-1 text-slate-500 dark:text-zinc-400 tabular-nums shrink-0">
-            <FileText className="w-3 h-3 shrink-0" />
-            <span>{videos.length} Skrip</span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
+          <span className="tabular-nums shrink-0">{videos.length} Skrip</span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
+          <span className="tabular-nums shrink-0">
+            {videos.filter((v) => v.has_vo).length} VO
           </span>
-          <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
-          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
-            <Film className="w-3 h-3 shrink-0" />
-            <span>
-              {videos.filter((v) => v.has_vo).length} VO · {completedOutputsCount} Video
-            </span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
+          <span className="tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+            {completedOutputsCount} Video
           </span>
         </div>
 
-        {/* Secondary Status Strip (only shown when non-completed items exist to avoid duplicating header count) */}
-        {videos.length > 0 && hasSecondaryStatusItems && (
-          <div className="mb-3 flex items-center gap-3.5 flex-wrap text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
-            {runningCampaignJobs.length > 0 && (
-              <span title="Sedang dirender" className={`inline-flex items-center gap-1 font-semibold ${accentTextClass}`}>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>{runningCampaignJobs.length} Proses</span>
-              </span>
-            )}
-            {queuedCampaignJobs.length > 0 && (
-              <span title="Menunggu di antrean" className="inline-flex items-center gap-1 font-semibold text-amber-600 dark:text-amber-400">
-                <Clock className="w-3.5 h-3.5" />
-                <span>{queuedCampaignJobs.length} Antre</span>
-              </span>
-            )}
-            {failedCampaignJobs.length > 0 && (
-              <span title="Render gagal" className="inline-flex items-center gap-1 font-semibold text-rose-600 dark:text-rose-400">
-                <XCircle className="w-3.5 h-3.5" />
-                <span>{failedCampaignJobs.length} Gagal</span>
-              </span>
-            )}
-            {pendingVideos.length > 0 && (
-              <span title="Belum selesai dirender" className="inline-flex items-center gap-1 font-semibold">
-                <FileEdit className="w-3.5 h-3.5 text-slate-400" />
-                <span>{pendingVideos.length} Belum selesai</span>
-              </span>
-            )}
-            {pendingVideos.length > 0 && !showQueueBar && (
-              <button
-                type="button"
-                onClick={onGoToQueue || onGoToSetup}
-                className={`ml-auto font-bold hover:underline cursor-pointer ${accentTextClass}`}
-              >
-                {onGoToQueue ? 'Buka Antrean →' : 'Kelola Footage →'}
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Active Queue Progress Bar (hidden when idle/finished) */}
+        {/* Unified Live Render Queue Monitor (directly inside Hasil & Render — no separate page) */}
         {showQueueBar && (
           <div
             data-testid="clipcut-inline-queue-controls"
-            className="mb-3.5 px-3.5 py-2.5 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/75 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-2.5"
+            className="mb-3.5 px-3.5 py-3 rounded-xl border border-slate-200/85 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-900/60 space-y-2.5"
           >
-            <div className="text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-2 flex-wrap tabular-nums">
-              {runningCampaignJobs.length > 0 ? (
-                <span className={`font-bold inline-flex items-center gap-1.5 ${accentTextClass}`}>
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span>Merender {runningCampaignJobs.length} video...</span>
-                </span>
-              ) : queuedCampaignJobs.length > 0 ? (
-                <span className="font-bold text-amber-600 dark:text-amber-400">
-                  {queuedCampaignJobs.length} video siap dirender
-                </span>
-              ) : failedCampaignJobs.length > 0 ? (
-                <span className="font-bold text-rose-600 dark:text-rose-400">
-                  {failedCampaignJobs.length} render gagal
-                </span>
-              ) : (
-                <span className={`font-bold ${accentTextClass}`}>Antrean aktif</span>
-              )}
-              {queuedCampaignJobs.length > 0 && runningCampaignJobs.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{queuedCampaignJobs.length} menunggu</span>
-                </>
-              )}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-xs flex items-center gap-2 flex-wrap tabular-nums">
+                  {runningCampaignJobs.length > 0 ? (
+                    <span className={`font-bold inline-flex items-center gap-1.5 ${accentTextClass}`}>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>Merender {runningCampaignJobs.length} video</span>
+                    </span>
+                  ) : queuedCampaignJobs.length > 0 ? (
+                    <span className="font-bold text-amber-600 dark:text-amber-400">
+                      {queuedCampaignJobs.length} video menunggu antrean
+                    </span>
+                  ) : failedCampaignJobs.length > 0 ? (
+                    <span className="font-bold text-rose-600 dark:text-rose-400">
+                      {failedCampaignJobs.length} video gagal dirender
+                    </span>
+                  ) : (
+                    <span className={`font-bold ${accentTextClass}`}>Progres render aktif</span>
+                  )}
+                  <span className="text-slate-400 dark:text-zinc-500">·</span>
+                  <span className="font-bold text-[#0F1E45] dark:text-white">{queueOverallPct}%</span>
+                  {queueEtaLabel && (
+                    <>
+                      <span className="text-slate-400 dark:text-zinc-500">·</span>
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+                        Estimasi {queueEtaLabel}
+                      </span>
+                    </>
+                  )}
+                </div>
+                {activeRunningJob && (
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                    {activeRunningJob.video_title}
+                    {activeRunningJob.step ? ` — ${activeRunningJob.step}` : ''}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                {queue.status === 'running' ? (
+                  <button
+                    type="button"
+                    disabled={queueBusy}
+                    onClick={() => void execQueueAction(() => clipcutApi.pauseQueue())}
+                    className="interactive-press min-h-[36px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Pause className="w-3.5 h-3.5" />
+                    <span>Jeda</span>
+                  </button>
+                ) : queuedCampaignJobs.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={queueBusy}
+                    onClick={() => void execQueueAction(() => clipcutApi.startQueue())}
+                    className={`interactive-press min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                      unrenderedVideoIds.length > 0
+                        ? GLOBAL_THEME_SURFACES.secondaryBtn
+                        : accentPrimaryBtnClass
+                    }`}
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Mulai ({queuedCampaignJobs.length})</span>
+                  </button>
+                ) : null}
+                {failedCampaignJobs.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={queueBusy}
+                    onClick={() => void execQueueAction(() => clipcutApi.retryQueue())}
+                    className="interactive-press min-h-[36px] px-3 rounded-xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Ulangi ({failedCampaignJobs.length})</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              {onGoToQueue && (
-                <button
-                  type="button"
-                  data-testid="clipcut-results-open-queue-btn"
-                  onClick={onGoToQueue}
-                  className={`interactive-press min-h-[34px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-                >
-                  <span>Buka Antrean</span>
-                </button>
-              )}
-              {queue.status === 'running' ? (
-                <button
-                  type="button"
-                  disabled={queueBusy}
-                  onClick={() => void execQueueAction(() => clipcutApi.pauseQueue())}
-                  className="interactive-press min-h-[34px] px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  <Pause className="w-3.5 h-3.5" />
-                  <span>Jeda Antrean</span>
-                </button>
-              ) : queuedCampaignJobs.length > 0 ? (
-                <button
-                  type="button"
-                  disabled={queueBusy}
-                  onClick={() => void execQueueAction(() => clipcutApi.startQueue())}
-                  className={`interactive-press min-h-[34px] px-3 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                    unrenderedVideoIds.length > 0
-                      ? GLOBAL_THEME_SURFACES.secondaryBtn
-                      : accentPrimaryBtnClass
-                  }`}
-                >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>Mulai Render ({queuedCampaignJobs.length})</span>
-                </button>
-              ) : failedCampaignJobs.length > 0 ? (
-                <button
-                  type="button"
-                  disabled={queueBusy}
-                  onClick={() => void execQueueAction(() => clipcutApi.retryQueue())}
-                  className="interactive-press min-h-[34px] px-3 rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Ulangi Gagal ({failedCampaignJobs.length})</span>
-                </button>
-              ) : null}
+            <div className="h-1.5 w-full rounded-full bg-slate-200/80 dark:bg-zinc-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  isCreator ? 'bg-violet-600' : 'bg-blue-600'
+                }`}
+                style={{ width: `${queueOverallPct}%` }}
+              />
             </div>
+
+            <div className="flex items-center gap-3 flex-wrap text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums">
+              {queuedCampaignJobs.length > 0 && (
+                <span>Menunggu: {queuedCampaignJobs.length}</span>
+              )}
+              {runningCampaignJobs.length > 0 && (
+                <span>Merender: {runningCampaignJobs.length}</span>
+              )}
+              {completedCampaignJobs.length > 0 && (
+                <span className="text-emerald-700 dark:text-emerald-400">
+                  Selesai: {completedCampaignJobs.length}
+                </span>
+              )}
+              {failedCampaignJobs.length > 0 && (
+                <span className="text-rose-600 dark:text-rose-400">
+                  Gagal: {failedCampaignJobs.length}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Quiet Pending Strip (only when no active queue bar is shown) */}
+        {!showQueueBar && videos.length > 0 && hasSecondaryStatusItems && pendingVideos.length > 0 && (
+          <div className="mb-3 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+            <span className="inline-flex items-center gap-1 font-medium">
+              <FileEdit className="w-3.5 h-3.5 text-slate-400" />
+              <span>{pendingVideos.length} video belum selesai dirender</span>
+            </span>
+            <button
+              type="button"
+              onClick={onGoToSetup}
+              className={`font-bold hover:underline cursor-pointer ${accentTextClass}`}
+            >
+              Siapkan Video →
+            </button>
           </div>
         )}
 
@@ -1391,32 +1433,21 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           <div className="py-10 px-4 text-center space-y-3 border border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
             <p className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
               {pendingVideos.length > 0
-                ? `${pendingVideos.length} video masih dalam antrean atau belum selesai dirender. Hanya video MP4 yang selesai & siap diputar yang tampil di sini.`
-                : 'Belum ada video selesai.'}
+                ? `${pendingVideos.length} video sedang diproses atau menunggu selesai. Progresnya langsung terpantau di atas — begitu selesai, video MP4 siap diputar & diunduh di sini.`
+                : 'Belum ada video yang selesai dirender.'}
             </p>
             <div className="flex items-center justify-center gap-2 flex-wrap">
-              {pendingVideos.length > 0 && onGoToQueue && (
-                <button
-                  type="button"
-                  data-testid="clipcut-empty-results-open-queue-btn"
-                  onClick={onGoToQueue}
-                  className={`interactive-press min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${accentPrimaryBtnClass}`}
-                >
-                  <Clock className="w-4 h-4" />
-                  <span>Pantau Antrean ({pendingVideos.length})</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={onGoToSetup}
-                className={`interactive-press min-h-[42px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                  pendingVideos.length > 0 && onGoToQueue
+                className={`interactive-press min-h-[40px] px-4 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  pendingVideos.length > 0
                     ? GLOBAL_THEME_SURFACES.secondaryBtn
                     : accentPrimaryBtnClass
                 }`}
               >
                 <Plus className="w-4 h-4" />
-                <span>{pendingVideos.length > 0 ? 'Kelola Footage' : 'Masukkan Footage'}</span>
+                <span>{pendingVideos.length > 0 ? 'Kelola Footage' : 'Siapkan Video'}</span>
               </button>
             </div>
           </div>
@@ -1758,7 +1789,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                 data-testid="clipcut-results-bulk-delete-btn"
                 disabled={bulkDeletingBusy || downloadingSelectedZip}
                 onClick={() => setPendingBulkDeleteVideos(selectedDeletableVideos)}
-                className="interactive-press min-h-[42px] px-3.5 sm:px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50"
+                className="interactive-press min-h-[40px] px-3.5 sm:px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50"
               >
                 <Trash2 className="w-4 h-4 shrink-0" />
                 <span>Hapus ({selectedDeletableVideos.length})</span>
@@ -1769,7 +1800,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                   data-testid="clipcut-results-download-selected-zip-btn"
                   disabled={downloadingSelectedZip || bulkDeletingBusy}
                   onClick={() => void handleDownloadSelectedZip()}
-                  className={`interactive-press min-h-[42px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50 ${accentPrimaryBtnClass}`}
+                  className={`interactive-press min-h-[40px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50 ${accentPrimaryBtnClass}`}
                 >
                   {downloadingSelectedZip ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -1790,7 +1821,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
               data-testid="clipcut-results-download-all-zip-btn"
               disabled={downloadingAllZip}
               onClick={() => void handleDownloadAllZip()}
-              className="interactive-press min-h-[42px] px-4 sm:px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50"
+              className="interactive-press min-h-[40px] px-4 sm:px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-50"
             >
               {downloadingAllZip ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1804,7 +1835,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
               type="button"
               disabled={busyMode !== null || isQuotaBlocked}
               onClick={() => void enqueue('full_auto', unrenderedVideoIds)}
-              className={`interactive-press min-h-[42px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-40 ${accentPrimaryBtnClass}`}
+              className={`interactive-press min-h-[40px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs disabled:opacity-40 ${accentPrimaryBtnClass}`}
             >
               {busyMode === 'full_auto' ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1817,10 +1848,10 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
             <button
               type="button"
               onClick={onGoToSetup}
-              className={`interactive-press min-h-[42px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs ${accentPrimaryBtnClass}`}
+              className={`interactive-press min-h-[40px] px-4 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shadow-xs ${accentPrimaryBtnClass}`}
             >
               <Plus className="w-4 h-4" />
-              <span>Tambah Footage</span>
+              <span>Siapkan Video</span>
             </button>
           )}
         </div>
@@ -2321,6 +2352,21 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
               >
                 <Trash2 className="w-3.5 h-3.5 text-slate-400" />
                 <span>Bersihkan Riwayat Antrean</span>
+              </button>
+            )}
+            {videos.length > 1 && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="clipcut-toggle-reorder-btn"
+                onClick={() => {
+                  closeQueueMenu();
+                  setReorderMode((prev) => !prev);
+                }}
+                className="w-full px-2.5 py-2 rounded-lg hover:bg-slate-100 dark:hover:bg-zinc-800 text-left text-xs font-bold text-slate-700 dark:text-zinc-200 flex items-center gap-2 cursor-pointer"
+              >
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
+                <span>{reorderMode ? 'Selesai Urutkan Video' : 'Urutkan Daftar Video'}</span>
               </button>
             )}
             <button

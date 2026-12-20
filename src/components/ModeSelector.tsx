@@ -519,7 +519,7 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({
             data-testid="home-mode-hub-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="Pusat Proyek & Hasil Video"
+            aria-label="Pusat Projek"
             className="fixed inset-0 z-[1150] bg-black/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
             onClick={() => setActiveHubMode(null)}
           >
@@ -537,10 +537,10 @@ export const ModeSelector: React.FC<ModeSelectorProps> = ({
                 <div className="min-w-0">
                   <h3 className="text-sm sm:text-base font-extrabold text-[#0F1E45] dark:text-white truncate">
                     {hubIsCreator
-                      ? 'Pusat Proyek & Video Kreator'
+                      ? 'Pusat Projek Kreator'
                       : hubModeFilter === 'affiliate'
-                        ? 'Pusat Proyek & Video Affiliator'
-                        : 'Pusat Proyek & Hasil Video'}
+                        ? 'Pusat Projek Affiliator'
+                        : 'Pusat Projek'}
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
                     Satu pintu untuk skrip, video hasil render, unduh ZIP, dan kelola penyimpanan

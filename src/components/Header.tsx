@@ -14,6 +14,7 @@ import {
   ArrowLeftRight,
   User,
   Cloud,
+  Clock,
   LogIn,
   Moon,
   RotateCcw,
@@ -362,11 +363,11 @@ const HeaderComponent: React.FC<HeaderProps> = ({
             role="menuitem"
             data-testid="account-menu-history"
             onClick={() => handleMenuAction(onOpenHistory)}
-            className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100/85 dark:hover:bg-zinc-800/70 active:bg-slate-100 dark:active:bg-zinc-800 transition-colors cursor-pointer min-h-[40px] sm:min-h-[38px] focus:outline-none focus-visible:bg-slate-100 dark:focus-visible:bg-zinc-800"
+            className="lg:hidden w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100/85 dark:hover:bg-zinc-800/70 active:bg-slate-100 dark:active:bg-zinc-800 transition-colors cursor-pointer min-h-[40px] sm:min-h-[38px] focus:outline-none focus-visible:bg-slate-100 dark:focus-visible:bg-zinc-800"
           >
             <span className="flex items-center gap-3 min-w-0">
               <History className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
-              <span className="truncate whitespace-nowrap">Riwayat Skrip</span>
+              <span className="truncate whitespace-nowrap">Pusat Projek</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
               {totalHistoryCount > 0 && (
@@ -377,6 +378,22 @@ const HeaderComponent: React.FC<HeaderProps> = ({
               <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500 shrink-0" />
             </span>
           </button>
+
+          {onOpenFocusFlowSettings && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="account-menu-focus-timer"
+              onClick={() => handleMenuAction(() => onOpenFocusFlowSettings('schedule'))}
+              className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100/85 dark:hover:bg-zinc-800/70 active:bg-slate-100 dark:active:bg-zinc-800 transition-colors cursor-pointer min-h-[40px] sm:min-h-[38px] focus:outline-none focus-visible:bg-slate-100 dark:focus-visible:bg-zinc-800"
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Clock className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
+                <span className="truncate whitespace-nowrap">Focus Timer &amp; Jadwal</span>
+              </span>
+              <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500 shrink-0" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -550,9 +567,12 @@ const HeaderComponent: React.FC<HeaderProps> = ({
           </div>
         </div>
 
-        {/* Right Nav: Header Focus Timer (left of Account) + Account Icon */}
+        {/* Right Nav: Header Focus Timer (hanya tampil saat sesi aktif) + Account Icon */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0" ref={dropdownRef}>
-          {focusSession && onOpenFocusFlowSettings && (
+          {focusSession &&
+            onOpenFocusFlowSettings &&
+            focusSession.phase !== 'idle' &&
+            focusSession.phase !== 'completed' && (
             <HeaderFocusTimer
               session={focusSession}
               tasks={focusTasks}

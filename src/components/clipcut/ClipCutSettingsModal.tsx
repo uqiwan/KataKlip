@@ -70,7 +70,7 @@ import { DirBrowserModal, SwitchField } from './ClipCutUiPrimitives';
 const DEFAULT_BRAND_KIT: BrandKitSettings = {
   enabled: false,
   auto_apply_new_campaign: true,
-  platform_target: 'tiktok',
+  platform_target: 'universal',
   mode_bingkai: 'crop',
   gaya_edit: 'review_jujur',
   profil_warna: 'natural_crisp',
@@ -562,11 +562,11 @@ export const ClipCutSettingsModal: React.FC<ClipCutSettingsModalProps> = ({
                     onChange={(e) => patchBrandKit({ platform_target: e.target.value as PlatformTarget })}
                     className={`w-full h-9 px-2.5 rounded-xl text-xs ${GLOBAL_THEME_SURFACES.neutralInput}`}
                   >
+                    <option value="universal">Universal 9:16</option>
                     <option value="tiktok">TikTok Affiliate</option>
                     <option value="shopee">Shopee Video</option>
                     <option value="reels">Instagram Reels</option>
                     <option value="shorts">YouTube Shorts</option>
-                    <option value="universal">Universal 9:16</option>
                   </select>
                 </div>
                 <div>

@@ -1317,7 +1317,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
           return;
         }
       }
-      throw new Error('Waktu tunggu render habis. Pantau kelanjutannya di Hasil Video.');
+      throw new Error('Waktu tunggu render habis. Pantau kelanjutannya di Hasil & Render.');
     } catch (err: any) {
       if (!isMountedRef.current) return;
       notifyRef.current(err?.message || 'Gagal merender video final', 'error');
@@ -1414,17 +1414,17 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
     return createPortal(
       <div
         data-testid="clipcut-direct-editor-loading"
-        className="fixed inset-0 z-[120] h-[100dvh] w-full bg-[#090C14] text-white flex flex-col items-center justify-center gap-3"
+        className="fixed inset-0 z-[120] h-[100dvh] w-full bg-[#F2F5FB] dark:bg-[#090D16] text-[#0F1E45] dark:text-white flex flex-col items-center justify-center gap-3"
       >
         <Loader2 className={`w-7 h-7 animate-spin ${accentTextClass}`} />
-        <span className="text-xs font-bold text-zinc-200">Membuka Editor Manual...</span>
+        <span className="text-xs font-bold text-slate-600 dark:text-zinc-200">Membuka Edit Manual...</span>
         <button
           type="button"
           onClick={handleCloseEditor}
-          className="mt-2 min-h-[34px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer"
+          className="mt-2 min-h-[40px] px-4 rounded-xl bg-white dark:bg-[#141A29] hover:bg-slate-50 dark:hover:bg-zinc-800 border border-slate-200 dark:border-zinc-700 text-xs font-bold text-[#0F1E45] dark:text-zinc-200 inline-flex items-center gap-1.5 cursor-pointer shadow-2xs"
         >
           <ChevronLeft className="w-3.5 h-3.5" />
-          <span>Kembali ke Hasil Video</span>
+          <span>Kembali ke Hasil &amp; Render</span>
         </button>
       </div>,
       document.body
@@ -1436,17 +1436,17 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
     return createPortal(
       <div
         data-testid="clipcut-editor-load-error"
-        className="fixed inset-0 z-[120] h-[100dvh] w-full bg-[#090C14] text-white flex items-center justify-center p-4"
+        className="fixed inset-0 z-[120] h-[100dvh] w-full bg-[#F2F5FB] dark:bg-[#090D16] text-[#0F1E45] dark:text-white flex items-center justify-center p-4"
       >
-        <div className="max-w-md w-full rounded-2xl bg-[#111624] border border-white/15 p-6 text-center space-y-3 shadow-2xl">
-          <div className="w-11 h-11 rounded-2xl mx-auto bg-rose-500/20 border border-rose-500/35 text-rose-400 flex items-center justify-center">
+        <div className="max-w-md w-full rounded-2xl bg-white dark:bg-[#141A29] border border-slate-200 dark:border-zinc-800 p-6 text-center space-y-3 shadow-xl">
+          <div className="w-11 h-11 rounded-2xl mx-auto bg-rose-50 dark:bg-rose-500/20 border border-rose-200 dark:border-rose-500/35 text-rose-600 dark:text-rose-400 flex items-center justify-center">
             <AlertCircle className="w-5 h-5" />
           </div>
           <div className="space-y-1">
-            <h3 className="text-sm font-extrabold text-white">
-              Editor Manual Tidak Dapat Dibuka
+            <h3 className="text-sm font-extrabold text-[#0F1E45] dark:text-white">
+              Edit Manual Tidak Dapat Dibuka
             </h3>
-            <p className="text-xs text-zinc-300 leading-relaxed">
+            <p className="text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
               {loadError || 'Data timeline proyek belum ditemukan di penyimpanan lokal perangkat.'}
             </p>
           </div>
@@ -1457,7 +1457,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
                 setLoading(true);
                 void refreshEditor(false);
               }}
-              className="min-h-[38px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[40px] px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span>Coba Lagi</span>
@@ -1465,10 +1465,10 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
             <button
               type="button"
               onClick={handleCloseEditor}
-              className="min-h-[38px] px-4 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+              className="min-h-[40px] px-4 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-white/10 dark:hover:bg-white/15 border border-slate-200 dark:border-white/15 text-[#0F1E45] dark:text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
-              <span>Kembali ke Hasil Video</span>
+              <span>Kembali ke Hasil &amp; Render</span>
             </button>
           </div>
         </div>

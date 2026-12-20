@@ -16,7 +16,10 @@
     "build:apk": "bash build-apk.sh",
     "build:apk:debug": "bash build-apk.sh debug",
     "mac:local": "bash scripts/mac-local.sh",
-    "mac:tunnel": "bash scripts/mac-tunnel.sh"
+    "mac:tunnel": "bash scripts/mac-tunnel.sh",
+    "tauri:prepare": "node scripts/prepare-tauri-resources.mjs",
+    "tauri:dev": "npm run build && npm run tauri:prepare && npx @tauri-apps/cli@2 dev",
+    "tauri:build": "npm run build && npm run tauri:prepare && npx @tauri-apps/cli@2 build --bundles app,dmg"
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",

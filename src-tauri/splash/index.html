@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KataKlip Studio</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+        background: #f2f5fb;
+        color: #0f1e45;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #090d16;
+          color: #f8fafc;
+        }
+        .card {
+          background: #141a29;
+          border-color: #27272a;
+        }
+        .muted {
+          color: #a1a1aa;
+        }
+      }
+      .card {
+        text-align: center;
+        padding: 32px 36px;
+        border-radius: 20px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        box-shadow: 0 18px 40px -20px rgba(15, 30, 69, 0.25);
+        max-width: 360px;
+        width: calc(100% - 32px);
+      }
+      .spinner {
+        width: 34px;
+        height: 34px;
+        margin: 0 auto 16px;
+        border-radius: 999px;
+        border: 3px solid rgba(22, 119, 255, 0.2);
+        border-top-color: #1677ff;
+        animation: spin 0.8s linear infinite;
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 18px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+      .muted {
+        margin: 0;
+        font-size: 13px;
+        color: #64748b;
+        line-height: 1.5;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <div class="spinner" aria-hidden="true"></div>
+      <h1>KataKlip Studio</h1>
+      <p class="muted" id="status">Menyiapkan mesin server &amp; FFmpeg lokal...</p>
+    </div>
+  </body>
+</html>

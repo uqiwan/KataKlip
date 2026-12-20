@@ -15,18 +15,18 @@ export interface ProjectPlatformOption {
 }
 
 const AFFILIATE_PLATFORM_OPTIONS: ProjectPlatformOption[] = [
+  { value: 'universal', label: 'Universal' },
   { value: 'tiktok', label: 'TikTok' },
   { value: 'shopee', label: 'Shopee Video' },
   { value: 'reels', label: 'IG Reels' },
   { value: 'shorts', label: 'YT Shorts' },
-  { value: 'universal', label: 'Universal' },
 ];
 
 const CREATOR_PLATFORM_OPTIONS: ProjectPlatformOption[] = [
+  { value: 'universal', label: 'Universal' },
   { value: 'tiktok', label: 'TikTok' },
   { value: 'reels', label: 'IG Reels' },
   { value: 'shorts', label: 'YT Shorts' },
-  { value: 'universal', label: 'YouTube / Umum' },
 ];
 
 export function formatPlatformLabel(platform: PlatformTarget): string {
@@ -70,7 +70,7 @@ export const PageOneProjectGateCard: React.FC<PageOneProjectGateCardProps> = ({
   mode,
   initialName = '',
   initialProductName = '',
-  initialPlatform = 'tiktok',
+  initialPlatform = 'universal',
   onConfirmProject,
   savedProducts = [],
   productStatsById = {},

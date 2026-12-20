@@ -281,7 +281,7 @@ export function mapCreatorPlatformToPlatformTarget(platform?: string | null): Pl
 export function createEmptyCreatorProject(
   name = 'Proyek Konten Baru',
   confirmed = false,
-  platformTarget: PlatformTarget = 'tiktok'
+  platformTarget: PlatformTarget = 'universal'
 ): CreatorProject {
   const now = Date.now();
   const baseSettings = createDefaultCreatorScriptSettings();

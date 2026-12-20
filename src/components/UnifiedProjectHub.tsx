@@ -12,25 +12,20 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Copy,
   Download,
   Edit3,
   FileText,
-  Film,
   FolderKanban,
+  FolderPlus,
   HardDrive,
-  Layers,
   Loader2,
-  MoreHorizontal,
-  Package,
   Pencil,
   Pin,
   PinOff,
-  Play,
   Plus,
   RotateCcw,
   Search,
@@ -39,18 +34,30 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import type { HierarchySnapshot, WorkspaceProject } from '../../shared/projectHierarchy';
+import type {
+  HierarchySnapshot,
+  ScriptUnitRecord,
+  WaveRecord,
+  WorkspaceProduct,
+  WorkspaceProject,
+} from '../../shared/projectHierarchy';
+import { computeWaveParity, formatWaveCode } from '../../shared/projectHierarchy';
 import type { HistorySession, SavedProductProfile } from '../types';
 import type { AppMode, CreatorHistorySession, CreatorProject } from '../types/creator';
 import type {
   ClipcutSourceOrigin,
-  PlatformTarget,
   ProjectWithVideosItem,
   QueueJob,
   VideoUnitSummary,
 } from '../types/clipcut';
 import { clipcutApi, subscribeLocalQueue } from '../services/clipcutApi';
-import { loadHierarchySnapshot } from '../services/hierarchyStore';
+import {
+  createOrGetProject,
+  listScriptUnitsByWave,
+  loadHierarchySnapshot,
+  moveProductToProject,
+  saveProject,
+} from '../services/hierarchyStore';
 import { isLocalClipcutMode } from '../services/clipcutLocalMode';
 import { normalizeProductLookupKey } from '../services/productLibraryService';
 import { buildDownloadVideoStem, buildProjectZipFilename } from '../../shared/scriptNaming';
@@ -58,7 +65,12 @@ import { GLOBAL_THEME_SURFACES } from '../utils/globalDesignTokens';
 import { downloadValidatedMedia, fetchValidatedMediaBlobUrl } from '../utils/mediaDownload';
 import { ConfirmModal } from './clipcut/ClipCutUiPrimitives';
 import { ProjectDetailDrawer } from './clipcut/ProjectDetailDrawer';
-import { HierarchyHubView } from './HierarchyHubView';
+import {
+  ProjectExplorerTree,
+  type TreeBatchNode,
+  type TreeProductNode,
+  type TreeProjectNode,
+} from './ProjectExplorerTree';
 
 export type ProjectHubModeFilter = 'all' | 'affiliate' | 'creator';
 export type ProjectHubStatusFilter = 'all' | 'ready' | 'draft';
@@ -262,14 +274,13 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
 }) => {
   const [projects, setProjects] = useState<ProjectWithVideosItem[]>([]);
   const [internalHierarchySnapshot, setInternalHierarchySnapshot] = useState<HierarchySnapshot | null>(null);
-  const [viewMode, setViewMode] = useState<'hierarki' | 'klasik'>(() => {
-    try {
-      const saved = localStorage.getItem('kataklip_hub_view_mode');
-      return saved === 'klasik' ? 'klasik' : 'hierarki';
-    } catch {
-      return 'hierarki';
-    }
-  });
+  const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [newProjectName, setNewProjectName] = useState('');
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [movingProductId, setMovingProductId] = useState<string | null>(null);
+  const [scriptUnitsByWave, setScriptUnitsByWave] = useState<Record<string, ScriptUnitRecord[]>>({});
+  const [loadingWaveIds, setLoadingWaveIds] = useState<Set<string>>(() => new Set());
+  const hasAutoExpandedRef = useRef(false);
   const [totalStorageBytes, setTotalStorageBytes] = useState<number>(0);
   const [emptyDraftCount, setEmptyDraftCount] = useState<number>(0);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(true);
@@ -305,7 +316,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
   const [statusFilter, setStatusFilter] = useState<ProjectHubStatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<ProjectHubSortOption>('newest');
-  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [expandedNodes, setExpandedNodes] = useState<Set<string>>(() => new Set());
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, true>>({});
 
   const [pinnedCampaignIds, setPinnedCampaignIds] = useState<string[]>(() =>
@@ -828,210 +839,535 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
     return list;
   }, [unifiedRecords, modeFilter, statusFilter, searchQuery, sortBy]);
 
-  const [collapsedMasterKeys, setCollapsedMasterKeys] = useState<Set<string>>(() => new Set());
+  const treeProjects = useMemo<TreeProjectNode[]>(() => {
+    const snap = activeHierarchySnapshot;
+    const allWsProjects = snap?.projects || [];
+    const allWsProducts = snap?.products || [];
+    const allWsWaves = snap?.waves || [];
 
-  type HubDisplayEntry =
-    | {
-        kind: 'master_group';
-        groupKey: string;
-        mode: 'affiliate' | 'creator';
-        product: SavedProductProfile | null;
-        title: string;
-        category: string;
-        updatedAtMs: number;
-        isPinned: boolean;
-        totalVideos: number;
-        readyCount: number;
-        totalSizeBytes: number;
-        activeRenderCount: number;
-        batches: UnifiedProjectRecord[];
-      }
-    | {
-        kind: 'single';
-        record: UnifiedProjectRecord;
-      };
+    const wsProjectById = new Map<string, WorkspaceProject>();
+    for (const p of allWsProjects) wsProjectById.set(p.id, p);
 
-  const displayEntries = useMemo<HubDisplayEntry[]>(() => {
-    const productById = new Map<string, SavedProductProfile>();
-    const productByNormKey = new Map<string, SavedProductProfile>();
-    for (const p of savedProducts) {
-      if (!p?.productId) continue;
-      productById.set(p.productId, p);
-      const nk = normalizeProductLookupKey(p.name);
-      if (nk && !productByNormKey.has(nk)) {
-        productByNormKey.set(nk, p);
-      }
+    const wsProductById = new Map<string, WorkspaceProduct>();
+    const wsProductByLegacyId = new Map<string, WorkspaceProduct>();
+    const wsProductByNormName = new Map<string, WorkspaceProduct>();
+    for (const pr of allWsProducts) {
+      wsProductById.set(pr.id, pr);
+      if (pr.legacyProductId) wsProductByLegacyId.set(pr.legacyProductId, pr);
+      const nk = normalizeProductLookupKey(pr.name);
+      if (nk && !wsProductByNormName.has(nk)) wsProductByNormName.set(nk, pr);
     }
 
-    const groupsMap = new Map<
+    const waveByCampaignId = new Map<string, WaveRecord>();
+    const waveBySessionId = new Map<string, WaveRecord>();
+    for (const w of allWsWaves) {
+      if (w.campaignId) waveByCampaignId.set(w.campaignId, w);
+      if (w.sourceSessionId) waveBySessionId.set(`${w.mode}:${w.sourceSessionId}`, w);
+    }
+
+    const savedById = new Map<string, SavedProductProfile>();
+    const savedByNormName = new Map<string, SavedProductProfile>();
+    for (const sp of savedProducts) {
+      if (!sp?.productId) continue;
+      savedById.set(sp.productId, sp);
+      const nk = normalizeProductLookupKey(sp.name);
+      if (nk && !savedByNormName.has(nk)) savedByNormName.set(nk, sp);
+    }
+
+    const projectBuckets = new Map<
       string,
       {
-        groupKey: string;
-        mode: 'affiliate' | 'creator';
-        product: SavedProductProfile | null;
+        nodeId: string;
+        projectId: string | null;
+        workspaceProject: WorkspaceProject | null;
+        mode: 'affiliate' | 'creator' | 'mixed';
         title: string;
-        category: string;
-        batches: UnifiedProjectRecord[];
+        isPinned: boolean;
+        updatedAtMs: number;
+        productsMap: Map<string, TreeProductNode>;
       }
     >();
-    const entries: HubDisplayEntry[] = [];
 
-    for (const rec of filteredRecords) {
-      if (rec.mode === 'creator') {
-        const explicitCreatorPid = rec.campaignItem?.campaign.product_id || '';
-        const rawCreatorName =
-          rec.campaignItem?.campaign.nama_produk || rec.creatorSession?.title || rec.title;
-        const normCreatorName = normalizeProductLookupKey(rawCreatorName);
-        const groupKey = explicitCreatorPid
-          ? `creator-pid:${explicitCreatorPid}`
-          : normCreatorName
-            ? `creator-name:${normCreatorName}`
-            : `creator-rec:${rec.key}`;
-
-        let grp = groupsMap.get(groupKey);
-        if (!grp) {
-          grp = {
-            groupKey,
-            mode: 'creator',
-            product: null,
-            title: rawCreatorName || rec.title,
-            category: rec.subtitle || 'Konten Kreator',
-            batches: [],
-          };
-          groupsMap.set(groupKey, grp);
+    const ensureProjectBucket = (params: {
+      key: string;
+      projectId: string | null;
+      workspaceProject: WorkspaceProject | null;
+      mode: 'affiliate' | 'creator' | 'mixed';
+      title: string;
+      updatedAtMs: number;
+      isPinned: boolean;
+    }) => {
+      let bucket = projectBuckets.get(params.key);
+      if (!bucket) {
+        bucket = {
+          nodeId: `proj:${params.key}`,
+          projectId: params.projectId,
+          workspaceProject: params.workspaceProject,
+          mode: params.mode,
+          title: params.title,
+          isPinned: params.isPinned,
+          updatedAtMs: params.updatedAtMs,
+          productsMap: new Map(),
+        };
+        projectBuckets.set(params.key, bucket);
+      } else {
+        if (bucket.mode !== 'mixed' && bucket.mode !== params.mode) {
+          bucket.mode = 'mixed';
         }
-        grp.batches.push(rec);
-        continue;
+        bucket.isPinned = bucket.isPinned || params.isPinned;
+        bucket.updatedAtMs = Math.max(bucket.updatedAtMs, params.updatedAtMs);
       }
+      return bucket;
+    };
 
-      const explicitPid = rec.campaignItem?.campaign.product_id || rec.affiliateSession?.productId;
-      const rawName = rec.campaignItem?.campaign.nama_produk || rec.title;
-      const normName = normalizeProductLookupKey(rawName);
-      const matchedProduct =
-        (explicitPid ? productById.get(explicitPid) : undefined) ||
-        (normName ? productByNormKey.get(normName) : undefined) ||
+    const ensureProductInBucket = (
+      bucket: ReturnType<typeof ensureProjectBucket>,
+      params: {
+        key: string;
+        productId: string | null;
+        isWorkspaceProduct: boolean;
+        mode: 'affiliate' | 'creator';
+        title: string;
+        category: string;
+        savedProduct: SavedProductProfile | null;
+        mediaCount: number;
+        nextWaveNumber: number;
+        updatedAtMs: number;
+        isPinned: boolean;
+      }
+    ): TreeProductNode => {
+      let prod = bucket.productsMap.get(params.key);
+      if (!prod) {
+        prod = {
+          nodeId: `prod:${bucket.nodeId}:${params.key}`,
+          productId: params.productId,
+          isWorkspaceProduct: params.isWorkspaceProduct,
+          mode: params.mode,
+          title: params.title,
+          category: params.category,
+          savedProduct: params.savedProduct,
+          projectId: bucket.projectId,
+          mediaCount: params.mediaCount,
+          nextWaveNumber: params.nextWaveNumber,
+          batches: [],
+          updatedAtMs: params.updatedAtMs,
+          totalWaves: 0,
+          totalVideos: 0,
+          readyCount: 0,
+          activeRenderCount: 0,
+          isPinned: params.isPinned,
+        };
+        bucket.productsMap.set(params.key, prod);
+      } else {
+        if (!prod.savedProduct && params.savedProduct) prod.savedProduct = params.savedProduct;
+        prod.updatedAtMs = Math.max(prod.updatedAtMs, params.updatedAtMs);
+        prod.isPinned = prod.isPinned || params.isPinned;
+      }
+      return prod;
+    };
+
+    const q = searchQuery.trim().toLowerCase();
+
+    // 1) Attach every filtered UnifiedProjectRecord into Project -> Product -> Batch
+    for (const rec of filteredRecords) {
+      const camp = rec.campaignItem?.campaign || null;
+      const matchedWave =
+        (camp ? waveByCampaignId.get(camp.id) : undefined) ||
+        (rec.affiliateSession
+          ? waveBySessionId.get(`affiliate:${rec.affiliateSession.id}`)
+          : undefined) ||
+        (rec.creatorSession
+          ? waveBySessionId.get(`creator:${rec.creatorSession.id}`)
+          : undefined) ||
         null;
 
-      const groupKey = matchedProduct
-        ? `prod:${matchedProduct.productId}`
-        : explicitPid
-          ? `pid:${explicitPid}`
-          : normName
-            ? `name:${normName}`
-            : `rec:${rec.key}`;
+      const explicitPid = camp?.product_id || rec.affiliateSession?.productId || '';
+      const rawProdName =
+        camp?.nama_produk || rec.creatorSession?.title || rec.title || 'Produk';
+      const normProdName = normalizeProductLookupKey(rawProdName);
 
-      let grp = groupsMap.get(groupKey);
-      if (!grp) {
-        grp = {
-          groupKey,
-          mode: 'affiliate',
-          product: matchedProduct,
-          title: matchedProduct?.name || rawName || rec.title,
-          category: matchedProduct?.category || rec.subtitle || '',
-          batches: [],
-        };
-        groupsMap.set(groupKey, grp);
-      }
-      grp.batches.push(rec);
+      const wsProduct =
+        (matchedWave ? wsProductById.get(matchedWave.productId) : undefined) ||
+        (explicitPid ? wsProductById.get(explicitPid) || wsProductByLegacyId.get(explicitPid) : undefined) ||
+        (normProdName ? wsProductByNormName.get(normProdName) : undefined) ||
+        null;
+
+      const savedProd =
+        (wsProduct?.legacyProductId ? savedById.get(wsProduct.legacyProductId) : undefined) ||
+        (explicitPid ? savedById.get(explicitPid) : undefined) ||
+        (wsProduct ? savedById.get(wsProduct.id) : undefined) ||
+        (normProdName ? savedByNormName.get(normProdName) : undefined) ||
+        null;
+
+      const wsProject =
+        (matchedWave ? wsProjectById.get(matchedWave.projectId) : undefined) ||
+        (wsProduct ? wsProjectById.get(wsProduct.projectId) : undefined) ||
+        (camp?.project_id ? wsProjectById.get(camp.project_id) : undefined) ||
+        null;
+
+      const projKey = wsProject
+        ? wsProject.id
+        : normProdName
+          ? `virtual_${rec.mode}_${normProdName}`
+          : `virtual_rec_${rec.key}`;
+
+      const projBucket = ensureProjectBucket({
+        key: projKey,
+        projectId: wsProject?.id || null,
+        workspaceProject: wsProject,
+        mode: wsProject?.mode || rec.mode,
+        title: wsProject?.name || savedProd?.name || rawProdName || rec.title,
+        updatedAtMs: Math.max(wsProject?.updatedAt || 0, rec.updatedAtMs),
+        isPinned: Boolean(wsProject?.pinned) || rec.isPinned,
+      });
+
+      const prodKey = wsProduct
+        ? wsProduct.id
+        : savedProd
+          ? `saved_${savedProd.productId}`
+          : normProdName
+            ? `name_${rec.mode}_${normProdName}`
+            : `rec_${rec.key}`;
+
+      const prodNode = ensureProductInBucket(projBucket, {
+        key: prodKey,
+        productId: wsProduct?.id || savedProd?.productId || null,
+        isWorkspaceProduct: Boolean(wsProduct),
+        mode: rec.mode,
+        title: wsProduct?.name || savedProd?.name || rawProdName || rec.title,
+        category: wsProduct?.category || savedProd?.category || rec.subtitle || '',
+        savedProduct: savedProd,
+        mediaCount: wsProduct?.mediaCount || 0,
+        nextWaveNumber: wsProduct?.nextWaveNumber || 1,
+        updatedAtMs: Math.max(wsProduct?.updatedAt || 0, savedProd?.updatedAt || 0, rec.updatedAtMs),
+        isPinned: Boolean(wsProduct?.pinned) || rec.isPinned,
+      });
+
+      const campVideos = rec.campaignItem?.videos || [];
+      const voCount = campVideos.length
+        ? Math.max(
+            matchedWave?.counts?.voReady || 0,
+            campVideos.filter((v) => v.has_vo).length
+          )
+        : matchedWave?.counts?.voReady || 0;
+      const failedCount = campVideos.filter((v) => v.status === 'perlu_perhatian').length;
+      const parity = computeWaveParity({
+        scripts: Math.max(rec.scriptCount, campVideos.length),
+        voReady: voCount,
+        videoPlanned: campVideos.length,
+        videoRendered: rec.readyCount,
+        videoFailed: failedCount,
+        renderingCount: rec.activeRenderCount,
+      });
+
+      prodNode.batches.push({
+        nodeId: `batch:${rec.key}`,
+        record: rec,
+        waveId: matchedWave?.id || null,
+        waveCode: matchedWave?.waveCode || '',
+        waveNumber: matchedWave?.waveNumber || 0,
+        selectedAngles: matchedWave?.selectedAngles || [],
+        parityStatus: parity.status,
+        voCount,
+      });
     }
 
-    // Also show SavedProductProfile items with 0 batches yet when browsing all/draft affiliate items
+    // 2) Also include SavedProductProfile items with 0 batches yet (when not filtering ready-only)
     if (modeFilter !== 'creator' && statusFilter !== 'ready') {
-      const q = searchQuery.trim().toLowerCase();
-      for (const prod of savedProducts) {
-        const gKey = `prod:${prod.productId}`;
-        if (groupsMap.has(gKey)) continue;
+      for (const sp of savedProducts) {
+        const wsProduct =
+          wsProductByLegacyId.get(sp.productId) ||
+          wsProductById.get(sp.productId) ||
+          wsProductByNormName.get(normalizeProductLookupKey(sp.name)) ||
+          null;
+        const wsProject =
+          (wsProduct ? wsProjectById.get(wsProduct.projectId) : undefined) ||
+          (sp.projectId ? wsProjectById.get(sp.projectId) : undefined) ||
+          null;
+
         if (q) {
-          const hay = [prod.name, prod.category, prod.productBrief?.description]
+          const hay = [wsProject?.name, sp.name, sp.category, sp.productBrief?.description]
             .filter(Boolean)
             .join(' ')
             .toLowerCase();
           if (!hay.includes(q)) continue;
         }
-        groupsMap.set(gKey, {
-          groupKey: gKey,
+
+        const projKey = wsProject
+          ? wsProject.id
+          : `virtual_affiliate_${normalizeProductLookupKey(sp.name) || sp.productId}`;
+        const projBucket = ensureProjectBucket({
+          key: projKey,
+          projectId: wsProject?.id || null,
+          workspaceProject: wsProject,
+          mode: wsProject?.mode || 'affiliate',
+          title: wsProject?.name || sp.name,
+          updatedAtMs: Math.max(wsProject?.updatedAt || 0, sp.updatedAt || 0),
+          isPinned: Boolean(wsProject?.pinned),
+        });
+
+        const prodKey = wsProduct ? wsProduct.id : `saved_${sp.productId}`;
+        ensureProductInBucket(projBucket, {
+          key: prodKey,
+          productId: wsProduct?.id || sp.productId,
+          isWorkspaceProduct: Boolean(wsProduct),
           mode: 'affiliate',
-          product: prod,
-          title: prod.name,
-          category: prod.category,
-          batches: [],
+          title: wsProduct?.name || sp.name,
+          category: wsProduct?.category || sp.category || '',
+          savedProduct: sp,
+          mediaCount: wsProduct?.mediaCount || 0,
+          nextWaveNumber: wsProduct?.nextWaveNumber || 1,
+          updatedAtMs: Math.max(wsProduct?.updatedAt || 0, sp.updatedAt || 0),
+          isPinned: Boolean(wsProduct?.pinned),
         });
       }
     }
 
-    for (const grp of groupsMap.values()) {
-      const maxBatchTs = grp.batches.reduce((mx, b) => Math.max(mx, b.updatedAtMs), 0);
-      const updatedAtMs = Math.max(maxBatchTs, grp.product?.updatedAt || 0);
-      const isPinned = grp.batches.some((b) => b.isPinned);
-      const totalVideos = grp.batches.reduce((acc, b) => acc + b.totalVideos, 0);
-      const readyCount = grp.batches.reduce((acc, b) => acc + b.readyCount, 0);
-      const totalSizeBytes = grp.batches.reduce((acc, b) => acc + b.totalSizeBytes, 0);
-      const activeRenderCount = grp.batches.reduce((acc, b) => acc + b.activeRenderCount, 0);
+    // 3) Include empty WorkspaceProjects (newly created by user with "+ Project") when status !== 'ready'
+    if (statusFilter !== 'ready') {
+      for (const proj of allWsProjects) {
+        if (modeFilter !== 'all' && proj.mode !== 'mixed' && proj.mode !== modeFilter) continue;
+        if (q && !proj.name.toLowerCase().includes(q)) continue;
+        if (projectBuckets.has(proj.id)) continue;
+        ensureProjectBucket({
+          key: proj.id,
+          projectId: proj.id,
+          workspaceProject: proj,
+          mode: proj.mode,
+          title: proj.name,
+          updatedAtMs: proj.updatedAt || proj.createdAt || 0,
+          isPinned: Boolean(proj.pinned),
+        });
+      }
+    }
 
-      entries.push({
-        kind: 'master_group',
-        groupKey: grp.groupKey,
-        mode: grp.mode,
-        product: grp.product,
-        title: grp.title,
-        category: grp.category,
-        updatedAtMs,
-        isPinned,
-        totalVideos,
-        readyCount,
-        totalSizeBytes,
-        activeRenderCount,
-        batches: grp.batches,
+    // 4) Finalize wave codes, rollups & sorting at every level
+    const result: TreeProjectNode[] = [];
+    for (const bucket of projectBuckets.values()) {
+      const products: TreeProductNode[] = [];
+      for (const prod of bucket.productsMap.values()) {
+        // Assign fallback sequential wave codes if no WaveRecord exists yet
+        const asc = [...prod.batches].sort((a, b) => a.record.updatedAtMs - b.record.updatedAtMs);
+        asc.forEach((b, idx) => {
+          if (!b.waveCode) {
+            b.waveNumber = b.waveNumber || idx + 1;
+            b.waveCode = formatWaveCode(b.waveNumber);
+          }
+        });
+
+        // Sort batches inside product
+        prod.batches.sort((a, b) => {
+          if (a.record.isPinned !== b.record.isPinned) return a.record.isPinned ? -1 : 1;
+          switch (sortBy) {
+            case 'oldest':
+              return a.record.updatedAtMs - b.record.updatedAtMs;
+            case 'name_asc':
+              return a.record.title.localeCompare(b.record.title, 'id-ID', { sensitivity: 'base' });
+            case 'videos_desc':
+              return (
+                b.record.totalVideos - a.record.totalVideos ||
+                b.record.updatedAtMs - a.record.updatedAtMs
+              );
+            case 'newest':
+            default:
+              return (
+                b.record.updatedAtMs - a.record.updatedAtMs ||
+                b.waveNumber - a.waveNumber
+              );
+          }
+        });
+
+        prod.totalWaves = prod.batches.length;
+        prod.totalVideos = prod.batches.reduce((acc, b) => acc + b.record.totalVideos, 0);
+        prod.readyCount = prod.batches.reduce((acc, b) => acc + b.record.readyCount, 0);
+        prod.activeRenderCount = prod.batches.reduce(
+          (acc, b) => acc + b.record.activeRenderCount,
+          0
+        );
+        products.push(prod);
+      }
+
+      products.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        switch (sortBy) {
+          case 'oldest':
+            return a.updatedAtMs - b.updatedAtMs;
+          case 'name_asc':
+            return a.title.localeCompare(b.title, 'id-ID', { sensitivity: 'base' });
+          case 'videos_desc':
+            return b.totalVideos - a.totalVideos || b.updatedAtMs - a.updatedAtMs;
+          case 'newest':
+          default:
+            return b.updatedAtMs - a.updatedAtMs;
+        }
+      });
+
+      result.push({
+        nodeId: bucket.nodeId,
+        projectId: bucket.projectId,
+        workspaceProject: bucket.workspaceProject,
+        mode: bucket.mode,
+        title: bucket.title,
+        isPinned: bucket.isPinned,
+        updatedAtMs: bucket.updatedAtMs,
+        products,
+        totalProducts: products.length,
+        totalWaves: products.reduce((acc, p) => acc + p.totalWaves, 0),
+        totalVideos: products.reduce((acc, p) => acc + p.totalVideos, 0),
+        readyCount: products.reduce((acc, p) => acc + p.readyCount, 0),
+        activeRenderCount: products.reduce((acc, p) => acc + p.activeRenderCount, 0),
       });
     }
 
-    entries.sort((a, b) => {
-      const aPinned = a.kind === 'master_group' ? a.isPinned : a.record.isPinned;
-      const bPinned = b.kind === 'master_group' ? b.isPinned : b.record.isPinned;
-      if (aPinned !== bPinned) return aPinned ? -1 : 1;
-
-      const aUpdated = a.kind === 'master_group' ? a.updatedAtMs : a.record.updatedAtMs;
-      const bUpdated = b.kind === 'master_group' ? b.updatedAtMs : b.record.updatedAtMs;
-      const aTitle = a.kind === 'master_group' ? a.title : a.record.title;
-      const bTitle = b.kind === 'master_group' ? b.title : b.record.title;
-      const aVideos = a.kind === 'master_group' ? a.totalVideos : a.record.totalVideos;
-      const bVideos = b.kind === 'master_group' ? b.totalVideos : b.record.totalVideos;
-
+    result.sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
       switch (sortBy) {
         case 'oldest':
-          return aUpdated - bUpdated;
+          return a.updatedAtMs - b.updatedAtMs;
         case 'name_asc':
-          return aTitle.localeCompare(bTitle, 'id-ID', { sensitivity: 'base' });
-        case 'videos_desc': {
-          const vDiff = bVideos - aVideos;
-          if (vDiff !== 0) return vDiff;
-          return bUpdated - aUpdated;
-        }
+          return a.title.localeCompare(b.title, 'id-ID', { sensitivity: 'base' });
+        case 'videos_desc':
+          return b.totalVideos - a.totalVideos || b.updatedAtMs - a.updatedAtMs;
         case 'newest':
         default:
-          return bUpdated - aUpdated;
+          return b.updatedAtMs - a.updatedAtMs;
       }
     });
 
-    return entries;
-  }, [filteredRecords, savedProducts, modeFilter, statusFilter, searchQuery, sortBy]);
+    return result;
+  }, [activeHierarchySnapshot, filteredRecords, savedProducts, modeFilter, statusFilter, searchQuery, sortBy]);
 
-  const toggleMasterCollapsed = (groupKey: string) => {
-    setCollapsedMasterKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupKey)) next.delete(groupKey);
-      else next.add(groupKey);
-      return next;
-    });
+  // Auto-expand the top Project and its first Product once so the tree structure is immediately clear
+  useEffect(() => {
+    if (hasAutoExpandedRef.current || treeProjects.length === 0) return;
+    hasAutoExpandedRef.current = true;
+    const initial = new Set<string>();
+    const firstProj = treeProjects[0];
+    initial.add(firstProj.nodeId);
+    if (firstProj.products[0]) {
+      initial.add(firstProj.products[0].nodeId);
+    }
+    setExpandedNodes(initial);
+  }, [treeProjects]);
+
+  const ensureWaveUnitsLoaded = useCallback(
+    async (waveId: string) => {
+      if (!waveId || scriptUnitsByWave[waveId] || loadingWaveIds.has(waveId)) return;
+      setLoadingWaveIds((prev) => {
+        const next = new Set(prev);
+        next.add(waveId);
+        return next;
+      });
+      try {
+        const rows = await listScriptUnitsByWave(waveId);
+        setScriptUnitsByWave((prev) => ({ ...prev, [waveId]: rows }));
+      } catch {
+        setScriptUnitsByWave((prev) => ({ ...prev, [waveId]: [] }));
+      } finally {
+        setLoadingWaveIds((prev) => {
+          const next = new Set(prev);
+          next.delete(waveId);
+          return next;
+        });
+      }
+    },
+    [scriptUnitsByWave, loadingWaveIds]
+  );
+
+  const handleToggleTreeNode = useCallback(
+    (nodeId: string, waveId?: string | null) => {
+      setExpandedNodes((prev) => {
+        const next = new Set(prev);
+        const willOpen = !next.has(nodeId);
+        if (willOpen) {
+          next.add(nodeId);
+          if (waveId) void ensureWaveUnitsLoaded(waveId);
+        } else {
+          next.delete(nodeId);
+        }
+        return next;
+      });
+    },
+    [ensureWaveUnitsLoaded]
+  );
+
+  const allExpandableNodeIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const proj of treeProjects) {
+      ids.push(proj.nodeId);
+      for (const prod of proj.products) {
+        ids.push(prod.nodeId);
+        for (const batch of prod.batches) {
+          ids.push(batch.nodeId);
+        }
+      }
+    }
+    return ids;
+  }, [treeProjects]);
+
+  const areAllExpanded =
+    allExpandableNodeIds.length > 0 &&
+    treeProjects.every((proj) => expandedNodes.has(proj.nodeId));
+
+  const handleToggleExpandAll = () => {
+    if (areAllExpanded) {
+      setExpandedNodes(new Set());
+    } else {
+      setExpandedNodes(new Set(allExpandableNodeIds));
+      for (const proj of treeProjects) {
+        for (const prod of proj.products) {
+          for (const batch of prod.batches) {
+            if (batch.waveId) void ensureWaveUnitsLoaded(batch.waveId);
+          }
+        }
+      }
+    }
   };
 
-  const toggleExpanded = (key: string) => {
-    setExpandedKeys((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newProjectName.trim();
+    if (!clean || creatingProject) return;
+    setCreatingProject(true);
+    try {
+      const created = await createOrGetProject({
+        name: clean,
+        mode: modeFilter === 'creator' ? 'creator' : 'affiliate',
+      });
+      setNewProjectName('');
+      setNewProjectModalOpen(false);
+      await reloadLocalHierarchy();
+      setExpandedNodes((prev) => new Set(prev).add(`proj:${created.id}`));
+      showHubNotice(`Project "${created.name}" siap digunakan.`, 'success');
+    } catch (err: any) {
+      showHubNotice(err?.message || 'Gagal membuat Project baru.', 'error');
+    } finally {
+      setCreatingProject(false);
+    }
+  };
+
+  const handleTogglePinWorkspaceProject = async (proj: WorkspaceProject) => {
+    try {
+      await saveProject({ ...proj, pinned: !proj.pinned, updatedAt: Date.now() });
+      await reloadLocalHierarchy();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleMoveProduct = async (productId: string, targetProjectId: string) => {
+    if (!targetProjectId || movingProductId) return;
+    setMovingProductId(productId);
+    try {
+      await moveProductToProject(productId, targetProjectId);
+      await reloadLocalHierarchy();
+      setExpandedNodes((prev) => new Set(prev).add(`proj:${targetProjectId}`));
+      showHubNotice('Produk berhasil dipindahkan ke Project tujuan.', 'success');
+    } catch (err: any) {
+      showHubNotice(err?.message || 'Gagal memindahkan produk.', 'error');
+    } finally {
+      setMovingProductId(null);
+    }
   };
 
   const executeWithDraftGuard = (
@@ -1371,157 +1707,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         </div>
       )}
 
-      {/* Hierarchy / Classic View Mode Switcher */}
-      <div className="flex items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label="Mode tampilan daftar proyek"
-          className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'hierarki'}
-            data-testid={`${testIdPrefix}-view-hierarki-btn`}
-            onClick={() => {
-              setViewMode('hierarki');
-              try {
-                localStorage.setItem('kataklip_hub_view_mode', 'hierarki');
-              } catch {
-                // ignore
-              }
-            }}
-            className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
-              viewMode === 'hierarki'
-                ? 'bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs'
-                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 text-[#1677FF] dark:text-sky-400" />
-            <span>Hierarki</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'klasik'}
-            data-testid={`${testIdPrefix}-view-klasik-btn`}
-            onClick={() => {
-              setViewMode('klasik');
-              try {
-                localStorage.setItem('kataklip_hub_view_mode', 'klasik');
-              } catch {
-                // ignore
-              }
-            }}
-            className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer ${
-              viewMode === 'klasik'
-                ? 'bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs'
-                : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            <FolderKanban className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400" />
-            <span>Klasik</span>
-          </button>
-        </div>
-
-        {onOpenFreshReset && viewMode === 'hierarki' && (
-          <button
-            type="button"
-            data-testid={`${testIdPrefix}-fresh-reset-btn`}
-            onClick={onOpenFreshReset}
-            title="Mulai Fresh / Reset Ruang Kerja"
-            className={`h-8 px-2.5 rounded-xl text-[11px] font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-          >
-            <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-            <span className="hidden sm:inline">Mulai Fresh</span>
-          </button>
-        )}
-      </div>
-
-      {/* Inline Hub Notice (visible in both modes) */}
-      {viewMode === 'hierarki' && hubMessage && (
-        <div
-          className={`px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 ${
-            hubMessage.type === 'error'
-              ? 'bg-rose-50 dark:bg-rose-950/35 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
-              : hubMessage.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                : 'bg-blue-50 dark:bg-sky-950/35 border-blue-200 dark:border-sky-800 text-blue-700 dark:text-sky-300'
-          }`}
-        >
-          <span>{hubMessage.text}</span>
-          <button
-            type="button"
-            onClick={() => setHubMessage(null)}
-            className="text-current/70 hover:text-current cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      )}
-
-      {viewMode === 'hierarki' ? (
-        activeHierarchySnapshot ? (
-          <HierarchyHubView
-            snapshot={activeHierarchySnapshot}
-            clipcutProjects={projects}
-            savedProducts={savedProducts}
-            affiliateHistory={affiliateHistory}
-            creatorHistory={creatorHistory}
-            onRefreshHierarchy={reloadLocalHierarchy}
-            onStartNewWaveForProduct={
-              onStartNewBatchFromProduct
-                ? (product, project) => {
-                    onCloseOverlay?.();
-                    onStartNewBatchFromProduct(product, project);
-                  }
-                : undefined
-            }
-            onStartNewProject={() => {
-              onCloseOverlay?.();
-              if (onStartNewProject) {
-                onStartNewProject();
-              } else {
-                onEnterModeStudio?.('affiliate');
-              }
-            }}
-            onOpenAffiliateSession={
-              onLoadAffiliate
-                ? (sess) => {
-                    onCloseOverlay?.();
-                    onLoadAffiliate(sess);
-                  }
-                : undefined
-            }
-            onOpenCreatorSession={
-              onLoadCreator
-                ? (sess) => {
-                    onCloseOverlay?.();
-                    onLoadCreator(sess);
-                  }
-                : undefined
-            }
-            onOpenClipcutCampaign={
-              onOpenClipcutVideo
-                ? (cid, vid, step, orig) => {
-                    onCloseOverlay?.();
-                    onOpenClipcutVideo(cid, vid, step, orig);
-                  }
-                : undefined
-            }
-            onNotify={showHubNotice}
-            modeFilter={modeFilter}
-            testIdPrefix={`${testIdPrefix}-hier`}
-          />
-        ) : (
-          <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
-            <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
-            <span>Memuat hierarki proyek...</span>
-          </div>
-        )
-      ) : (
-        <>
-      {/* Search, Status Filter, Sort & Storage Utility Modal Trigger */}
+      {/* Unified Search, Filter, Sort & Tree Toolbar */}
       <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
         <div className="relative w-full sm:flex-1 sm:min-w-[140px]">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1529,7 +1715,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari produk, proyek, atau skrip..."
+            placeholder="Cari project, produk, batch, atau skrip..."
             className={`w-full h-9 pl-8 pr-8 rounded-xl text-xs ${GLOBAL_THEME_SURFACES.neutralInput}`}
           />
           {searchQuery && (
@@ -1543,7 +1729,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             </button>
           )}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap sm:flex-nowrap">
           <select
             aria-label="Filter status proyek"
             data-testid={`${testIdPrefix}-status-filter`}
@@ -1566,6 +1752,31 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             <option value="name_asc">A–Z</option>
             <option value="videos_desc">Terbanyak</option>
           </select>
+          <button
+            type="button"
+            data-testid={`${testIdPrefix}-new-project-btn`}
+            onClick={() => setNewProjectModalOpen((prev) => !prev)}
+            title="Buat Project induk baru"
+            className={`h-9 px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center gap-1 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+          >
+            <FolderPlus className="w-3.5 h-3.5 text-[#1677FF] dark:text-sky-400 shrink-0" />
+            <span className="hidden md:inline">Project</span>
+          </button>
+          {treeProjects.length > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleExpandAll}
+              title={areAllExpanded ? 'Tutup semua cabang' : 'Buka semua cabang'}
+              aria-label={areAllExpanded ? 'Tutup semua cabang' : 'Buka semua cabang'}
+              className={`h-9 w-9 rounded-xl shrink-0 flex items-center justify-center cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+            >
+              {areAllExpanded ? (
+                <ChevronsDownUp className="w-3.5 h-3.5 text-slate-600 dark:text-zinc-300" />
+              ) : (
+                <ChevronsUpDown className="w-3.5 h-3.5 text-slate-600 dark:text-zinc-300" />
+              )}
+            </button>
+          )}
           {filteredRecords.length > 0 && (
             <button
               type="button"
@@ -1578,14 +1789,15 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                   return next;
                 });
               }}
-              className={`h-9 px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+              title={isSelectMode ? 'Batal pilih banyak' : 'Pilih banyak batch'}
+              className={`h-9 px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center gap-1 cursor-pointer transition-colors ${
                 isSelectMode
                   ? 'bg-[#1677FF] text-white shadow-xs'
                   : GLOBAL_THEME_SURFACES.secondaryBtn
               }`}
             >
               <CheckSquare className="w-3.5 h-3.5 shrink-0" />
-              <span>{isSelectMode ? 'Batal' : 'Pilih'}</span>
+              <span className="hidden sm:inline">{isSelectMode ? 'Batal' : 'Pilih'}</span>
             </button>
           )}
           {(projects.length > 0 || totalStorageBytes > 0) && (
@@ -1609,14 +1821,49 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
               data-testid={`${testIdPrefix}-fresh-reset-btn`}
               onClick={onOpenFreshReset}
               title="Mulai Fresh / Reset Ruang Kerja"
-              className={`h-9 px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+              aria-label="Mulai Fresh"
+              className={`h-9 w-9 sm:w-auto sm:px-2.5 rounded-xl text-xs font-bold shrink-0 inline-flex items-center justify-center gap-1.5 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
             >
               <RotateCcw className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-              <span className="hidden sm:inline">Mulai Fresh</span>
+              <span className="hidden md:inline">Fresh</span>
             </button>
           )}
         </div>
       </div>
+
+      {/* Inline Create Project Form */}
+      {newProjectModalOpen && (
+        <form
+          onSubmit={(e) => void handleCreateProject(e)}
+          className={`${GLOBAL_THEME_SURFACES.neutralSubCard} p-2.5 flex flex-wrap items-center gap-2`}
+        >
+          <input
+            type="text"
+            autoFocus
+            value={newProjectName}
+            onChange={(e) => setNewProjectName(e.target.value)}
+            placeholder="Nama Project induk (contoh: Celana Formal)"
+            className={`flex-1 min-w-[180px] h-8.5 px-3 rounded-xl text-xs ${GLOBAL_THEME_SURFACES.neutralInput}`}
+          />
+          <button
+            type="submit"
+            disabled={!newProjectName.trim() || creatingProject}
+            className="h-8.5 px-3.5 rounded-xl bg-[#1677FF] hover:bg-blue-700 text-white text-xs font-bold cursor-pointer disabled:opacity-45"
+          >
+            {creatingProject ? 'Menyimpan...' : 'Buat Project'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNewProjectModalOpen(false);
+              setNewProjectName('');
+            }}
+            className="h-8.5 px-2.5 rounded-xl text-xs font-bold text-slate-500 hover:bg-slate-200/70 dark:hover:bg-zinc-800 cursor-pointer"
+          >
+            Batal
+          </button>
+        </form>
+      )}
 
       {/* Multi-Select Toolbar Bar */}
       {isSelectMode && filteredRecords.length > 0 && (
@@ -1626,8 +1873,8 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         >
           <div className="font-bold text-[#0F1E45] dark:text-white tabular-nums">
             {selectedRecords.length > 0
-              ? `${selectedRecords.length} dari ${filteredRecords.length} proyek dipilih`
-              : 'Centang proyek yang ingin dihapus sekaligus'}
+              ? `${selectedRecords.length} dari ${filteredRecords.length} batch dipilih`
+              : 'Centang batch yang ingin dihapus sekaligus'}
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -1642,7 +1889,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
               }}
               className="text-[11px] font-bold text-[#1677FF] dark:text-sky-400 hover:underline cursor-pointer"
             >
-              {selectedRecords.length === filteredRecords.length ? 'Batal Pilih Semua' : 'Pilih Semua'}
+              {selectedRecords.length === filteredRecords.length ? 'Batal Semua' : 'Pilih Semua'}
             </button>
             <button
               type="button"
@@ -1738,13 +1985,13 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         </div>
       )}
 
-      {/* Unified Project List */}
-      {loadingProjects && unifiedRecords.length === 0 && savedProducts.length === 0 ? (
+      {/* Single Unified Expandable Tree View (Project -> Produk -> Batch -> Skrip/Video) */}
+      {loadingProjects && unifiedRecords.length === 0 && savedProducts.length === 0 && treeProjects.length === 0 ? (
         <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
           <Loader2 className="w-4 h-4 animate-spin text-blue-500" />
           <span>Memuat proyek &amp; video...</span>
         </div>
-      ) : displayEntries.length === 0 ? (
+      ) : treeProjects.length === 0 ? (
         <div className="py-10 px-4 text-center space-y-3 rounded-2xl border border-dashed border-slate-200 dark:border-zinc-800">
           <FolderKanban className="w-8 h-8 mx-auto text-slate-400" />
           <div className="space-y-1">
@@ -1761,12 +2008,16 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                 : 'Buat skrip atau gabungkan footage di studio untuk memulai proyek pertama Anda.'}
             </p>
           </div>
-          {!searchQuery && onEnterModeStudio && modeFilter !== 'all' && (
+          {!searchQuery && (onStartNewProject || (onEnterModeStudio && modeFilter !== 'all')) && (
             <button
               type="button"
               onClick={() => {
                 onCloseOverlay?.();
-                onEnterModeStudio(modeFilter);
+                if (onEnterModeStudio && modeFilter !== 'all') {
+                  onEnterModeStudio(modeFilter);
+                } else if (onStartNewProject) {
+                  onStartNewProject();
+                }
               }}
               className={`min-h-[38px] px-4 rounded-xl text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer ${
                 modeFilter === 'creator'
@@ -1774,589 +2025,103 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
                   : 'bg-[#1677FF] hover:bg-[#1262D6]'
               }`}
             >
-              <span>{modeFilter === 'creator' ? 'Masuk Studio Kreator' : 'Masuk Studio Affiliator'}</span>
+              <span>
+                {modeFilter === 'creator'
+                  ? 'Masuk Studio Kreator'
+                  : modeFilter === 'affiliate'
+                    ? 'Masuk Studio Affiliator'
+                    : 'Mulai Proyek Baru'}
+              </span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
       ) : (
-        <div className="space-y-2.5">
-          {(() => {
-            const renderRecordCard = (
-              rec: UnifiedProjectRecord,
-              nestedInMaster = false,
-              masterTitle?: string,
-              batchIndexLabel?: string
-            ) => {
-              const isCreator = rec.mode === 'creator';
-              const camp = rec.campaignItem?.campaign || null;
-              const isRenaming = renamingKey === rec.key;
-              const menuOpen = openMenuState?.rec.key === rec.key;
-
-              const metaParts: string[] = [];
-              if (rec.scriptCount > 0) metaParts.push(`${rec.scriptCount} Skrip`);
-              if (rec.totalVideos > 0) {
-                metaParts.push(
-                  rec.readyCount > 0
-                    ? `${rec.readyCount}/${rec.totalVideos} Video Siap`
-                    : `${rec.totalVideos} Video`
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between px-1 text-[10.5px] font-semibold text-slate-400 dark:text-zinc-500">
+            <span>Project → Produk → Batch → Skrip &amp; Video</span>
+            <span className="tabular-nums">
+              {treeProjects.length} Project
+            </span>
+          </div>
+          <ProjectExplorerTree
+            tree={treeProjects}
+            allWorkspaceProjects={activeHierarchySnapshot?.projects || []}
+            expandedNodes={expandedNodes}
+            onToggleNode={handleToggleTreeNode}
+            scriptUnitsByWave={scriptUnitsByWave}
+            loadingWaveIds={loadingWaveIds}
+            searchActive={Boolean(searchQuery.trim())}
+            isSelectMode={isSelectMode}
+            selectedRecordKeys={selectedRecordKeys}
+            onToggleSelectRecord={toggleSelectRecord}
+            activeJobsByProyek={activeJobsByProyek}
+            brokenThumbs={brokenThumbs}
+            onThumbError={(pk) => setBrokenThumbs((prev) => ({ ...prev, [pk]: true }))}
+            renamingKey={renamingKey}
+            renameDraft={renameDraft}
+            savingRename={savingRename}
+            onRenameDraftChange={setRenameDraft}
+            onCommitRename={(rec) => void handleCommitRename(rec)}
+            onCancelRename={() => setRenamingKey(null)}
+            openMenuKey={openMenuState?.rec.key || null}
+            onOpenRowMenu={(rec, triggerEl) => {
+              if (openMenuState?.rec.key === rec.key) {
+                closeRowMenu();
+                return;
+              }
+              const r = triggerEl.getBoundingClientRect();
+              setMenuCoords(null);
+              setOpenMenuState({
+                rec,
+                rect: { top: r.top, bottom: r.bottom, right: r.right, left: r.left },
+                triggerEl,
+              });
+            }}
+            onTogglePinProject={(proj) => void handleTogglePinWorkspaceProject(proj)}
+            onMoveProduct={(pid, targetPid) => void handleMoveProduct(pid, targetPid)}
+            movingProductId={movingProductId}
+            onStartNewBatchFromProduct={
+              onStartNewBatchFromProduct
+                ? (product, project) => {
+                    onCloseOverlay?.();
+                    onStartNewBatchFromProduct(product, project);
+                  }
+                : undefined
+            }
+            onDeleteSavedProduct={onDeleteSavedProduct}
+            onOpenScripts={(rec) => {
+              if (rec.affiliateSession && onLoadAffiliate) {
+                const sess = rec.affiliateSession;
+                executeWithDraftGuard('affiliate', sess.productName, 'Buka Skrip', () =>
+                  onLoadAffiliate(sess)
                 );
-              } else {
-                metaParts.push('Draf Skrip');
+              } else if (rec.creatorSession && onLoadCreator) {
+                const sess = rec.creatorSession;
+                executeWithDraftGuard('creator', sess.title, 'Buka Skrip', () =>
+                  onLoadCreator(sess)
+                );
               }
-              if (rec.updatedAtMs > 0) {
-                metaParts.push(formatRelativeDate(rec.updatedAtMs));
-              }
-
-              const handlePrimaryOpen = () => {
-                if (camp) {
-                  setDetailTarget({
-                    productTitle: masterTitle || camp.nama_produk || rec.subtitle || 'Produk',
-                    record: rec,
-                  });
-                  return;
-                }
-                if (rec.affiliateSession && onLoadAffiliate) {
-                  const sess = rec.affiliateSession;
-                  executeWithDraftGuard('affiliate', sess.productName, 'Buka Skrip', () =>
-                    onLoadAffiliate(sess)
-                  );
-                  return;
-                }
-                if (rec.creatorSession && onLoadCreator) {
-                  const sess = rec.creatorSession;
-                  executeWithDraftGuard('creator', sess.title, 'Buka Skrip', () =>
-                    onLoadCreator(sess)
-                  );
-                }
-              };
-
-              const isSelected = selectedRecordKeys.has(rec.key);
-              const isProjectExpanded = expandedKeys.has(rec.key);
-              const campVideos = rec.campaignItem?.videos || [];
-              const sessionScripts =
-                rec.affiliateSession?.scripts ||
-                (rec.creatorSession
-                  ? [
-                      {
-                        id: rec.creatorSession.id,
-                        title: rec.creatorSession.title,
-                      },
-                    ]
-                  : []);
-              const canExpandTree = campVideos.length > 0 || sessionScripts.length > 0;
-
-              return (
-                <article
-                  key={rec.key}
-                  data-testid={`${testIdPrefix}-card-${camp?.id || rec.affiliateSession?.id || rec.creatorSession?.id || rec.key}`}
-                  onClick={isSelectMode ? () => toggleSelectRecord(rec.key) : undefined}
-                  className={`${
-                    nestedInMaster
-                      ? `py-2 first:pt-1 last:pb-0.5 ${isSelected ? 'bg-blue-50/50 dark:bg-sky-950/25 rounded-xl px-2 -mx-2' : ''}`
-                      : `rounded-2xl border p-3 sm:p-3.5 shadow-2xs ${
-                          isSelected
-                            ? 'border-[#1677FF] dark:border-sky-500 bg-blue-50/45 dark:bg-sky-950/25'
-                            : 'border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900/55'
-                        }`
-                  } ${isSelectMode ? 'cursor-pointer transition-colors' : ''}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    {isSelectMode && (
-                      <input
-                        type="checkbox"
-                        aria-label={`Pilih proyek ${rec.title}`}
-                        data-testid={`${testIdPrefix}-select-${rec.key}`}
-                        checked={isSelected}
-                        onChange={() => toggleSelectRecord(rec.key)}
-                        onClick={(e) => e.stopPropagation()}
-                        className="w-4 h-4 rounded border-slate-300 text-[#1677FF] focus:ring-[#1677FF] cursor-pointer shrink-0"
-                      />
-                    )}
-                    {!isSelectMode && canExpandTree && (
-                      <button
-                        type="button"
-                        data-testid={`${testIdPrefix}-expand-tree-${camp?.id || rec.key}`}
-                        aria-label={isProjectExpanded ? 'Tutup daftar skrip & video' : 'Buka daftar skrip & video'}
-                        aria-expanded={isProjectExpanded}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleExpanded(rec.key);
-                        }}
-                        className="w-7 h-7 rounded-lg text-slate-500 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-                      >
-                        {isProjectExpanded ? (
-                          <ChevronDown className="w-3.5 h-3.5" />
-                        ) : (
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        )}
-                      </button>
-                    )}
-                    <div className="min-w-0 flex-1">
-                      {isRenaming ? (
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            autoFocus
-                            value={renameDraft}
-                            onChange={(e) => setRenameDraft(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') void handleCommitRename(rec);
-                              if (e.key === 'Escape') setRenamingKey(null);
-                            }}
-                            className={`flex-1 h-8 px-2.5 rounded-lg text-xs font-bold ${GLOBAL_THEME_SURFACES.neutralInput}`}
-                          />
-                          <button
-                            type="button"
-                            disabled={savingRename}
-                            onClick={() => void handleCommitRename(rec)}
-                            className="h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                          >
-                            {savingRename ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Check className="w-3.5 h-3.5" />
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRenamingKey(null)}
-                            className="h-8 px-2 rounded-lg bg-slate-100 dark:bg-zinc-800 text-slate-500 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <FolderKanban
-                              className={`w-3.5 h-3.5 shrink-0 ${
-                                isCreator
-                                  ? 'text-violet-600 dark:text-violet-400'
-                                  : 'text-[#1677FF] dark:text-sky-400'
-                              }`}
-                            />
-                            {rec.isPinned && (
-                              <Pin className="w-3 h-3 text-[#1677FF] dark:text-sky-400 shrink-0" />
-                            )}
-                            {batchIndexLabel && (
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wide shrink-0 tabular-nums ${
-                                  isCreator
-                                    ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300'
-                                    : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-300'
-                                }`}
-                              >
-                                {batchIndexLabel}
-                              </span>
-                            )}
-                            <h4 className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white leading-snug truncate">
-                              {rec.title}
-                            </h4>
-                            <span className="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-slate-100 dark:bg-zinc-800 text-[9px] font-bold uppercase tracking-wide text-slate-500 dark:text-zinc-400 shrink-0">
-                              Project
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums truncate flex items-center gap-1.5">
-                            {rec.activeRenderCount > 0 ? (
-                              <span className="inline-flex items-center gap-1 font-bold text-amber-600 dark:text-amber-400">
-                                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                                <span>{rec.activeRenderCount} merender</span>
-                                <span aria-hidden="true">·</span>
-                              </span>
-                            ) : rec.readyCount > 0 ? (
-                              <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                            ) : null}
-                            <span className="truncate">{metaParts.join(' · ')}</span>
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    {!isRenaming && !isSelectMode && (
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          data-testid={`${testIdPrefix}-open-project-${camp?.id || rec.key}`}
-                          onClick={handlePrimaryOpen}
-                          className={`h-8 px-3 rounded-lg text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                            isCreator
-                              ? 'bg-violet-600 hover:bg-violet-700'
-                              : 'bg-[#1677FF] hover:bg-[#1262D6]'
-                          }`}
-                        >
-                          <span>{camp ? 'Buka' : 'Buka Skrip'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          data-testid={`${testIdPrefix}-menu-btn-${camp?.id || rec.affiliateSession?.id || rec.creatorSession?.id || rec.key}`}
-                          aria-label={`Opsi proyek ${rec.title}`}
-                          aria-expanded={menuOpen}
-                          aria-haspopup="menu"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (menuOpen) {
-                              closeRowMenu();
-                              return;
-                            }
-                            const btn = e.currentTarget;
-                            const r = btn.getBoundingClientRect();
-                            setMenuCoords(null);
-                            setOpenMenuState({
-                              rec,
-                              rect: { top: r.top, bottom: r.bottom, right: r.right, left: r.left },
-                              triggerEl: btn,
-                            });
-                          }}
-                          className={`w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
-                            menuOpen
-                              ? 'border-[#1677FF] bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-400'
-                              : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-slate-50 dark:hover:bg-zinc-800 text-slate-600 dark:text-zinc-300'
-                          }`}
-                        >
-                          <MoreHorizontal className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Level 3 (Script) → Level 4 (Video) Explorer Sub-Tree */}
-                  {!isSelectMode && isProjectExpanded && canExpandTree && (
-                    <div
-                      data-testid={`${testIdPrefix}-tree-children-${camp?.id || rec.key}`}
-                      className="mt-2 ml-3.5 pl-3 border-l-2 border-slate-200/80 dark:border-zinc-700/80 space-y-2"
-                    >
-                      {campVideos.length > 0
-                        ? campVideos.map((vid, vIdx) => {
-                            const orderLabel = `S${String(vid.order || vIdx + 1).padStart(2, '0')}`;
-                            const isVideoReady = Boolean(vid.has_output);
-                            const isVideoActive = activeJobsByProyek.has(vid.proyek_key);
-                            const thumbBroken = Boolean(brokenThumbs[vid.proyek_key]);
-                            const verNum = vid.active_version || (vid.output_versions?.length ? vid.output_versions.length : null);
-                            return (
-                              <div
-                                key={vid.id}
-                                className="rounded-xl border border-slate-100 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-zinc-950/45 p-2 space-y-1.5"
-                              >
-                                {/* Level 3: Script Node */}
-                                <div className="flex items-center justify-between gap-2 min-w-0">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    <FileText className="w-3.5 h-3.5 text-slate-500 dark:text-zinc-400 shrink-0" />
-                                    <span className="px-1.5 py-0.5 rounded bg-white dark:bg-zinc-800 border border-slate-200/80 dark:border-zinc-700 text-[9.5px] font-extrabold text-slate-700 dark:text-zinc-200 tabular-nums shrink-0">
-                                      {orderLabel}
-                                    </span>
-                                    <span className="text-[11px] font-bold text-[#0F1E45] dark:text-zinc-100 truncate">
-                                      {vid.title}
-                                    </span>
-                                  </div>
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold shrink-0 ${
-                                      isVideoReady
-                                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
-                                        : isVideoActive
-                                          ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
-                                          : 'bg-slate-200/70 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400'
-                                    }`}
-                                  >
-                                    {isVideoReady ? 'Siap' : isVideoActive ? 'Merender' : 'Menunggu'}
-                                  </span>
-                                </div>
-
-                                {/* Level 4: Video Output Leaf */}
-                                <div className="ml-2 pl-2.5 border-l border-slate-300/80 dark:border-zinc-700 flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <button
-                                      type="button"
-                                      disabled={!isVideoReady}
-                                      onClick={() =>
-                                        setQuickPlay({
-                                          campaignId: camp!.id,
-                                          campaignTitle: rec.title,
-                                          sourceOrigin: rec.sourceOrigin,
-                                          video: vid,
-                                        })
-                                      }
-                                      className="relative w-7 h-11 rounded-md overflow-hidden bg-slate-900 border border-slate-200/70 dark:border-zinc-700 shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
-                                    >
-                                      {isVideoReady && !thumbBroken ? (
-                                        <img
-                                          src={clipcutApi.videoCoverThumbUrl(
-                                            vid.proyek_key,
-                                            `${vid.active_version || ''}_${vid.rendered_at || vid.updated_at}`
-                                          )}
-                                          alt={vid.title}
-                                          loading="lazy"
-                                          onError={() =>
-                                            setBrokenThumbs((prev) => ({ ...prev, [vid.proyek_key]: true }))
-                                          }
-                                          className="w-full h-full object-cover"
-                                        />
-                                      ) : (
-                                        <div className="w-full h-full flex items-center justify-center">
-                                          <Film className="w-3 h-3 text-slate-500" />
-                                        </div>
-                                      )}
-                                    </button>
-                                    <div className="min-w-0">
-                                      <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-slate-700 dark:text-zinc-200 truncate">
-                                        <Video className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                                        <span className="truncate">
-                                          {isVideoReady ? `Video Output${verNum ? ` · V${verNum}` : ''}` : 'Belum dirender'}
-                                        </span>
-                                      </div>
-                                      <p className="text-[10px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
-                                        {vid.vo_durasi ? `${Math.round(vid.vo_durasi)} dtk` : 'Durasi otomatis'}
-                                        {(vid.output_versions?.length || 0) > 1
-                                          ? ` · ${vid.output_versions!.length} versi`
-                                          : ''}
-                                      </p>
-                                    </div>
-                                  </div>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    {isVideoReady && (
-                                      <>
-                                        <button
-                                          type="button"
-                                          title="Putar video"
-                                          onClick={() =>
-                                            setQuickPlay({
-                                              campaignId: camp!.id,
-                                              campaignTitle: rec.title,
-                                              sourceOrigin: rec.sourceOrigin,
-                                              video: vid,
-                                            })
-                                          }
-                                          className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
-                                        >
-                                          <Play className="w-3 h-3 fill-current" />
-                                        </button>
-                                        <button
-                                          type="button"
-                                          title="Unduh MP4"
-                                          disabled={downloadingKey === vid.proyek_key}
-                                          onClick={() => void handleDownloadVideo(camp!.id, rec.title, vid)}
-                                          className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer disabled:opacity-45"
-                                        >
-                                          {downloadingKey === vid.proyek_key ? (
-                                            <Loader2 className="w-3 h-3 animate-spin" />
-                                          ) : (
-                                            <Download className="w-3 h-3" />
-                                          )}
-                                        </button>
-                                      </>
-                                    )}
-                                    {onOpenClipcutVideo && camp && (
-                                      <button
-                                        type="button"
-                                        title="Edit di Studio Video"
-                                        onClick={() => {
-                                          onCloseOverlay?.();
-                                          onOpenClipcutVideo(camp.id, vid.id, 'editor', rec.sourceOrigin);
-                                        }}
-                                        className="w-7 h-7 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 text-[#1677FF] dark:text-sky-400 hover:bg-blue-50 dark:hover:bg-sky-950/40 flex items-center justify-center cursor-pointer"
-                                      >
-                                        <Edit3 className="w-3 h-3" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })
-                        : sessionScripts.map((sc, sIdx) => (
-                            <div
-                              key={sc.id || sIdx}
-                              className="rounded-lg border border-slate-100 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-zinc-950/40 px-2.5 py-1.5 flex items-center justify-between gap-2"
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                                <span className="text-[10px] font-bold text-slate-500 tabular-nums shrink-0">
-                                  S{String(sIdx + 1).padStart(2, '0')}
-                                </span>
-                                <span className="text-[11px] font-semibold text-slate-700 dark:text-zinc-200 truncate">
-                                  {sc.title || `Skrip ${sIdx + 1}`}
-                                </span>
-                              </div>
-                              <span className="text-[9.5px] font-semibold text-slate-400 shrink-0">
-                                Draf Skrip
-                              </span>
-                            </div>
-                          ))}
-                    </div>
-                  )}
-                </article>
-              );
-            };
-
-            return displayEntries.map((entry) => {
-              if (entry.kind === 'single') {
-                return renderRecordCard(entry.record, false);
-              }
-              const coverPhoto = entry.product?.photos?.[0];
-              const thumbSrc = coverPhoto?.base64Data
-                ? `data:${coverPhoto.mimeType};base64,${coverPhoto.base64Data}`
-                : null;
-              const isCollapsed = collapsedMasterKeys.has(entry.groupKey);
-              const isCreatorGroup = entry.mode === 'creator';
-              const totalScripts = entry.batches.reduce((acc, b) => acc + Math.max(b.scriptCount, b.totalVideos), 0);
-              const productMeta = [
-                `${entry.batches.length} Batch`,
-                totalScripts > 0 ? `${totalScripts} Skrip` : null,
-                entry.totalVideos > 0 ? `${entry.readyCount}/${entry.totalVideos} Video` : null,
-                entry.updatedAtMs > 0 ? formatRelativeDate(entry.updatedAtMs) : null,
-              ]
-                .filter(Boolean)
-                .join(' · ');
-
-              const buildSafeProductProfile = (): SavedProductProfile | null => {
-                if (entry.product) return entry.product;
-                if (isCreatorGroup || entry.batches.length === 0) return null;
-                const latestBatch = entry.batches[0];
-                const camp = latestBatch.campaignItem?.campaign;
-                const sess = latestBatch.affiliateSession;
-                const fallbackProductId =
-                  camp?.product_id ||
-                  sess?.productId ||
-                  `legacy_${slugifyProjectKey(entry.title || entry.groupKey)}`;
-                return {
-                  productId: fallbackProductId,
-                  name: entry.title || camp?.nama_produk || sess?.productName || 'Produk',
-                  category: entry.category || '',
-                  productBrief: sess?.productBrief || {
-                    name: entry.title || 'Produk',
-                    category: entry.category || '',
-                    description: '',
-                    features: [],
-                    benefits: [],
-                    audience: '',
-                    painPoints: [],
-                    restrictions: [],
-                    sources: [],
-                    conflicts: [],
-                    verifiedFacts: [],
-                    platform: 'TikTok',
-                  },
-                  photos: [],
-                  defaultSettings: {
-                    platform: (camp?.platform_target || 'tiktok') as PlatformTarget,
-                  },
-                  createdAt: latestBatch.updatedAtMs || Date.now(),
-                  updatedAt: entry.updatedAtMs || Date.now(),
-                };
-              };
-
-              const batchTargetProduct = buildSafeProductProfile();
-              const chronologicalOrder = [...entry.batches]
-                .sort((a, b) => a.updatedAtMs - b.updatedAtMs)
-                .reduce((map, rec, idx) => {
-                  map.set(rec.key, idx + 1);
-                  return map;
-                }, new Map<string, number>());
-
-              return (
-                <section
-                  key={entry.groupKey}
-                  data-testid={`${testIdPrefix}-master-product-${entry.product?.productId || entry.groupKey}`}
-                  className="rounded-2xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900/65 p-3 sm:p-3.5 space-y-2.5 shadow-2xs"
-                >
-                  {/* Level 1: Product / Topic Root Node */}
-                  <div className="flex items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                      {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt={entry.title}
-                          loading="lazy"
-                          className="w-10 h-10 rounded-xl object-cover border border-slate-200 dark:border-zinc-700 shrink-0 bg-slate-100 dark:bg-zinc-800"
-                        />
-                      ) : (
-                        <div
-                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                            isCreatorGroup
-                              ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-400'
-                              : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-400'
-                          }`}
-                        >
-                          <Package className="w-4.5 h-4.5" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <h3 className="text-xs sm:text-sm font-extrabold text-[#0F1E45] dark:text-white leading-snug truncate">
-                            {entry.title}
-                          </h3>
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wide shrink-0 ${
-                              isCreatorGroup
-                                ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300'
-                                : 'bg-blue-50 dark:bg-sky-950/60 text-[#1677FF] dark:text-sky-300'
-                            }`}
-                          >
-                            {isCreatorGroup ? 'Topik' : 'Produk'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 tabular-nums truncate mt-0.5">
-                          {productMeta}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {batchTargetProduct && onStartNewBatchFromProduct && (
-                        <button
-                          type="button"
-                          data-testid={`${testIdPrefix}-new-batch-${batchTargetProduct.productId}`}
-                          onClick={() => {
-                            onCloseOverlay?.();
-                            onStartNewBatchFromProduct(batchTargetProduct);
-                          }}
-                          className="h-8 px-2.5 rounded-lg bg-[#1677FF] hover:bg-[#1262D6] text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <Plus className="w-3.5 h-3.5 shrink-0" />
-                          <span>Buat Batch Baru</span>
-                        </button>
-                      )}
-                      {entry.batches.length > 0 && (
-                        <button
-                          type="button"
-                          aria-label={isCollapsed ? 'Tampilkan batch' : 'Sembunyikan batch'}
-                          onClick={() => toggleMasterCollapsed(entry.groupKey)}
-                          className="w-8 h-8 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 flex items-center justify-center cursor-pointer hover:bg-slate-50"
-                        >
-                          {isCollapsed ? (
-                            <ChevronDown className="w-3.5 h-3.5" />
-                          ) : (
-                            <ChevronUp className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      )}
-                      {entry.product && onDeleteSavedProduct && entry.batches.length === 0 && (
-                        <button
-                          type="button"
-                          aria-label={`Hapus produk ${entry.title}`}
-                          onClick={() => onDeleteSavedProduct(entry.product!.productId)}
-                          className="w-8 h-8 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Level 2: Clean Divider List of Batches under Product/Topic */}
-                  {!isCollapsed && entry.batches.length > 0 && (
-                    <div className="pt-1.5 border-t border-slate-100 dark:border-zinc-800 divide-y divide-slate-100 dark:divide-zinc-800/80">
-                      {entry.batches.map((b) => {
-                        const batchNum = chronologicalOrder.get(b.key) || 1;
-                        return renderRecordCard(b, true, entry.title, `Batch ${batchNum}`);
-                      })}
-                    </div>
-                  )}
-                </section>
-              );
-            });
-          })()}
+            }}
+            onOpenDetailDrawer={(productTitle, rec) => {
+              setDetailTarget({ productTitle, record: rec });
+            }}
+            onOpenClipcutVideo={
+              onOpenClipcutVideo
+                ? (cid, vid, step, orig) => {
+                    onCloseOverlay?.();
+                    onOpenClipcutVideo(cid, vid, step, orig);
+                  }
+                : undefined
+            }
+            onDownloadZip={(rec) => void handleDownloadProjectZip(rec)}
+            downloadingZipId={downloadingZipId}
+            onDownloadVideo={(cid, title, vid) => void handleDownloadVideo(cid, title, vid)}
+            downloadingVideoKey={downloadingKey}
+            onQuickPlayVideo={(payload) => setQuickPlay(payload)}
+            onRequestDeleteVideo={(payload) => setPendingDeleteVideo(payload)}
+            testIdPrefix={testIdPrefix}
+          />
         </div>
       )}
 
@@ -2368,7 +2133,7 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
         >
           <div className="min-w-0">
             <p className="text-xs font-extrabold text-[#0F1E45] dark:text-white tabular-nums truncate">
-              {selectedRecords.length} proyek dipilih
+              {selectedRecords.length} batch dipilih
             </p>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
               {selectedRecords.reduce((acc, r) => acc + r.totalVideos, 0)} video terkait
@@ -2389,8 +2154,6 @@ export const UnifiedProjectHub: React.FC<UnifiedProjectHubProps> = ({
             <span>Hapus Terpilih ({selectedRecords.length})</span>
           </button>
         </div>
-      )}
-        </>
       )}
 
       {/* Unsaved Draft Confirmation Overlay */}
