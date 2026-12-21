@@ -12,7 +12,15 @@
  * 4. Unified Pro Vision & Director Critique Prompt Builders
  */
 
-export const CURRENT_EDITORIAL_VISION_VERSION = 7;
+import {
+  cekKesinambunganKemasan,
+  isKeadaanPengenalan,
+  isSlotPengenalanProduk,
+  prioritasKeadaanPengenalan,
+  saranShotPengenalanProduk,
+} from './clipcutProductIntro.ts';
+
+export const CURRENT_EDITORIAL_VISION_VERSION = 8;
 
 /**
  * ─── Gelombang 4: representasi varian warna produk ───
@@ -25,6 +33,46 @@ export const CURRENT_EDITORIAL_VISION_VERSION = 7;
  * warnaDominanProduk/varianLabel mentah) ke kandidat kontrak/beam dan teks
  * slot ke meta beam; gate + beam di file ini yang menegakkannya.
  */
+
+
+/**
+ * Gelombang 8: normalisasi hasil cekKesinambunganKemasan (delta skor beam +
+ * flag kontradiksi eksplisit) agar beam toleran terhadap bentuk return
+ * {delta,kontradiksi,alasan} maupun angka delta langsung.
+ */
+export function normalisasiKesinambunganKemasan(hasil: unknown): {
+  delta: number;
+  kontradiksi: boolean;
+  alasan: string | null;
+} {
+  if (typeof hasil === 'number' && Number.isFinite(hasil)) {
+    return { delta: Math.max(-1.8, Math.min(0.3, hasil)), kontradiksi: hasil <= -1, alasan: null };
+  }
+  const o = (hasil || {}) as Record<string, unknown>;
+  const alasan = typeof o.alasan === 'string' && o.alasan ? o.alasan : null;
+  // Bentuk clipcutProductIntro: {lolos, alasan, perbedaan[]}.
+  if (typeof o.lolos === 'boolean') {
+    if (!o.lolos) return { delta: -1.5, kontradiksi: true, alasan };
+    const konsisten = /konsisten|selaras/.test(String(alasan || ''));
+    return { delta: konsisten ? 0.06 : 0, kontradiksi: false, alasan };
+  }
+  const rawDelta = Number(o.delta ?? o.skor ?? o.penalti ?? 0);
+  const delta = Number.isFinite(rawDelta) ? Math.max(-1.8, Math.min(0.3, rawDelta)) : 0;
+  const kontradiksi = Boolean(
+    o.kontradiksi ?? o.hardContradiction ?? o.bertentangan ?? o.gagal ?? false
+  );
+  return {
+    delta: kontradiksi ? Math.min(delta, -1.4) : delta,
+    kontradiksi,
+    alasan,
+  };
+}
+
+/** Skor pengenalan 0..1 dari skala 0..1 atau 0..100. */
+export function normalisasiSkorPengenalan(skor?: number | null): number | null {
+  if (typeof skor !== 'number' || !Number.isFinite(skor)) return null;
+  return Math.max(0, Math.min(1, skor > 1 ? skor / 100 : skor));
+}
 
 /** Alias warna (Indonesia + Inggris) -> kunci kanonis. Urutan: frasa panjang dulu. */
 const WARNA_ALIAS: Array<[string, string]> = [
@@ -188,11 +236,18 @@ export function buatVariantKey(params: {
   return normalisasiWarnaProduk(params.varianLabel ?? params.varian_label);
 }
 
-/** Sub-event vision (skema v7): field warna dominan + label varian bebas. */
+/** Sub-event vision (skema v8): warna/varian + keadaan produk + merek terbaca. */
 export interface EditorialVisionSubEvent {
   warna_dominan_produk?: string | null;
   varian_label?: string | null;
   has_color_variants?: boolean | null;
+  /** Gelombang 8: keadaan produk eksplisit (7 golongan, lihat prompt vision). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca di frame ("" bila tidak terbaca). */
+  merek_terbaca?: string | null;
+  visible_text_ocr?: string[] | null;
+  brand_focus_box?: { x: number; y: number; w: number; h: number } | null;
   [key: string]: unknown;
 }
 
@@ -1132,6 +1187,17 @@ export interface UnifiedBeamCandidate {
   buktiMaksudSkor?: number | null;
   /** false = gagal gerbang bukti maksud (mis. membuktikan tanpa interaksi). */
   buktiMaksudLolos?: boolean | null;
+  /** Gelombang 8: keadaan produk kandidat (7 golongan) + keyakinan vision. */
+  keadaanProduk?: string | null;
+  keadaanKeyakinan?: number | null;
+  /** Teks merek persis yang terbaca pada kandidat. */
+  merekTerbaca?: string | null;
+  /** Hasil nilaiPengenalanProduk untuk slot ini (null = belum dinilai). */
+  pengenalanLolos?: boolean | null;
+  pengenalanSkor?: number | null;
+  pengenalanGagal?: string[] | null;
+  /** cocok | beda | tidak_terbaca | tidak_disebut terhadap merek disebut. */
+  merekStatus?: string | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -1163,6 +1229,15 @@ export interface UnifiedBeamSlotMeta {
   izinkanVarianLain?: boolean | null;
   /** Gelombang 7: maksud klausa (menunjukkan/membuktikan/dst). */
   maksudKlausa?: string | null;
+  /** Gelombang 8: slot pengenalan produk (solusi/unboxing/merek). Bila tidak
+   * diisi, beam menurunkannya dari pilar/anchor/maksud/teks/panduan. */
+  slotPengenalanProduk?: boolean | null;
+  /** Merek yang disebut VO/panduan/brief untuk slot ini. */
+  merekDisebut?: string | null;
+  /** false = kill-switch gerbang pengenalan (KATAKLIP_PRODUCT_INTRO=0). */
+  productIntroAktif?: boolean | null;
+  /** Indeks slot (untuk isSlotPengenalanProduk). */
+  slotIndex?: number | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -1176,6 +1251,8 @@ export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
   overlapReuseCount: number;
   nonOverlappingSliceReuseCount: number;
   unusableFallbackSlots?: number[];
+  /** Slot pengenalan tanpa satu pun kandidat lolos (fallback terflag QC). */
+  pengenalanFallbackSlots?: number[];
 }
 
 function unboxingStageOrderRank(raw?: UnboxingStage | string | null): number {
@@ -1235,6 +1312,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       overlapReuseCount: 0,
       nonOverlappingSliceReuseCount: 0,
       unusableFallbackSlots: [],
+      pengenalanFallbackSlots: [],
     };
   }
 
@@ -1270,6 +1348,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     /** Varian/warna dominan yang sudah mapan dari slot sebelumnya. */
     varianMapan: string | null;
     maxAnchorRank: number;
+    /** Gelombang 8: meta kemasan/produk slot pengenalan terpilih. */
+    kemasanPengenalan: Record<string, unknown> | null;
   }
 
   let beams: BeamState[] = [
@@ -1293,6 +1373,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       recentBins: [],
       varianMapan: null,
       maxAnchorRank: -1,
+      kemasanPengenalan: null,
     },
   ];
 
@@ -1340,6 +1421,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   };
 
   const unusableFallbackSlots: number[] = [];
+  const pengenalanFallbackSlots: number[] = [];
 
   for (let i = 0; i < nSlots; i++) {
     const rawCands = scoredMatrix[i] || [];
@@ -1386,8 +1468,48 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     const contractValidBukti = contractValidOnly.filter(
       (c) => !adaBuktiLolos || c.buktiMaksudLolos !== false
     );
-    const allMatrixCands =
-      hardGatePassingBukti.length > 0
+    // Gelombang 8: gerbang pengenalan produk. Slot solusi/pengenalan tidak
+    // boleh dijawab produk dipakai model/detail/lainnya/merek-beda selama
+    // ada kandidat lolos pengenalan (terbungkus/dibuka/reveal/kemasan
+    // bermerek + merek cocok). Panduan visual eksplisit lain dihormati
+    // lewat isSlotPengenalanProduk; kill-switch productIntroAktif=false.
+    const slotPengenalan =
+      slotMeta.productIntroAktif !== false &&
+      (slotMeta.slotPengenalanProduk ??
+        isSlotPengenalanProduk({
+          pillar: slotMeta.pillar,
+          anchorType: slotMeta.anchorType,
+          maksud: slotMeta.maksudKlausa,
+          indeks: slotMeta.slotIndex ?? i,
+          teks: slotMeta.narrationText,
+          visualDirection: slotMeta.visualDirection,
+        }));
+    // Metadata lama (cache sebelum Gelombang 8) tanpa nilai pengenalan:
+    // flag unboxing/reveal/keadaan pengenalan tetap bukti lolos, selama
+    // bukan merek beda dan bukan produk dipakai/detail eksplisit.
+    const lolosPengenalanLegacy = (c: T) =>
+      c.pengenalanLolos == null &&
+      c.merekStatus !== 'beda' &&
+      !c.isProductInUse &&
+      (Boolean(c.keadaanProduk && isKeadaanPengenalan(c.keadaanProduk as never)) ||
+        normalizeUnboxingStage(c.unboxingStage) !== 'none' ||
+        Boolean(c.isUnboxingReveal));
+    const pengenalanLolosPool = slotPengenalan
+      ? nonUnusableOnly.filter(
+          (c) =>
+            (c.pengenalanLolos === true || lolosPengenalanLegacy(c)) &&
+            !c.hardContradiction
+        )
+      : [];
+    const adaPengenalanLolos = pengenalanLolosPool.length > 0;
+    if (slotPengenalan && !adaPengenalanLolos) {
+      // Fallback hanya bila nol kandidat lolos, dan wajib terflag QC —
+      // jangan diam-diam lolos seolah shot unboxing/merek tersedia.
+      pengenalanFallbackSlots.push(i);
+    }
+    const allMatrixCands = adaPengenalanLolos
+      ? pengenalanLolosPool
+      : hardGatePassingBukti.length > 0
         ? hardGatePassingBukti
         : contractValidBukti.length > 0
           ? contractValidBukti
@@ -1406,6 +1528,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     // bukan dipaksa diam-diam seolah valid.
     if (
       nonUnusableOnly.length === 0 ||
+      (slotPengenalan && !adaPengenalanLolos) ||
       (hardGateStrict && hardGatePassing.length === 0) ||
       (contractValidOnly.length === 0 && (slotMeta.isCorePillar || slotMeta.isPriorityHeroSlot))
     ) {
@@ -1546,6 +1669,48 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           izinkanVarianLain: slotMeta.izinkanVarianLain,
         });
         adj += varianEval.delta;
+
+        // Gelombang 8: prioritas keadaan + merek cocok adalah skor kuat di
+        // slot pengenalan; merek beda adalah kontradiksi, bukan sekadar
+        // kalah tajam. Di luar slot pengenalan, merek beda tetap dihukum
+        // ringan agar produk salah merek tidak menyusup.
+        const skorPengenalan = normalisasiSkorPengenalan(cand.pengenalanSkor);
+        if (slotPengenalan) {
+          if (skorPengenalan != null) adj += skorPengenalan * 1.0;
+          if (cand.pengenalanLolos === true) adj += 0.5;
+          else if (cand.pengenalanLolos === false) adj -= 1.1;
+          if (cand.keadaanProduk && isKeadaanPengenalan(cand.keadaanProduk as never)) {
+            adj +=
+              (prioritasKeadaanPengenalan(cand.keadaanProduk as never) / 4) *
+              0.22 *
+              Math.max(0.3, Math.min(1, cand.keadaanKeyakinan ?? 0.7));
+          }
+          if (cand.merekStatus === 'cocok') adj += 0.8;
+          else if (cand.merekStatus === 'beda') adj -= 1.6;
+          else if (cand.merekStatus === 'tidak_terbaca' && slotMeta.merekDisebut) adj -= 0.5;
+        } else if (cand.merekStatus === 'beda' && slotMeta.productIntroAktif !== false) {
+          adj -= 0.6;
+        }
+        // Kesinambungan kemasan slot pengenalan -> slot berikut: warna/
+        // varian yang eksplisit beda dari kemasan yang diperkenalkan kena
+        // penalti/kontradiksi (di atas konsistensi varian mapan biasa).
+        if (
+          beam.kemasanPengenalan &&
+          slotMeta.productIntroAktif !== false &&
+          (cand.warnaDominanProduk || cand.varianLabel || cand.variantKey || cand.keadaanProduk)
+        ) {
+          const kesinambungan = normalisasiKesinambunganKemasan(
+            cekKesinambunganKemasan(beam.kemasanPengenalan as never, {
+              keadaan_produk: cand.keadaanProduk || null,
+              merek_terbaca: cand.merekTerbaca || null,
+              warna_dominan_produk: cand.warnaDominanProduk || null,
+              varian_label: cand.varianLabel || null,
+              variantKey: cand.variantKey || null,
+              has_color_variants: cand.hasColorVariants || false,
+            } as never)
+          );
+          adj += kesinambungan.delta;
+        }
 
         if (emergency) {
           const col = checkCollision(cand, beam);
@@ -1761,6 +1926,16 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           recentBins: [...beam.recentBins, cand.binKey].slice(-3),
           varianMapan: varianEval.varianMapanBerikutnya,
           maxAnchorRank: Math.max(beam.maxAnchorRank, anchorRank),
+          kemasanPengenalan: slotPengenalan
+            ? {
+                keadaan_produk: cand.keadaanProduk || null,
+                merek_terbaca: cand.merekTerbaca || null,
+                warna_dominan_produk: cand.warnaDominanProduk || null,
+                varian_label: cand.varianLabel || null,
+                variantKey: cand.variantKey || null,
+                has_color_variants: cand.hasColorVariants || false,
+              }
+            : beam.kemasanPengenalan,
         });
       }
     }
@@ -1819,6 +1994,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     overlapReuseCount,
     nonOverlappingSliceReuseCount,
     unusableFallbackSlots,
+    pengenalanFallbackSlots,
   };
 }
 
@@ -1860,6 +2036,10 @@ Evaluasi visual klip dan SETIAP rentang waktu kronologisnya secara ketat agar ZE
 - brand_focus_box: {x,y,w,h} rasio 0..1 kotak posisi label/kemasan/merek utama jika terlihat jelas, atau null.
 - warna_dominan_produk: warna dominan produk yang BENAR-BENAR terlihat di klip (mis. "abu-abu", "navy", "hitam", "krem"), atau "" jika produk tidak terlihat / beberapa warna tampil setara. Jangan menebak dari nama produk atau brief.
 - varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "navy", "ukuran L"), atau "" jika tidak diketahui.
+- keadaan_produk: TEPAT SATU dari 7 golongan keadaan produk yang BENAR-BENAR terlihat: "terbungkus" (produk masih di dalam kemasan/segel/plastik, belum dibuka) | "dikeluarkan" (produk sedang/baru dikeluarkan dari kotak/kemasan, belum dipakai) | "baru_dibuka" (tangan/model sedang/baru membuka kemasan/segel) | "merek_ditunjukkan" (merek/nametag/label ditunjuk/didekatkan sampai terbaca jelas, belum dipakai) | "dipakai_model" (produk sudah dipakai/dikenakan/digunakan model) | "detail_bahan" (close-up bagian/tekstur/jahitan/fitur produk, bukan pengenalan utuh) | "lainnya" (tidak masuk golongan di atas / produk tidak terlihat). Jangan menebak dari nama produk; nilai dari frame.
+- keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.
+- merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag (mis. "Lumina"), atau "" jika merek tidak terbaca jelas. Jangan mengisi dari brief/nama produk bila tidak terbaca.
+- brand_focus_box WAJIB kotak bbox merek/label itu sendiri (bukan seluruh produk/model) bila merek terlihat, atau null.
 
 2. Daftar sub_events kronologis (2-6 event terpisah sesuai contact sheet):
 Setiap objek di array sub_events wajib berisi:
@@ -1895,10 +2075,13 @@ Setiap objek di array sub_events wajib berisi:
 - is_scroll_stopper, is_packaging_hero, is_unboxing_reveal, is_packing_hero, is_product_in_use, has_color_variants (boolean; has_color_variants HANYA true jika >=2 warna/varian produk terlihat bersamaan dalam event ini, bukan karena produk punya varian lain di luar frame)
 - warna_dominan_produk (string warna dominan produk yang terlihat dalam event ini, mis. "abu-abu" / "navy" / "hitam"; "" jika produk tidak terlihat atau beberapa warna tampil setara; jangan menebak dari nama produk)
 - varian_label (string label varian bebas yang terbaca/terlihat, mis. "abu muda" / "navy" / "ukuran L"; "" jika tidak diketahui)
+- keadaan_produk (TEPAT SATU: "terbungkus" | "dikeluarkan" | "baru_dibuka" | "merek_ditunjukkan" | "dipakai_model" | "detail_bahan" | "lainnya" — nilai keadaan produk pada event ini saja; produk yang sudah dipakai model WAJIB "dipakai_model" meskipun mereknya terbaca, dan close-up bagian produk WAJIB "detail_bahan")
+- keadaan_produk_keyakinan (0..1)
+- merek_terbaca (string teks merek persis yang terbaca pada event ini, "" jika tidak terbaca; jangan menebak dari brief)
 - brand_visibility_score (0..1), macro_detail_quality (0..1), scroll_stop_score (0..1)
 - visible_parts (daftar 0-6 bagian spesifik produk yang tampak jelas, mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"])
 - visible_text_ocr, visible_actions, visible_objects, visual_tags, anti_match_tags (array string)
-- brand_focus_box ({x,y,w,h} | null)
+- brand_focus_box ({x,y,w,h} | null: bbox merek/label/nametag itu sendiri bila terlihat, bukan seluruh produk/model)
 - quality_score (1-100)
 
 ATURAN KHUSUS DETAIL PRODUK & TEKSTUR (WAJIB DIPATUHI):
@@ -2981,6 +3164,12 @@ export interface VisualRequirementContract {
   visualDirection?: string | null;
   /** Teks narasi VO slot ini. */
   narrationText?: string | null;
+  /** Gelombang 8: slot pengenalan produk (diturunkan bila tidak diisi). */
+  slotPengenalanProduk?: boolean | null;
+  merekDisebut?: string | null;
+  /** false = kill-switch gerbang pengenalan. */
+  productIntroAktif?: boolean | null;
+  maksudKlausa?: string | null;
 }
 
 export interface ContractMatchCandidate {
@@ -3026,6 +3215,14 @@ export interface ContractMatchCandidate {
   /** Tag konteks yang salah dipasangkan dengan klip ini (anti_match_tags). */
   antiMatchTags?: string[] | null;
   anti_match_tags?: string[] | null;
+  /** Gelombang 8: keadaan produk + hasil nilai pengenalan kandidat. */
+  keadaanProduk?: string | null;
+  keadaanKeyakinan?: number | null;
+  merekTerbaca?: string | null;
+  pengenalanLolos?: boolean | null;
+  pengenalanSkor?: number | null;
+  pengenalanGagal?: string[] | null;
+  merekStatus?: string | null;
 }
 
 export interface ContractMatchResult {
@@ -3328,8 +3525,35 @@ export function evaluateContractVisualMatch(
       }
     }
 
+    // Gelombang 8: nilai pengenalan menentukan di slot solusi.
+    if (contract.productIntroAktif !== false && cand.pengenalanLolos != null) {
+      const skorPeng = normalisasiSkorPengenalan(cand.pengenalanSkor);
+      if (skorPeng != null) score += (skorPeng - 0.5) * 0.5;
+      if (cand.pengenalanLolos) {
+        score += 0.22;
+        reason = reason || `Pengenalan produk lolos (${cand.keadaanProduk || 'terbungkus/dibuka/merek'})`;
+      } else {
+        score -= 0.35;
+        gapHint =
+          (cand.pengenalanGagal || []).filter(Boolean).join(' ') ||
+          saranShotPengenalanProduk(contract.merekDisebut || null);
+      }
+      if (cand.merekStatus === 'cocok') score += 0.14;
+      else if (cand.merekStatus === 'beda') score -= 0.4;
+    } else if (
+      contract.productIntroAktif !== false &&
+      cand.keadaanProduk &&
+      !isKeadaanPengenalan(cand.keadaanProduk as never)
+    ) {
+      score -= 0.3;
+      gapHint =
+        gapHint ||
+        `Keadaan "${cand.keadaanProduk}" bukan pengenalan produk. ${saranShotPengenalanProduk(contract.merekDisebut || null)}`;
+    }
+
     if (strict && unboxStage === 'none' && !cand.isUnboxingReveal && !cand.isPackagingHero && brandVis < 0.4) {
       gapHint =
+        gapHint ||
         contract.required_visual_proof ||
         'Belum ada rekaman unboxing (terbungkus → dibuka → merek terlihat) yang jelas untuk segmen Solusi.';
     }
@@ -3674,6 +3898,10 @@ export function buildSlotSemanticContract(params: {
   clauseIntent?: string | null;
   requireBrandVisible?: boolean | null;
   aiContract?: VisualRequirementContract | null;
+  slotPengenalanProduk?: boolean | null;
+  merekDisebut?: string | null;
+  productIntroAktif?: boolean | null;
+  maksudKlausa?: string | null;
 }): VisualRequirementContract {
   const ai = params.aiContract || null;
   const anchorType = resolveFourAnchorType({
@@ -3730,6 +3958,10 @@ export function buildSlotSemanticContract(params: {
     visualDirection:
       String(params.visualDirection || ai?.visualDirection || '').trim() || null,
     narrationText: String(params.teks || ai?.narrationText || '').trim() || null,
+    slotPengenalanProduk: params.slotPengenalanProduk ?? ai?.slotPengenalanProduk ?? null,
+    merekDisebut: params.merekDisebut ?? ai?.merekDisebut ?? null,
+    productIntroAktif: params.productIntroAktif ?? ai?.productIntroAktif ?? null,
+    maksudKlausa: params.maksudKlausa ?? ai?.maksudKlausa ?? null,
   };
 }
 
@@ -3759,6 +3991,8 @@ export function buildClauseVisualBrief(params: {
   clauseIntent?: string | null;
   maksudKlausa?: string | null;
   kontrakBukti?: string | null;
+  merekDisebut?: string | null;
+  slotPengenalanProduk?: boolean | null;
 }): ClauseVisualBrief {
   const contract = params.contract || null;
   const teks = String(params.teksKlausa || contract?.narrationText || '').trim();
@@ -3778,14 +4012,37 @@ export function buildClauseVisualBrief(params: {
     : anchorType === 'CTA' ? 'cta'
     : intent === 'payoff_state' ? 'payoff' : 'netral';
   const skalaShot = anchorType === 'DETAIL_PRODUK' ? 'close-up' : String(contract?.preferred_shot_scale || 'any');
+  const merekBrief = params.merekDisebut || contract?.merekDisebut || null;
+  const slotPengenalanBrief =
+    contract?.productIntroAktif !== false &&
+    (params.slotPengenalanProduk ??
+      contract?.slotPengenalanProduk ??
+      (anchorType === 'SOLUSI_PRODUK'
+        ? isSlotPengenalanProduk({
+            pillar: contract?.pillar,
+            anchorType,
+            maksud: params.maksudKlausa || contract?.maksudKlausa,
+            teks,
+            visualDirection: params.visualDirection || contract?.visualDirection,
+          })
+        : false));
   const wajibTerlihat = Array.from(new Set([
     ...turunan.requiredParts, ...turunan.requiredActions, ...turunan.warnaDisebut,
     ...(contract?.require_brand_visible ? ['merek terbaca'] : []),
+    ...(slotPengenalanBrief
+      ? [
+          'produk terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan',
+          merekBrief ? `merek ${merekBrief} terbaca` : 'merek/nametag terbaca',
+        ]
+      : []),
   ]));
   const dilarang = Array.from(new Set([
     ...(contract?.forbidden_visuals || []),
     ...(turunan.warnaDisebut.length > 0 ? ['varian warna lain dari yang disebut'] : []),
     ...(anchorType === 'CTA' ? ['adegan masalah'] : []),
+    ...(slotPengenalanBrief
+      ? ['produk sudah dipakai model', 'detail bahan jarak dekat', 'merek lain dari yang disebut']
+      : []),
   ]));
   const kataKunci = Array.from(new Set([
     ...turunan.requiredParts, ...turunan.requiredActions, ...turunan.warnaDisebut,
@@ -3818,7 +4075,7 @@ export function buildSuggestedShotForContract(
     case 'HOOK':
       return 'Rekam 2-3 detik pembuka penghenti scroll: gerakan cepat kontras, ekspresi kuat, masalah nyata, atau model masuk frame langsung beraksi (tanpa frame kosong/transisi).';
     case 'SOLUSI_PRODUK':
-      return 'Rekam unboxing/reveal atau pemakaian pertama produk dengan merek/nametag terbaca jelas dan terang (≥2,5 detik).';
+      return saranShotPengenalanProduk(contract.merekDisebut || null);
     case 'DETAIL_PRODUK':
       return `Rekam close-up/macro jarak dekat${partText || ' bagian spesifik produk'}${actionText} sebagai aksi pembuktian bahan/jahitan/kekuatan (≥2,5 detik, cahaya cukup).`;
     case 'CTA':
@@ -3893,11 +4150,11 @@ export function evaluateSlotHardRequirements(
 
   const failures: HardGateFailure[] = [];
   const satisfied: string[] = [];
-  const fail = (code: string, pesan: string) =>
+  const fail = (code: string, pesan: string, shot?: string) =>
     failures.push({
       code,
       pesan,
-      shot_disarankan: buildSuggestedShotForContract(contract),
+      shot_disarankan: shot || buildSuggestedShotForContract(contract),
     });
 
   // Kontradiksi keras panduan/VO: warna disebut vs warna kandidat,
@@ -3963,33 +4220,125 @@ export function evaluateSlotHardRequirements(
       );
     }
   } else if (anchor === 'SOLUSI_PRODUK') {
-    const revealEvidence =
-      unboxStage !== 'none' ||
-      Boolean(cand.isUnboxingReveal) ||
-      Boolean(cand.isPackagingHero) ||
-      cat === 'kemasan' ||
-      inUse;
-    if (revealEvidence) {
+    // Gelombang 8: akar meleset G7 — "pemakaian pertama" (inUse) dulu
+    // dihitung reveal dan OCR apa pun dihitung merek terbaca, sehingga
+    // produk dipakai model lolos gate solusi. Slot pengenalan kini
+    // menuntut keadaan terbungkus/dikeluarkan/baru_dibuka/
+    // merek_ditunjukkan dan merek yang cocok dengan yang disebut.
+    // Panduan visual eksplisit lain (dipakai/detail/CTA) dihormati
+    // lewat isSlotPengenalanProduk; kill-switch productIntroAktif=false
+    // mengembalikan perilaku lama. Metadata lama tanpa keadaan/nilai
+    // pengenalan tetap dinilai dari flag unboxing/kemasan (kompatibel
+    // cache lama), tetapi inUse saja tidak lagi cukup.
+    const slotPengenalan =
+      contract.productIntroAktif !== false &&
+      (contract.slotPengenalanProduk ??
+        isSlotPengenalanProduk({
+          pillar: contract.pillar,
+          anchorType: anchor,
+          maksud: contract.maksudKlausa,
+          teks: contract.narrationText,
+          visualDirection: contract.visualDirection,
+        }));
+    const saranPengenalan = saranShotPengenalanProduk(
+      contract.merekDisebut || null
+    );
+    if (!slotPengenalan) {
+      const revealEvidence =
+        unboxStage !== 'none' ||
+        Boolean(cand.isUnboxingReveal) ||
+        Boolean(cand.isPackagingHero) ||
+        cat === 'kemasan' ||
+        inUse;
+      if (revealEvidence) {
+        satisfied.push(
+          unboxStage !== 'none' || cand.isUnboxingReveal
+            ? 'unboxing/reveal produk'
+            : inUse
+              ? 'pemakaian pertama produk'
+              : 'reveal kemasan produk'
+        );
+      } else {
+        fail(
+          'solusi_tanpa_reveal',
+          'Segmen Solusi belum menampilkan unboxing/reveal/pemakaian pertama produk.'
+        );
+      }
+      if (brandReadable) {
+        satisfied.push('merek/nametag terbaca');
+      } else {
+        fail(
+          'solusi_merek_tidak_terbaca',
+          'Merek/nametag produk belum terbaca pada segmen Solusi.'
+        );
+      }
+    } else if (cand.pengenalanLolos === true) {
       satisfied.push(
-        unboxStage !== 'none' || cand.isUnboxingReveal
-          ? 'unboxing/reveal produk'
-          : inUse
-            ? 'pemakaian pertama produk'
-            : 'reveal kemasan produk'
+        `pengenalan produk lolos (${cand.keadaanProduk || 'keadaan pengenalan'})`
+      );
+      if (cand.merekStatus === 'cocok') satisfied.push('merek terbaca cocok dengan yang disebut');
+      else if (cand.merekStatus === 'tidak_terbaca')
+        satisfied.push('keadaan pengenalan kuat (merek belum terbaca)');
+    } else if (cand.pengenalanLolos === false) {
+      const pesanGagal =
+        (cand.pengenalanGagal || []).filter(Boolean).join(' ') ||
+        'Kandidat gagal gerbang pengenalan produk (keadaan/merek).';
+      fail(
+        cand.merekStatus === 'beda'
+          ? 'pengenalan_merek_beda'
+          : 'pengenalan_keadaan_salah',
+        pesanGagal,
+        saranPengenalan
+      );
+    } else if (cand.merekStatus === 'beda') {
+      fail(
+        'pengenalan_merek_beda',
+        `Merek terbaca${cand.merekTerbaca ? ` "${cand.merekTerbaca}"` : ''} berbeda dari merek yang disebut${contract.merekDisebut ? ` "${contract.merekDisebut}"` : ''}.`,
+        saranPengenalan
+      );
+    } else if (
+      cand.keadaanProduk &&
+      !isKeadaanPengenalan(cand.keadaanProduk as never)
+    ) {
+      fail(
+        'pengenalan_keadaan_salah',
+        `Keadaan produk "${cand.keadaanProduk}" bukan pengenalan: slot solusi harus terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan, bukan dipakai model/detail bahan.`,
+        saranPengenalan
       );
     } else {
-      fail(
-        'solusi_tanpa_reveal',
-        'Segmen Solusi belum menampilkan unboxing/reveal/pemakaian pertama produk.'
-      );
-    }
-    if (brandReadable) {
-      satisfied.push('merek/nametag terbaca');
-    } else {
-      fail(
-        'solusi_merek_tidak_terbaca',
-        'Merek/nametag produk belum terbaca pada segmen Solusi.'
-      );
+      // Cache lama: tanpa keadaan/nilai eksplisit, flag unboxing/kemasan
+      // tetap bukti pengenalan; produk dipakai saja tidak cukup.
+      const revealEvidence =
+        unboxStage !== 'none' ||
+        Boolean(cand.isUnboxingReveal) ||
+        Boolean(cand.isPackagingHero) ||
+        cat === 'kemasan';
+      if (revealEvidence && !inUse) {
+        satisfied.push('unboxing/reveal/kemasan produk (metadata lama)');
+      } else if (revealEvidence && unboxStage !== 'none') {
+        satisfied.push('rangkaian unboxing (jendela berhenti sebelum dipakai)');
+      } else {
+        fail(
+          'pengenalan_keadaan_salah',
+          inUse
+            ? 'Produk sudah dipakai model; slot pengenalan harus kemasan utuh/dikeluarkan/baru dibuka/merek ditunjukkan.'
+            : 'Belum ada bukti produk terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan untuk slot pengenalan.',
+          saranPengenalan
+        );
+      }
+      if (cand.merekStatus === 'cocok' || brandReadable) {
+        satisfied.push('merek/nametag terbaca');
+      } else if (revealEvidence) {
+        // Keadaan kuat tanpa merek terbaca: dicatat, bukan gagal keras
+        // (selaras nilaiPengenalanProduk); QC tetap melihat statusnya.
+        satisfied.push('keadaan pengenalan kuat (merek belum terbaca)');
+      } else {
+        fail(
+          'solusi_merek_tidak_terbaca',
+          'Merek/nametag produk belum terbaca pada slot pengenalan.',
+          saranPengenalan
+        );
+      }
     }
   } else if (anchor === 'DETAIL_PRODUK') {
     if (subtype === 'problem' || subtype === 'before') {
@@ -4395,6 +4744,15 @@ export interface CoverageQcSlotInput {
   buktiAda?: boolean | null;
   saranShot?: string | null;
   semuaKandidatTerlarang?: boolean | null;
+  /** Gelombang 8: status pengenalan produk slot terpilih. */
+  slotPengenalanProduk?: boolean | null;
+  pengenalanLolos?: boolean | null;
+  pengenalanKeadaan?: string | null;
+  pengenalanMerekStatus?: string | null;
+  pengenalanAlasan?: string | null;
+  pengenalanSaran?: string | null;
+  /** Ada kandidat lolos pengenalan di matriks slot ini. */
+  adaKandidatPengenalanLolos?: boolean | null;
 }
 
 export interface CoverageQcKlausa {
@@ -4416,6 +4774,10 @@ export interface CoverageQcKlausa {
   bukti_ada: boolean | null;
   saran_shot: string | null;
   semua_kandidat_terlarang: boolean;
+  keadaan_produk: string | null;
+  merek_status: string | null;
+  pengenalan_lolos: boolean | null;
+  pengenalan_alasan: string | null;
 }
 
 /** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
@@ -4436,6 +4798,8 @@ export interface CoverageQcSegment {
   slot_alignment_rendah?: number[];
   /** Slot terpilih yang verifier-nya ragu/tidak_cocok. */
   slot_verifier_ragu?: number[];
+  /** Slot pengenalan terpilih gagal keadaan/merek. */
+  slot_pengenalan_gagal?: number[];
   alignment_terendah?: number | null;
   pesan: string;
   shot_disarankan: string | null;
@@ -4531,6 +4895,12 @@ export function evaluateCoverageQc(
     const buktiBelumAda = group.filter(
       (s) => s.buktiAda === false || s.semuaKandidatTerlarang === true
     );
+    const pengenalanGagal = group.filter(
+      (s) => s.slotPengenalanProduk && s.pengenalanLolos === false
+    );
+    const pengenalanTanpaKandidat = pengenalanGagal.filter(
+      (s) => s.adaKandidatPengenalanLolos === false
+    );
     const alignments = group
       .map(alignmentOf)
       .filter((a): a is number => a != null);
@@ -4551,6 +4921,10 @@ export function evaluateCoverageQc(
       ...buktiBelumAda.map(
         (s) => `slot ${s.slotIndex + 1} bukti maksud klausa belum ada${s.maksudKlausa ? ` (${s.maksudKlausa})` : ''}`
       ),
+      ...pengenalanGagal.map(
+        (s) =>
+          `slot ${s.slotIndex + 1} pengenalan produk gagal${s.pengenalanKeadaan ? ` (keadaan ${s.pengenalanKeadaan})` : ''}${s.pengenalanMerekStatus ? `, merek ${s.pengenalanMerekStatus.replace('_', ' ')}` : ''}${s.pengenalanAlasan ? `: ${s.pengenalanAlasan}` : ''}`
+      ),
     ].join('; ');
 
     let status: CoverageQcStatus;
@@ -4565,6 +4939,12 @@ export function evaluateCoverageQc(
     } else if (buktiBelumAda.length > 0 && eligibleDistinct === 0) {
       status = 'perlu_footage';
       pesan = `${label}: bukti maksud klausa belum ada — ${uncertaintyText}. Perlu footage pembuktian baru (${coverageText}).`;
+    } else if (pengenalanTanpaKandidat.length > 0) {
+      status = 'perlu_footage';
+      pesan = `${label}: belum ada shot unboxing/merek untuk slot pengenalan — ${uncertaintyText}. ${pengenalanTanpaKandidat.map((x) => x.pengenalanSaran).find(Boolean) || saranShotPengenalanProduk(null)} (${coverageText}).`;
+    } else if (pengenalanGagal.length > 0) {
+      status = 'perlu_swap';
+      pesan = `${label}: slot pengenalan belum menampilkan produk terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan — ${uncertaintyText}. Tukar ke kandidat pengenalan yang lolos atau rekam shot unboxing/merek (${coverageText}).`;
     } else if (judgeGagal.length > 0 || buktiBelumAda.length > 0) {
       status = 'perlu_swap';
       pesan = `${label}: judge/bukti maksud belum lolos — ${uncertaintyText}. Tukar klip atau rekam shot pembuktian (${coverageText}).`;
@@ -4605,6 +4985,7 @@ export function evaluateCoverageQc(
         ...judgeGagal.map((s) => s.slotIndex),
         ...buktiBelumAda.map((s) => s.slotIndex),
       ])),
+      slot_pengenalan_gagal: pengenalanGagal.map((s) => s.slotIndex),
       alignment_terendah:
         alignmentTerendah == null
           ? null
@@ -4612,7 +4993,8 @@ export function evaluateCoverageQc(
       pesan,
       shot_disarankan:
         status === 'perlu_footage' || status === 'perlu_swap'
-          ? suggestedShot
+          ? pengenalanGagal.map((x) => x.pengenalanSaran).find(Boolean) ||
+            suggestedShot
           : null,
     });
   }
@@ -4655,6 +5037,7 @@ export function evaluateCoverageQc(
             ...s.slot_terpilih_gagal_syarat,
             ...(s.slot_alignment_rendah || []),
             ...(s.slot_verifier_ragu || []),
+            ...(s.slot_pengenalan_gagal || []),
           ];
           return spesifik.length > 0 ? spesifik : s.slot_indices;
         }),
@@ -4704,6 +5087,11 @@ export function evaluateCoverageQc(
       bukti_ada: typeof s.buktiAda === 'boolean' ? s.buktiAda : null,
       saran_shot: s.saranShot || s.suggestedShot || null,
       semua_kandidat_terlarang: s.semuaKandidatTerlarang === true,
+      keadaan_produk: s.pengenalanKeadaan || null,
+      merek_status: s.pengenalanMerekStatus || null,
+      pengenalan_lolos:
+        typeof s.pengenalanLolos === 'boolean' ? s.pengenalanLolos : null,
+      pengenalan_alasan: s.pengenalanAlasan || null,
     })),
   };
 }

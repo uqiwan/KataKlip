@@ -1619,18 +1619,33 @@ test('Gelombang 2: syarat keras anchor Hook/Solusi/Detail/CTA + subtype struktur
     unboxingStage: 'opening_process', isUnboxingReveal: true,
     brandVisibilityScore: 0.1, visibleTextOcr: [],
   });
-  assert.equal(unboxNoBrand.pass, false);
-  assert.ok(unboxNoBrand.failures.some((f) => f.code === 'solusi_merek_tidak_terbaca'));
+  // Gelombang 8: keadaan membuka yang kuat lolos walau merek belum
+  // terbaca (dicatat di satisfied, skor lebih rendah dari merek cocok).
+  assert.equal(unboxNoBrand.pass, true);
+  assert.ok(unboxNoBrand.satisfied.some((x) => /merek belum terbaca/.test(x)));
   const unboxBrand = evaluateSlotHardRequirements(solusi, {
     unboxingStage: 'product_reveal', isUnboxingReveal: true,
     brandVisibilityScore: 0.8, visibleTextOcr: ['Lumina'],
   });
   assert.equal(unboxBrand.pass, true);
+  // Gelombang 8: akar meleset G7 — produk dipakai model + OCR merek
+  // TIDAK lagi lolos slot pengenalan/solusi.
   const firstUseBrand = evaluateSlotHardRequirements(solusi, {
     isProductInUse: true, contentCategory: 'demo_pemakaian',
     visibleTextOcr: ['Lumina'], brandVisibilityScore: 0.5,
   });
-  assert.equal(firstUseBrand.pass, true);
+  assert.equal(firstUseBrand.pass, false);
+  assert.ok(firstUseBrand.failures.some((f) => f.code === 'pengenalan_keadaan_salah'));
+  // Panduan visual eksplisit meminta dipakai model dihormati.
+  const solusiDipakai = buildSlotSemanticContract({
+    slotIdx: 1, totalSlots: 4, pillar: 'solusi_produk', segmenNama: 'Solusi',
+    teks: 'Kenalin produk ini.',
+    visualDirection: 'Model memakai produk sambil tersenyum ke kamera',
+  });
+  assert.equal(evaluateSlotHardRequirements(solusiDipakai, {
+    isProductInUse: true, contentCategory: 'demo_pemakaian',
+    visibleTextOcr: ['Lumina'], brandVisibilityScore: 0.5,
+  }).pass, true);
 
   const detail = buildSlotSemanticContract({
     slotIdx: 2, totalSlots: 4, pillar: 'penjelasan_produk', segmenNama: 'DETAIL',
@@ -1950,8 +1965,8 @@ test('Gelombang 2: rencana lokal menyimpan struktur asli, audit keselarasan, dan
   assert.ok(Array.isArray(qc.segmen) && qc.segmen.length >= 1);
 });
 
-test('Gelombang 4: prompt vision v7 meminta warna dominan + varian label', () => {
-  assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 7);
+test('Gelombang 8: prompt vision v8 meminta warna/varian + keadaan produk + merek terbaca', () => {
+  assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 8);
   const prompt = buildUnifiedLocalVisionPrompt({
     productName: 'Kemeja Linen',
     filename: 'kemeja.mp4',
@@ -1959,6 +1974,12 @@ test('Gelombang 4: prompt vision v7 meminta warna dominan + varian label', () =>
   });
   assert.match(prompt, /warna_dominan_produk/);
   assert.match(prompt, /varian_label/);
+  assert.match(prompt, /keadaan_produk/);
+  for (const keadaan of ['terbungkus', 'dikeluarkan', 'baru_dibuka', 'merek_ditunjukkan', 'dipakai_model', 'detail_bahan', 'lainnya']) {
+    assert.match(prompt, new RegExp(keadaan));
+  }
+  assert.match(prompt, /merek_terbaca/);
+  assert.match(prompt, /bbox merek/);
   assert.match(prompt, /has_color_variants HANYA true jika >=2 warna\/varian/);
   assert.deepEqual(ekstrakWarnaDisebut('Warna abu-abu ini adem, bukan navy'), [
     'abu',
@@ -2262,4 +2283,195 @@ test('Gelombang 7: judge gagal/bukti belum ada mengubah status QC, bukan lolos',
   assert.equal(report.klausa?.[0].maksud_klausa, 'membuktikan');
   assert.equal(report.klausa?.[0].bukti_ada, false);
   assert.match(report.klausa?.[0].saran_shot || '', /menarik bahan/);
+});
+
+test('Gelombang 8: beam slot pengenalan menolak dipakai model, memilih terbungkus', () => {
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [{
+      isPriorityHeroSlot: true, pillar: 'solusi_produk', isCorePillar: true,
+      anchorType: 'SOLUSI_PRODUK', hardGateStrict: true, slotIndex: 1,
+      narrationText: 'Solusinya celana dari Riliza', merekDisebut: 'Riliza',
+    }],
+    scoredMatrix: [[
+      { unitId: 1, videoId: 0, binKey: 'b1', startSec: 0, durationSec: 2.5, score: 9.9, shotType: 'action', hasProductVisible: true, isProductInUse: true, keadaanProduk: 'dipakai_model', pengenalanLolos: false, pengenalanSkor: 12, merekStatus: 'cocok', hardGatePass: false },
+      { unitId: 2, videoId: 0, binKey: 'b2', startSec: 4, durationSec: 2.5, score: 1.0, shotType: 'medium', hasProductVisible: true, keadaanProduk: 'terbungkus', keadaanKeyakinan: 0.95, pengenalanLolos: true, pengenalanSkor: 70, merekStatus: 'tidak_terbaca', hardGatePass: true },
+      { unitId: 3, videoId: 0, binKey: 'b3', startSec: 8, durationSec: 2.5, score: 8.0, shotType: 'close-up', hasProductVisible: true, keadaanProduk: 'detail_bahan', pengenalanLolos: false, pengenalanSkor: 14, merekStatus: 'tidak_terbaca', hardGatePass: false },
+    ]],
+    videoCount: 1,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 2);
+  assert.deepEqual(beam.pengenalanFallbackSlots, []);
+});
+
+test('Gelombang 8: merek cocok menang atas terbungkus tanpa merek; merek beda kontradiksi', () => {
+  const slot = {
+    isPriorityHeroSlot: true, pillar: 'solusi_produk', isCorePillar: true,
+    anchorType: 'SOLUSI_PRODUK', hardGateStrict: true, slotIndex: 1,
+    narrationText: 'Solusinya celana dari Riliza', merekDisebut: 'Riliza',
+  };
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [slot],
+    scoredMatrix: [[
+      { unitId: 1, videoId: 0, binKey: 'b1', startSec: 0, durationSec: 2.5, score: 2.4, shotType: 'medium', hasProductVisible: true, keadaanProduk: 'terbungkus', pengenalanLolos: true, pengenalanSkor: 62, merekStatus: 'tidak_terbaca', hardGatePass: true },
+      { unitId: 2, videoId: 0, binKey: 'b2', startSec: 4, durationSec: 2.5, score: 1.0, shotType: 'medium', hasProductVisible: true, keadaanProduk: 'merek_ditunjukkan', merekTerbaca: 'Riliza', pengenalanLolos: true, pengenalanSkor: 98, merekStatus: 'cocok', hardGatePass: true },
+      { unitId: 3, videoId: 0, binKey: 'b3', startSec: 8, durationSec: 2.5, score: 9.9, shotType: 'medium', hasProductVisible: true, keadaanProduk: 'merek_ditunjukkan', merekTerbaca: 'Rilana', pengenalanLolos: false, pengenalanSkor: 15, merekStatus: 'beda', hardGatePass: false, hardContradiction: true },
+    ]],
+    videoCount: 1,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 2);
+
+  const contract = buildSlotSemanticContract({
+    slotIdx: 1, totalSlots: 4, pillar: 'solusi_produk', segmenNama: 'Solusi',
+    teks: 'Solusinya celana dari Riliza', merekDisebut: 'Riliza',
+  });
+  const beda = evaluateSlotHardRequirements(contract, {
+    keadaanProduk: 'merek_ditunjukkan', merekTerbaca: 'Rilana',
+    pengenalanLolos: false, merekStatus: 'beda',
+    pengenalanGagal: ['merek terbaca (Rilana) berbeda dari merek disebut "Riliza"'],
+    visibleTextOcr: ['Rilana'], brandVisibilityScore: 0.9,
+  });
+  assert.equal(beda.pass, false);
+  assert.ok(beda.failures.some((f) => f.code === 'pengenalan_merek_beda'));
+  assert.match(beda.failures[0].shot_disarankan, /Riliza/);
+});
+
+test('Gelombang 8: tanpa kandidat pengenalan terflag fallback + QC perlu footage', () => {
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [{
+      isPriorityHeroSlot: true, pillar: 'solusi_produk', isCorePillar: true,
+      anchorType: 'SOLUSI_PRODUK', hardGateStrict: true, slotIndex: 1,
+      narrationText: 'Solusinya celana dari Riliza', merekDisebut: 'Riliza',
+    }],
+    scoredMatrix: [[
+      { unitId: 1, videoId: 0, binKey: 'b1', startSec: 0, durationSec: 2.5, score: 5, shotType: 'action', hasProductVisible: true, isProductInUse: true, keadaanProduk: 'dipakai_model', pengenalanLolos: false, pengenalanSkor: 10, merekStatus: 'cocok', hardGatePass: false },
+    ]],
+    videoCount: 1,
+  });
+  assert.deepEqual(beam.pengenalanFallbackSlots, [0]);
+  assert.equal(beam.chosenPerSlot[0].usedUnusableFallback, true);
+
+  const report = evaluateCoverageQc([{
+    slotIndex: 1, segmentLabel: 'Solusi', anchor: 'SOLUSI_PRODUK',
+    requiredDurationSec: 2.5, chosenKey: 'unit:1', chosenGatePass: false,
+    chosenAlignment: 0.9,
+    candidates: [{ key: 'unit:1', durationSec: 3, hardGatePass: false, usable: true }],
+    teksKlausa: 'Solusinya celana dari Riliza',
+    slotPengenalanProduk: true, pengenalanLolos: false,
+    pengenalanKeadaan: 'dipakai_model', pengenalanMerekStatus: 'cocok',
+    pengenalanAlasan: 'produk sudah dipakai model',
+    pengenalanSaran: 'Rekam kemasan utuh Riliza lalu dekatkan merek/nametag Riliza.',
+    adaKandidatPengenalanLolos: false,
+  }]);
+  assert.equal(report.status, 'perlu_footage');
+  assert.deepEqual(report.segmen[0].slot_pengenalan_gagal, [1]);
+  assert.equal(report.klausa?.[0].keadaan_produk, 'dipakai_model');
+  assert.equal(report.klausa?.[0].pengenalan_lolos, false);
+  assert.match(report.pesan.join(' '), /Riliza/);
+});
+
+test('Gelombang 8: kesinambungan kemasan menghukum warna beda di slot berikut', () => {
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [
+      { isPriorityHeroSlot: true, pillar: 'solusi_produk', anchorType: 'SOLUSI_PRODUK', hardGateStrict: true, slotIndex: 1, narrationText: 'Solusinya dari Riliza', merekDisebut: 'Riliza' },
+      { isPriorityHeroSlot: false, pillar: 'penjelasan_produk', anchorType: 'DETAIL_PRODUK', slotIndex: 2, narrationText: 'Jahitannya rapi' },
+    ],
+    scoredMatrix: [
+      [{ unitId: 1, videoId: 0, binKey: 'b1', startSec: 0, durationSec: 2.5, score: 2, shotType: 'medium', hasProductVisible: true, keadaanProduk: 'terbungkus', pengenalanLolos: true, pengenalanSkor: 80, merekStatus: 'cocok', warnaDominanProduk: 'abu-abu', varianLabel: 'abu muda', hardGatePass: true }],
+      [
+        { unitId: 2, videoId: 0, binKey: 'b2', startSec: 4, durationSec: 2.5, score: 3.0, shotType: 'close-up', hasProductVisible: true, warnaDominanProduk: 'navy', varianLabel: 'navy' },
+        { unitId: 3, videoId: 0, binKey: 'b3', startSec: 8, durationSec: 2.5, score: 1.0, shotType: 'close-up', hasProductVisible: true, warnaDominanProduk: 'abu-abu', varianLabel: 'abu muda' },
+      ],
+    ],
+    videoCount: 1,
+  });
+  assert.equal(beam.chosenPerSlot[1].candidate.unitId, 3);
+});
+
+test('Gelombang 8 server: pilihKlip slot solusi menolak dipakai model, memilih terbungkus merek cocok', () => {
+  const cfg = buatKonfigurasiDefault();
+  const unitDasar = {
+    gerak: 0.5, kecemerlangan: 0.7, kontras_ketajaman: 0.8,
+    focus_x: 0.5, focus_y: 0.5, is_unusable: false,
+    has_product_visible: true, has_meaningful_activity: true,
+    empty_moment_type: 'none' as const, vision_score: 90,
+  };
+  const units: VisualUnitAnalysis[] = [
+    {
+      ...unitDasar, unit: 0, video: 0, a: 0, b: 3, durasi: 3,
+      jenis_bidikan: 'action', gerak: 0.95, kontras_ketajaman: 0.98,
+      content_category: 'demo_pemakaian', is_product_in_use: true,
+      keadaan_produk: 'dipakai_model', merek_terbaca: 'Riliza',
+      visible_text_ocr: ['Riliza'], brand_visibility_score: 0.9,
+      event_label: 'Model memakai celana Riliza sambil berjalan',
+      visual_summary: 'Model memakai celana Riliza',
+    },
+    {
+      ...unitDasar, unit: 1, video: 0, a: 4, b: 7, durasi: 3,
+      jenis_bidikan: 'medium', gerak: 0.3, kontras_ketajaman: 0.6,
+      content_category: 'kemasan', is_packaging_hero: true,
+      keadaan_produk: 'terbungkus', merek_terbaca: 'Riliza',
+      visible_text_ocr: ['Riliza'], brand_visibility_score: 0.85,
+      warna_dominan_produk: 'abu-abu', varian_label: 'abu muda',
+      event_label: 'Kemasan utuh celana Riliza masih terbungkus',
+      visual_summary: 'Kemasan utuh Riliza terbungkus',
+    },
+    {
+      ...unitDasar, unit: 2, video: 0, a: 8, b: 11, durasi: 3,
+      jenis_bidikan: 'close-up', gerak: 0.2,
+      content_category: 'detail_produk',
+      keadaan_produk: 'detail_bahan', macro_detail_quality: 0.9,
+      event_label: 'Close-up jahitan bahan celana',
+      visual_summary: 'Detail jahitan bahan',
+    },
+  ];
+  const slots = [
+    { mulai: 0, akhir: 2, teks_asli: 'Celana cepat melar itu nyebelin.', peran_alur: 'Hook', fase_pacing: 'opening', affiliate_pillar: 'hook' },
+    {
+      mulai: 2, akhir: 4.5, teks_asli: 'Solusinya celana dari Riliza.',
+      peran_alur: 'Solusi', fase_pacing: 'body', affiliate_pillar: 'solusi_produk',
+      arahan_visual: 'Kemasan utuh lalu merek ditunjukkan',
+      kata: [
+        { kata: 'Solusinya', mulai: 2.0, akhir: 2.5 },
+        { kata: 'celana', mulai: 2.5, akhir: 3.0 },
+        { kata: 'dari', mulai: 3.0, akhir: 3.3 },
+        { kata: 'Riliza', mulai: 3.3, akhir: 4.0 },
+      ],
+    },
+    { mulai: 4.5, akhir: 7, teks_asli: 'Jahitannya rapi dan bahannya adem.', peran_alur: 'Detail', fase_pacing: 'body', affiliate_pillar: 'penjelasan_produk' },
+    { mulai: 7, akhir: 9, teks_asli: 'Cek keranjang sekarang.', peran_alur: 'CTA', fase_pacing: 'closing', affiliate_pillar: 'penutup' },
+  ];
+  const hasil = pilihKlipGlobalOptimal({
+    slots, analyzedUnits: units, durasiVideo: [12], cfg,
+    productName: 'Celana Kulot Riliza',
+  });
+  const solusi = hasil.chosenPerSlot[1];
+  assert.equal(solusi.unit, 1, 'slot solusi harus kemasan terbungkus, bukan dipakai model/detail');
+  assert.equal(solusi.keadaan_produk, 'terbungkus');
+  assert.equal(solusi.merek_status, 'cocok');
+  assert.equal(solusi.pengenalan_lolos, true);
+  assert.deepEqual(hasil.pengenalanFallbackSlots, []);
+
+  // Tanpa kandidat lolos: fallback terflag, bukan diam-diam lolos.
+  const tanpaLolos = pilihKlipGlobalOptimal({
+    slots, analyzedUnits: [units[0], units[2]], durasiVideo: [12], cfg,
+    productName: 'Celana Kulot Riliza',
+  });
+  assert.deepEqual(tanpaLolos.pengenalanFallbackSlots, [1]);
+  assert.equal(tanpaLolos.chosenPerSlot[1].pengenalan_lolos, false);
+  assert.equal(tanpaLolos.chosenPerSlot[1].footage_kurang, true);
+  assert.match(tanpaLolos.chosenPerSlot[1].suggested_shot_to_record || '', /Riliza/);
+  assert.ok(tanpaLolos.visualEvidenceGapSlots.includes(1));
+
+  // Kill-switch mematikan gerbang baru.
+  process.env.KATAKLIP_PRODUCT_INTRO = '0';
+  try {
+    const mati = pilihKlipGlobalOptimal({
+      slots, analyzedUnits: units, durasiVideo: [12], cfg,
+      productName: 'Celana Kulot Riliza',
+    });
+    assert.deepEqual(mati.pengenalanFallbackSlots, []);
+    assert.notEqual(mati.chosenPerSlot[1].slot_pengenalan_produk, true);
+  } finally {
+    delete process.env.KATAKLIP_PRODUCT_INTRO;
+  }
 });
