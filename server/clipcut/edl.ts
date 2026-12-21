@@ -36,6 +36,7 @@ import {
   computeSlotColorContinuityAdjustments,
   getMotionPresetMeta,
   resolveSlotSpeedRampProfile,
+  retentionFxDinonaktifkanDariEnv,
   type SlotSpeedRampProfile,
 } from "../../shared/clipcutCameraMotion.ts";
 import {
@@ -2882,6 +2883,9 @@ function kunciCachePotongan(params: {
   motionSpeed?: number | null;
   speedRampKey?: string | null;
   requiresRoiPunchIn?: boolean;
+  /** Pita skala planner Gelombang 5 (lebar/ketat/netral/statis). */
+  pitaSkala?: string | null;
+  skalaTarget?: number | null;
   /** Hash overlay yang dibakar ke potongan (jalur satu-encode). */
   overlayKey?: string | null;
   /** Identitas encoder final (tanpa threads) untuk jalur satu-encode. */
@@ -2929,11 +2933,13 @@ function kunciCachePotongan(params: {
     fp: params.fasePacing || "",
     s0: isHook && params.slotIdx === 0 ? 1 : 0,
     az: params.arahZoom,
-    kz: isHook
-      ? Number(params.kekuatanZoom.toFixed(3))
-      : params.cfg.zoom_halus
-        ? Number((params.kekuatanZoom || params.cfg.zoom_maks || 0.1).toFixed(3))
-        : 0,
+    // Amplitudo (termasuk pita skala lebar/ketat) selalu masuk kunci:
+    // cache lama tidak boleh menyajikan variasi skala lama. mv membedakan
+    // interpretasi amplitudo Gelombang 5 dari render sebelumnya.
+    kz: Number((params.kekuatanZoom || 0).toFixed(3)),
+    mv: 2,
+    ps: params.pitaSkala || "",
+    st: params.skalaTarget != null ? Number(params.skalaTarget.toFixed(3)) : null,
     zh: Boolean(params.cfg.zoom_halus),
     psl: Number((params.cfg.pacing_speed_lift || 1).toFixed(2)),
     hsb: isHook && params.slotIdx === 0 ? Number(params.cfg.hook_speed_boost.toFixed(2)) : 1,
@@ -3598,8 +3604,16 @@ async function renderPotongan(params: {
     return;
   }
 
-  const isPunchIn = variasiUlang === "punch_in_detail";
-  const wantDynamicRoiPush = !hasManualFraming && (isPunchIn || (requiresRoiPunchIn && Boolean(activeRoi)));
+  // Kill-switch: motion_preset=none mengalahkan ROI punch-in, punch detail,
+  // dan whip-zoom di semua jalur render potongan.
+  const motionNone = String(cfg.motion_preset || "dynamic").toLowerCase() === "none";
+  const isPunchIn = !motionNone && variasiUlang === "punch_in_detail";
+  const wantDynamicRoiPush =
+    !motionNone &&
+    !hasManualFraming &&
+    (isPunchIn ||
+      (requiresRoiPunchIn && Boolean(activeRoi) && cameraMotion !== "static"));
+  const pitaAmp = amplitudoPitaSkalaEfektif(kekuatanZoom);
   const buildPrimaryInputGraph = (outLabel: string): string => {
     if (!useBoomerang) {
       return `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps}[${outLabel}]`;
@@ -3616,7 +3630,7 @@ async function renderPotongan(params: {
   };
 
   const presetMeta = getMotionPresetMeta(cfg.motion_preset || "dynamic");
-  const effMotion: CameraMotionType = hasManualFraming
+  const effMotion: CameraMotionType = hasManualFraming || motionNone
     ? "static"
     : (cameraMotion as CameraMotionType) ||
       (isPunchIn ? "punch_in" : effArahZoom === "out" ? "zoom_out" : "zoom_in");
@@ -3629,7 +3643,7 @@ async function renderPotongan(params: {
     effMotion === "pan_right" ||
     effMotion === "pan_up" ||
     effMotion === "pan_down";
-  const isWhipSlide = normTrans === "whip_slide" && !hasManualFraming;
+  const isWhipSlide = !motionNone && normTrans === "whip_slide" && !hasManualFraming;
   const whipDir = slotIdx % 2 === 0 ? 1 : -1;
 
   if (modeBingkai === "blur") {
@@ -3639,9 +3653,11 @@ async function renderPotongan(params: {
     const blurZoomFrac =
       effMotion === "static" || hasManualFraming
         ? 0
-        : isPanMotion
-          ? 0.08
-          : Math.max(0.04, Math.min(0.14, kekuatanZoom || presetMeta.zoomRange[1] || 0.06));
+        : pitaAmp != null
+          ? pitaAmp
+          : isPanMotion
+            ? 0.08
+            : Math.max(0.04, Math.min(0.14, kekuatanZoom || presetMeta.zoomRange[1] || 0.06));
     let fgChain: string;
     let manualBlurPos: string | null = null;
     if (hasManualFraming) {
@@ -3807,7 +3823,9 @@ async function renderPotongan(params: {
           ? isWhipSlide
             ? 0.1
             : 0
-          : hookZoom > 0 && (effMotion === "zoom_in" || effMotion === "zoom_out" || effMotion === "punch_in" || effMotion === "punch_out")
+          : pitaAmp != null
+            ? pitaAmp
+            : hookZoom > 0 && (effMotion === "zoom_in" || effMotion === "zoom_out" || effMotion === "punch_in" || effMotion === "punch_out")
             ? Math.max(hookZoom, motionZoom)
             : motionZoom > 0
               ? motionZoom
@@ -4121,6 +4139,135 @@ function pilihTitikSfxTransisi(
   return titik;
 }
 
+export interface TitikSfxKataKunci {
+  waktu: number;
+  volume: number;
+  sumber: "proof_callout" | "kata_bukti";
+}
+
+/**
+ * SFX kata kunci Gelombang 5: pop/ting pelan (0.18–0.25) pada awal
+ * proof_callouts dan/atau kata bukti pertama per slot. Deterministik,
+ * maks 6 titik, jeda minimum 1.2 dtk antar titik, hormati sfx_aktif dan
+ * kill-switch KATAKLIP_RETENTION_FX=0 (retentionFx=false).
+ */
+export function pilihTitikSfxKataKunci(params: {
+  proofCallouts?: Array<{ mulai: number; akhir?: number; teks?: string; peran?: string }> | null;
+  slots?: Rencana["slot"];
+  durTotalVideo: number;
+  sfxAktif?: boolean;
+  retentionFx?: boolean;
+  maksTitik?: number;
+  jedaMinDetik?: number;
+}): TitikSfxKataKunci[] {
+  if (params.sfxAktif === false || params.retentionFx === false) return [];
+  const durTotal = Number(params.durTotalVideo || 0);
+  if (!(durTotal > 1)) return [];
+  const maks = Math.max(0, Math.min(12, params.maksTitik ?? 6));
+  const jedaMin = Math.max(0, params.jedaMinDetik ?? 1.2);
+  const kandidat: TitikSfxKataKunci[] = [];
+
+  for (const pc of params.proofCallouts || []) {
+    const waktu = Number(pc?.mulai);
+    if (Number.isFinite(waktu)) {
+      kandidat.push({ waktu, volume: 0.22, sumber: "proof_callout" });
+    }
+  }
+
+  const normalKata = (teks: string): string =>
+    teks.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  for (const slot of params.slots || []) {
+    const label = (slot.label_bukti || []).filter(Boolean);
+    const peranBukti = /bukti|proof|detail|hasil/i.test(String(slot.peran_alur || ""));
+    if (label.length === 0 && !peranBukti) continue;
+    const kata = Array.isArray(slot.kata) ? slot.kata : [];
+    const tokenLabel = new Set(
+      label.flatMap((lb) => String(lb).split(/[_\s-]+/)).map(normalKata).filter(Boolean)
+    );
+    const kataBukti =
+      kata.find((k) => tokenLabel.has(normalKata(String(k.kata || "")))) || kata[0];
+    const waktu = kataBukti
+      ? Number(kataBukti.mulai)
+      : Number(slot.mulai || 0) + 0.05;
+    if (Number.isFinite(waktu)) {
+      kandidat.push({ waktu, volume: 0.19, sumber: "kata_bukti" });
+    }
+  }
+
+  // Urut waktu; proof_callout menang pada waktu yang sama. Greedy jeda
+  // minimum + cap agar SFX tidak menumpuk/masking VO.
+  kandidat.sort(
+    (a, b) =>
+      a.waktu - b.waktu ||
+      (a.sumber === b.sumber ? 0 : a.sumber === "proof_callout" ? -1 : 1)
+  );
+  const hasil: TitikSfxKataKunci[] = [];
+  for (const k of kandidat) {
+    if (hasil.length >= maks) break;
+    if (k.waktu < 0.4 || k.waktu > durTotal - 0.25) continue;
+    const terakhir = hasil[hasil.length - 1];
+    if (terakhir && k.waktu - terakhir.waktu < jedaMin) continue;
+    hasil.push({
+      waktu: Number(k.waktu.toFixed(3)),
+      volume: Math.max(0.18, Math.min(0.25, k.volume)),
+      sumber: k.sumber,
+    });
+  }
+  return hasil;
+}
+
+/**
+ * Ducking BGM deterministik di bawah jendela SFX kata kunci: rantai
+ * `volume=0.6:enable='between(...)'` yang ditempel ke rantai volume BGM
+ * yang sudah ada (graf audio yang sama, tanpa pass tambahan).
+ */
+export function bangunDuckBgmSfxKataKunci(titik: TitikSfxKataKunci[]): string {
+  return (titik || [])
+    .map((t) => {
+      const a = Math.max(0, t.waktu - 0.02);
+      const b = t.waktu + 0.3;
+      return `,volume=0.600:enable='between(t,${a.toFixed(3)},${b.toFixed(3)})'`;
+    })
+    .join("");
+}
+
+/**
+ * Jadwal riser: berakhir tepat di climax (mulai = climax - durasi file),
+ * bukan mulai terlalu awal lalu hening. File lebih panjang dari sisa
+ * waktu di-trim dari depan agar tetap berakhir di climax.
+ */
+export function hitungJadwalRiser(
+  waktuClimax: number,
+  durasiFileRiser: number
+): { mulai: number; trimMulai: number } {
+  const climax = Math.max(0, Number(waktuClimax || 0));
+  const dur = Math.max(0.1, Math.min(4, Number(durasiFileRiser) || 0.65));
+  const lead = Math.min(dur, climax);
+  return {
+    mulai: Number(Math.max(0, climax - lead).toFixed(3)),
+    trimMulai: Number(Math.max(0, dur - lead).toFixed(3)),
+  };
+}
+
+/** Volume sfx_awal efektif: default lama 0.9 rawan masking VO, cap 0.3. */
+export function volumeSfxAwalEfektif(volumeCfg?: number | null): number {
+  const v = Number(volumeCfg);
+  if (!Number.isFinite(v) || v <= 0) return 0.3;
+  return Number(Math.min(v, 0.3).toFixed(3));
+}
+
+/**
+ * Amplitudo pita skala planner yang harus dihormati persis render
+ * (lebar <=0.045, ketat >=0.115); amplitudo netral lama -> null (rumus
+ * lama pan/punch/hook tetap berlaku).
+ */
+export function amplitudoPitaSkalaEfektif(kekuatanZoom?: number | null): number | null {
+  const k = Number(kekuatanZoom);
+  if (!Number.isFinite(k) || k <= 0) return null;
+  if (k <= 0.045 || k >= 0.115) return Math.max(0.01, Math.min(0.2, k));
+  return null;
+}
+
 export function bangunKurvaEnvelopeBgm(
   slots: Rencana["slot"],
   durTotalVideo: number,
@@ -4282,7 +4429,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-const VERSI_RENDER_CACHE_FINAL = "g3-1";
+const VERSI_RENDER_CACHE_FINAL = "g5-retention-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
@@ -4432,6 +4579,7 @@ async function hitungKunciCacheFinalRender(params: {
       paksa_lama: Boolean(params.paksaLama),
       skip_two_pass_loudnorm: Boolean(params.skipTwoPassLoudnorm),
       env_satu_encode: envSatuEncode,
+      env_retention_fx: retentionFxDinonaktifkanDariEnv() ? "off" : "on",
       hwaccel_env: hwaccelDinonaktifkanDariEnv() ? "cpu" : "auto",
     },
   });
@@ -5001,7 +5149,8 @@ async function rakitDariRencanaInternal(params: {
 
         const activeRoiFlag = Boolean(s.brand_focus_box || s.roi_box);
         const requiresRoiPunchIn = Boolean(
-          activeRoiFlag &&
+          String(cfg.motion_preset || "dynamic").toLowerCase() !== "none" &&
+            activeRoiFlag &&
             (s.is_packaging_hero ||
               variasiUlang === "punch_in_detail" ||
               /bukti|solusi|detail/i.test(String(s.peran_alur || "")))
@@ -5074,6 +5223,10 @@ async function rakitDariRencanaInternal(params: {
           motionSpeed: s.motion_speed ?? null,
           speedRampKey: srKey,
           requiresRoiPunchIn,
+          pitaSkala:
+            (s as unknown as { pita_skala?: string | null }).pita_skala ?? null,
+          skalaTarget:
+            (s as unknown as { skala_target?: number | null }).skala_target ?? null,
         });
         const cachedPath = path.join(folderCachePotongan, `${key}.mp4`);
         if (satuEncode && cfg.gunakan_cache && cfg.cache_potongan) {
@@ -5195,15 +5348,30 @@ async function rakitDariRencanaInternal(params: {
 
     emitProg(0.49, "Menyelaraskan audio narasi, musik & efek suara...");
     const sfxAktif = cfg.sfx_aktif !== false;
-    // Persiapan SFX independen: paralel, bukan empat await berurutan.
-    const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = await Promise.all([
-      buatSfx(folderProyek, FOLDER_UTAMA),
-      kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
-      siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
-      sfxAktif
-        ? siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA)
-        : Promise.resolve({ sfxRiser: "", sfxSubDrop: "" }),
-    ]);
+    // Kill-switch sfx_aktif=false melewati semua persiapan SFX (tidak ada
+    // file SFX yang dibuat/dikumpulkan). Saat aktif, persiapan independen
+    // berjalan paralel, bukan empat await berurutan.
+    const sfxOverlayKosong = {
+      sfxKetik: "",
+      sfxTing: "",
+      sfxHookPop: "",
+      sfxCtaWhoosh: "",
+      sfxCtaClick: "",
+      sfxCtaSparkle: "",
+    };
+    const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = sfxAktif
+      ? await Promise.all([
+          buatSfx(folderProyek, FOLDER_UTAMA),
+          kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
+          siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
+          siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA),
+        ])
+      : [
+          { sfxAwal: "" },
+          [] as string[],
+          sfxOverlayKosong,
+          { sfxRiser: "", sfxSubDrop: "" },
+        ];
     const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } = sfxOverlay;
     const { sfxRiser, sfxSubDrop } = sfxStory;
 
@@ -5218,6 +5386,14 @@ async function rakitDariRencanaInternal(params: {
     if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
 
     const titik = sfxAktif ? pilihTitikSfxTransisi(slots, sfxTransAll.length, cfg) : [];
+    const titikKataKunci = pilihTitikSfxKataKunci({
+      proofCallouts:
+        overlayInfo.proof_callout_aktif === false ? [] : overlayInfo.proof_callouts || [],
+      slots,
+      durTotalVideo,
+      sfxAktif,
+      retentionFx: !retentionFxDinonaktifkanDariEnv(),
+    });
     const ketikTimings =
       sfxAktif && overlayInfo.hook_aktif && (overlayInfo.hook_ketik_timings || []).length
         ? overlayInfo.hook_ketik_timings.slice(0, 12)
@@ -5259,7 +5435,7 @@ async function rakitDariRencanaInternal(params: {
     if (sfxAktif) {
       nextAudioInp = 2;
       audioParts.push(
-        `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_awal}[sa]`
+        `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volumeSfxAwalEfektif(cfg.volume_sfx_awal)}[sa]`
       );
       labelMix.push("[sa]");
 
@@ -5355,13 +5531,43 @@ async function rakitDariRencanaInternal(params: {
         }
       }
 
+      if (titikKataKunci.length > 0 && sfxTing && fs.existsSync(sfxTing)) {
+        const kataInp = nextAudioInp++;
+        audioCmd.push("-i", path.resolve(sfxTing));
+        if (titikKataKunci.length > 1) {
+          const splitKata = titikKataKunci.map((_, i) => `[skk_${i}]`).join("");
+          audioParts.push(
+            `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${titikKataKunci.length}${splitKata}`
+          );
+          titikKataKunci.forEach((tk, i) => {
+            const ms = Math.max(0, Math.round(tk.waktu * 1000));
+            audioParts.push(
+              `[skk_${i}]volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_${i}]`
+            );
+            labelMix.push(`[d_kata_${i}]`);
+          });
+        } else {
+          const tk = titikKataKunci[0];
+          const ms = Math.max(0, Math.round(tk.waktu * 1000));
+          audioParts.push(
+            `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_0]`
+          );
+          labelMix.push("[d_kata_0]");
+        }
+      }
+
       const storyRisers = Array.isArray(overlayInfo.story_risers) ? overlayInfo.story_risers : [];
       if (storyRisers.length > 0 && sfxRiser && fs.existsSync(sfxRiser)) {
         const riserTime = storyRisers[0];
-        if (riserTime >= 1.1 && riserTime < durTotalVideo) {
+        if (riserTime >= 0.35 && riserTime < durTotalVideo) {
+          const durRiser = await durasiFile(sfxRiser).catch(() => 0.65);
+          const jadwalRiser = hitungJadwalRiser(riserTime, durRiser);
           const riserInp = nextAudioInp++;
+          if (jadwalRiser.trimMulai > 0.01) {
+            audioCmd.push("-ss", jadwalRiser.trimMulai.toFixed(3));
+          }
           audioCmd.push("-i", path.resolve(sfxRiser));
-          const msRiser = Math.max(0, Math.round((riserTime - 1.05) * 1000));
+          const msRiser = Math.max(0, Math.round(jadwalRiser.mulai * 1000));
           audioParts.push(
             `[${riserInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.22,adelay=${msRiser}|${msRiser}[d_riser]`
           );
@@ -5437,6 +5643,7 @@ async function rakitDariRencanaInternal(params: {
           bgmVolChain += `,volume=0.55:enable='between(t,${dipStart.toFixed(3)},${dipEnd.toFixed(3)})'`;
         }
       }
+      bgmVolChain += bangunDuckBgmSfxKataKunci(titikKataKunci);
       audioParts.push(
         `[${bgmInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${bgmVolChain},afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${stOut.toFixed(3)}:d=${fadeOut.toFixed(3)}[bgm_prep]`
       );

@@ -17,7 +17,14 @@ import {
   type ManualSwapFeedbackRule,
 } from "../../shared/clipcutEditorialBrain.ts";
 import { buatKonfigurasiDefault } from "./config.ts";
-import { bangunJadwalAudioJL } from "./edl.ts";
+import {
+  amplitudoPitaSkalaEfektif,
+  bangunDuckBgmSfxKataKunci,
+  bangunJadwalAudioJL,
+  hitungJadwalRiser,
+  pilihTitikSfxKataKunci,
+  volumeSfxAwalEfektif,
+} from "./edl.ts";
 import type { SlotRencana } from "./types.ts";
 
 test("Dynamic ROI Punch-In pushes zoom +12%..+22% smoothly and keeps focal ROI centered", () => {
@@ -258,4 +265,94 @@ test("Manual Swap Feedback boosts preferred clip/tags and penalizes rejected cli
 
   assert.ok(preferredScore.delta > 0.12, `Expected strong positive delta, got ${preferredScore.delta}`);
   assert.ok(rejectedScore.delta < -0.08, `Expected negative delta for rejected clip, got ${rejectedScore.delta}`);
+});
+
+
+test("SFX kata kunci: proof callout + kata bukti, cap 6, jeda min 1.2 dtk, volume pelan, kill-switch", () => {
+  const slots = [
+    {
+      mulai: 2,
+      akhir: 4,
+      peran_alur: "Bukti",
+      label_bukti: ["jahitan"],
+      kata: [
+        { kata: "Jahitannya", mulai: 2.1, akhir: 2.5 },
+        { kata: "jahitan", mulai: 2.6, akhir: 3.0 },
+      ],
+    },
+    {
+      mulai: 8,
+      akhir: 10,
+      peran_alur: "Detail",
+      label_bukti: ["tekstur"],
+      kata: [{ kata: "tekstur", mulai: 8.4, akhir: 8.8 }],
+    },
+  ] as unknown as SlotRencana[];
+  const titik = pilihTitikSfxKataKunci({
+    proofCallouts: [
+      { mulai: 1.0, akhir: 2.0, teks: "BUKTI", peran: "Bukti" },
+      { mulai: 1.5, akhir: 2.5, teks: "RAPAT", peran: "Bukti" },
+      { mulai: 5.0, akhir: 6.0, teks: "KUAT", peran: "Bukti" },
+      { mulai: 6.0, akhir: 7.0, teks: "AWET", peran: "Bukti" },
+      { mulai: 9.0, akhir: 10.0, teks: "HALUS", peran: "Detail" },
+      { mulai: 12.0, akhir: 13.0, teks: "RINGAN", peran: "Bukti" },
+      { mulai: 14.0, akhir: 15.0, teks: "ADEM", peran: "Bukti" },
+      { mulai: 16.0, akhir: 17.0, teks: "NYAMAN", peran: "Bukti" },
+      { mulai: 18.0, akhir: 19.0, teks: "PAS", peran: "CTA" },
+    ],
+    slots,
+    durTotalVideo: 20,
+    sfxAktif: true,
+    retentionFx: true,
+  });
+  assert.ok(titik.length <= 6, `cap 6, dapat ${titik.length}`);
+  assert.ok(titik.length >= 4);
+  for (let i = 1; i < titik.length; i++) {
+    assert.ok(titik[i].waktu - titik[i - 1].waktu >= 1.2, "jeda minimum 1.2 dtk");
+  }
+  for (const t of titik) {
+    assert.ok(t.volume >= 0.18 && t.volume <= 0.25, `volume pelan ${t.volume}`);
+  }
+  // Deterministik
+  const ulang = pilihTitikSfxKataKunci({
+    proofCallouts: [{ mulai: 5.0, akhir: 6.0, teks: "KUAT", peran: "Bukti" }],
+    slots,
+    durTotalVideo: 20,
+    sfxAktif: true,
+    retentionFx: true,
+  });
+  assert.ok(ulang.some((t) => t.sumber === "kata_bukti"));
+
+  // Kill-switch: sfx_aktif=false dan retentionFx=false sama-sama kosong.
+  assert.deepEqual(
+    pilihTitikSfxKataKunci({ proofCallouts: [{ mulai: 5 }], slots, durTotalVideo: 20, sfxAktif: false }),
+    []
+  );
+  assert.deepEqual(
+    pilihTitikSfxKataKunci({
+      proofCallouts: [{ mulai: 5 }],
+      slots,
+      durTotalVideo: 20,
+      sfxAktif: true,
+      retentionFx: false,
+    }),
+    []
+  );
+
+  // Ducking BGM deterministik di jendela SFX.
+  const duck = bangunDuckBgmSfxKataKunci([{ waktu: 5, volume: 0.22, sumber: "proof_callout" }]);
+  assert.ok(duck.includes("volume=0.600:enable='between(t,4.980,5.300)'"), duck);
+  assert.equal(bangunDuckBgmSfxKataKunci([]), "");
+});
+
+test("Riser berakhir tepat di climax, volume sfx_awal di-cap 0.3, amplitudo pita dikenali", () => {
+  assert.deepEqual(hitungJadwalRiser(5, 0.65), { mulai: 4.35, trimMulai: 0 });
+  assert.deepEqual(hitungJadwalRiser(1.2, 2), { mulai: 0, trimMulai: 0.8 });
+  assert.equal(volumeSfxAwalEfektif(0.9), 0.3);
+  assert.equal(volumeSfxAwalEfektif(0.2), 0.2);
+  assert.equal(buatKonfigurasiDefault().volume_sfx_awal, 0.3);
+  assert.equal(amplitudoPitaSkalaEfektif(0.03), 0.03);
+  assert.equal(amplitudoPitaSkalaEfektif(0.16), 0.16);
+  assert.equal(amplitudoPitaSkalaEfektif(0.08), null);
+  assert.equal(amplitudoPitaSkalaEfektif(0), null);
 });

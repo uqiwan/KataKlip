@@ -303,7 +303,8 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     jeda_klausa_min: 0.22,
     bahasa: "id",
     terjemahkan: true,
-    volume_sfx_awal: 0.9,
+    // 0.3 (bukan 0.9): sfx pembuka tidak boleh masking voice over.
+    volume_sfx_awal: 0.3,
     volume_sfx_transisi: 0.5,
     sfx_maju: 0.08,
     zoom_maks: 0.12,

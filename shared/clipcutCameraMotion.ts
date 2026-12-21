@@ -119,6 +119,59 @@ function deterministicHash(seed: string, idx: number): number {
   return Math.abs(h >>> 0);
 }
 
+/**
+ * Pita skala target satu slot (Gelombang 5, anti-monoton):
+ * - `lebar`: skala target 1.00–1.04 (amplitudo `kekuatan_zoom` 0.02–0.04)
+ * - `ketat`: skala target 1.12–1.20 (amplitudo 0.12–0.17)
+ * - `netral`: amplitudo preset biasa di antara kedua pita
+ * - `statis`: static beat / preset none (skala 1.00, tanpa gerak)
+ * Pita dikodekan ke `kekuatan_zoom` yang sudah ada (tanpa pass/filter baru)
+ * dan dicerminkan ke metadata `pita_skala`/`skala_target` pada slot.
+ */
+export type PitaSkalaMotion = 'lebar' | 'ketat' | 'netral' | 'statis';
+
+export interface AssignCameraMotionOptions {
+  /**
+   * Variasi anti-monoton Gelombang 5 (anti-ulang motion, kontras pita
+   * skala, static beat). Default: aktif kecuali env
+   * `KATAKLIP_RETENTION_FX=0` (juga false/off/no) mematikan.
+   */
+  retentionFx?: boolean;
+  /** Override jenis_bidikan per indeks slot bila slot tidak membawanya. */
+  jenisBidikanPerSlot?: ReadonlyArray<string | null | undefined>;
+  /** Override identitas video per indeks slot bila slot tidak membawanya. */
+  videoIdPerSlot?: ReadonlyArray<string | number | null | undefined>;
+  /** Skala awal/target yang sudah diketahui pemanggil per indeks slot. */
+  skalaPerSlot?: ReadonlyArray<number | null | undefined>;
+}
+
+/**
+ * Kill-switch env variasi retensi Gelombang 5. Aman di browser (tanpa
+ * `process` = aktif). `KATAKLIP_RETENTION_FX=0` mengembalikan perilaku
+ * planner lama dan mematikan SFX kata kunci baru di server.
+ */
+export function retentionFxDinonaktifkanDariEnv(
+  env?: Record<string, string | undefined>
+): boolean {
+  const raw = env
+    ? env.KATAKLIP_RETENTION_FX
+    : (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+        ?.KATAKLIP_RETENTION_FX;
+  return ['0', 'false', 'off', 'no'].includes(String(raw || '').trim().toLowerCase());
+}
+
+/** Amplitudo deterministik di dalam pita skala (lebar 0.02–0.04, ketat 0.12–0.17). */
+function amplitudoPitaSkala(pita: 'lebar' | 'ketat', hash: number): number {
+  return pita === 'lebar' ? 0.02 + (hash % 3) * 0.01 : 0.12 + (hash % 6) * 0.01;
+}
+
+function pitaDariKekuatan(kekuatan: number): PitaSkalaMotion {
+  if (kekuatan <= 0) return 'statis';
+  if (kekuatan <= 0.045) return 'lebar';
+  if (kekuatan >= 0.115) return 'ketat';
+  return 'netral';
+}
+
 const DYNAMIC_CYCLE: CameraMotionType[] = [
   'zoom_in',
   'pan_left',
@@ -158,14 +211,25 @@ export function pickSlotCameraMotion(params: {
   motionPreset?: MotionPresetId | string | null;
   seed?: string;
   prevMotion?: CameraMotionType | null;
+  /** Jenis bidikan slot (close-up/detail memaksa pita ketat di assign). */
+  jenisBidikan?: string | null;
+  /** Pita skala target dari planner assign; dikodekan ke kekuatan_zoom. */
+  pitaSkala?: 'lebar' | 'ketat' | null;
+  /** Static beat terencana (hanya dynamic/energetic, bukan sesudah static). */
+  staticBeat?: boolean;
+  /** false = perilaku lama (kill-switch KATAKLIP_RETENTION_FX=0). */
+  retentionFx?: boolean;
 }): {
   camera_motion: CameraMotionType;
   arah_zoom: 'in' | 'out';
   kekuatan_zoom: number;
   motion_speed: number;
+  pita_skala: PitaSkalaMotion;
+  skala_target: number;
 } {
   const presetId = String(params.motionPreset || 'dynamic').toLowerCase() as MotionPresetId;
   const meta = getMotionPresetMeta(presetId);
+  const retentionFx = params.retentionFx !== false;
 
   if (presetId === 'none') {
     return {
@@ -173,6 +237,8 @@ export function pickSlotCameraMotion(params: {
       arah_zoom: 'in',
       kekuatan_zoom: 0,
       motion_speed: 1,
+      pita_skala: 'statis',
+      skala_target: 1,
     };
   }
 
@@ -189,13 +255,45 @@ export function pickSlotCameraMotion(params: {
   const [minZ, maxZ] = meta.zoomRange;
   const zoomAmp = Number((minZ + ((hash % 100) / 100) * (maxZ - minZ)).toFixed(4));
 
+  // Anti-monoton: motion sama tidak boleh berurutan di cabang mana pun
+  // (hook/CTA/bukti/generik). Alternatif diambil deterministik dari pool
+  // cabang yang sama agar maksud editorial cabang tetap terjaga.
+  const hindariSamaDenganPrev = (
+    chosen: CameraMotionType,
+    pool: CameraMotionType[]
+  ): CameraMotionType => {
+    if (!retentionFx || !params.prevMotion || chosen !== params.prevMotion) return chosen;
+    for (let k = 0; k < pool.length; k++) {
+      const cand = pool[(hash + k) % pool.length];
+      if (cand !== params.prevMotion) return cand;
+    }
+    return chosen;
+  };
+
   let chosen: CameraMotionType;
-  if (isHook) {
-    if (presetId === 'energetic' || presetId === 'dynamic') chosen = 'punch_in';
-    else if (presetId === 'cinematic') chosen = 'zoom_out';
-    else chosen = 'zoom_in';
+  if (
+    retentionFx &&
+    params.staticBeat &&
+    (presetId === 'dynamic' || presetId === 'energetic') &&
+    params.prevMotion !== 'static' &&
+    !isHook &&
+    !isCta
+  ) {
+    chosen = 'static';
+  } else if (isHook) {
+    const hookPool: CameraMotionType[] =
+      presetId === 'energetic' || presetId === 'dynamic'
+        ? ['punch_in', 'zoom_in', 'pan_left']
+        : presetId === 'cinematic'
+          ? ['zoom_out', 'pan_left', 'zoom_in']
+          : ['zoom_in', 'pan_right', 'zoom_out'];
+    chosen = hindariSamaDenganPrev(hookPool[0], hookPool);
   } else if (isCta) {
-    chosen = presetId === 'energetic' ? 'punch_out' : 'zoom_in';
+    const ctaPool: CameraMotionType[] =
+      presetId === 'energetic'
+        ? ['punch_out', 'zoom_in', 'pan_right']
+        : ['zoom_in', 'pan_left', 'zoom_out'];
+    chosen = hindariSamaDenganPrev(ctaPool[0], ctaPool);
   } else if (isBukti && dur >= 1.5) {
     const buktiPool: CameraMotionType[] =
       presetId === 'energetic'
@@ -203,7 +301,7 @@ export function pickSlotCameraMotion(params: {
         : presetId === 'cinematic'
           ? ['pan_left', 'pan_right', 'zoom_in']
           : ['zoom_in', 'pan_left', 'pan_right'];
-    chosen = buktiPool[hash % buktiPool.length];
+    chosen = hindariSamaDenganPrev(buktiPool[hash % buktiPool.length], buktiPool);
   } else {
     const cycle =
       presetId === 'smooth'
@@ -217,23 +315,37 @@ export function pickSlotCameraMotion(params: {
               : DYNAMIC_CYCLE;
     chosen = cycle[(params.slotIdx + (hash % cycle.length)) % cycle.length];
     if (params.prevMotion && chosen === params.prevMotion) {
-      chosen = cycle[(params.slotIdx + 1) % cycle.length];
+      chosen = retentionFx
+        ? hindariSamaDenganPrev(chosen, cycle)
+        : cycle[(params.slotIdx + 1) % cycle.length];
     }
   }
 
-  // Minimal preset keeps very short clips static unless >= 1.6s
+  // Minimal preset keeps very short clips static unless >= 1.6s; tetapi dua
+  // static berurutan tetap dilarang saat retentionFx aktif.
   if (presetId === 'minimal' && dur < 1.35 && !isHook) {
-    chosen = 'static';
+    chosen = retentionFx && params.prevMotion === 'static' ? 'zoom_in' : 'static';
   }
 
   const arah_zoom: 'in' | 'out' =
     chosen === 'zoom_out' || chosen === 'punch_out' ? 'out' : 'in';
 
+  const kekuatan_zoom =
+    chosen === 'static'
+      ? 0
+      : retentionFx && params.pitaSkala
+        ? amplitudoPitaSkala(params.pitaSkala, hash)
+        : zoomAmp;
+
   return {
     camera_motion: chosen,
     arah_zoom,
-    kekuatan_zoom: chosen === 'static' ? 0 : zoomAmp,
+    kekuatan_zoom,
     motion_speed: meta.speedScale,
+    pita_skala: chosen === 'static' ? 'statis' : (params.pitaSkala ?? pitaDariKekuatan(kekuatan_zoom)),
+    // Skala puncak/target slot: akhir frame untuk zoom/punch-in & pan,
+    // awal frame untuk zoom/punch-out.
+    skala_target: Number((1 + kekuatan_zoom).toFixed(4)),
   };
 }
 
@@ -247,10 +359,159 @@ export function assignCameraMotionToSlots<
     arah_zoom?: 'in' | 'out';
     kekuatan_zoom?: number;
     motion_speed?: number;
+    jenis_bidikan?: string | null;
+    video_id?: string | number | null;
+    video_file?: string | null;
+    scene_class?: string | null;
+    required_shot_type?: string | null;
+    variasi_ulang?: string | null;
+    contrast_role?: string | null;
+    hold_with_prev?: boolean;
+    terkunci?: boolean;
+    pita_skala?: PitaSkalaMotion;
+    skala_target?: number;
   },
->(slots: T[], preset?: MotionPresetId | string | null, seed = 'kataklip'): T[] {
+>(
+  slots: T[],
+  preset?: MotionPresetId | string | null,
+  seed = 'kataklip',
+  options?: AssignCameraMotionOptions
+): T[] {
+  const presetId = String(preset || 'dynamic').toLowerCase() as MotionPresetId;
+  const retentionFx = options?.retentionFx ?? !retentionFxDinonaktifkanDariEnv();
+
+  // Perilaku lama persis (kill-switch env / opsi) dan preset none.
+  if (!retentionFx || presetId === 'none') {
+    let prevMotion: CameraMotionType | null = null;
+    return slots.map((slot, idx) => {
+      const picked = pickSlotCameraMotion({
+        slotIdx: slot.indeks ?? idx,
+        peranAlur: slot.peran_alur,
+        fasePacing: slot.fase_pacing,
+        slotDurasi: slot.durasi,
+        motionPreset: preset,
+        seed,
+        prevMotion,
+        retentionFx: false,
+      });
+      prevMotion = picked.camera_motion;
+      return {
+        ...slot,
+        camera_motion: picked.camera_motion,
+        arah_zoom: picked.arah_zoom,
+        kekuatan_zoom: picked.kekuatan_zoom,
+        motion_speed: picked.motion_speed,
+      };
+    });
+  }
+
+  const bidikanDari = (slot: T, idx: number): string =>
+    String(options?.jenisBidikanPerSlot?.[idx] ?? slot.jenis_bidikan ?? '')
+      .trim()
+      .toLowerCase();
+  const videoDari = (slot: T, idx: number): string => {
+    const v = options?.videoIdPerSlot?.[idx] ?? slot.video_id ?? slot.video_file ?? null;
+    return v == null ? '' : String(v);
+  };
+  // Slot berurutan dianggap satu run monoton bila bidikan+video sama.
+  // Metadata kosong di kedua sisi dianggap sama (risiko monoton), tetapi
+  // nilai yang diketahui berbeda selalu memutus run.
+  const samaRunDenganPrev = (idx: number): boolean => {
+    if (idx <= 0) return false;
+    const bCur = bidikanDari(slots[idx], idx);
+    const bPrev = bidikanDari(slots[idx - 1], idx - 1);
+    const vCur = videoDari(slots[idx], idx);
+    const vPrev = videoDari(slots[idx - 1], idx - 1);
+    const bidikanSama = bCur === bPrev;
+    const videoSama = vCur === vPrev;
+    return bidikanSama && videoSama;
+  };
+  const adalahDetail = (slot: T, idx: number): boolean =>
+    slot.scene_class === 'DETAIL' ||
+    slot.required_shot_type === 'close-up' ||
+    slot.variasi_ulang === 'punch_in_detail' ||
+    /close|detail|macro/.test(bidikanDari(slot, idx)) ||
+    /detail/i.test(String(slot.peran_alur || ''));
+  const adalahCtaAtauClimax = (slot: T): boolean =>
+    slot.fase_pacing === 'closing' ||
+    slot.contrast_role === 'climax_payoff' ||
+    /cta|penutup|climax|klimaks|payoff|reversal/i.test(String(slot.peran_alur || ''));
+
+  // Static beat tiap 3–4 shot bergerak (interval deterministik dari seed)
+  // atau tepat sebelum CTA/climax, khusus dynamic/energetic.
+  const intervalBeat = 3 + (deterministicHash(seed, 7919) % 2);
+  const hasil: T[] = [];
   let prevMotion: CameraMotionType | null = null;
-  return slots.map((slot, idx) => {
+  let prevPita: PitaSkalaMotion | null = null;
+  let prevPicked: ReturnType<typeof pickSlotCameraMotion> | null = null;
+  let shotBergerakSejakStatic = 0;
+
+  slots.forEach((slot, idx) => {
+    // Slot terkunci manual: hormati motion-nya dan jadikan acuan anti-ulang
+    // slot berikutnya (pemanggil lama menimpanya kembali setelah assign).
+    if (slot.terkunci && slot.camera_motion) {
+      prevMotion = slot.camera_motion;
+      prevPita = slot.pita_skala ?? pitaDariKekuatan(Number(slot.kekuatan_zoom || 0));
+      prevPicked = null;
+      shotBergerakSejakStatic =
+        slot.camera_motion === 'static' ? 0 : shotBergerakSejakStatic + 1;
+      hasil.push({ ...slot });
+      return;
+    }
+    // Kelanjutan shot yang sama (visual hold): motion+skala tidak berubah
+    // di tengah shot; ini satu-satunya pengecualian larangan motion sama.
+    if (slot.hold_with_prev && prevPicked) {
+      hasil.push({
+        ...slot,
+        camera_motion: prevPicked.camera_motion,
+        arah_zoom: prevPicked.arah_zoom,
+        kekuatan_zoom: prevPicked.kekuatan_zoom,
+        motion_speed: prevPicked.motion_speed,
+        pita_skala: prevPicked.pita_skala,
+        skala_target: prevPicked.skala_target,
+      });
+      return;
+    }
+
+    const isHook =
+      idx === 0 || slot.fase_pacing === 'opening' || /hook/i.test(String(slot.peran_alur || ''));
+    const isDetail = adalahDetail(slot, idx);
+    const berikutnya = slots[idx + 1];
+    const staticBeat = Boolean(
+      (presetId === 'dynamic' || presetId === 'energetic') &&
+        idx > 0 &&
+        prevMotion !== 'static' &&
+        !isHook &&
+        !isDetail &&
+        !adalahCtaAtauClimax(slot) &&
+        Number(slot.durasi || 2) >= 0.9 &&
+        (shotBergerakSejakStatic >= intervalBeat ||
+          (berikutnya != null &&
+            adalahCtaAtauClimax(berikutnya) &&
+            shotBergerakSejakStatic >= 2))
+    );
+
+    // Kontras pita skala dalam run bidikan+video sama: bergantian
+    // lebar↔ketat. Hook dan Detail selalu ketat (Detail close-up tetap
+    // close-up, tidak pernah dilebarkan oleh alternasi).
+    let pitaSkala: 'lebar' | 'ketat' | null = null;
+    if (!staticBeat) {
+      if (isDetail) {
+        pitaSkala = 'ketat';
+      } else if (samaRunDenganPrev(idx) || (idx + 1 < slots.length && samaRunDenganPrev(idx + 1))) {
+        if (!samaRunDenganPrev(idx)) {
+          const skalaAwal = options?.skalaPerSlot?.[idx] ?? slot.skala_target ?? null;
+          pitaSkala = isHook
+            ? 'ketat'
+            : skalaAwal != null && skalaAwal >= 1.12
+              ? 'ketat'
+              : 'lebar';
+        } else {
+          pitaSkala = prevPita === 'ketat' ? 'lebar' : 'ketat';
+        }
+      }
+    }
+
     const picked = pickSlotCameraMotion({
       slotIdx: slot.indeks ?? idx,
       peranAlur: slot.peran_alur,
@@ -259,16 +520,27 @@ export function assignCameraMotionToSlots<
       motionPreset: preset,
       seed,
       prevMotion,
+      jenisBidikan: bidikanDari(slot, idx) || null,
+      pitaSkala,
+      staticBeat,
+      retentionFx: true,
     });
     prevMotion = picked.camera_motion;
-    return {
+    prevPita = picked.pita_skala;
+    prevPicked = picked;
+    shotBergerakSejakStatic =
+      picked.camera_motion === 'static' ? 0 : shotBergerakSejakStatic + 1;
+    hasil.push({
       ...slot,
       camera_motion: picked.camera_motion,
       arah_zoom: picked.arah_zoom,
       kekuatan_zoom: picked.kekuatan_zoom,
       motion_speed: picked.motion_speed,
-    };
+      pita_skala: picked.pita_skala,
+      skala_target: picked.skala_target,
+    });
   });
+  return hasil;
 }
 
 function easeOutCubic(x: number): number {
@@ -316,9 +588,20 @@ export function resolveSlotCameraTransform(params: {
     };
   }
 
+  // Kill-switch: motion_preset=none mengalahkan ROI punch-in, punch detail,
+  // dan camera_motion tersimpan apa pun — framing asli tanpa gerak tambahan.
+  if (presetId === 'none') {
+    return { zoomScale: 1, panOffsetX: 0, panOffsetY: 0 };
+  }
+
   const meta = getMotionPresetMeta(presetId);
+  // Static eksplisit (static beat) juga tidak di-override ROI punch biasa;
+  // hanya punch_in_detail eksplisit yang tetap mendorong masuk.
   const wantRoiPushIn = Boolean(
-    params.isPunchInDetail || (params.requiresRoiPunchIn && params.hasBrandOrRoiBox)
+    params.isPunchInDetail ||
+      (params.requiresRoiPunchIn &&
+        params.hasBrandOrRoiBox &&
+        params.cameraMotion !== 'static')
   );
   let motion: CameraMotionType =
     (params.cameraMotion as CameraMotionType) ||
@@ -328,10 +611,6 @@ export function resolveSlotCameraTransform(params: {
         ? 'zoom_out'
         : 'zoom_in');
 
-  if (presetId === 'none' && !params.cameraMotion && !wantRoiPushIn) {
-    motion = 'static';
-  }
-
   if (motion === 'static' && !wantRoiPushIn) {
     return { zoomScale: 1, panOffsetX: 0, panOffsetY: 0 };
   }
@@ -339,6 +618,16 @@ export function resolveSlotCameraTransform(params: {
   const speed = Math.max(0.5, Math.min(1.5, Number(params.motionSpeed || meta.speedScale || 1)));
   const rawStrength = Number(params.kekuatanZoom ?? meta.zoomRange[1] ?? 0.06);
   const strength = Math.max(0.02, Math.min(0.18, rawStrength));
+  // Amplitudo pita skala planner (lebar <=0.045 / ketat >=0.115) dihormati
+  // persis sebagai skala target; amplitudo netral lama memakai rumus lama
+  // (pan minimum 1.075, punch memakai punchAmp preset).
+  const pitaAmp =
+    params.kekuatanZoom != null &&
+    Number.isFinite(params.kekuatanZoom) &&
+    params.kekuatanZoom > 0 &&
+    (params.kekuatanZoom <= 0.045 || params.kekuatanZoom >= 0.115)
+      ? Math.max(0.01, Math.min(0.2, params.kekuatanZoom))
+      : null;
   const panAmp = Math.max(0.06, Math.min(0.32, meta.panAmp || 0.2));
   const punchAmp = Math.max(0.06, Math.min(0.22, meta.punchAmp || 0.12));
 
@@ -354,37 +643,43 @@ export function resolveSlotCameraTransform(params: {
       zoomScale = 1;
       break;
     case 'zoom_in':
-      zoomScale = 1 + strength * eased;
+      zoomScale = 1 + (pitaAmp ?? strength) * eased;
       break;
     case 'zoom_out':
-      zoomScale = 1 + strength * (1 - eased);
+      zoomScale = 1 + (pitaAmp ?? strength) * (1 - eased);
       break;
     case 'punch_in': {
       const snapDur = Math.min(0.32, Math.max(0.16, slotDur * 0.28)) / speed;
       const snapP = easeOutCubic(Math.min(1, localSec / Math.max(0.08, snapDur)));
-      zoomScale = 1 + punchAmp * snapP + 0.025 * p;
+      zoomScale =
+        pitaAmp != null
+          ? 1 + pitaAmp * snapP + Math.min(0.01, pitaAmp * 0.08) * p
+          : 1 + punchAmp * snapP + 0.025 * p;
       break;
     }
     case 'punch_out': {
       const snapDur = Math.min(0.34, Math.max(0.18, slotDur * 0.3)) / speed;
       const snapP = easeOutCubic(Math.min(1, localSec / Math.max(0.08, snapDur)));
-      zoomScale = 1 + punchAmp * (1 - snapP) + 0.015 * (1 - p);
+      zoomScale =
+        pitaAmp != null
+          ? 1 + pitaAmp * (1 - snapP)
+          : 1 + punchAmp * (1 - snapP) + 0.015 * (1 - p);
       break;
     }
     case 'pan_left':
-      zoomScale = Math.max(1.075, 1 + strength * 0.75);
+      zoomScale = pitaAmp != null ? 1 + pitaAmp : Math.max(1.075, 1 + strength * 0.75);
       panOffsetX = panAmp * (1 - 2 * eased);
       break;
     case 'pan_right':
-      zoomScale = Math.max(1.075, 1 + strength * 0.75);
+      zoomScale = pitaAmp != null ? 1 + pitaAmp : Math.max(1.075, 1 + strength * 0.75);
       panOffsetX = panAmp * (-1 + 2 * eased);
       break;
     case 'pan_up':
-      zoomScale = Math.max(1.075, 1 + strength * 0.75);
+      zoomScale = pitaAmp != null ? 1 + pitaAmp : Math.max(1.075, 1 + strength * 0.75);
       panOffsetY = panAmp * 0.85 * (1 - 2 * eased);
       break;
     case 'pan_down':
-      zoomScale = Math.max(1.075, 1 + strength * 0.75);
+      zoomScale = pitaAmp != null ? 1 + pitaAmp : Math.max(1.075, 1 + strength * 0.75);
       panOffsetY = panAmp * 0.85 * (-1 + 2 * eased);
       break;
     default:
@@ -397,7 +692,7 @@ export function resolveSlotCameraTransform(params: {
     const pushCurve = easeOutCubic(Math.min(1, p * 1.45));
     const roiTargetZoom = 1.08 + 0.14 * pushCurve; // +8% -> +22%
     zoomScale = Math.max(zoomScale, roiTargetZoom);
-  } else if (params.requiresRoiPunchIn && params.hasBrandOrRoiBox) {
+  } else if (wantRoiPushIn) {
     const pushCurve = easeInOutQuad(Math.min(1, p * 1.3));
     const roiTargetZoom = 1.02 + 0.14 * pushCurve; // +2% -> +16%
     zoomScale = Math.max(zoomScale, roiTargetZoom);
