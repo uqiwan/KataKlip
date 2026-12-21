@@ -116,6 +116,7 @@ import {
 } from "../../src/utils/clipcutProEditorRules.ts";
 import {
   applyContinuityToAlignmentAudit,
+  buildClauseVisualBrief,
   buildSlotAlignmentAudit,
   buildSlotSemanticContract,
   buildSuggestedShotForAnchor,
@@ -283,6 +284,8 @@ interface ScoredCandidate {
   qc_verifier_status?: string;
   qc_verifier_skor?: number | null;
   qc_verifier_alasan?: string;
+  brief_klausa?: import("../../shared/clipcutEditorialBrain.ts").ClauseVisualBrief;
+  repick_hasil?: string;
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
@@ -2020,6 +2023,12 @@ export function skorUnitDasar(params: {
     unitPillar: unit.affiliate_pillar,
     freezeRatio: unit.freeze_ratio,
     humanPresence: unit.human_presence,
+    // Gelombang 5: propagasi varian/anti-match agar kontradiksi warna/aksi
+    // benar-benar jadi gate, termasuk slot PENDUKUNG.
+    variantKey: (unit as any).variant_key || null,
+    warnaDominanProduk: (unit as any).warna_dominan_produk || null,
+    varianLabel: (unit as any).varian_label || null,
+    antiMatchTags: unit.anti_match_tags || [],
   });
   dasar += contractEval.score;
   // Gate menentukan: kegagalan syarat keras anchor tidak bisa ditebus
@@ -2177,7 +2186,7 @@ export function skorUnitDasar(params: {
             : {}),
         }
       : {}),
-    ...(contradictionUnit.hardReject
+    ...(contradictionUnit.hardReject || contractEval.hardContradiction
       ? {
           hard_contradiction: true,
           footage_kurang: true,
@@ -2191,6 +2200,12 @@ export function skorUnitDasar(params: {
     ...(unit.has_product_visible !== undefined ? { has_product_visible: unit.has_product_visible } : {}),
     hard_gate_pass: hardGate.pass,
     hard_gate_failures: hardGate.failures.map((f) => f.code),
+    brief_klausa: buildClauseVisualBrief({
+      teksKlausa: slotTextStr,
+      visualDirection: arahanVisual,
+      contract: slotContract,
+      clauseIntent: clauseProfile.intent,
+    }),
     skor_keselarasan: alignmentAudit,
     segmen_subtype: segmenSubtype,
     struktur_asli: alignmentAudit.struktur_asli,
@@ -4134,9 +4149,23 @@ async function jalankanPipelineInternal(params: {
         usable: !analyzedUnits.find((u) => u.unit === c.unit)?.is_unusable,
       })),
       suggestedShot: picked.suggested_shot_to_record || null,
+      teksKlausa: String(slotInfo.teks_asli || "") || null,
+      briefRingkasan: picked.brief_klausa?.ringkasan || null,
+      klipTerpilihLabel:
+        picked.video != null
+          ? `${videoSah[picked.video] ? path.basename(videoSah[picked.video]) : `video ${picked.video}`} @${Number(picked.mulai || 0).toFixed(1).replace(".", ",")} dtk`
+          : null,
+      bagianCocok: picked.skor_keselarasan?.bagian_cocok || [],
+      bagianHilang: (picked.brief_klausa?.objekWajib || []).filter(
+        (o: string) => !(picked.skor_keselarasan?.bagian_cocok || []).includes(o)
+      ),
+      verifierStatus: picked.qc_verifier_status || null,
+      verifierSkor: picked.qc_verifier_skor ?? null,
+      verifierAlasan: picked.qc_verifier_alasan || null,
+      repickHasil: picked.repick_hasil || null,
     };
   });
-  const qcCoveragePraRender = evaluateCoverageQc(qcCoverageInputs);
+  let qcCoveragePraRender = evaluateCoverageQc(qcCoverageInputs);
   // Gap bukti visual final: slot anchor ketat yang terpilih gagal syarat
   // keras dinyatakan gap secara eksplisit (bukan diam-diam dianggap valid).
   visualEvidenceGapSlots = Array.from(
@@ -4254,6 +4283,70 @@ async function jalankanPipelineInternal(params: {
       picked.qc_verifier_skor = result.skor;
       picked.qc_verifier_alasan = result.alasan;
     });
+
+    // Re-pick otomatis satu putaran (Gelombang 5): slot tidak_cocok yang
+    // tidak terkunci diganti kandidat lain terbaik dari matriks skor yang
+    // sama — lolos syarat keras, bukan kontradiksi, tidak dipakai slot lain,
+    // alignment tidak turun jauh. Gagal → pilihan awal + tandai QC.
+    if (process.env.KATAKLIP_VERIFIER_REPICK !== "0") {
+      for (const result of qcVerifierSlot.slot) {
+        if (result.status !== "tidak_cocok") continue;
+        const i = result.slot_index;
+        const current: any = pilihan[i];
+        if (!current || current.terkunci) continue;
+        const usedUnits = new Set(
+          pilihan.map((p: any, j: number) => (j === i ? -1 : p?.unit))
+        );
+        const alt = (scoredMatrix[i] || []).find(
+          (c: any) =>
+            c.unit !== current.unit &&
+            !usedUnits.has(c.unit) &&
+            !c.hard_contradiction &&
+            c.hard_gate_pass !== false &&
+            (typeof c.skor_keselarasan?.total !== "number" ||
+              typeof current.skor_keselarasan?.total !== "number" ||
+              c.skor_keselarasan.total >= current.skor_keselarasan.total - 0.15)
+        );
+        if (alt) {
+          pilihan[i] = {
+            ...alt,
+            qc_verifier_status: "ragu",
+            qc_verifier_skor: null,
+            qc_verifier_alasan: `Diganti otomatis: verifier menilai klip sebelumnya tidak cocok (${result.alasan || "tanpa alasan"}). Klip pengganti belum diverifikasi ulang.`,
+            repick_hasil: `diganti dari unit ${current.unit} ke unit ${alt.unit} (verifier tidak_cocok)`,
+          };
+        } else {
+          current.repick_hasil =
+            "tetap: tidak ada kandidat pengganti layak (verifier tidak_cocok)";
+        }
+      }
+    }
+
+    // QC coverage dihitung ulang sesudah verifier/re-pick agar status
+    // segmen tidak lagi "lolos" bersamaan verifier tidak_cocok.
+    qcCoverageInputs.forEach((input, i) => {
+      const picked: any = pilihan[i] || {};
+      input.chosenKey = picked.unit != null ? `unit:${picked.unit}` : null;
+      input.chosenGatePass = picked.hard_gate_pass ?? null;
+      input.chosenAlignment =
+        typeof picked.skor_keselarasan?.total === "number"
+          ? picked.skor_keselarasan.total
+          : null;
+      input.briefRingkasan = picked.brief_klausa?.ringkasan || null;
+      input.klipTerpilihLabel =
+        picked.video != null
+          ? `${videoSah[picked.video] ? path.basename(videoSah[picked.video]) : `video ${picked.video}`} @${Number(picked.mulai || 0).toFixed(1).replace(".", ",")} dtk`
+          : null;
+      input.bagianCocok = picked.skor_keselarasan?.bagian_cocok || [];
+      input.bagianHilang = (picked.brief_klausa?.objekWajib || []).filter(
+        (o: string) => !(picked.skor_keselarasan?.bagian_cocok || []).includes(o)
+      );
+      input.verifierStatus = picked.qc_verifier_status || null;
+      input.verifierSkor = picked.qc_verifier_skor ?? null;
+      input.verifierAlasan = picked.qc_verifier_alasan || null;
+      input.repickHasil = picked.repick_hasil || null;
+    });
+    qcCoveragePraRender = evaluateCoverageQc(qcCoverageInputs);
   }
 
   const rencana = susunRencana({

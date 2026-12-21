@@ -287,6 +287,12 @@ export interface SlotAlignmentRowView {
   verifierLabel: string | null;
   /** True bila verifier ragu/tidak cocok/tidak dinilai atau alignment < 62%. */
   takYakin: boolean;
+  /** QC per klausa (Gelombang 5). */
+  teksKlausa: string | null;
+  briefRingkasan: string | null;
+  verifierAlasan: string | null;
+  repickHasil: string | null;
+  alasanPotong: string | null;
 }
 
 const KOMPONEN_LABEL: Record<string, string> = {
@@ -380,6 +386,13 @@ export function buildSlotAlignmentRows(
       takYakin:
         Boolean(verifierMeta?.takYakin) ||
         (score.percent != null && score.percent < 62 && !score.gagalSyarat),
+      teksKlausa: slot?.teks_asli ? truncate(String(slot.teks_asli), 120) : null,
+      briefRingkasan: slot?.brief_klausa?.ringkasan || null,
+      verifierAlasan: slot?.qc_verifier_alasan
+        ? truncate(String(slot.qc_verifier_alasan), 160)
+        : null,
+      repickHasil: slot?.repick_hasil || null,
+      alasanPotong: slot?.alasan_potong || null,
     };
   });
 }

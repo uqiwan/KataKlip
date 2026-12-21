@@ -672,6 +672,13 @@ export interface SlotRencana {
   /** Skor keselarasan terpisah per komponen + alasan pilihan (audit). */
   skor_keselarasan?: SlotAlignmentAudit;
   syarat_keras?: SlotAlignmentAudit["syarat_keras"];
+  brief_klausa?: { ringkasan?: string; wajibTerlihat?: string[] } | null;
+  repick_hasil?: string | null;
+  alasan_potong?: string | null;
+  breath_before_sec?: number | null;
+  qc_verifier_status?: string;
+  qc_verifier_skor?: number | null;
+  qc_verifier_alasan?: string;
 }
 
 export interface OverlayInfo {

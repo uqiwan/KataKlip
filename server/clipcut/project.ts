@@ -890,6 +890,12 @@ export function susunRencana(params: {
         ? { struktur_asli: p.struktur_asli || s.struktur_asli }
         : {}),
       ...(p.skor_keselarasan ? { skor_keselarasan: p.skor_keselarasan } : {}),
+      ...(p.brief_klausa ? { brief_klausa: p.brief_klausa } : {}),
+      ...(p.repick_hasil ? { repick_hasil: p.repick_hasil } : {}),
+      ...(s.alasan_potong ? { alasan_potong: s.alasan_potong } : {}),
+      ...(typeof s.breath_before_sec === "number"
+        ? { breath_before_sec: s.breath_before_sec }
+        : {}),
       ...(p.skor_keselarasan?.syarat_keras
         ? { syarat_keras: p.skor_keselarasan.syarat_keras }
         : {}),

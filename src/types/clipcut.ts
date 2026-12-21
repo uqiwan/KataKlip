@@ -692,6 +692,11 @@ export interface SlotRencana {
   qc_verifier_skor?: number | null;
   qc_verifier_alasan?: string;
   syarat_keras?: SlotAlignmentAudit['syarat_keras'];
+  /** Brief visual eksplisit per klausa (Gelombang 5). */
+  brief_klausa?: { ringkasan?: string; wajibTerlihat?: string[] } | null;
+  repick_hasil?: string | null;
+  alasan_potong?: string | null;
+  breath_before_sec?: number | null;
 }
 
 export interface OverlayInfo {

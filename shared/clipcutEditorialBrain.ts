@@ -1197,6 +1197,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   safetyBufferSec?: number;
   beamWidth?: number;
   topBranch?: number;
+  /** Unit terlarang per indeks slot (re-pick verifier). */
+  bannedUnitsPerSlot?: Map<number, Set<number>> | Record<number, number[]>;
 }): UnifiedBeamSelection<T> {
   const {
     slots,
@@ -1254,6 +1256,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     recentBins: string[];
     /** Varian/warna dominan yang sudah mapan dari slot sebelumnya. */
     varianMapan: string | null;
+    maxAnchorRank: number;
   }
 
   let beams: BeamState[] = [
@@ -1276,6 +1279,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       recentVideos: [],
       recentBins: [],
       varianMapan: null,
+      maxAnchorRank: -1,
     },
   ];
 
@@ -1393,22 +1397,51 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       slots.slice(i + 1).map((m) => intentPolarity(m.clauseIntent)).filter(Boolean) as string[]
     );
 
+    const bannedRaw =
+      params.bannedUnitsPerSlot instanceof Map
+        ? params.bannedUnitsPerSlot.get(i)
+        : params.bannedUnitsPerSlot?.[i];
+    const bannedUnits = new Set<number>(
+      bannedRaw instanceof Set ? [...bannedRaw] : bannedRaw || []
+    );
+    const anchorRank =
+      slotMeta.anchorType === 'HOOK' ? 0
+      : slotMeta.anchorType === 'SOLUSI_PRODUK' ? 1
+      : slotMeta.anchorType === 'DETAIL_PRODUK' ? 2
+      : slotMeta.anchorType === 'CTA' ? 3 : -1;
     const nextBeams: BeamState[] = [];
     for (const beam of beams) {
-      const cleanEntries: Array<{ cand: T; candIdx: number }> = [];
+      const cleanAll: Array<{ cand: T; candIdx: number }> = [];
       for (let cIdx = 0; cIdx < allMatrixCands.length; cIdx++) {
         const cand = allMatrixCands[cIdx];
+        if (bannedUnits.has(cand.unitId)) continue;
         const col = checkCollision(cand, beam);
-        if (!col.collides) {
-          cleanEntries.push({ cand, candIdx: rawCands.indexOf(cand) });
-          if (cleanEntries.length >= topBranch) break;
-        }
+        if (!col.collides) cleanAll.push({ cand, candIdx: rawCands.indexOf(cand) });
+      }
+      const cleanEntries: Array<{ cand: T; candIdx: number }> = [];
+      const perVideo = new Map<number, number>();
+      const perShot = new Map<string, number>();
+      const multiVideo = new Set(cleanAll.map((e) => e.cand.videoId)).size > 1;
+      const multiShot = new Set(cleanAll.map((e) => e.cand.shotType)).size > 1;
+      for (const e of cleanAll) {
+        if (cleanEntries.length >= topBranch) break;
+        const v = perVideo.get(e.cand.videoId) || 0;
+        const sh = perShot.get(e.cand.shotType) || 0;
+        if ((multiVideo && v >= 2) || (multiShot && sh >= 4)) continue;
+        cleanEntries.push(e);
+        perVideo.set(e.cand.videoId, v + 1);
+        perShot.set(e.cand.shotType, sh + 1);
+      }
+      for (const e of cleanAll) {
+        if (cleanEntries.length >= topBranch) break;
+        if (!cleanEntries.includes(e)) cleanEntries.push(e);
       }
 
       const branchPool: Array<{ cand: T; candIdx: number; emergency: boolean; overlapAmount: number }> =
         cleanEntries.length > 0
           ? cleanEntries.map((e) => ({ ...e, emergency: false, overlapAmount: 0 }))
           : allMatrixCands
+              .filter((cand) => !bannedUnits.has(cand.unitId))
               .map((cand) => {
                 const col = checkCollision(cand, beam);
                 return { cand, candIdx: rawCands.indexOf(cand), col };
@@ -1646,6 +1679,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           adj += 0.08;
         }
 
+        if (anchorRank >= 0 && beam.maxAnchorRank > anchorRank) {
+          adj -= 0.3 * (beam.maxAnchorRank - anchorRank);
+        }
         const nextUsed = new Map(beam.usedUnits);
         nextUsed.set(cand.unitId, useCnt + 1);
         const nextLastEndByVideo = new Map(beam.lastEndByVideo);
@@ -1680,6 +1716,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           recentVideos: [...beam.recentVideos, cand.videoId].slice(-3),
           recentBins: [...beam.recentBins, cand.binKey].slice(-3),
           varianMapan: varianEval.varianMapanBerikutnya,
+          maxAnchorRank: Math.max(beam.maxAnchorRank, anchorRank),
         });
       }
     }
@@ -3652,6 +3689,67 @@ export function buildSlotSemanticContract(params: {
   };
 }
 
+/** Brief visual eksplisit per klausa/sub-slot (Gelombang 5). */
+export interface ClauseVisualBrief {
+  teksKlausa: string;
+  anchorType: string;
+  clauseIntent: string | null;
+  emosi: string;
+  objekWajib: string[];
+  aksiWajib: string[];
+  warnaWajib: string[];
+  skalaShot: string;
+  wajibTerlihat: string[];
+  dilarang: string[];
+  kataKunci: string[];
+  ringkasan: string;
+}
+
+export function buildClauseVisualBrief(params: {
+  teksKlausa?: string | null;
+  visualDirection?: string | null;
+  contract?: VisualRequirementContract | null;
+  clauseIntent?: string | null;
+}): ClauseVisualBrief {
+  const contract = params.contract || null;
+  const teks = String(params.teksKlausa || contract?.narrationText || '').trim();
+  const turunan = turunkanSyaratDariPanduanDanNarasi({
+    visualDirection: params.visualDirection || contract?.visualDirection,
+    narrationText: teks,
+    requiredVisualProof: contract?.required_visual_proof,
+    required_parts: contract?.required_parts,
+    required_actions: contract?.required_actions,
+  });
+  const anchorType = String(contract?.anchorType || 'PENDUKUNG');
+  const intent = params.clauseIntent || contract?.clauseIntent || null;
+  const emosi =
+    intent === 'pain_state' || anchorType === 'HOOK' ? 'pain'
+    : anchorType === 'SOLUSI_PRODUK' ? 'solusi'
+    : anchorType === 'DETAIL_PRODUK' || intent === 'macro_proof' ? 'bukti'
+    : anchorType === 'CTA' ? 'cta'
+    : intent === 'payoff_state' ? 'payoff' : 'netral';
+  const skalaShot = anchorType === 'DETAIL_PRODUK' ? 'close-up' : String(contract?.preferred_shot_scale || 'any');
+  const wajibTerlihat = Array.from(new Set([
+    ...turunan.requiredParts, ...turunan.requiredActions, ...turunan.warnaDisebut,
+    ...(contract?.require_brand_visible ? ['merek terbaca'] : []),
+  ]));
+  const dilarang = Array.from(new Set([
+    ...(contract?.forbidden_visuals || []),
+    ...(turunan.warnaDisebut.length > 0 ? ['varian warna lain dari yang disebut'] : []),
+    ...(anchorType === 'CTA' ? ['adegan masalah'] : []),
+  ]));
+  const kataKunci = Array.from(new Set([
+    ...turunan.requiredParts, ...turunan.requiredActions, ...turunan.warnaDisebut,
+  ])).slice(0, 6);
+  const ringkasan = [anchorType, skalaShot !== 'any' ? skalaShot : null,
+    wajibTerlihat.length > 0 ? `wajib: ${wajibTerlihat.join(', ')}` : null].filter(Boolean).join(' · ');
+  return {
+    teksKlausa: teks, anchorType, clauseIntent: intent, emosi,
+    objekWajib: turunan.requiredParts, aksiWajib: turunan.requiredActions,
+    warnaWajib: turunan.warnaDisebut, skalaShot, wajibTerlihat, dilarang, kataKunci, ringkasan,
+  };
+}
+
 /** Shot spesifik yang perlu direkam untuk kontrak ini (pesan QC/gap). */
 export function buildSuggestedShotForContract(
   contract: VisualRequirementContract,
@@ -4229,6 +4327,26 @@ export interface CoverageQcSlotInput {
   /** Status verifier vision slot terpilih: cocok|ragu|tidak_cocok|tidak_dinilai|dilewati. */
   verifierStatus?: string | null;
   verifierSkor?: number | null;
+  teksKlausa?: string | null;
+  briefRingkasan?: string | null;
+  klipTerpilihLabel?: string | null;
+  bagianCocok?: string[] | null;
+  bagianHilang?: string[] | null;
+  verifierAlasan?: string | null;
+  repickHasil?: string | null;
+}
+
+export interface CoverageQcKlausa {
+  slot_index: number;
+  teks_klausa: string | null;
+  brief: string | null;
+  klip_terpilih: string | null;
+  alignment: number | null;
+  bagian_cocok: string[];
+  bagian_hilang: string[];
+  verifier_status: string | null;
+  verifier_alasan: string | null;
+  repick_hasil: string | null;
 }
 
 /** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
@@ -4264,6 +4382,7 @@ export interface CoverageQcReport {
   segmen: CoverageQcSegment[];
   slot_bermasalah: number[];
   pesan: string[];
+  klausa?: CoverageQcKlausa[];
 }
 
 /**
@@ -4476,6 +4595,19 @@ export function evaluateCoverageQc(
     segmen,
     slot_bermasalah: slotBermasalah,
     pesan,
+    klausa: slots.map((s) => ({
+      slot_index: s.slotIndex,
+      teks_klausa: s.teksKlausa || null,
+      brief: s.briefRingkasan || null,
+      klip_terpilih: s.klipTerpilihLabel || s.chosenKey || null,
+      alignment: typeof s.chosenAlignment === 'number'
+        ? (s.chosenAlignment > 1 ? s.chosenAlignment / 100 : s.chosenAlignment) : null,
+      bagian_cocok: s.bagianCocok || [],
+      bagian_hilang: s.bagianHilang || [],
+      verifier_status: s.verifierStatus || null,
+      verifier_alasan: s.verifierAlasan || null,
+      repick_hasil: s.repickHasil || null,
+    })),
   };
 }
 

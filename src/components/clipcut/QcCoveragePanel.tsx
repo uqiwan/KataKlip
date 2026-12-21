@@ -265,9 +265,30 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                           <span className="font-bold text-white shrink-0">{row.slotLabel}</span>
                           <span className="text-zinc-400 truncate">{row.struktur}</span>
                         </span>
+                        {row.teksKlausa && (
+                          <span className="block text-zinc-200 leading-snug mt-0.5">
+                            “{row.teksKlausa}”
+                          </span>
+                        )}
+                        {row.briefRingkasan && (
+                          <span className="block text-zinc-500 leading-snug mt-0.5">
+                            Brief: {row.briefRingkasan}
+                            {row.alasanPotong ? ` · potong: ${row.alasanPotong.replace(/_/g, ' ')}` : ''}
+                          </span>
+                        )}
                         {row.alasan && (
                           <span className="block text-zinc-400 leading-snug mt-0.5">
                             {row.alasan}
+                          </span>
+                        )}
+                        {row.verifierAlasan && (
+                          <span className="block text-zinc-400 leading-snug mt-0.5">
+                            Verifier: {row.verifierAlasan}
+                          </span>
+                        )}
+                        {row.repickHasil && (
+                          <span className="block text-sky-300 leading-snug mt-0.5 font-bold">
+                            Re-pick: {row.repickHasil}
                           </span>
                         )}
                         {(row.verifierLabel || row.takYakin) && (

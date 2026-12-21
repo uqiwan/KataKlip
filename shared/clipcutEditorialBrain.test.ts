@@ -28,6 +28,7 @@ import {
   resolvePreferredUnitFocus,
   runUnifiedEditorialBeamSearch,
   snapCutTimeToBgmBeats,
+  buildClauseVisualBrief,
 } from './clipcutEditorialBrain.ts';
 import { classifyAffiliateStoryPillar } from '../src/utils/clipcutProEditorRules.ts';
 import {
@@ -1926,12 +1927,13 @@ test('Gelombang 2: rencana lokal menyimpan struktur asli, audit keselarasan, dan
     bgmFiles: [],
   });
 
-  assert.equal(rencana.slot.length, 4);
+  // Gelombang 5: sub-slot jeda napas/informasi bisa menambah jumlah slot.
+  assert.ok(rencana.slot.length >= 4, `slot ${rencana.slot.length}`);
   // Struktur asli dipertahankan di samping pilar kanonis.
   assert.equal(rencana.slot[0].segmen_nama, 'PROBLEM');
   assert.equal(rencana.slot[0].segmen_subtype, 'problem');
   assert.equal(rencana.slot[0].struktur_asli?.nama_struktur, 'Problem-Solusi-Demo-CTA');
-  assert.equal(rencana.slot[2].segmen_subtype, 'demo');
+  assert.ok(rencana.slot.some((s) => s.segmen_subtype === 'demo'));
   assert.ok(rencana.slot[1].affiliate_pillar);
   // Audit keselarasan per slot dengan komponen terpisah.
   for (const slot of rencana.slot) {
@@ -2186,4 +2188,50 @@ test('Gelombang 4: QC alignment rendah/verifier ragu bukan lolos', () => {
     { ...basis, slotIndex: 0, segmentKey: 0, chosenAlignment: 0.9, verifierStatus: 'cocok', verifierSkor: 90 },
   ]);
   assert.equal(yakin.segmen[0].status, 'lolos');
+});
+
+test('Gelombang 5: brief klausa eksplisit dari panduan+VO', () => {
+  const contract = buildSlotSemanticContract({
+    slotIdx: 2, totalSlots: 5, pillar: 'penjelasan_produk',
+    teks: 'Jahitannya rapi dan kuat, warna abu-abu tidak mudah pudar',
+    visualDirection: 'Close-up jahitan celana abu-abu ditarik',
+  });
+  const brief = buildClauseVisualBrief({ teksKlausa: contract.narrationText, contract });
+  assert.equal(brief.anchorType, 'DETAIL_PRODUK');
+  assert.equal(brief.skalaShot, 'close-up');
+  assert.ok(brief.objekWajib.some((o) => o.includes('jahitan')));
+  assert.ok(brief.warnaWajib.includes('abu-abu') || brief.warnaWajib.includes('abu'));
+  assert.ok(brief.dilarang.some((d) => d.includes('varian warna lain')));
+  assert.match(brief.ringkasan, /DETAIL_PRODUK/);
+});
+
+test('Gelombang 5: beam menghormati bannedUnits (re-pick verifier)', () => {
+  const cand = (unitId: number, score: number) => ({
+    unitId, videoId: unitId, binKey: `b${unitId}`, startSec: 0, durationSec: 2,
+    score, shotType: 'medium', hasProductVisible: true,
+  });
+  const slots = [{ isPriorityHeroSlot: false, anchorType: 'PENDUKUNG' }];
+  const matrix = [[cand(1, 10), cand(2, 9)]];
+  const normal = runUnifiedEditorialBeamSearch({ slots, scoredMatrix: matrix, videoCount: 2 });
+  assert.equal(normal.chosenPerSlot[0].candidate.unitId, 1);
+  const repick = runUnifiedEditorialBeamSearch({
+    slots, scoredMatrix: matrix, videoCount: 2,
+    bannedUnitsPerSlot: new Map([[0, new Set([1])]]),
+  });
+  assert.equal(repick.chosenPerSlot[0].candidate.unitId, 2);
+});
+
+test('Gelombang 5: QC per klausa membawa teks, brief, klip, verifier, re-pick', () => {
+  const qc = evaluateCoverageQc([{
+    slotIndex: 0, segmentKey: 0, anchor: 'DETAIL_PRODUK', requiredDurationSec: 2,
+    chosenKey: 'unit:7', chosenGatePass: true, chosenAlignment: 0.9,
+    candidates: [{ key: 'unit:7', durationSec: 3, hardGatePass: true }],
+    teksKlausa: 'Jahitannya rapi', briefRingkasan: 'DETAIL_PRODUK · close-up · wajib: jahitan',
+    klipTerpilihLabel: 'celana-abu.mp4 @12,0 dtk', bagianCocok: ['jahitan'], bagianHilang: [],
+    verifierStatus: 'cocok', verifierAlasan: 'jahitan terlihat', repickHasil: 'diganti dari unit 3',
+  }]);
+  assert.equal(qc.klausa?.[0].teks_klausa, 'Jahitannya rapi');
+  assert.match(qc.klausa?.[0].brief || '', /jahitan/);
+  assert.match(qc.klausa?.[0].klip_terpilih || '', /celana-abu/);
+  assert.equal(qc.klausa?.[0].repick_hasil, 'diganti dari unit 3');
 });
