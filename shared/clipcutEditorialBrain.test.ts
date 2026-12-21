@@ -2235,3 +2235,31 @@ test('Gelombang 5: QC per klausa membawa teks, brief, klip, verifier, re-pick', 
   assert.match(qc.klausa?.[0].klip_terpilih || '', /celana-abu/);
   assert.equal(qc.klausa?.[0].repick_hasil, 'diganti dari unit 3');
 });
+
+test('Gelombang 7: beam klausa membuktikan menolak produk diam, memilih uji bahan', () => {
+  const beam = runUnifiedEditorialBeamSearch({
+    slots: [{ isPriorityHeroSlot: false, maksudKlausa: 'membuktikan', narrationText: 'Bahannya adem dan tidak nerawang' }],
+    scoredMatrix: [[
+      { unitId: 1, videoId: 1, binKey: 'b1', startSec: 0, durationSec: 2, score: 9.9, shotType: 'wide', hasProductVisible: true, buktiMaksudSkor: 0.3, buktiMaksudLolos: false },
+      { unitId: 2, videoId: 1, binKey: 'b2', startSec: 3, durationSec: 2, score: 1.2, shotType: 'close-up', hasProductVisible: true, buktiMaksudSkor: 0.95, buktiMaksudLolos: true },
+    ]],
+    videoCount: 1,
+  });
+  assert.equal(beam.chosenPerSlot[0].candidate.unitId, 2);
+});
+
+test('Gelombang 7: judge gagal/bukti belum ada mengubah status QC, bukan lolos', () => {
+  const report = evaluateCoverageQc([{
+    slotIndex: 0, requiredDurationSec: 2, chosenKey: 'unit:1', chosenGatePass: true,
+    chosenAlignment: 0.9,
+    candidates: [{ key: 'unit:1', durationSec: 3, hardGatePass: true, usable: true }],
+    teksKlausa: 'Bahannya adem tidak nerawang', maksudKlausa: 'membuktikan',
+    buktiAda: false, judgeSkor: 0.4, judgeGatePass: false,
+    judgeFailures: ['bukti maksud klausa belum ada (membuktikan)'],
+    saranShot: 'Rekam tangan menarik bahan menghadap cahaya.',
+  }]);
+  assert.notEqual(report.status, 'lolos');
+  assert.equal(report.klausa?.[0].maksud_klausa, 'membuktikan');
+  assert.equal(report.klausa?.[0].bukti_ada, false);
+  assert.match(report.klausa?.[0].saran_shot || '', /menarik bahan/);
+});

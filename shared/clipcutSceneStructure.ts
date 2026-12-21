@@ -335,6 +335,10 @@ export interface ClauseJudgeInput {
   isTailOrTransitionOrEmpty?: boolean | null;
   peakInsideWindow?: boolean | null;
   evidenceScore?: number | null;
+  /** Gelombang 7: bukti maksud klausa (skorBuktiAdegan). */
+  maksudKlausa?: string | null;
+  buktiMaksudSkor?: number | null;
+  buktiMaksudLolos?: boolean | null;
 }
 
 export interface ClauseJudgeVerdict {
@@ -370,11 +374,19 @@ export function judgeClauseVisual(input: ClauseJudgeInput): ClauseJudgeVerdict {
     answerScore(answers.bukanEkorTransisiKosong) * weights.bukanEkorTransisiKosong;
   if (input.peakInsideWindow === true) score = Math.min(1, score + 0.04);
   if (input.peakInsideWindow === false) score = Math.max(0, score - 0.06);
+  // Gelombang 7: maksud membuktikan tanpa bukti = gerbang gagal, skor dibatasi.
+  if (typeof input.buktiMaksudSkor === 'number') {
+    score = score * 0.75 + Math.max(0, Math.min(1, input.buktiMaksudSkor)) * 0.25;
+  }
+  if (input.buktiMaksudLolos === false) score = Math.min(score, 0.45);
   const failures: string[] = [];
   if (answers.produkTerlihat === 'tidak') failures.push('produk tidak terlihat');
   if (answers.aksiSesuaiKlausa === 'tidak') failures.push('aksi tidak sesuai klausa');
   if (answers.varianBenar === 'tidak') failures.push('varian/warna salah');
   if (answers.bukanEkorTransisiKosong === 'tidak') failures.push('ekor/transisi/kosong');
+  if (input.buktiMaksudLolos === false) {
+    failures.push(`bukti maksud klausa belum ada${input.maksudKlausa ? ` (${input.maksudKlausa})` : ''}`);
+  }
   return {
     answers,
     score: Number(score.toFixed(4)),

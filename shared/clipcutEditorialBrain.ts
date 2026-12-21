@@ -1128,6 +1128,10 @@ export interface UnifiedBeamCandidate {
   evidenceScore?: number | null;
   peakInsideWindow?: boolean | null;
   tailRatio?: number | null;
+  /** Gelombang 7: skor bukti adegan terhadap maksud klausa slot (0..1). */
+  buktiMaksudSkor?: number | null;
+  /** false = gagal gerbang bukti maksud (mis. membuktikan tanpa interaksi). */
+  buktiMaksudLolos?: boolean | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -1157,6 +1161,8 @@ export interface UnifiedBeamSlotMeta {
   warnaDisebut?: string[] | null;
   /** true bila slot eksplisit mengizinkan peralihan varian. */
   izinkanVarianLain?: boolean | null;
+  /** Gelombang 7: maksud klausa (menunjukkan/membuktikan/dst). */
+  maksudKlausa?: string | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -1365,9 +1371,30 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     const hardGatePassing = hardGateStrict
       ? nonUnusableOnly.filter((c) => c.hardGatePass !== false && !c.hardContradiction)
       : [];
+    // Gelombang 7: gerbang bukti maksud — kandidat gagal bukti maksud
+    // (mis. klausa membuktikan dijawab produk diam) disingkirkan selama
+    // ada kandidat yang lolos bukti maksud.
+    const buktiLolosPool = nonUnusableOnly.filter(
+      (c) => c.buktiMaksudLolos !== false && !c.hardContradiction
+    );
+    const adaBuktiLolos = nonUnusableOnly.some((c) => c.buktiMaksudLolos === true);
+    const poolSetelahBukti =
+      adaBuktiLolos && buktiLolosPool.length > 0 ? buktiLolosPool : nonUnusableOnly;
+    const hardGatePassingBukti = hardGatePassing.filter(
+      (c) => !adaBuktiLolos || c.buktiMaksudLolos !== false
+    );
+    const contractValidBukti = contractValidOnly.filter(
+      (c) => !adaBuktiLolos || c.buktiMaksudLolos !== false
+    );
     const allMatrixCands =
-      hardGatePassing.length > 0
-        ? hardGatePassing
+      hardGatePassingBukti.length > 0
+        ? hardGatePassingBukti
+        : contractValidBukti.length > 0
+          ? contractValidBukti
+          : poolSetelahBukti.length > 0
+            ? poolSetelahBukti
+            : hardGatePassing.length > 0
+              ? hardGatePassing
         : contractValidOnly.length > 0
           ? contractValidOnly
           : nonUnusableOnly.length > 0
@@ -1499,6 +1526,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         if (cand.peakInsideWindow === true) adj += slotMeta.pillar === 'hook' ? 0.22 : 0.12;
         if (cand.peakInsideWindow === false) adj -= 0.18;
         if (typeof cand.tailRatio === 'number' && cand.tailRatio > 0.25) adj -= cand.tailRatio * 0.5;
+        // Gelombang 7: bukti maksud klausa menentukan, bukan hiasan skor.
+        if (typeof cand.buktiMaksudSkor === 'number') adj += cand.buktiMaksudSkor * 0.35;
+        if (cand.buktiMaksudLolos === false) adj -= 0.9;
         // Konsistensi varian warna: warna disebut narasi/panduan adalah
         // syarat keras; peralihan varian setelah mapan kena penalti keras
         // (kecuali showcase CTA / teks menyebut varian lain). Ketajaman
@@ -3706,6 +3736,9 @@ export function buildSlotSemanticContract(params: {
 /** Brief visual eksplisit per klausa/sub-slot (Gelombang 5). */
 export interface ClauseVisualBrief {
   teksKlausa: string;
+  /** Gelombang 7: maksud klausa + kontrak buktinya (ringkas). */
+  maksudKlausa?: string | null;
+  kontrakBukti?: string | null;
   anchorType: string;
   clauseIntent: string | null;
   emosi: string;
@@ -3724,6 +3757,8 @@ export function buildClauseVisualBrief(params: {
   visualDirection?: string | null;
   contract?: VisualRequirementContract | null;
   clauseIntent?: string | null;
+  maksudKlausa?: string | null;
+  kontrakBukti?: string | null;
 }): ClauseVisualBrief {
   const contract = params.contract || null;
   const teks = String(params.teksKlausa || contract?.narrationText || '').trim();
@@ -3758,7 +3793,9 @@ export function buildClauseVisualBrief(params: {
   const ringkasan = [anchorType, skalaShot !== 'any' ? skalaShot : null,
     wajibTerlihat.length > 0 ? `wajib: ${wajibTerlihat.join(', ')}` : null].filter(Boolean).join(' · ');
   return {
-    teksKlausa: teks, anchorType, clauseIntent: intent, emosi,
+    teksKlausa: teks, maksudKlausa: params.maksudKlausa || null,
+    kontrakBukti: params.kontrakBukti || null,
+    anchorType, clauseIntent: intent, emosi,
     objekWajib: turunan.requiredParts, aksiWajib: turunan.requiredActions,
     warnaWajib: turunan.warnaDisebut, skalaShot, wajibTerlihat, dilarang, kataKunci, ringkasan,
   };
@@ -4353,6 +4390,11 @@ export interface CoverageQcSlotInput {
   judgeGatePass?: boolean | null;
   judgeFailures?: string[] | null;
   judgeAnswers?: Record<string, string> | null;
+  /** Gelombang 7: maksud klausa + status bukti + saran shot spesifik. */
+  maksudKlausa?: string | null;
+  buktiAda?: boolean | null;
+  saranShot?: string | null;
+  semuaKandidatTerlarang?: boolean | null;
 }
 
 export interface CoverageQcKlausa {
@@ -4370,6 +4412,10 @@ export interface CoverageQcKlausa {
   judge_gate_pass: boolean | null;
   judge_failures: string[];
   judge_answers: Record<string, string> | null;
+  maksud_klausa: string | null;
+  bukti_ada: boolean | null;
+  saran_shot: string | null;
+  semua_kandidat_terlarang: boolean;
 }
 
 /** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
@@ -4481,6 +4527,10 @@ export function evaluateCoverageQc(
     const verifierMismatch = verifierDoubt.filter(
       (s) => String(s.verifierStatus || '').trim().toLowerCase() === 'tidak_cocok'
     );
+    const judgeGagal = group.filter((s) => s.judgeGatePass === false);
+    const buktiBelumAda = group.filter(
+      (s) => s.buktiAda === false || s.semuaKandidatTerlarang === true
+    );
     const alignments = group
       .map(alignmentOf)
       .filter((a): a is number => a != null);
@@ -4495,6 +4545,12 @@ export function evaluateCoverageQc(
         (s) =>
           `slot ${s.slotIndex + 1} verifier ${String(s.verifierStatus).replace('_', ' ')}${typeof s.verifierSkor === 'number' ? ` (skor ${Math.round(s.verifierSkor)})` : ''}`
       ),
+      ...judgeGagal.map(
+        (s) => `slot ${s.slotIndex + 1} judge gagal gerbang keras${s.judgeFailures?.length ? ` (${s.judgeFailures.join(', ')})` : ''}`
+      ),
+      ...buktiBelumAda.map(
+        (s) => `slot ${s.slotIndex + 1} bukti maksud klausa belum ada${s.maksudKlausa ? ` (${s.maksudKlausa})` : ''}`
+      ),
     ].join('; ');
 
     let status: CoverageQcStatus;
@@ -4506,6 +4562,12 @@ export function evaluateCoverageQc(
     } else if (required > 0 && eligibleDur < required * 0.5) {
       status = 'perlu_footage';
       pesan = `${label}: durasi kandidat layak jauh kurang (${coverageText}). Perlu footage tambahan.${uncertaintyText ? ` Pilihan saat ini juga tak yakin: ${uncertaintyText}.` : ''}`;
+    } else if (buktiBelumAda.length > 0 && eligibleDistinct === 0) {
+      status = 'perlu_footage';
+      pesan = `${label}: bukti maksud klausa belum ada — ${uncertaintyText}. Perlu footage pembuktian baru (${coverageText}).`;
+    } else if (judgeGagal.length > 0 || buktiBelumAda.length > 0) {
+      status = 'perlu_swap';
+      pesan = `${label}: judge/bukti maksud belum lolos — ${uncertaintyText}. Tukar klip atau rekam shot pembuktian (${coverageText}).`;
     } else if (failedChosen.length > 0) {
       status = 'perlu_swap';
       pesan = `${label}: slot ${failedChosen.map((i) => i + 1).join(', ')} terpilih belum lolos syarat keras, tetapi ada kandidat layak lain (${coverageText}). Tukar klip slot tersebut.${uncertaintyText ? ` Selain itu ${uncertaintyText}.` : ''}`;
@@ -4538,7 +4600,11 @@ export function evaluateCoverageQc(
       durasi_layak_detik: Number(eligibleDur.toFixed(3)),
       slot_terpilih_gagal_syarat: failedChosen,
       slot_alignment_rendah: lowAlignment.map((s) => s.slotIndex),
-      slot_verifier_ragu: verifierDoubt.map((s) => s.slotIndex),
+      slot_verifier_ragu: Array.from(new Set([
+        ...verifierDoubt.map((s) => s.slotIndex),
+        ...judgeGagal.map((s) => s.slotIndex),
+        ...buktiBelumAda.map((s) => s.slotIndex),
+      ])),
       alignment_terendah:
         alignmentTerendah == null
           ? null
@@ -4634,6 +4700,10 @@ export function evaluateCoverageQc(
       judge_gate_pass: typeof s.judgeGatePass === 'boolean' ? s.judgeGatePass : null,
       judge_failures: s.judgeFailures || [],
       judge_answers: s.judgeAnswers || null,
+      maksud_klausa: s.maksudKlausa || null,
+      bukti_ada: typeof s.buktiAda === 'boolean' ? s.buktiAda : null,
+      saran_shot: s.saranShot || s.suggestedShot || null,
+      semua_kandidat_terlarang: s.semuaKandidatTerlarang === true,
     })),
   };
 }
