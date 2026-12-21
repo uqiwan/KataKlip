@@ -994,6 +994,14 @@ export interface VisualUnitAnalysis {
   scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
   discard_reason?: string | null;
   source_sha256?: string;
+  // Gelombang 6: struktur adegan (segmentasi shot + kurva aktivitas).
+  scene_forbidden?: boolean;
+  scene_forbidden_reasons?: string[];
+  evidence_score?: number;
+  peak_inside_window?: boolean;
+  tail_ratio?: number;
+  scene_peak_sec?: number | null;
+  scene_trimmed_end?: number;
 }
 
 export interface FrameVisualMetric {

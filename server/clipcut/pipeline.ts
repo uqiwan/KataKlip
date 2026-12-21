@@ -76,6 +76,7 @@ import {
   type SwapLearningState,
 } from "../../shared/swapLearning.ts";
 import type { SlotVerifierSlotInput } from "../../shared/slotVerifier.ts";
+import { shapeCandidateWindow, segmentShots, judgeClauseVisual, type SceneFrameSignal } from "../../shared/clipcutSceneStructure.ts";
 import { runServerSlotVerifier } from "./services/slot_verifier.ts";
 import {
   analyzeSourceVideoPeakEventsWithGemini,
@@ -286,6 +287,11 @@ interface ScoredCandidate {
   qc_verifier_alasan?: string;
   brief_klausa?: import("../../shared/clipcutEditorialBrain.ts").ClauseVisualBrief;
   repick_hasil?: string;
+  scene_forbidden?: boolean;
+  scene_forbidden_reasons?: string[];
+  evidence_score?: number;
+  peak_inside_window?: boolean;
+  tail_ratio?: number;
 }
 
 const MANUAL_FEEDBACK_FILENAME = "manual_feedback.json";
@@ -1439,9 +1445,10 @@ export function skorUnitDasar(params: {
     gerakAwal: unit.gerak_awal,
     preferActionOrDemo: Boolean(intent.preferAction || intent.preferMasalah || videoRole === "demo"),
   });
-  const startOffset = alignedOffset.startOffset;
+  const sceneEnd = Math.min(unit.b, unit.scene_trimmed_end ?? unit.b);
+  const startOffset = Math.min(alignedOffset.startOffset, Math.max(unit.a, sceneEnd - 0.25));
   const apexSyncOffsetMs = alignedOffset.apexSyncOffsetMs;
-  const availFromOffset = Math.max(0.25, unit.b - startOffset);
+  const availFromOffset = Math.max(0.25, sceneEnd - startOffset);
   const panjang = Math.min(butuh, availFromOffset);
   const faktor = butuh / Math.max(0.1, panjang);
   const bobot =
@@ -2200,6 +2207,10 @@ export function skorUnitDasar(params: {
     ...(unit.has_product_visible !== undefined ? { has_product_visible: unit.has_product_visible } : {}),
     hard_gate_pass: hardGate.pass,
     hard_gate_failures: hardGate.failures.map((f) => f.code),
+    ...(unit.scene_forbidden ? { scene_forbidden: true, scene_forbidden_reasons: unit.scene_forbidden_reasons || [] } : {}),
+    ...(typeof unit.evidence_score === "number" ? { evidence_score: unit.evidence_score } : {}),
+    ...(typeof unit.peak_inside_window === "boolean" ? { peak_inside_window: unit.peak_inside_window } : {}),
+    ...(typeof unit.tail_ratio === "number" ? { tail_ratio: unit.tail_ratio } : {}),
     brief_klausa: buildClauseVisualBrief({
       teksKlausa: slotTextStr,
       visualDirection: arahanVisual,
@@ -2233,6 +2244,70 @@ export function skorUnitDasar(params: {
     },
     alasan: `Segmen ${segLabel}${roleTag} (${jenisBidikan}${peakTag}, gerak=${gerakan.toFixed(2)}, tajam=${unit.kontras_ketajaman.toFixed(2)}${cueNote})${summaryNote}: skor=${dasar.toFixed(3)}`,
   };
+}
+
+
+/**
+ * Gelombang 6: anotasi struktur adegan per unit dari frame metrics yang
+ * sudah ter-cache + metadata vision unit. Jendela dipotong sebelum ekor
+ * (model keluar frame/mematikan kamera); adegan kosong/transisi/buram
+ * ditandai terlarang agar beam tidak pernah memilihnya. Kill-switch
+ * KATAKLIP_SCENE_STRUCTURE=0 mengembalikan perilaku lama.
+ */
+export function annotateSceneStructure(
+  units: VisualUnitAnalysis[],
+  frameMetricsByVideo?: Map<number, FrameVisualMetric[]>
+): VisualUnitAnalysis[] {
+  if (process.env.KATAKLIP_SCENE_STRUCTURE === "0") return units;
+  for (const u of units) {
+    const metrics = frameMetricsByVideo?.get(u.video) || [];
+    const signals: SceneFrameSignal[] = metrics.map((m, i) => ({
+      t: m.t,
+      motion: m.motion,
+      sharpness: m.sharpness,
+      centerSharpness: m.centerSharpness,
+      edgeDensity: m.edgeDensity,
+      luma: m.luma,
+      staticFraction: m.staticFraction,
+      shake: m.shake,
+      dhashDistance: i > 0 ? hammingDistanceHex64(metrics[i - 1].dhash, m.dhash) : 0,
+      subjectScale:
+        m.roiMaxX != null && m.roiMinX != null ? Math.max(0, m.roiMaxX - m.roiMinX) : null,
+      productVisible: u.has_product_visible ?? null,
+      modelVisible:
+        u.human_presence && u.human_presence !== "none" ? true : u.human_presence === "none" ? false : null,
+      meaningfulActivity: u.has_meaningful_activity ?? null,
+      emptyMomentType: u.empty_moment_type || null,
+      activityPhase: u.activity_phase || null,
+    }));
+    // Segmentasi shot eksplisit: unit yang menyeberangi cut keras dibatasi
+    // ke shot yang memuat puncaknya.
+    const shots = segmentShots(signals.filter((x) => x.t >= u.a - 0.01 && x.t <= u.b + 0.01));
+    let winStart = u.a;
+    let winEnd = u.b;
+    if (shots.length > 1) {
+      const peakShot = [...shots].sort((x, y) => y.evidenceScore - x.evidenceScore)[0];
+      if (peakShot && !peakShot.forbidden) {
+        winStart = Math.max(u.a, peakShot.startSec);
+        winEnd = Math.min(u.b, peakShot.endSec);
+      }
+    }
+    const shaped = shapeCandidateWindow(winStart, winEnd, signals, {
+      allowStaticProduct: true,
+    });
+    u.scene_forbidden = shaped.hardReject || Boolean(u.is_unusable);
+    u.scene_forbidden_reasons = shaped.rejectReasons;
+    u.evidence_score = shaped.evidenceScore;
+    u.peak_inside_window = shaped.peakInsideWindow;
+    u.tail_ratio = shaped.tailRatio;
+    u.scene_peak_sec = shaped.peakSec;
+    u.scene_trimmed_end = shaped.endSec;
+    if (shaped.hardReject) {
+      u.is_unusable = true;
+      u.unusable_reason = u.unusable_reason || shaped.rejectReasons.join("; ");
+    }
+  }
+  return units;
 }
 
 export function pilihKlipGlobalOptimal(params: {
@@ -2599,6 +2674,11 @@ export function pilihKlipGlobalOptimal(params: {
         hardContradiction: Boolean(cand.hard_contradiction),
         hardGatePass: cand.hard_gate_pass,
         hardGateFailures: cand.hard_gate_failures,
+        sceneForbidden: Boolean(cand.scene_forbidden),
+        sceneForbiddenReasons: cand.scene_forbidden_reasons || [],
+        evidenceScore: cand.evidence_score ?? null,
+        peakInsideWindow: cand.peak_inside_window ?? null,
+        tailRatio: cand.tail_ratio ?? null,
         polarity: unitObj?.polarity || null,
         cand,
         candIdx,
@@ -3500,6 +3580,7 @@ async function jalankanPipelineInternal(params: {
     peakEventsByVideo
   );
   analyzedUnits.splice(0, analyzedUnits.length, ...carvedUnits);
+  annotateSceneStructure(analyzedUnits, frameMetricsByVideo);
   // Offline signal enrichment when Gemini Vision labels are absent (never rely purely on filename tokens)
   for (const u of analyzedUnits) {
     if (!u.content_category) {
@@ -4163,6 +4244,23 @@ async function jalankanPipelineInternal(params: {
       verifierSkor: picked.qc_verifier_skor ?? null,
       verifierAlasan: picked.qc_verifier_alasan || null,
       repickHasil: picked.repick_hasil || null,
+      ...(() => {
+        const unit = analyzedUnits.find((u) => u.unit === picked.unit);
+        const judge = judgeClauseVisual({
+          productVisible: picked.has_product_visible ?? unit?.has_product_visible ?? null,
+          actionMatchesClause: picked.hard_gate_pass ?? null,
+          variantCorrect: picked.hard_contradiction ? false : null,
+          isTailOrTransitionOrEmpty: picked.scene_forbidden ? true : unit ? false : null,
+          peakInsideWindow: picked.peak_inside_window ?? null,
+          evidenceScore: picked.evidence_score ?? null,
+        });
+        return {
+          judgeSkor: judge.score,
+          judgeGatePass: judge.hardGatePass,
+          judgeFailures: judge.failures,
+          judgeAnswers: judge.answers,
+        };
+      })(),
     };
   });
   let qcCoveragePraRender = evaluateCoverageQc(qcCoverageInputs);
@@ -4302,6 +4400,7 @@ async function jalankanPipelineInternal(params: {
             c.unit !== current.unit &&
             !usedUnits.has(c.unit) &&
             !c.hard_contradiction &&
+            !c.scene_forbidden &&
             c.hard_gate_pass !== false &&
             (typeof c.skor_keselarasan?.total !== "number" ||
               typeof current.skor_keselarasan?.total !== "number" ||

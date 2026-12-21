@@ -1121,6 +1121,13 @@ export interface UnifiedBeamCandidate {
    */
   hardGatePass?: boolean;
   hardGateFailures?: string[];
+  /** Gelombang 6: jendela terlarang (ekor/transisi/kosong) — tidak pernah menang. */
+  sceneForbidden?: boolean;
+  sceneForbiddenReasons?: string[];
+  /** Skor bukti visual adegan 0..1 (puncak aktivitas/skala/ketajaman). */
+  evidenceScore?: number | null;
+  peakInsideWindow?: boolean | null;
+  tailRatio?: number | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -1333,7 +1340,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     if (rawCands.length === 0) continue;
     const slotMeta = slots[i];
     const usableCands = rawCands.filter((c) => {
-      if (c.isUnusable) return false;
+      if (c.isUnusable || c.sceneForbidden) return false;
       if (
         strictAffiliateGate &&
         !slotMeta.allowProductAbsent &&
@@ -1344,7 +1351,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       }
       return true;
     });
-    const nonUnusableOnly = usableCands.length > 0 ? usableCands : rawCands.filter((c) => !c.isUnusable);
+    const nonUnusableOnly = usableCands.length > 0 ? usableCands : rawCands.filter((c) => !c.isUnusable && !c.sceneForbidden);
     // Hard-gate strict 4-anchor slots: exclude contract-failing / contradictory clips
     // whenever ANY matching candidate exists in the unified Scene Library.
     const contractValidOnly =
@@ -1485,6 +1492,13 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         if (slotMeta.hardGateStrict && cand.hardGatePass === false) {
           adj -= 1.35;
         }
+        // Gelombang 6: bukti visual + puncak di dalam jendela menentukan;
+        // ekor sesudah puncak dan adegan terlarang tidak boleh menang.
+        if (cand.sceneForbidden) adj -= 3;
+        if (typeof cand.evidenceScore === 'number') adj += cand.evidenceScore * 0.3;
+        if (cand.peakInsideWindow === true) adj += slotMeta.pillar === 'hook' ? 0.22 : 0.12;
+        if (cand.peakInsideWindow === false) adj -= 0.18;
+        if (typeof cand.tailRatio === 'number' && cand.tailRatio > 0.25) adj -= cand.tailRatio * 0.5;
         // Konsistensi varian warna: warna disebut narasi/panduan adalah
         // syarat keras; peralihan varian setelah mapan kena penalti keras
         // (kecuali showcase CTA / teks menyebut varian lain). Ketajaman
@@ -4334,6 +4348,11 @@ export interface CoverageQcSlotInput {
   bagianHilang?: string[] | null;
   verifierAlasan?: string | null;
   repickHasil?: string | null;
+  /** Judge Gelombang 6 per klausa (dihitung judgeClauseVisual). */
+  judgeSkor?: number | null;
+  judgeGatePass?: boolean | null;
+  judgeFailures?: string[] | null;
+  judgeAnswers?: Record<string, string> | null;
 }
 
 export interface CoverageQcKlausa {
@@ -4347,6 +4366,10 @@ export interface CoverageQcKlausa {
   verifier_status: string | null;
   verifier_alasan: string | null;
   repick_hasil: string | null;
+  judge_skor: number | null;
+  judge_gate_pass: boolean | null;
+  judge_failures: string[];
+  judge_answers: Record<string, string> | null;
 }
 
 /** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
@@ -4607,6 +4630,10 @@ export function evaluateCoverageQc(
       verifier_status: s.verifierStatus || null,
       verifier_alasan: s.verifierAlasan || null,
       repick_hasil: s.repickHasil || null,
+      judge_skor: typeof s.judgeSkor === 'number' ? s.judgeSkor : null,
+      judge_gate_pass: typeof s.judgeGatePass === 'boolean' ? s.judgeGatePass : null,
+      judge_failures: s.judgeFailures || [],
+      judge_answers: s.judgeAnswers || null,
     })),
   };
 }

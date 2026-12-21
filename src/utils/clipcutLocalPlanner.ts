@@ -107,6 +107,7 @@ import {
   type VisualRequirementContract,
 } from '../../shared/clipcutEditorialBrain';
 import { computeSwapBias } from '../../shared/swapLearning';
+import { judgeClauseVisual } from '../../shared/clipcutSceneStructure';
 import { loadSwapLearningState } from '../services/swapLearningStore';
 
 const MANUAL_FEEDBACK_STORAGE_KEY = 'clipcut_manual_feedback_v1';
@@ -863,6 +864,11 @@ interface ExpandedLocalUnit {
   shotType: string;
   dhash: string | null;
   isUnusable: boolean;
+  sceneForbidden: boolean;
+  sceneForbiddenReasons: string[];
+  evidenceScore: number;
+  peakInsideWindow: boolean;
+  tailRatio: number;
   isScrollStopper: boolean;
   isPackagingHero: boolean;
   brandVis: number;
@@ -1003,6 +1009,32 @@ function buildExpandedLocalUnits(params: {
             (subEvent.motion_score ?? 0) >= 0.62)
       );
 
+      // Gelombang 6: struktur adegan lokal dari metadata event yang ada.
+      const evAny: any = subEvent || entry || {};
+      const spanUnit = Math.max(0.5, safeEnd - safeStart);
+      const tailSec = apexEndSec != null ? Math.max(0, safeEnd - (apexEndSec + 0.35)) : 0;
+      const tailRatio = Math.min(1, tailSec / spanUnit);
+      const emptyType = String(evAny.empty_moment_type || 'none');
+      const phase = String(evAny.activity_phase || '');
+      const noInfo =
+        evAny.has_product_visible === false &&
+        evAny.has_meaningful_activity === false &&
+        (!evAny.human_presence || evAny.human_presence === 'none');
+      const sceneForbiddenReasons: string[] = [];
+      if (emptyType !== 'none') sceneForbiddenReasons.push(`momen kosong/transisi (${emptyType})`);
+      if (phase === 'exit_winddown') sceneForbiddenReasons.push('ekor aksi: model selesai/keluar frame/mematikan kamera');
+      if (noInfo) sceneForbiddenReasons.push('tanpa produk/model/aktivitas bermakna');
+      if ((evAny.sharpness_score ?? 1) < 0.09) sceneForbiddenReasons.push('buram transisi (ketajaman runtuh)');
+      const sceneForbidden = isUnusable || sceneForbiddenReasons.length > 0;
+      const evidenceScore = Math.max(0, Math.min(1,
+        0.35 * Math.min(1, Number(evAny.motion_score ?? 0.3)) +
+        0.25 * Math.min(1, Number(evAny.sharpness_score ?? 0.5)) +
+        0.2 * (evAny.has_product_visible ? 1 : 0.3) +
+        0.2 * (isActionPeak ? 1 : 0.4) - tailRatio * 0.25));
+      const peakInsideWindow = apexPeakSec != null
+        ? apexPeakSec >= safeStart && apexPeakSec <= safeEnd
+        : isActionPeak;
+
       units.push({
         unitId: nextUnitId++,
         src,
@@ -1024,7 +1056,12 @@ function buildExpandedLocalUnits(params: {
           entry?.shot_type ||
           (src.role === 'detail' ? 'close-up' : 'medium'),
         dhash: subEvent?.dhash || entry?.visual_dhash || null,
-        isUnusable,
+        isUnusable: isUnusable || sceneForbidden,
+        sceneForbidden,
+        sceneForbiddenReasons,
+        evidenceScore,
+        peakInsideWindow,
+        tailRatio,
         isScrollStopper: isStopper,
         isPackagingHero: isPkgHero,
         brandVis,
@@ -2226,6 +2263,11 @@ export function buildLocalRencanaForVideo(params: {
           lumaAvg: subEv?.avg_luma ?? entry?.avg_luma ?? null,
           proofScore: Math.max(25, Math.min(98, Math.round(60 + conceptHits * 8))),
           isUnusable: unit.isUnusable,
+          sceneForbidden: unit.sceneForbidden,
+          sceneForbiddenReasons: unit.sceneForbiddenReasons,
+          evidenceScore: unit.evidenceScore,
+          peakInsideWindow: unit.peakInsideWindow,
+          tailRatio: unit.tailRatio,
           isActionPeak: unit.isActionPeak,
           unitPillar: subEv?.affiliate_pillar || null,
           unboxingStage: subEv?.unboxing_stage || null,
@@ -3243,6 +3285,11 @@ export function buildLocalRencanaForVideo(params: {
           lumaAvg: ev?.avg_luma ?? entry?.avg_luma ?? null,
           proofScore: Math.max(25, Math.min(98, Math.round(60 + hits * 8))),
           isUnusable: unit.isUnusable,
+          sceneForbidden: unit.sceneForbidden,
+          sceneForbiddenReasons: unit.sceneForbiddenReasons,
+          evidenceScore: unit.evidenceScore,
+          peakInsideWindow: unit.peakInsideWindow,
+          tailRatio: unit.tailRatio,
           isActionPeak: unit.isActionPeak,
           unitPillar: ev?.affiliate_pillar || null,
           unboxingStage: ev?.unboxing_stage || null,
@@ -4028,6 +4075,24 @@ export function buildLocalRencanaForVideo(params: {
             : null,
         candidates: qcPoolBySegmentLocal.get(poolKey) || [],
         suggestedShot: slot.suggested_shot_to_record || null,
+        teksKlausa: (slot as any).teks_asli || null,
+        briefRingkasan: (slot as any).brief_klausa?.ringkasan || null,
+        ...(() => {
+          const judge = judgeClauseVisual({
+            productVisible: (slot as any).has_product_visible ?? null,
+            actionMatchesClause: slot.syarat_keras?.lolos ?? null,
+            variantCorrect: null,
+            isTailOrTransitionOrEmpty: (slot as any).scene_forbidden ? true : null,
+            peakInsideWindow: (slot as any).peak_inside_window ?? null,
+            evidenceScore: (slot as any).evidence_score ?? null,
+          });
+          return {
+            judgeSkor: judge.score,
+            judgeGatePass: judge.hardGatePass,
+            judgeFailures: judge.failures,
+            judgeAnswers: judge.answers,
+          };
+        })(),
       };
     })
   );
