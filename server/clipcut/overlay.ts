@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { snapWaktuAtas } from "./config.ts";
 import { detectOverlayTruncation } from "../../shared/clipcutBlueprintSync.ts";
+import { groupCaptionWords } from "../../shared/clipcutCaptionReframe.ts";
 import type { RenderedCtaAssets } from "./cta_renderer.ts";
 import type {
   CtaJenis,
@@ -1035,11 +1036,11 @@ export function bangunFileAss(
       (overlayInfo.cta_gaya_visual || cfg.cta_gaya_visual) !== "pill_minimal"
   );
 
-  const kataAll: Array<{ kata: string; mulai: number; akhir: number }> = [];
+  const kataAll: Array<{ kata: string; mulai: number; akhir: number; slotIdx: number }> = [];
   if (includeSub) {
-    for (const s of slots) {
+    slots.forEach((s, slotIdx) => {
       // Avoid duplicating Hook headline text in bottom subtitle during the Hook opening
-      if ((s.fase_pacing === "opening" || s.peran_alur === "Hook") && overlayInfo?.hook_aktif) continue;
+      if ((s.fase_pacing === "opening" || s.peran_alur === "Hook") && overlayInfo?.hook_aktif) return;
       if (s.kata && s.kata.length) {
         for (const w of s.kata) {
           const t = String(w.kata || "").trim();
@@ -1048,22 +1049,24 @@ export function bangunFileAss(
             kata: t,
             mulai: Number(w.mulai),
             akhir: Math.max(Number(w.akhir), Number(w.mulai) + 0.05),
+            slotIdx,
           });
         }
       } else {
         const teks = String(s.teks_asli || s.teks_terjemahan || "").trim();
         const tokens = teks.split(/\s+/).filter(Boolean);
-        if (!tokens.length) continue;
+        if (!tokens.length) return;
         const lebar = Math.max(s.akhir - s.mulai, 0.1) / tokens.length;
         tokens.forEach((tok, idx) => {
           kataAll.push({
             kata: tok,
             mulai: s.mulai + idx * lebar,
             akhir: s.mulai + (idx + 1) * lebar,
+            slotIdx,
           });
         });
       }
-    }
+    });
   }
 
   if (!kataAll.length && !includeHook && !includeProof && !includeCtaReason) return null;
@@ -1289,19 +1292,14 @@ export function bangunFileAss(
   };
 
   if (kataAll.length) {
-    const barisGrup: Array<Array<{ kata: string; mulai: number; akhir: number }>> = [];
-    let buf: Array<{ kata: string; mulai: number; akhir: number }> = [];
+    // Gelombang 6: grouping bersama preview=render — maks kata, putus di
+    // jeda napas >=0,4 dtk, akhir kalimat, batas slot, dan batas karakter
+    // agar tidak overflow safe-zone.
     const maksKata = Math.max(2, cfg.subtitle_maks_kata_baris);
-
-    kataAll.forEach((w, i) => {
-      buf.push(w);
-      const akhirKal = /[.?!]$/.test(w.kata);
-      const jedaBesar = i + 1 < kataAll.length && kataAll[i + 1].mulai - w.akhir >= 0.45;
-      if (buf.length >= maksKata || akhirKal || jedaBesar || i === kataAll.length - 1) {
-        barisGrup.push(buf);
-        buf = [];
-      }
-    });
+    const barisGrup = groupCaptionWords(
+      kataAll.map((w) => ({ text: w.kata, startSec: w.mulai, endSec: w.akhir, slotIdx: w.slotIdx })),
+      { maxWords: maksKata, gapBreakSec: 0.4, maxChars: 22 }
+    ).map((g) => g.words.map((w) => ({ kata: w.text, mulai: w.startSec, akhir: w.endSec })));
 
     const findSlotForTime = (tMid: number): SlotRencana | undefined =>
       slots.find((s) => tMid >= Number(s.mulai) - 0.02 && tMid <= Number(s.akhir) + 0.02);

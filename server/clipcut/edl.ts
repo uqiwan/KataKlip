@@ -30,6 +30,7 @@ import {
   resolveApexOrJCutSfxTiming,
   type SelectiveDiegeticWindow,
 } from "../../shared/clipcutEditorialBrain.ts";
+import { planShotReframe } from "../../shared/clipcutCaptionReframe.ts";
 import {
   assignCameraMotionToSlots,
   buildFfmpegPiecewiseSpeedRampPtsExpr,
@@ -3331,7 +3332,25 @@ async function renderPotongan(params: {
     cfg,
     speedRampProfile
   );
-  const modeBingkai = String(cfg.mode_bingkai || "crop").toLowerCase();
+  // Gelombang 6: reframing per shot hanya bila sumber bukan 9:16.
+  // Crop path dihitung per potongan editorial (tidak pernah interpolasi
+  // melewati cut); subjek menyebar -> blur-fill. Vertikal: nol biaya.
+  const reframePlan =
+    process.env.KATAKLIP_REFRAME === "0" || hasManualFraming
+      ? null
+      : planShotReframe({
+          sourceWidth: infoVideo.lebar,
+          sourceHeight: infoVideo.tinggi,
+          startSec: effMulaiSumber,
+          endSec: effMulaiSumber + Math.max(0.3, butuhDetik),
+          subjectSamples: activeRoi
+            ? [{ t: effMulaiSumber, box: activeRoi }]
+            : [],
+        });
+  const modeBingkai =
+    reframePlan?.needed && reframePlan.mode === "blur_fill"
+      ? "blur"
+      : String(cfg.mode_bingkai || "crop").toLowerCase();
   const isHook = slotIdx === 0 || fasePacing === "opening" || peranAlur === "Hook";
   const isBuktiSlot =
     peranAlur === "Bukti" ||
