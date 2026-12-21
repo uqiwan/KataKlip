@@ -12,6 +12,7 @@ import { eksporFinal } from "./edl.ts";
 import {
   applyAdaptiveFfmpegSemaphoreLimit,
   computeBoundedFfmpegThreads,
+  memoriTersediaGb,
 } from "./ffmpeg.ts";
 import { jalankanPipeline } from "./pipeline.ts";
 import { muatRencana } from "./project.ts";
@@ -128,7 +129,9 @@ export function setQueueOutputDir(outputDir?: string | null): string {
 export function resolveSafeQueueMaxWorkers(
   requestedWorkers = 2,
   cpuCount = Math.max(1, os.cpus()?.length || 2),
-  freeMemGb = os.freemem() / (1024 * 1024 * 1024)
+  // Memori tersedia sebenarnya (vm_stat di darwin), bukan freemem mentah
+  // yang di macOS hampir selalu terlihat < 2.2 GiB.
+  freeMemGb = memoriTersediaGb()
 ): number {
   const req = Math.max(1, Math.min(3, Math.round(Number(requestedWorkers) || 1)));
   if (freeMemGb < 2.2 || cpuCount <= 2) return 1;

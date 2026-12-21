@@ -9,6 +9,19 @@ import {
   EKSTENSI_AUDIO,
   FOLDER_SFX_DEFAULT,
   FOLDER_UTAMA,
+  memoriTersediaGb,
+} from "./config.ts";
+
+// Helper memori tersedia (S1) didefinisikan di config.ts untuk menghindari
+// siklus impor config <-> ffmpeg; diekspor ulang dari sini agar pemanggil
+// gerbang konkurensi (termasuk edl.ts/studio_manager.ts) cukup mengimpor
+// dari ffmpeg.ts. Di darwin nilainya dari vm_stat (free+inactive+
+// speculative), bukan os.freemem() mentah. Kill-switch
+// KATAKLIP_MEM_GATE_LAMA=1 mengembalikan perilaku lama.
+export {
+  clearMemoriTersediaCache,
+  memoriTersediaGb,
+  parseVmStatMemoriGb,
 } from "./config.ts";
 import {
   computeFileContentSha256,
@@ -300,7 +313,7 @@ export function setFfmpegMaxConcurrency(limit: number): void {
 
 export function computeOptimalFfmpegConcurrency(requestedWorkers = 2): number {
   const cpuCount = Math.max(1, os.cpus()?.length || 2);
-  const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
+  const freeMemGb = memoriTersediaGb();
   const memCapped = freeMemGb < 2.2 ? 1 : freeMemGb < 3.6 ? 2 : Math.max(2, Math.floor(freeMemGb / 1.4));
   const cpuCapped = Math.max(1, Math.min(4, Math.floor(cpuCount / 2) || 1));
   const reqCapped = Math.max(1, Math.min(4, Math.round(requestedWorkers) + 1));
@@ -604,7 +617,144 @@ function parseFfmpegDurationFromStderr(stderr: string): number | null {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Cache probe in-memory (S5) + dedup in-flight analisis (S2)
+//
+// Probe ffprobe yang sama (path+size+mtime identik) tidak perlu di-spawn
+// berulang dalam satu proses: validasi, normalisasi, dan render sering
+// menanyakan durasi/info file yang sama. Kunci menyertakan size+mtime
+// sehingga file yang berubah otomatis miss. Hanya hasil yang benar-benar
+// terbaca yang disimpan (probe gagal/default tidak di-cache, agar tidak
+// meracuni panggilan berikutnya). Nilai yang dikembalikan selalu salinan
+// agar mutasi pemanggil tidak mengubah isi cache.
+// Kill-switch: KATAKLIP_PROBE_CACHE=0.
+// ---------------------------------------------------------------------------
+
+export function probeCacheDinonaktifkan(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return String(env.KATAKLIP_PROBE_CACHE || "").trim() === "0";
+}
+
+const PROBE_CACHE_MAKS_ENTRI = 512;
+const probeCache = new Map<string, unknown>();
+const probeInFlight = new Map<string, Promise<unknown>>();
+
+export function clearProbeCache(): void {
+  probeCache.clear();
+}
+
+export function statistikProbeCache(): { entri: number; inFlight: number } {
+  return { entri: probeCache.size, inFlight: probeInFlight.size };
+}
+
+function kunciProbe(jenis: string, filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    return `${jenis}|${path.resolve(filePath)}|${st.size}|${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+function simpanProbeCache(kunci: string, hasil: unknown): void {
+  probeCache.delete(kunci);
+  probeCache.set(kunci, hasil);
+  while (probeCache.size > PROBE_CACHE_MAKS_ENTRI) {
+    const tertua = probeCache.keys().next().value;
+    if (tertua === undefined) break;
+    probeCache.delete(tertua);
+  }
+}
+
+async function denganCacheProbe<T>(
+  jenis: string,
+  filePath: string,
+  kerja: () => Promise<T>,
+  layakSimpan: (hasil: T) => boolean,
+  salin: (hasil: T) => T
+): Promise<T> {
+  if (probeCacheDinonaktifkan()) return kerja();
+  const kunci = kunciProbe(jenis, filePath);
+  if (!kunci) return kerja();
+  const tersimpan = probeCache.get(kunci);
+  if (tersimpan !== undefined) {
+    // Segarkan urutan LRU.
+    probeCache.delete(kunci);
+    probeCache.set(kunci, tersimpan);
+    return salin(tersimpan as T);
+  }
+  const berjalan = probeInFlight.get(kunci);
+  if (berjalan) return salin((await berjalan) as T);
+  const janji = (async () => {
+    const hasil = await kerja();
+    if (layakSimpan(hasil)) simpanProbeCache(kunci, hasil);
+    return hasil;
+  })();
+  probeInFlight.set(kunci, janji);
+  try {
+    return salin(await janji);
+  } finally {
+    if (probeInFlight.get(kunci) === janji) probeInFlight.delete(kunci);
+  }
+}
+
+// Dedup in-flight untuk analisis berat (frame metrics / deteksi adegan):
+// panggilan paralel untuk file+parameter yang sama berbagi satu pekerjaan
+// ffmpeg. Kunci memakai kunci cache konten yang sudah ada bila cache disk
+// aktif, selain itu path+size+mtime. Folder cache ikut kunci agar efek
+// samping penulisan cache disk tiap pemanggil tidak hilang. Hasil tiap
+// pemanggil disalin agar mutasi satu pemanggil tidak menular ke pemanggil
+// lain yang berbagi janji yang sama.
+const analisisInFlight = new Map<string, Promise<unknown>>();
+
+function dedupAnalisisInFlight<T>(
+  kunci: string,
+  kerja: () => Promise<T>,
+  salin: (hasil: T) => T
+): Promise<T> {
+  const berjalan = analisisInFlight.get(kunci);
+  if (berjalan) return berjalan.then((hasil) => salin(hasil as T));
+  const janji = (async () => kerja())();
+  analisisInFlight.set(kunci, janji);
+  const bersihkan = () => {
+    if (analisisInFlight.get(kunci) === janji) analisisInFlight.delete(kunci);
+  };
+  janji.then(bersihkan, bersihkan);
+  return janji.then((hasil) => salin(hasil));
+}
+
+function kunciDedupAnalisis(
+  jenis: string,
+  videoPath: string,
+  suffixCache: string,
+  cfg: KonfigurasiData,
+  folderCache: string | undefined,
+  ekstra = ""
+): string {
+  let identitas: string;
+  try {
+    if (cfg.gunakan_cache) {
+      identitas = computeFastContentCacheKey(videoPath, suffixCache);
+    } else {
+      const st = fs.statSync(videoPath);
+      identitas = `${path.resolve(videoPath)}|${st.size}|${st.mtimeMs}`;
+    }
+  } catch {
+    identitas = path.resolve(videoPath);
+  }
+  const folder =
+    folderCache && cfg.gunakan_cache ? path.resolve(folderCache) : "-";
+  return `${jenis}|${identitas}|cache=${folder}|${ekstra}`;
+}
+
 export function durasiFileSync(filePath: string): number {
+  const kunci = probeCacheDinonaktifkan() ? null : kunciProbe("durasi", filePath);
+  if (kunci) {
+    const tersimpan = probeCache.get(kunci);
+    if (typeof tersimpan === "number" && tersimpan > 0) return tersimpan;
+  }
   const { stdout } = jalankanPerintahSync("ffprobe", [
     "-v",
     "error",
@@ -619,11 +769,24 @@ export function durasiFileSync(filePath: string): number {
     filePath,
   ]);
   const val = parseFfprobeDurationOutput(stdout);
-  if (val !== null) return val;
+  if (val !== null) {
+    if (kunci) simpanProbeCache(kunci, val);
+    return val;
+  }
   throw new Error(`Durasi media tidak terbaca untuk ${path.basename(filePath)}`);
 }
 
 export async function durasiFile(filePath: string): Promise<number> {
+  return denganCacheProbe(
+    "durasi",
+    filePath,
+    () => durasiFileTanpaCache(filePath),
+    (durasi) => Number.isFinite(durasi) && durasi > 0,
+    (durasi) => durasi
+  );
+}
+
+async function durasiFileTanpaCache(filePath: string): Promise<number> {
   try {
     const { stdout } = await jalankanPerintah("ffprobe", [
       "-v",
@@ -711,6 +874,21 @@ export async function hasValidVideoStream(videoPath: string): Promise<boolean> {
 }
 
 export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
+  return denganCacheProbe(
+    "info",
+    videoPath,
+    () => deteksiInfoVideoTanpaCache(videoPath),
+    // Hanya cache bila stream benar-benar terbaca (codec_name ada);
+    // hasil default 1080x1920 dari probe gagal tidak boleh di-cache.
+    (info) =>
+      info.lebar >= 16 &&
+      info.tinggi >= 16 &&
+      Boolean((info as unknown as Record<string, unknown>).codec_name),
+    (info) => ({ ...info })
+  );
+}
+
+async function deteksiInfoVideoTanpaCache(videoPath: string): Promise<InfoVideo> {
   let data: any;
   try {
     const { stdout } = await jalankanPerintah("ffprobe", [
@@ -1217,6 +1395,29 @@ function computeFastContentCacheKey(filePath: string, suffix: string): string {
 }
 
 export async function deteksiAdeganVideo(
+  videoPath: string,
+  durasi: number,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<Array<[number, number]>> {
+  // Parameter yang memengaruhi hasil ikut kunci: dua panggilan paralel
+  // dengan durasi/batas berbeda tidak boleh berbagi hasil.
+  const kunci = kunciDedupAnalisis(
+    "adegan",
+    videoPath,
+    `${cfg.batas_adegan_panjang}:adegan_v3`,
+    cfg,
+    folderCache,
+    `dur=${durasi}|batas=${cfg.batas_adegan_panjang}|maks=${cfg.durasi_maks}`
+  );
+  return dedupAnalisisInFlight(
+    kunci,
+    () => deteksiAdeganVideoInternal(videoPath, durasi, cfg, folderCache),
+    (segs) => segs.map((s) => [s[0], s[1]] as [number, number])
+  );
+}
+
+async function deteksiAdeganVideoInternal(
   videoPath: string,
   durasi: number,
   cfg: KonfigurasiData,
@@ -1835,6 +2036,27 @@ export function markVideoToolboxUnavailable(): void {
   markHardwareEncoderUnavailable("videotoolbox");
 }
 
+/**
+ * VideoToolbox tidak boleh diam-diam jatuh ke encode software (S9):
+ * dengan -allow_sw 1, sesi hardware yang gagal tetap "berhasil" lewat
+ * jalur software yang lambat dan fallback libx264 yang sudah ada tidak
+ * pernah terpicu. Default sekarang -allow_sw 0 pada probe kapabilitas
+ * maupun encode, sehingga kegagalan hardware terlihat sebagai error dan
+ * pemanggil beralih ke libx264. Bitrate/preset tidak berubah.
+ * Kill-switch: KATAKLIP_VT_ALLOW_SW=1 mengembalikan -allow_sw 1.
+ */
+export function vtAllowSwDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return String(env.KATAKLIP_VT_ALLOW_SW || "").trim() === "1";
+}
+
+export function argumenAllowSwVideoToolbox(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  return ["-allow_sw", vtAllowSwDariEnv(env) ? "1" : "0"];
+}
+
 export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilitiesExt> {
   if (cachedCaps) return cachedCaps;
   const ffmpegBin = resolveMediaBinary("ffmpeg");
@@ -1871,8 +2093,7 @@ export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilitiesExt>
           "1",
           "-c:v",
           "h264_videotoolbox",
-          "-allow_sw",
-          "1",
+          ...argumenAllowSwVideoToolbox(),
           "-f",
           "null",
           "-",
@@ -2094,8 +2315,7 @@ export async function pilihEncoderVideo(
         "h264_videotoolbox",
         "-b:v",
         bitrate,
-        "-allow_sw",
-        "1",
+        ...argumenAllowSwVideoToolbox(),
         "-pix_fmt",
         "yuv420p",
       ],
@@ -2166,6 +2386,55 @@ export async function pilihEncoderVideo(
   }
 
   return buildLibx264EncoderConfig(cfg, activeWorkers);
+}
+
+/**
+ * Ringkasan encoder + konkurensi + memori untuk dicatat koordinator di
+ * benchmark meta (S8), tanpa mengubah pipeline/edl. Bila pilihan encoder
+ * sudah ada di tangan pemanggil, pakai infoDariPilihanEncoder agar tidak
+ * mem-probe ulang; infoEncoderTerpilih memilih encoder lebih dulu.
+ */
+export interface InfoEncoderTerpilih {
+  /** Label encoder persis seperti VideoEncoderSelection.label. */
+  label: string;
+  hwCodec: "videotoolbox" | "nvenc" | "vaapi" | null;
+  useVideoToolbox: boolean;
+  isHardware: boolean;
+  /** Nilai -allow_sw pada argumen encode; null bila bukan VideoToolbox. */
+  allowSwVideoToolbox: boolean | null;
+  /** Memori tersedia sebenarnya (GiB, vm_stat di darwin). */
+  memoriTersediaGb: number;
+  /** Konkurensi ffmpeg optimal menurut computeOptimalFfmpegConcurrency. */
+  konkurensiFfmpegOptimal: number;
+  jumlahWorkerDiminta: number;
+  jumlahCpu: number;
+}
+
+export function infoDariPilihanEncoder(
+  enc: VideoEncoderSelection,
+  requestedWorkers = 2
+): InfoEncoderTerpilih {
+  const idxAllowSw = enc.videoCodecArgs.indexOf("-allow_sw");
+  return {
+    label: enc.label,
+    hwCodec: enc.hwCodec ?? null,
+    useVideoToolbox: enc.useVideoToolbox,
+    isHardware: Boolean(enc.isHardware),
+    allowSwVideoToolbox:
+      idxAllowSw >= 0 ? enc.videoCodecArgs[idxAllowSw + 1] === "1" : null,
+    memoriTersediaGb: Number(memoriTersediaGb().toFixed(2)),
+    konkurensiFfmpegOptimal: computeOptimalFfmpegConcurrency(requestedWorkers),
+    jumlahWorkerDiminta: requestedWorkers,
+    jumlahCpu: Math.max(1, os.cpus()?.length || 1),
+  };
+}
+
+export async function infoEncoderTerpilih(
+  cfg: KonfigurasiData,
+  activeWorkers = 1
+): Promise<InfoEncoderTerpilih> {
+  const enc = await pilihEncoderVideo(cfg, activeWorkers);
+  return infoDariPilihanEncoder(enc, cfg.jumlah_worker_render || activeWorkers);
 }
 
 // ---------------------------------------------------------------------------
@@ -2438,6 +2707,25 @@ export function hammingDistanceHex64(a?: string | null, b?: string | null): numb
 }
 
 export async function ekstrakFrameMetricsVideo(
+  videoPath: string,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<FrameVisualMetric[]> {
+  const kunci = kunciDedupAnalisis(
+    "frames",
+    videoPath,
+    "frames160_v7",
+    cfg,
+    folderCache
+  );
+  return dedupAnalisisInFlight(
+    kunci,
+    () => ekstrakFrameMetricsVideoInternal(videoPath, cfg, folderCache),
+    (metrics) => metrics.map((m) => ({ ...m }))
+  );
+}
+
+async function ekstrakFrameMetricsVideoInternal(
   videoPath: string,
   cfg: KonfigurasiData,
   folderCache?: string
@@ -3623,12 +3911,38 @@ export async function stripAudioFromVideoLossless(
 
 const STANDARD_RENDER_VIDEO_EXT = new Set([".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"]);
 
-async function probeVideoFastSummary(videoPath: string): Promise<{
+export interface ProbeVideoFastSummary {
   durasi: number | null;
   validStream: boolean;
   audioCount: number;
   info: InfoVideo | null;
-}> {
+}
+
+/**
+ * Satu probe ffprobe untuk durasi + validitas stream + info video +
+ * jumlah audio (setara durasiFile + hasValidVideoStream +
+ * deteksiInfoVideo untuk file yang sehat). Diekspor agar validasiVideo
+ * di project.ts tidak men-spawn tiga probe terpisah per file. Hasil
+ * sehat di-cache in-memory (path+size+mtime, lihat denganCacheProbe);
+ * hasil tidak valid tidak di-cache agar jalur perbaikan tetap segar.
+ * Pemanggil yang butuh fallback decode (durasi dari ffmpeg, cek 1 frame)
+ * tetap harus melakukannya sendiri bila ringkasan ini tidak lengkap.
+ */
+export async function probeVideoFastSummary(
+  videoPath: string
+): Promise<ProbeVideoFastSummary> {
+  return denganCacheProbe(
+    "fast",
+    videoPath,
+    () => probeVideoFastSummaryTanpaCache(videoPath),
+    (hasil) => hasil.validStream && hasil.durasi !== null && hasil.info !== null,
+    (hasil) => ({ ...hasil, info: hasil.info ? { ...hasil.info } : null })
+  );
+}
+
+async function probeVideoFastSummaryTanpaCache(
+  videoPath: string
+): Promise<ProbeVideoFastSummary> {
   try {
     const { stdout } = await jalankanPerintah(
       "ffprobe",
@@ -3640,7 +3954,7 @@ async function probeVideoFastSummary(videoPath: string): Promise<{
         "-probesize",
         "20M",
         "-show_entries",
-        "format=duration:stream=codec_type,duration,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation:stream_tags=rotate",
+        "format=duration:stream=codec_type,codec_name,duration,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation:stream_tags=rotate",
         "-of",
         "json",
         videoPath,
@@ -3717,6 +4031,8 @@ async function probeVideoFastSummary(videoPath: string): Promise<{
       validStream: true,
       audioCount,
       info: {
+        // Sama seperti deteksiInfoVideo: codec_name ditempel di luar tipe.
+        ...({ codec_name: String(videoStream.codec_name || "").trim().toLowerCase() } as Record<string, string>),
         lebar: w,
         tinggi: h,
         fps: Number(Math.max(1, Math.min(240, fpsVal)).toFixed(2)),

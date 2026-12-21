@@ -16,6 +16,7 @@ import {
   durasiFile,
   ensureRenderableVideoFile,
   hasValidVideoStream,
+  probeVideoFastSummary,
 } from "./ffmpeg.ts";
 import type {
   GagaswaraScriptBlueprint,
@@ -432,16 +433,19 @@ export function selesaikanAudio(
 export async function validasiVideo(
   videoList: string[]
 ): Promise<{ videoSah: string[]; durasiVideo: number[]; peringatan: string[] }> {
-  const videoSah: string[] = [];
-  const durasiVideo: number[] = [];
-  const peringatan: string[] = [];
-  for (const v of videoList) {
+  type HasilSatu =
+    | { sah: true; currentPath: string; durasi: number }
+    | { sah: false; peringatan: string };
+
+  const prosesSatu = async (v: string): Promise<HasilSatu> => {
     let currentPath = v;
     try {
       const stat = fs.statSync(currentPath);
       if (!stat.isFile() || stat.size < 256) {
-        peringatan.push(`${path.basename(currentPath)} berukuran kosong/terlalu kecil, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} berukuran kosong/terlalu kecil, dilewati`,
+        };
       }
 
       const ext = path.extname(currentPath).toLowerCase();
@@ -450,17 +454,30 @@ export async function validasiVideo(
       let iv: InfoVideo | null = null;
 
       if (EKSTENSI_VIDEO.has(ext)) {
-        try {
-          d = await durasiFile(currentPath);
-        } catch {
-          d = null;
-        }
-        hasStream = await hasValidVideoStream(currentPath);
-        if (hasStream) {
+        // Satu probe ringkas menggantikan durasiFile + hasValidVideoStream
+        // + deteksiInfoVideo (tiga spawn ffprobe) untuk file yang sehat.
+        // Fallback lama hanya dijalankan untuk bagian yang tidak terbaca,
+        // persis seperti pola di ensureRenderableVideoFile, agar keputusan
+        // perbaikan tidak berubah.
+        const fast = await probeVideoFastSummary(currentPath);
+        d = fast.durasi;
+        hasStream = fast.validStream;
+        iv = fast.info;
+        if (d === null || !Number.isFinite(d)) {
           try {
-            iv = await deteksiInfoVideo(currentPath);
+            d = await durasiFile(currentPath);
           } catch {
-            iv = null;
+            d = null;
+          }
+        }
+        if (!hasStream) {
+          hasStream = await hasValidVideoStream(currentPath);
+          if (hasStream && !iv) {
+            try {
+              iv = await deteksiInfoVideo(currentPath);
+            } catch {
+              iv = null;
+            }
           }
         }
       }
@@ -484,29 +501,71 @@ export async function validasiVideo(
           currentPath = repaired.finalPath;
           d = repaired.durasi;
           hasStream = true;
-          iv = await deteksiInfoVideo(currentPath);
+          const fastSesudah = await probeVideoFastSummary(currentPath);
+          iv = fastSesudah.info ?? (await deteksiInfoVideo(currentPath));
         } catch (repairErr: any) {
-          peringatan.push(
-            `${path.basename(v)} tidak valid (${repairErr?.message || "codec/header rusak"})`
-          );
-          continue;
+          return {
+            sah: false,
+            peringatan: `${path.basename(v)} tidak valid (${repairErr?.message || "codec/header rusak"})`,
+          };
         }
       }
 
       if (!Number.isFinite(d) || Number(d) < 0.15) {
-        peringatan.push(`${path.basename(currentPath)} berdurasi tidak valid, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} berdurasi tidak valid, dilewati`,
+        };
       }
       if (!hasStream || !iv || iv.lebar < 16 || iv.tinggi < 16) {
-        peringatan.push(`${path.basename(currentPath)} tidak memiliki stream video yang valid, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} tidak memiliki stream video yang valid, dilewati`,
+        };
       }
-      videoSah.push(currentPath);
-      durasiVideo.push(Number(d));
+      return { sah: true, currentPath, durasi: Number(d) };
     } catch (err: any) {
-      peringatan.push(
-        `${path.basename(currentPath)} tidak bisa dibaca atau rusak (${err?.message || "error"}), dilewati`
-      );
+      return {
+        sah: false,
+        peringatan: `${path.basename(currentPath)} tidak bisa dibaca atau rusak (${err?.message || "error"}), dilewati`,
+      };
+    }
+  };
+
+  // Paralel terbatas: probe ffprobe memang dibatasi semaphore ffmpeg,
+  // tetapi perbaikan (normalisasi) menulis file, jadi konkurensi dijaga
+  // kecil. Path duplikat diproses berurutan agar dua perbaikan file yang
+  // sama tidak balapan menulis target yang sama. Urutan hasil/peringatan
+  // selalu mengikuti urutan masukan.
+  // Stem sama di folder sama (a.mp4 + a.mov) juga berurutan: target
+  // normalisasi keduanya sama-sama a.mp4.
+  const kunciStem = videoList.map((v) => {
+    const abs = path.resolve(v);
+    return path.join(path.dirname(abs), path.basename(abs, path.extname(abs))).toLowerCase();
+  });
+  const adaDuplikat = new Set(kunciStem).size !== videoList.length;
+  const batasParalel = adaDuplikat ? 1 : 3;
+  const hasil: HasilSatu[] = new Array(videoList.length);
+  let indeksBerikut = 0;
+  const pekerja = async (): Promise<void> => {
+    while (indeksBerikut < videoList.length) {
+      const i = indeksBerikut++;
+      hasil[i] = await prosesSatu(videoList[i]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(batasParalel, videoList.length) }, () => pekerja())
+  );
+
+  const videoSah: string[] = [];
+  const durasiVideo: number[] = [];
+  const peringatan: string[] = [];
+  for (const h of hasil) {
+    if (h.sah) {
+      videoSah.push(h.currentPath);
+      durasiVideo.push(h.durasi);
+    } else {
+      peringatan.push(h.peringatan);
     }
   }
   if (!videoSah.length) {
@@ -519,7 +578,6 @@ export async function validasiVideo(
   }
   return { videoSah, durasiVideo, peringatan };
 }
-
 export function simpanRencana(rencana: Rencana, rencanaPath: string): string {
   atomicWriteJsonSync(rencanaPath, rencana);
   return rencanaPath;

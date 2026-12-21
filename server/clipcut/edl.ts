@@ -61,6 +61,7 @@ import {
   siapkanSfxStorytelling,
   ukurLoudnessEbur128,
   ukurLoudnessTwoPass,
+  memoriTersediaGb,
 } from "./ffmpeg.ts";
 import { renderCtaOverlayAssets, type RenderedCtaAssets } from "./cta_renderer.ts";
 import {
@@ -4264,7 +4265,7 @@ function resolveSegmentCacheDir(folderProyek: string): string {
 }
 
 function computeSafeSubConcurrency(requestedWorkers: number): number {
-  const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
+  const freeMemGb = memoriTersediaGb();
   const req = Math.max(1, Math.min(4, Math.round(requestedWorkers || 2)));
   if (freeMemGb < 1.8) return 1;
   if (freeMemGb < 3.5) return Math.min(2, req);
@@ -5194,13 +5195,17 @@ async function rakitDariRencanaInternal(params: {
 
     emitProg(0.49, "Menyelaraskan audio narasi, musik & efek suara...");
     const sfxAktif = cfg.sfx_aktif !== false;
-    const { sfxAwal } = await buatSfx(folderProyek, FOLDER_UTAMA);
-    const sfxTransAll = await kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA);
-    const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } =
-      await siapkanSfxOverlay(folderProyek, FOLDER_UTAMA);
-    const { sfxRiser, sfxSubDrop } = sfxAktif
-      ? await siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA)
-      : { sfxRiser: "", sfxSubDrop: "" };
+    // Persiapan SFX independen: paralel, bukan empat await berurutan.
+    const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = await Promise.all([
+      buatSfx(folderProyek, FOLDER_UTAMA),
+      kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
+      siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
+      sfxAktif
+        ? siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA)
+        : Promise.resolve({ sfxRiser: "", sfxSubDrop: "" }),
+    ]);
+    const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } = sfxOverlay;
+    const { sfxRiser, sfxSubDrop } = sfxStory;
 
     let bgmPath =
       cfg.bgm_aktif === false
