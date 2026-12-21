@@ -123,6 +123,8 @@ export interface QcSegmentView {
   slotTakYakin: number[];
   /** Label siap tampil, mis. "Tak yakin: Slot 3". */
   takYakinLabel: string | null;
+  /** Judge per klausa (Gelombang 6): label siap tampil per slot. */
+  judgeLabel: string | null;
 }
 
 export interface QcCoverageSummaryView {
@@ -200,6 +202,19 @@ function segmentView(raw: Partial<CoverageQcSegment>, idx: number): QcSegmentVie
       slotTakYakin.length > 0
         ? `Tak yakin: Slot ${slotTakYakin.map((i) => i + 1).join(', ')}`
         : null,
+    judgeLabel: (() => {
+      const klausa = Array.isArray((raw as any).klausa) ? (raw as any).klausa : [];
+      const parts = klausa
+        .filter((k: any) => typeof k?.judge_skor === 'number')
+        .map((k: any) => {
+          const pct = Math.round(Math.max(0, Math.min(100, k.judge_skor * 100)));
+          const gagal = k.judge_gate_pass === false;
+          const alasan = Array.isArray(k.judge_failures) && k.judge_failures.length
+            ? `: ${k.judge_failures.join('; ')}` : '';
+          return `Judge Slot ${Number(k.slot_index) + 1}: ${pct}%${gagal ? ' · gagal gerbang keras' : ''}${alasan}`;
+        });
+      return parts.length ? parts.join(' · ') : null;
+    })(),
   };
 }
 

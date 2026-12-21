@@ -179,6 +179,9 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                     </span>
                   </div>
                   {seg.pesan && <p className="text-zinc-300 leading-relaxed">{seg.pesan}</p>}
+                  {seg.judgeLabel && (
+                    <p className="text-zinc-300">{seg.judgeLabel}</p>
+                  )}
                   {seg.takYakinLabel && (
                     <p className="text-amber-200/90 font-bold">{seg.takYakinLabel}</p>
                   )}
