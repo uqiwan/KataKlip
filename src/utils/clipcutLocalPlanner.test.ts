@@ -353,3 +353,147 @@ test('buildLocalRencanaForVideo excludes usable=false clips, aligns Hook opening
   assert.ok(hints.length >= 1);
 });
 
+
+function makeVideoUji(id: string, voDurasi: number): LocalVideoRecord {
+  return {
+    id,
+    campaign_id: 'camp_1',
+    proyek_key: `camp_1__${id}`,
+    title: 'Skrip Uji Jeda Napas',
+    order: 3,
+    vo_file: 'vo.mp3',
+    skrip_file: 'vo.srt',
+    vo_entry_id: 'vo_1',
+    detail_files: [],
+    demo_files: [],
+    umum_files: [],
+    detail_entry_ids: [],
+    demo_entry_ids: [],
+    umum_entry_ids: [],
+    status: 'draft_timeline',
+    has_vo: true,
+    has_detail: true,
+    has_demo: true,
+    has_rencana: false,
+    has_output: false,
+    is_consumed: false,
+    vo_durasi: voDurasi,
+    footage_durasi_total: 24,
+    peringatan: [],
+    slot_count: 0,
+    script_text: '',
+    srt_text: '',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+function makeEntriesUji() {
+  return [0, 1, 2].map((i) =>
+    makeEntry({
+      id: `clip_napas_${i}`,
+      filename: `klip_napas_${i}.mp4`,
+      media_key: `m_napas_${i}`,
+      bucket: i === 0 ? 'detail' : 'demo',
+      media_role: i === 0 ? 'detail' : 'demo',
+      durasi: 8,
+      motion_score: 0.5,
+      sharpness_score: 0.85,
+      usable: true,
+      visual_summary: 'Produk dipakai dan ditunjukkan jelas ke kamera',
+    })
+  );
+}
+
+test('Gelombang 5 irisan B lokal: grouping tidak merge menyeberangi jeda napas', () => {
+  const campaign = makeCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,000',
+    'Bahannya katun adem dipakai',
+    '',
+    '2',
+    '00:00:02,000 --> 00:00:04,300',
+    'seharian tanpa bikin gerah sama sekali.',
+    '',
+    '3',
+    '00:00:04,300 --> 00:00:06,200',
+    'Klik keranjang kuning sekarang juga.',
+  ].join('\n');
+  const base = {
+    campaign,
+    video: makeVideoUji('vid_napas', 6.2),
+    voEntry: null,
+    voDuration: 6.2,
+    scriptText: 'Bahannya katun adem dipakai seharian. Klik keranjang kuning sekarang juga.',
+    srtText,
+    sourceEntries: makeEntriesUji(),
+    bgmFiles: [],
+    audioAnalysis: {
+      duration: 6.2,
+      speechStart: 0,
+      speechEnd: 6.2,
+      intervals: [{ start: 0, end: 6.2 }],
+      silences: [{ start: 1.85, end: 2.15 }],
+    },
+  };
+  const aktif = buildLocalRencanaForVideo({ ...base });
+  const mati = buildLocalRencanaForVideo({ ...base, breathCutsEnabled: false });
+  // Tanpa guard, keepWholeSentence menyatukan cue 1+2 menjadi satu group.
+  assert.equal(mati.rencana.slot.length, 2);
+  // Dengan jeda napas 0.3 dtk di batas, cue 1 dan 2 menjadi shot terpisah.
+  assert.equal(aktif.rencana.slot.length, 3);
+  assert.ok(
+    aktif.rencana.slot.some((s: any) => s.alasan_potong),
+    'metadata alasan_potong diteruskan ke slot rencana'
+  );
+});
+
+test('Gelombang 5 irisan B lokal: fallback blueprint 1 segmen dipecah per kalimat', () => {
+  const campaign = makeCampaign();
+  const spoken =
+    'Kulitku dulu kusam dan kering banget. Sekarang pakai serum Glowvita wajah terasa cerah. Klik keranjang kuning sekarang mumpung promo besar.';
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign,
+    video: makeVideoUji('vid_satu_segmen', 9),
+    voEntry: null,
+    voDuration: 9,
+    scriptText: spoken,
+    blueprint: {
+      version: 1,
+      source_origin: 'gagaswara_affiliate',
+      script_title: 'Serum Glowvita',
+      segments: [
+        {
+          segment_index: 0,
+          segment_name: 'Solusi',
+          spoken_dialogue: spoken,
+          visual_direction: 'Tunjukkan kemasan serum dan wajah cerah',
+        },
+      ],
+      cue_segment_map: [],
+    },
+    sourceEntries: makeEntriesUji(),
+    bgmFiles: [],
+    audioAnalysis: {
+      duration: 9,
+      speechStart: 0,
+      speechEnd: 9,
+      intervals: [{ start: 0, end: 9 }],
+      silences: [
+        { start: 2.7, end: 3.0 },
+        { start: 5.8, end: 6.1 },
+      ],
+    },
+  });
+  assert.ok(rencana.slot.length >= 3, `satu segmen menjadi beberapa slot, dapat ${rencana.slot.length}`);
+  assert.ok(
+    rencana.slot.every((s) => s.segmen_indeks === 0),
+    'semua pecahan mewarisi segmen_indeks induk'
+  );
+  assert.equal(rencana.slot[0].mulai, 0);
+  assert.ok(Math.abs(rencana.slot[rencana.slot.length - 1].akhir - 9) < 0.05);
+  for (let i = 1; i < rencana.slot.length; i++) {
+    assert.ok(rencana.slot[i].mulai >= rencana.slot[i - 1].akhir - 0.05, 'urutan monotonic');
+  }
+});

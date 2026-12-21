@@ -64,6 +64,10 @@ import {
 } from './clipcutProEditorRules';
 import { inferRecommendedFootageMode } from './clipcutAdapter';
 import { allocateFootage, type FootageCategory } from '../../shared/clipcutFootageAllocator';
+import {
+  adaJedaNapasDiBatas,
+  pecahSlotPerJedaDanInformasi,
+} from '../../shared/clipcutBreathSlots';
 import { recomputeSlotTimings } from './clipcutTimelineHelpers';
 import {
   auditAndAutoFixLocalRencana,
@@ -1120,6 +1124,11 @@ export function buildLocalRencanaForVideo(params: {
     visual_contract?: VisualRequirementContract;
   }> | null;
   narrativeGenre?: NarrativeGenre | null;
+  /**
+   * Pemotongan slot per jeda napas/informasi (Gelombang 5 irisan B).
+   * Default true; false = grouping/merge perilaku lama persis.
+   */
+  breathCutsEnabled?: boolean;
 }): { rencana: Rencana; validasi: ValidasiResult } {
   const {
     campaign,
@@ -1139,6 +1148,7 @@ export function buildLocalRencanaForVideo(params: {
     bgmBeats = null,
     storyBeats = null,
     narrativeGenre: overrideNarrativeGenre = null,
+    breathCutsEnabled = true,
   } = params;
   const rerollPriorMap = new Map<
     number,
@@ -1214,6 +1224,12 @@ export function buildLocalRencanaForVideo(params: {
       contrastRole: VisualContrastRole;
       transitionIn: TransitionHint;
       isHookSubSlot?: boolean;
+      // Metadata splitter jeda napas/informasi (Gelombang 5 irisan B).
+      parent_indeks?: number;
+      sub_indeks?: number;
+      breath_before_sec?: number;
+      alasan_potong?: string;
+      breath_crossed?: boolean;
     }
 
     const groups: GroupedScene[] = [];
@@ -1284,6 +1300,16 @@ export function buildLocalRencanaForVideo(params: {
         (s) => s.end > s.start + 0.075 && current.end >= s.start - 0.14 && current.end <= s.end + 0.14
       );
       const danglingTail = !endsSentence && !endsCommaPause && isDanglingTailWord(prevLastWord);
+      // Guard anti-menyeberang jeda napas: jeda akustik >= 0.22 dtk di batas
+      // mengalahkan keepWholeSentence/minHold, kecuali salah satu sisi
+      // < 0.9 dtk atau teks menggantung (jeda ragu di tengah frasa).
+      const breathBlocksMerge =
+        breathCutsEnabled &&
+        !danglingTail &&
+        currentDur >= 0.9 &&
+        cue.end - cue.start >= 0.9 &&
+        (adaJedaNapasDiBatas(silences, current.end, 0.22) ||
+          adaJedaNapasDiBatas(silences, cue.start, 0.22));
 
       const segChanged = segIdx >= 0 && current.segIdx >= 0 && segIdx !== current.segIdx;
       const roleChanged =
@@ -1321,16 +1347,17 @@ export function buildLocalRencanaForVideo(params: {
         combinedDur <= Math.max(6.8, budget.maxHold + 2.0);
 
       const shouldMerge =
-        isHookMerge ||
-        (danglingTail && combinedDur <= budget.maxHold + 1.5) ||
-        keepWholeSentence ||
-        (!segChanged &&
-          !roleChanged &&
-          current.role !== 'hook' &&
-          combinedDur <= budget.maxHold &&
-          (currentDur < budget.minHold ||
-            (!endsSentence && !hasSilenceAtBoundary) ||
-            cue.end - cue.start < 1.15));
+        !breathBlocksMerge &&
+        (isHookMerge ||
+          (danglingTail && combinedDur <= budget.maxHold + 1.5) ||
+          keepWholeSentence ||
+          (!segChanged &&
+            !roleChanged &&
+            current.role !== 'hook' &&
+            combinedDur <= budget.maxHold &&
+            (currentDur < budget.minHold ||
+              (!endsSentence && !hasSilenceAtBoundary) ||
+              cue.end - cue.start < 1.15)));
 
       if (!shouldMerge) {
         groups.push({
@@ -1474,13 +1501,71 @@ export function buildLocalRencanaForVideo(params: {
         prev.role !== 'hook' &&
         (prev.segIdx < 0 || g.segIdx < 0 || prev.segIdx === g.segIdx) &&
         prevBudget &&
-        g.end - prev.start <= prevBudget.maxHold + 1.0
+        g.end - prev.start <= prevBudget.maxHold + 1.0 &&
+        // Jangan satukan lagi melewati jeda napas bila kedua sisi >= 0.9 dtk.
+        !(
+          breathCutsEnabled &&
+          prev.end - prev.start >= 0.9 &&
+          g.end - g.start >= 0.9 &&
+          adaJedaNapasDiBatas(silences, prev.end, 0.22)
+        )
       ) {
         prev.end = g.end;
         prev.texts.push(...g.texts);
         prev.cues.push(...g.cues);
         groups.splice(idx, 1);
       }
+    }
+
+    // Pecah group per jeda napas & informasi baru sebelum beam search
+    // (Gelombang 5 irisan B): group yang menyeberangi jeda interior,
+    // memuat dua informasi, atau monoton > 4 dtk menjadi sub-slot yang
+    // mewarisi segmen/role induk. Timing kata dibangun ulang per sub-slot
+    // dari cue tunggal di bawah (buildLocalWordTimings per cue).
+    if (breathCutsEnabled && groups.length > 0) {
+      const units = groups.map((g) => ({
+        mulai: g.start,
+        akhir: g.end,
+        teks: g.texts.join(' ').trim(),
+        grp: g,
+      }));
+      const pecahan = pecahSlotPerJedaDanInformasi(units, silences, {
+        ambangJeda: 0.22,
+        minChild: 0.9,
+        maxHold: 4.0,
+        enabled: breathCutsEnabled,
+      });
+      const jumlahPerParent = new Map<number, number>();
+      pecahan.forEach((p) => {
+        jumlahPerParent.set(p.parent_indeks, (jumlahPerParent.get(p.parent_indeks) || 0) + 1);
+      });
+      const groupsBaru: GroupedScene[] = pecahan.map((p) => {
+        const induk = p.grp as GroupedScene;
+        const terakhir =
+          p.sub_indeks === (jumlahPerParent.get(p.parent_indeks) || 1) - 1;
+        return {
+          start: p.mulai,
+          end: p.akhir,
+          texts: [p.teks],
+          // Indeks cue asal dipertahankan agar cueSemanticSimByKey tetap
+          // memetakan sub-slot ke embedding cue induknya.
+          cues: [{ index: induk.cues[0]?.index ?? p.parent_indeks + 1, start: p.mulai, end: p.akhir, text: p.teks }],
+          segIdx: induk.segIdx,
+          role: induk.role,
+          emotionTone: induk.emotionTone,
+          energyScore: induk.energyScore,
+          dramaticPauseAfter: terakhir ? induk.dramaticPauseAfter : false,
+          contrastRole: induk.contrastRole,
+          transitionIn: p.sub_indeks > 0 ? 'hard_cut' : induk.transitionIn,
+          isHookSubSlot: induk.isHookSubSlot,
+          parent_indeks: p.parent_indeks,
+          sub_indeks: p.sub_indeks,
+          breath_before_sec: p.breath_before_sec,
+          alasan_potong: p.alasan_potong,
+          breath_crossed: p.breath_crossed,
+        };
+      });
+      groups.splice(0, groups.length, ...groupsBaru);
     }
 
     // Snap intermediate group boundaries to BGM beats (±0.22s) when BGM beats are present & active
@@ -1630,8 +1715,8 @@ export function buildLocalRencanaForVideo(params: {
           ? grp.segIdx
           : Math.max(0, Number(grp.cues[0]?.index || i + 1) - 1);
       const sbRow =
-        storyBeats?.find((b) => b.slot_idx === sbTargetIdx) ||
-        storyBeats?.find((b) => b.slot_idx === i);
+        storyBeats?.find((b) => b.slot_idx === i) ||
+        storyBeats?.find((b) => b.slot_idx === sbTargetIdx);
       if (sbRow) {
         if (sbRow.target_mood) grp.emotionTone = sbRow.target_mood;
         if (typeof sbRow.target_energy === 'number' && Number.isFinite(sbRow.target_energy)) {
@@ -1688,6 +1773,8 @@ export function buildLocalRencanaForVideo(params: {
           seg?.must_show_product === false ||
           /\b(masalah|problem|pain)\b/i.test(String(role || '')),
         clauseIntent: clauseProfile.intent,
+        narrationText: joinedText,
+        visualDirection: seg?.visual_direction || null,
       });
 
       const slotCands: BeamSlotCand[] = expandedUnits.map((unit) => {
@@ -2186,7 +2273,7 @@ export function buildLocalRencanaForVideo(params: {
                 ? 'valid'
                 : 'perlu_perbaikan',
           unmatchedVisualGap: !contractEval.meetsContract,
-          hardContradiction: Boolean(contradiction.hardReject),
+          hardContradiction: Boolean(contradiction.hardReject || contractEval.hardContradiction),
           hardGatePass: contractEval.hardGate.pass,
           hardGateFailures: contractEval.hardGate.failures.map((f) => f.code),
           polarity: subEv?.polarity || null,
@@ -2557,6 +2644,21 @@ export function buildLocalRencanaForVideo(params: {
       });
     });
 
+    // Metadata splitter jeda napas diteruskan ke slot rencana untuk QC
+    // (SlotRencana belum punya field-nya; Object.assign menghindari ubah tipe).
+    slots.forEach((s, i) => {
+      const grp = groups[i];
+      if (grp && grp.alasan_potong) {
+        Object.assign(s, {
+          parent_indeks: grp.parent_indeks ?? i,
+          sub_indeks: grp.sub_indeks ?? 0,
+          breath_before_sec: grp.breath_before_sec ?? 0,
+          alasan_potong: grp.alasan_potong,
+          breath_crossed: Boolean(grp.breath_crossed),
+        });
+      }
+    });
+
     // Persist chosen Hook moment to campaign Cross-Script Hook Ledger
     if (slots[0] && typeof window !== 'undefined' && window.localStorage) {
       try {
@@ -2638,11 +2740,26 @@ export function buildLocalRencanaForVideo(params: {
             pillar: null as string | null,
           }));
 
-    const safeSegs = rawSegs.length
+    interface FbSeg {
+      name: string;
+      text: string;
+      visual: string;
+      overlay: string | undefined;
+      subtype: string | null;
+      pillar: string | null;
+      origIdx?: number;
+      origTotal?: number;
+      parent_indeks?: number;
+      sub_indeks?: number;
+      breath_before_sec?: number;
+      alasan_potong?: string;
+      breath_crossed?: boolean;
+    }
+    const safeSegsAwal: FbSeg[] = rawSegs.length
       ? rawSegs
       : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '', subtype: null as string | null, pillar: null as string | null }];
-    const weights = safeSegs.map((s, idx) => {
-      const role = inferRoleFromIndex(idx, safeSegs.length, s.name, s.text);
+    const weights = safeSegsAwal.map((s, idx) => {
+      const role = inferRoleFromIndex(idx, safeSegsAwal.length, s.name, s.text);
       const budget = computeDynamicPacingBudget({
         roleOrSegment: s.name || role,
         fasePacing: role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body',
@@ -2654,11 +2771,11 @@ export function buildLocalRencanaForVideo(params: {
     const totalW = weights.reduce((a, b) => a + b, 0) || 1;
     const rawBounds: number[] = [0];
     let accW = 0;
-    for (let i = 0; i < safeSegs.length - 1; i++) {
+    for (let i = 0; i < safeSegsAwal.length - 1; i++) {
       accW += weights[i];
       const idealT = (accW / totalW) * durAudio;
       const minLeft = rawBounds[rawBounds.length - 1] + 0.95;
-      const maxRight = durAudio - (safeSegs.length - 1 - i) * 0.95;
+      const maxRight = durAudio - (safeSegsAwal.length - 1 - i) * 0.95;
       let chosenT = Math.max(minLeft, Math.min(maxRight, idealT));
       let bestSilDist = 0.75;
       for (const sil of silences) {
@@ -2684,6 +2801,47 @@ export function buildLocalRencanaForVideo(params: {
       rawBounds.push(Number(chosenT.toFixed(3)));
     }
     rawBounds.push(Number(durAudio.toFixed(3)));
+
+    // Pecah segmen fallback per jeda napas/kalimat/klausa sebelum beam
+    // (Gelombang 5 irisan B), termasuk blueprint 1 segmen yang sebelumnya
+    // menjadi satu slot sepanjang VO. Sub-segmen mewarisi nama/visual/
+    // pillar induk; origIdx menjaga pemetaan semantik/story-beat ke
+    // segmen blueprint asal. Splitter menjamin pecahan >= 0.9 dtk.
+    let safeSegs: FbSeg[] = safeSegsAwal.map((s, i) => ({
+      ...s,
+      origIdx: i,
+      origTotal: safeSegsAwal.length,
+    }));
+    let fbBounds: number[] = rawBounds;
+    if (breathCutsEnabled) {
+      const pecahanFb = pecahSlotPerJedaDanInformasi(
+        safeSegsAwal.map((s, i) => ({
+          mulai: rawBounds[i],
+          akhir: rawBounds[i + 1],
+          teks: s.text,
+          seg: s,
+        })),
+        silences,
+        { ambangJeda: 0.22, minChild: 0.9, maxHold: 4.0, enabled: breathCutsEnabled }
+      );
+      if (pecahanFb.length > 0) {
+        safeSegs = pecahanFb.map((p) => ({
+          ...(p.seg as FbSeg),
+          text: p.teks,
+          origIdx: p.parent_indeks,
+          origTotal: safeSegsAwal.length,
+          parent_indeks: p.parent_indeks,
+          sub_indeks: p.sub_indeks,
+          breath_before_sec: p.breath_before_sec,
+          alasan_potong: p.alasan_potong,
+          breath_crossed: p.breath_crossed,
+        }));
+        fbBounds = [
+          ...pecahanFb.map((p) => p.mulai),
+          pecahanFb[pecahanFb.length - 1].akhir,
+        ];
+      }
+    }
 
     const SAFETY_FB = 0.42;
     const avgFbSpan = Math.max(1.8, durAudio / Math.max(2, safeSegs.length));
@@ -2714,7 +2872,18 @@ export function buildLocalRencanaForVideo(params: {
       clipSpan: number;
       slotRole: string;
       fase: 'opening' | 'body' | 'closing';
-      seg: { name: string; text: string; visual: string; overlay: string };
+      seg: {
+        name: string;
+        text: string;
+        visual: string;
+        overlay: string | undefined;
+        origIdx?: number;
+        parent_indeks?: number;
+        sub_indeks?: number;
+        breath_before_sec?: number;
+        alasan_potong?: string;
+        breath_crossed?: boolean;
+      };
       segWordCount: number;
       segProsody: ReturnType<typeof computeLocalWindowProsody>;
       moodMeta: ReturnType<typeof inferLocalSlotMood>;
@@ -2737,10 +2906,20 @@ export function buildLocalRencanaForVideo(params: {
     const fbScoredMatrix: FbBeamCand[][] = [];
 
     safeSegs.forEach((seg, i) => {
-      const segStart = rawBounds[i];
-      const segEnd = rawBounds[i + 1];
+      const segStart = fbBounds[i];
+      const segEnd = fbBounds[i + 1];
       const span = Math.max(0.8, segEnd - segStart);
-      const role = inferRoleFromIndex(i, safeSegs.length, seg.name, seg.text);
+      const origIdx = seg.origIdx ?? i;
+      // Blueprint 1 segmen yang dipecah: role mengikuti posisi pecahan,
+      // bukan nama segmen induk untuk semua pecahan.
+      const dariSatuSegmen = seg.origTotal === 1 && safeSegs.length > 1;
+      const role = dariSatuSegmen
+        ? i === 0
+          ? 'hook'
+          : i === safeSegs.length - 1
+            ? 'cta'
+            : inferRoleFromIndex(i, safeSegs.length, '', seg.text)
+        : inferRoleFromIndex(i, safeSegs.length, seg.name, seg.text);
       const fase: 'opening' | 'body' | 'closing' = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
       const segTextLower = String(seg.text || '').toLowerCase();
       const clauseProfile = classifyClauseIllustration(seg.text, seg.name, seg.visual);
@@ -2760,7 +2939,7 @@ export function buildLocalRencanaForVideo(params: {
           role === 'solusi' ||
           (mentionsBrandFb && clauseProfile.intent !== 'demonstration'));
 
-      const sbRowFb = storyBeats?.find((b) => b.slot_idx === i);
+      const sbRowFb = storyBeats?.find((b) => b.slot_idx === origIdx);
       const storyMetaphorFb = sbRowFb?.visual_metaphor?.trim() || null;
       const slotTokens = tokenizeLocalText(`${seg.text} ${seg.visual || ''} ${storyMetaphorFb || ''}`);
       const slotConceptSet = expandSharedSemanticTokens([
@@ -2793,7 +2972,7 @@ export function buildLocalRencanaForVideo(params: {
       const fbStressRel = Math.max(0.08, Math.min(span - 0.08, fbStress.vocalStressTime - segStart));
 
       const slotPillarFb =
-        seg.pillar ||
+        (dariSatuSegmen && i > 0 ? null : seg.pillar) ||
         (isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk');
       const segmenSubtypeFb =
         seg.subtype ||
@@ -2821,9 +3000,11 @@ export function buildLocalRencanaForVideo(params: {
         preferDemo: !isSolusiFb && role === 'demo',
         pillar: slotPillarFb,
         isCorePillar: fbAnchor !== 'PENDUKUNG',
-        segmentIndex: i,
+        segmentIndex: origIdx,
         allowProductAbsent: false,
         clauseIntent: clauseProfile.intent,
+        narrationText: seg.text,
+        visualDirection: seg.visual || null,
       });
 
       const fbCands: FbBeamCand[] = expandedFbUnits.map((unit) => {
@@ -2859,11 +3040,11 @@ export function buildLocalRencanaForVideo(params: {
           sc += 14;
         }
 
-        const fbRowByKey = segmentSemanticSimByKey?.[i];
+        const fbRowByKey = segmentSemanticSimByKey?.[origIdx];
         const semSim =
           fbRowByKey?.[unit.simKey] ??
           fbRowByKey?.[unit.clipSimKey] ??
-          (Array.isArray(segmentSemanticSimMatrix) && unit.sIdx >= 0 ? segmentSemanticSimMatrix[i]?.[unit.sIdx] : undefined);
+          (Array.isArray(segmentSemanticSimMatrix) && unit.sIdx >= 0 ? segmentSemanticSimMatrix[origIdx]?.[unit.sIdx] : undefined);
         if (typeof semSim === 'number' && Number.isFinite(semSim)) {
           sc += Math.round((semSim - 0.35) * 140);
         }
@@ -3121,7 +3302,7 @@ export function buildLocalRencanaForVideo(params: {
 
     fbScoredMatrix.forEach((cands, i) => {
       qcPoolBySegmentLocal.set(
-        `segmen:${i}`,
+        `segmen:${safeSegs[i]?.origIdx ?? i}`,
         cands.map((c) => ({
           key: `unit:${c.unitId}`,
           durationSec: Math.max(0, c.unit.endSec - c.unit.startSec),
@@ -3217,7 +3398,7 @@ export function buildLocalRencanaForVideo(params: {
         event_label: unit.subEvent?.event_label || entry?.visual_summary || undefined,
         peran_alur: chosen.slotRole,
         segmen_nama: chosen.seg.name,
-        segmen_indeks: i,
+        segmen_indeks: chosen.seg.origIdx ?? i,
         arahan_visual: chosen.seg.visual || null,
         overlay_segmen: chosen.seg.overlay || null,
         fase_pacing: chosen.fase,
@@ -3234,8 +3415,8 @@ export function buildLocalRencanaForVideo(params: {
         dramatic_pause_after: Boolean(chosen.segProsody?.dramaticPauseAfter),
         contrast_role: chosen.moodMeta.contrast_role,
         transition_in: chosen.moodMeta.transition_in,
-        ...(storyBeats?.find((b) => b.slot_idx === i)?.visual_metaphor
-          ? { visual_metaphor: storyBeats.find((b) => b.slot_idx === i)!.visual_metaphor }
+        ...(storyBeats?.find((b) => b.slot_idx === (chosen.seg.origIdx ?? i))?.visual_metaphor
+          ? { visual_metaphor: storyBeats.find((b) => b.slot_idx === (chosen.seg.origIdx ?? i))!.visual_metaphor }
           : {}),
         ...(chosen.moodMeta.transition_in === 'j_cut' ? { j_cut_lead_sec: 0.2 } : {}),
         ...(chosen.moodMeta.transition_in === 'l_cut' ? { l_cut_tail_sec: 0.2 } : {}),
@@ -3284,6 +3465,20 @@ export function buildLocalRencanaForVideo(params: {
             }
           : {}),
       });
+    });
+
+    // Metadata splitter jeda napas diteruskan ke slot rencana untuk QC.
+    slots.forEach((s, i) => {
+      const seg = safeSegs[i];
+      if (seg && seg.alasan_potong) {
+        Object.assign(s, {
+          parent_indeks: seg.parent_indeks ?? seg.origIdx ?? i,
+          sub_indeks: seg.sub_indeks ?? 0,
+          breath_before_sec: seg.breath_before_sec ?? 0,
+          alasan_potong: seg.alasan_potong,
+          breath_crossed: Boolean(seg.breath_crossed),
+        });
+      }
     });
 
     footageShortageReuse = evaluateTrueFootageShortage({

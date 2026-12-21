@@ -7,6 +7,7 @@ import {
   extractBlueprintIntent,
   gabungkanSlotKontinuitasVisual,
   selaraskanBatasVisualAkhir,
+  terapkanPecahSlotNapas,
 } from "./narration.ts";
 import {
   ekspansiKonsepSemantik,
@@ -877,3 +878,101 @@ test("perbaikiRencanaOtomatisQC resolves overlaps and weak proof slots while pre
 });
 
 
+
+test("Gelombang 5 irisan B: merge tidak menyeberangi jeda napas, kecuali pecahan < 0.9 dtk / kill-switch", () => {
+  const cfg = buatKonfigurasiDefault();
+  const buatCue = (mulai: number, akhir: number, teks: string) => ({
+    mulai,
+    akhir,
+    teks_asli: teks,
+    peran_alur: "Solusi",
+    fase_pacing: "body",
+    segmen_indeks: 1,
+    kata: teks.split(/\s+/).map((w, wi) => ({
+      kata: w,
+      mulai: Number((mulai + wi * 0.18).toFixed(2)),
+      akhir: Number((mulai + (wi + 1) * 0.18).toFixed(2)),
+    })),
+    label_bukti: [],
+    kata_visual: [],
+    visual_cue: "",
+    intent_visual: extractBlueprintIntent(teks, "", "body" as any, []),
+  });
+  const cues = [
+    buatCue(0, 1.4, "Tarik pinggang karet ini pelan-pelan."),
+    buatCue(1.4, 2.8, "Melarnya elastis dan tetap rapi dipakai."),
+  ];
+  // Tanpa jeda akustik: dua cue segmen sama tetap merge seperti sebelumnya.
+  assert.equal(gabungkanSlotKontinuitasVisual(cues.map((c) => ({ ...c })), cfg, []).length, 1);
+  // Jeda napas 0.3 dtk di batas: merge dilarang, dua shot terpisah.
+  const denganJeda = gabungkanSlotKontinuitasVisual(
+    cues.map((c) => ({ ...c })),
+    cfg,
+    [{ start: 1.25, end: 1.55 }]
+  );
+  assert.equal(denganJeda.length, 2);
+  // Pecahan < 0.9 dtk boleh merge melewati jeda (terlalu pendek berdiri sendiri).
+  const cuesPendek = [
+    buatCue(0, 0.6, "Nah ini dia."),
+    buatCue(0.6, 2.4, "Melarnya elastis dan tetap rapi dipakai."),
+  ];
+  assert.equal(
+    gabungkanSlotKontinuitasVisual(cuesPendek, cfg, [{ start: 0.45, end: 0.75 }]).length,
+    1
+  );
+  // Kill-switch KATAKLIP_BREATH_CUTS=0: perilaku lama persis.
+  const envLama = process.env.KATAKLIP_BREATH_CUTS;
+  process.env.KATAKLIP_BREATH_CUTS = "0";
+  try {
+    assert.equal(
+      gabungkanSlotKontinuitasVisual(cues.map((c) => ({ ...c })), cfg, [
+        { start: 1.25, end: 1.55 },
+      ]).length,
+      1
+    );
+  } finally {
+    if (envLama === undefined) delete process.env.KATAKLIP_BREATH_CUTS;
+    else process.env.KATAKLIP_BREATH_CUTS = envLama;
+  }
+});
+
+test("Gelombang 5 irisan B: terapkanPecahSlotNapas memecah klausa multi-informasi dan mewarisi segmen/pilar/arahan", () => {
+  const cfg = buatKonfigurasiDefault();
+  const teks = "Bahannya katun adem dipakai seharian, dan jahitannya rapat nggak gampang lepas.";
+  const slots = [
+    {
+      mulai: 0,
+      akhir: 3.6,
+      teks,
+      teks_asli: teks,
+      teks_terjemahan: teks,
+      peran_alur: "Solusi",
+      fase_pacing: "body",
+      segmen_indeks: 2,
+      affiliate_pillar: "penjelasan_produk",
+      arahan_visual: "close-up bahan lalu jahitan celana",
+      visual_cue: "close-up bahan lalu jahitan celana",
+      kata: teks.split(/\s+/).map((w, wi) => ({
+        kata: w,
+        mulai: Number((wi * 0.3).toFixed(2)),
+        akhir: Number(((wi + 1) * 0.3).toFixed(2)),
+      })),
+      label_bukti: [],
+      kata_visual: [],
+      intent_visual: extractBlueprintIntent(teks, "", "body" as any, []),
+    },
+  ];
+  const hasil = terapkanPecahSlotNapas(slots as any, cfg, [], { label_bukti: {} }, []);
+  assert.equal(hasil.length, 2);
+  assert.equal(hasil[0].mulai, 0);
+  assert.equal(hasil[1].akhir, 3.6);
+  assert.equal(hasil[0].akhir, hasil[1].mulai);
+  assert.match(hasil[1].teks_asli, /jahitannya/);
+  assert.equal(hasil[1].alasan_potong, "informasi_baru");
+  for (const h of hasil) {
+    assert.equal(h.segmen_indeks, 2);
+    assert.equal(h.affiliate_pillar, "penjelasan_produk");
+    assert.equal(h.arahan_visual, "close-up bahan lalu jahitan celana");
+    assert.equal(h.kata.length, h.teks_asli.split(/\s+/).filter(Boolean).length);
+  }
+});

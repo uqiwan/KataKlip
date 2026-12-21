@@ -25,6 +25,10 @@ import {
 } from "../../src/utils/clipcutProEditorRules.ts";
 import { deriveSegmentSubtype } from "../../shared/clipcutBlueprintSync.ts";
 import {
+  adaJedaNapasDiBatas,
+  pecahSlotPerJedaDanInformasi,
+} from "../../shared/clipcutBreathSlots.ts";
+import {
   generateStoryBeatSheetWithGemini,
   isGeminiConfigured,
   transcribeVoSegmentsWithGemini,
@@ -1190,6 +1194,127 @@ function mergeTwoNarrationSlots(
   };
 }
 
+/**
+ * Kill-switch pemotongan per jeda napas/informasi (Gelombang 5 irisan B).
+ * KATAKLIP_BREATH_CUTS=0 mengembalikan perilaku lama persis: guard merge
+ * mati dan splitter tidak diterapkan.
+ */
+export function breathCutsAktifServer(): boolean {
+  return String(process.env.KATAKLIP_BREATH_CUTS ?? "").trim() !== "0";
+}
+
+function ambangJedaKlausa(cfg: KonfigurasiData): number {
+  const v = Number(cfg.jeda_klausa_min);
+  return Number.isFinite(v) && v > 0 ? v : 0.22;
+}
+
+/**
+ * Guard anti-menyeberang jeda napas untuk merge slot: dua slot yang
+ * dipisahkan jeda akustik >= jeda_klausa_min tidak digabung menjadi satu
+ * shot, kecuali salah satu sisi < 0.9 dtk (pecahan terlalu pendek untuk
+ * berdiri sendiri) atau teks sisi kiri menggantung (jeda ragu di tengah
+ * frasa, selaras pengecualian dangling pada splitter shared).
+ */
+function bolehMergeMelewatiJeda(
+  prev: Record<string, any>,
+  curr: Record<string, any>,
+  cfg: KonfigurasiData,
+  silences?: Array<{ start: number; end: number }>
+): boolean {
+  if (!breathCutsAktifServer() || !silences?.length) return true;
+  const ambang = ambangJedaKlausa(cfg);
+  const adaJeda =
+    adaJedaNapasDiBatas(silences, Number(prev.akhir), ambang) ||
+    adaJedaNapasDiBatas(silences, Number(curr.mulai), ambang);
+  if (!adaJeda) return true;
+  const prevDur = Number(prev.akhir) - Number(prev.mulai);
+  const currDur = Number(curr.akhir) - Number(curr.mulai);
+  if (Math.min(prevDur, currDur) < 0.9) return true;
+  const prevWords = String(prev.teks_asli || "").trim().split(/\s+/).filter(Boolean);
+  const prevLastWord = prevWords[prevWords.length - 1] || "";
+  if (prevLastWord && !/[.!?]["']?$/.test(prevLastWord) && isDanglingTailWord(prevLastWord)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Terapkan splitter jeda napas/informasi pada slot hasil analisisNarasi
+ * (pasca-merge, sebelum kontrak/seleksi di pipeline). Pecahan mewarisi
+ * segmen_indeks, pilar, dan arahan_visual/visual_direction induk lewat
+ * metadata yang diteruskan splitter; intent/label/kata_visual dihitung
+ * ulang per sub-klausa agar visual mengikuti informasi yang diucapkan.
+ * KATAKLIP_BREATH_CUTS=0 = slot dikembalikan apa adanya.
+ */
+export function terapkanPecahSlotNapas(
+  slots: Array<Record<string, any>>,
+  cfg: KonfigurasiData,
+  silences: Array<{ start: number; end: number }>,
+  kataKunci: Record<string, any>,
+  daftarBuktiProyek?: string[] | null
+): Array<Record<string, any>> {
+  if (!breathCutsAktifServer() || slots.length === 0) return slots;
+  const hasil = pecahSlotPerJedaDanInformasi(slots, silences, {
+    ambangJeda: ambangJedaKlausa(cfg),
+    minChild: 0.9,
+    maxHold: 4.0,
+  });
+  const jumlahPerParent = new Map<number, number>();
+  hasil.forEach((h) => {
+    jumlahPerParent.set(h.parent_indeks, (jumlahPerParent.get(h.parent_indeks) || 0) + 1);
+  });
+  const dariSatuSlot = slots.length === 1 && hasil.length > 1;
+
+  hasil.forEach((h, idx) => {
+    const teksSub = String(h.teks_asli ?? h.teks ?? "");
+    const dur = Math.max(Number(h.akhir) - Number(h.mulai), 1e-6);
+    const words = teksSub.split(/\s+/).filter(Boolean);
+    h.teks = teksSub;
+    h.teks_asli = teksSub;
+    h.teks_terjemahan = teksSub;
+    h.kepadatan_kata = Number((words.length / dur).toFixed(2));
+    h.padat = words.length / dur >= cfg.ambang_padat;
+    // Kata teriris splitter bila selaras; selain itu bangun ulang per sub-klausa.
+    const kataCocok =
+      Array.isArray(h.kata) &&
+      h.kata.length === words.length &&
+      h.kata.every((k: WordTiming, ki: number) => bersihkanKata(k.kata) === bersihkanKata(words[ki]));
+    if (!kataCocok) {
+      h.kata = bangunWordTimingsSilabel(teksSub, Number(h.mulai), Number(h.akhir), silences);
+    }
+    const visualCue = String(h.arahan_visual || h.visual_cue || "").trim();
+    h.label_bukti = ekstrakLabelBukti(teksSub, kataKunci, daftarBuktiProyek);
+    h.kata_visual = ekstrakKataVisualNarasi(teksSub, visualCue);
+    h.intent_visual = extractBlueprintIntent(
+      teksSub,
+      visualCue,
+      (h.fase_pacing || "body") as FasePacing,
+      h.label_bukti
+    );
+    h.sentence_complete =
+      /[.!?]["']?$/.test(teksSub.trim()) || Boolean(h.dramatic_pause_after);
+    const terakhirDariParent = h.sub_indeks === (jumlahPerParent.get(h.parent_indeks) || 1) - 1;
+    if (!terakhirDariParent) {
+      // Jeda dramatis & penekanan vokal induk hanya milik pecahan yang memuatnya.
+      h.dramatic_pause_after = false;
+      h.sentence_complete = /[.!?]["']?$/.test(teksSub.trim());
+    }
+    if (
+      h.vocal_stress_time != null &&
+      (Number(h.vocal_stress_time) < Number(h.mulai) || Number(h.vocal_stress_time) > Number(h.akhir))
+    ) {
+      delete h.vocal_stress_time;
+      delete h.vocal_stress_word;
+    }
+    if (h.sub_indeks > 0) h.transition_in = "hard_cut";
+    if (dariSatuSlot) {
+      // Blueprint/skrip satu segmen: fase mengikuti posisi pecahan.
+      h.fase_pacing = idx === 0 ? "opening" : idx === hasil.length - 1 ? "closing" : "body";
+    }
+  });
+  return hasil;
+}
+
 export function gabungkanSlotKontinuitasVisual(
   inputSlots: Array<Record<string, any>>,
   cfg: KonfigurasiData,
@@ -1213,7 +1338,10 @@ export function gabungkanSlotKontinuitasVisual(
     const dangling = !endsSentence && isDanglingTailWord(prevLastWord);
     const combinedDur = Number(curr.akhir) - Number(prev.mulai);
 
-    if ((!endsSentence && sameSeg && combinedDur <= 7.2) || (dangling && combinedDur <= 7.8)) {
+    if (
+      ((!endsSentence && sameSeg && combinedDur <= 7.2) || (dangling && combinedDur <= 7.8)) &&
+      bolehMergeMelewatiJeda(prev, curr, cfg, silences)
+    ) {
       sentenceBlocks[sentenceBlocks.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
     } else {
       sentenceBlocks.push({ ...curr });
@@ -1243,7 +1371,11 @@ export function gabungkanSlotKontinuitasVisual(
     const combinedDur = Number(curr.akhir) - Number(prev.mulai);
 
     if (specPrev.bucket === "hook" || specCurr.bucket === "hook") {
-      if ((prevDur < 0.85 || currDur < 0.85) && combinedDur <= 2.6) {
+      if (
+        (prevDur < 0.85 || currDur < 0.85) &&
+        combinedDur <= 2.6 &&
+        bolehMergeMelewatiJeda(prev, curr, cfg, silences)
+      ) {
         merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
       } else {
         merged.push({ ...curr });
@@ -1291,11 +1423,12 @@ export function gabungkanSlotKontinuitasVisual(
     }
 
     const shouldMerge =
-      (hasExplicitSeg && sameSeg) ||
-      prevDur < specPrev.minHold ||
-      currDur < 1.15 ||
-      unfinishedSentence ||
-      sameVisualIdea;
+      ((hasExplicitSeg && sameSeg) ||
+        prevDur < specPrev.minHold ||
+        currDur < 1.15 ||
+        unfinishedSentence ||
+        sameVisualIdea) &&
+      bolehMergeMelewatiJeda(prev, curr, cfg, silences);
 
     if (shouldMerge) {
       merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
@@ -1318,12 +1451,14 @@ export function gabungkanSlotKontinuitasVisual(
       prev &&
       prev.fase_pacing === s.fase_pacing &&
       (prev.segmen_indeks == null || s.segmen_indeks == null || prev.segmen_indeks === s.segmen_indeks) &&
-      Number(s.akhir) - Number(prev.mulai) <= Math.max(getRolePacingSpec(prev, ritme).maxHold + 0.9, 5.5);
+      Number(s.akhir) - Number(prev.mulai) <= Math.max(getRolePacingSpec(prev, ritme).maxHold + 0.9, 5.5) &&
+      bolehMergeMelewatiJeda(prev, s, cfg, silences);
     const canNext =
       next &&
       next.fase_pacing === s.fase_pacing &&
       (next.segmen_indeks == null || s.segmen_indeks == null || next.segmen_indeks === s.segmen_indeks) &&
-      Number(next.akhir) - Number(s.mulai) <= Math.max(getRolePacingSpec(next, ritme).maxHold + 0.9, 5.5);
+      Number(next.akhir) - Number(s.mulai) <= Math.max(getRolePacingSpec(next, ritme).maxHold + 0.9, 5.5) &&
+      bolehMergeMelewatiJeda(s, next, cfg, silences);
 
     if (canPrev && prev) {
       merged[idx - 1] = mergeTwoNarrationSlots(prev, s, cfg, silences);
@@ -2178,6 +2313,18 @@ export async function analisisNarasi(params: {
       s.affiliate_pillar_source = "classifier";
       s.sentence_complete = /[.!?]["']?$/.test(String(s.teks_asli || "").trim()) || Boolean(s.dramatic_pause_after);
     });
+  }
+
+  // Pecah slot per jeda napas & informasi baru (Gelombang 5 irisan B):
+  // pasca-merge agar merge kontinuitas tidak menyatukan lagi sub-klausa
+  // yang baru dipisah, sebelum kontrak/seleksi visual di pipeline.
+  // Guard di gabungkanSlotKontinuitasVisual mencegah merge menyeberangi
+  // jeda; splitter menangani jeda interior, klausa multi-informasi, dan
+  // shot monoton > 4 dtk di dalam satu slot hasil merge. Slot tunggal
+  // (blueprint/skrip 1 segmen) ikut dipecah per kalimat/klausa.
+  if (slots.length >= 1) {
+    const pecahan = terapkanPecahSlotNapas(slots, cfg, silences, kataKunci, daftarBuktiProyek);
+    if (pecahan !== slots) slots.splice(0, slots.length, ...pecahan);
   }
 
   // Opening Hook Micro-Cuts (Action-First candidate prep):
