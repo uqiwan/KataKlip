@@ -817,6 +817,12 @@ export function ekstrakMerekDisebut(
       String.raw`\bsolusi(?:nya)?\b[^.!?]{0,48}?\bdari\s+(${RANGKAIAN_MEREK_KAPITAL}|${TOKEN_MEREK})`,
       'iu'
     ),
+    // "Kenalin Riliza" di awal kalimat (huruf pertama kapital karena
+    // awal kalimat, bukan karena kata kerjanya nama merek).
+    new RegExp(
+      String.raw`^\s*(?:[Kk]enalin|[Pp]erkenalkan|[Nn]amanya)\s+(?:produk\s+)?(${RANGKAIAN_MEREK_KAPITAL}|${TOKEN_MEREK})`,
+      'u'
+    ),
     // namanya X / kenalin X (kapital)
     new RegExp(
       String.raw`\b(?:namanya|kenalin|perkenalkan)\s+(?:produk\s+)?(${RANGKAIAN_MEREK_KAPITAL})`,
@@ -1138,7 +1144,7 @@ export function nilaiPengenalanProduk(input: {
 // ---------------------------------------------------------------------------
 
 const RE_PANDUAN_PENGENALAN =
-  /\b(unboxing|kemasan utuh|masih terbungkus|terbungkus|baru dibuka|sedang dibuka|membuka kemasan|dikeluarkan dari|mengeluarkan produk|tunjukkan merek|menunjukkan merek|merek ditunjukkan|nametag|name tag|label merek|spill merek|kenalin produk|pengenalan produk|sealed package|opening (the )?(package|box)|product reveal|show(ing)? (the )?brand|brand reveal)\b/;
+  /\b(unboxing|kemasan utuh|masih terbungkus|terbungkus|baru dibuka|sedang dibuka|membuka kemasan|dikeluarkan dari|mengeluarkan produk|tunjukkan merek|menunjukkan merek|merek ditunjukkan|nametag|name tag|label merek|spill merek|kenalin produk|pengenalan produk|reveal produk|product reveal|reveal curiosity|product solution|solution|sealed package|opening (the )?(package|box)|show(ing)? (the )?brand|brand reveal)\b/;
 const RE_PANDUAN_BUKAN_PENGENALAN =
   /\b(dipakai model|model memakai|model mengenakan|sedang dipakai|demo pemakaian|try on|wearing|worn by|detail bahan|detail jahitan|macro|makro|close ?up (bahan|jahitan|tekstur)|tekstur kain|jahitan rapat|cta|checkout|keranjang|klik (link|keranjang)|testimoni|review jujur|before after|sebelum sesudah|hasil pemakaian|call to action)\b/;
 const RE_PANDUAN_NEGASI_PAKAI =
@@ -1167,6 +1173,14 @@ export function isSlotPengenalanProduk(
       ''
   );
   if (panduan) {
+    // Gelombang 10: panduan campuran "Reveal produk..., sorot detail
+    // bahan" adalah pengenalan; penanda detail tidak memveto reveal.
+    if (
+      /\b(reveal produk|product reveal|reveal curiosity)\b/.test(panduan) &&
+      !/\b(hasil dipakai|hasil pemakaian|dipakai model|model memakai|sedang dipakai|cta|checkout)\b/.test(panduan)
+    ) {
+      return true;
+    }
     const idxIntro = panduan.search(RE_PANDUAN_PENGENALAN);
     const idxBukan = panduan.search(RE_PANDUAN_BUKAN_PENGENALAN);
     if (idxIntro >= 0 && RE_PANDUAN_NEGASI_PAKAI.test(panduan)) return true;
@@ -1513,4 +1527,489 @@ export function saranShotPengenalanProduk(merek?: string | null): string {
 export function durasiMinimumPengenalan(durasiKlausa: number): number {
   if (!Number.isFinite(durasiKlausa) || durasiKlausa <= 0) return 0;
   return bulat3(Math.min(2.2, durasiKlausa));
+}
+
+// ---------------------------------------------------------------------------
+// Gelombang 10: peran slot reveal (utama vs lanjutan)
+// ---------------------------------------------------------------------------
+
+/**
+ * Koreksi arufi: momen produk mau unboxing — masih kemasan utuh, teks
+ * merek pada bungkus terlihat — wajib di AWAL bagian product
+ * reveal+curiosity: slot pertama bagian itu, bukan tengah/akhir.
+ * Reveal bisa multi-slot; slot tengah/akhir menyesuaikan narasi
+ * (detail curiosity/close-up/demo awal). Adegan unboxing itu tidak
+ * boleh dipakai lagi di bagian lain (dijaga clipcutAntiUlangAdegan).
+ */
+
+export type PeranPengenalanSlot =
+  | 'pengenalan_utama'
+  | 'pengenalan_lanjutan'
+  | 'bukan_pengenalan';
+
+/** Kill-switch KATAKLIP_REVEAL_AWAL=0: perilaku G8 (semua slot segmen sama keras). */
+export function revealAwalAktif(
+  env?: Record<string, string | undefined>
+): boolean {
+  const sumber =
+    env ??
+    (typeof process !== 'undefined' && process?.env ? process.env : undefined);
+  return String(sumber?.KATAKLIP_REVEAL_AWAL ?? '').trim() !== '0';
+}
+
+export interface InputPeranSlotPengenalan extends InputSlotPengenalan {
+  segmen_indeks?: number | null;
+  segmentIndex?: number | null;
+  segment_index?: number | null;
+  segmen_nama?: string | null;
+  segmentName?: string | null;
+  segment_name?: string | null;
+  nama_segmen?: string | null;
+  segmen_subtype?: string | null;
+  segment_subtype?: string | null;
+  subtype?: string | null;
+  sub_indeks?: number | null;
+  subIndex?: number | null;
+  sub_index?: number | null;
+  peran_alur?: string | null;
+  struktur_asli?: {
+    nama_segmen?: string | null;
+    subtype?: string | null;
+  } | null;
+}
+
+export interface HasilPeranSlotPengenalan {
+  peran: PeranPengenalanSlot;
+  /** Kunci segmen pemilik slot (indeks segmen atau nama), null bila tak diketahui. */
+  segmenKunci: string | null;
+  segmenIndeks: number | null;
+  subIndeks: number;
+  /** Nama segmen sendiri menyebut reveal (panduan campuran tidak memveto). */
+  namaSegmenReveal: boolean;
+  alasan: string;
+}
+
+const RE_NAMA_SEGMEN_REVEAL =
+  /\b(product reveal|reveal produk|reveal curiosity|reveal|curiosity|product solution|solution|solusi produk|pengenalan produk|kenalin produk|unboxing|spill merek)\b/;
+const RE_SUBTYPE_REVEAL =
+  /^(reveal_curiosity|reveal|solusi|unboxing|pengenalan)$/;
+const RE_SUBTYPE_BUKAN_REVEAL =
+  /^(hook|problem|before|after|demo|tutorial|detail|benefit|testimoni|perbandingan|objection|promo|cta|penutup|transisi)$/;
+const RE_PANDUAN_EKSPLISIT_LAIN =
+  /\b(hasil dipakai|hasil pemakaian|dipakai model|model memakai|model mengenakan|sedang dipakai|demo pemakaian|try on|detail bahan|detail jahitan|macro|makro|cta|checkout|keranjang|testimoni|before after|sebelum sesudah)\b/;
+
+function teksSlotPeran(slot: InputPeranSlotPengenalan): {
+  nama: string;
+  subtype: string;
+  pillar: string;
+  anchor: string;
+  panduan: string;
+} {
+  return {
+    nama: normalisasiTeks(
+      slot.segmen_nama ??
+        slot.segmentName ??
+        slot.segment_name ??
+        slot.nama_segmen ??
+        slot.struktur_asli?.nama_segmen ??
+        slot.peran_alur ??
+        ''
+    ),
+    subtype: normalisasiTeks(
+      slot.segmen_subtype ??
+        slot.segment_subtype ??
+        slot.subtype ??
+        slot.struktur_asli?.subtype ??
+        ''
+    ).replace(/ /g, '_'),
+    pillar: normalisasiTeks(slot.pillar ?? slot.affiliate_pillar ?? ''),
+    anchor: normalisasiTeks(slot.anchorType ?? slot.anchor_type ?? ''),
+    panduan: normalisasiTeks(
+      slot.visualDirection ??
+        slot.visual_direction ??
+        slot.panduanVisual ??
+        slot.arahan_visual ??
+        ''
+    ),
+  };
+}
+
+/**
+ * Tandai peran pengenalan tiap slot berdasarkan segmen_indeks +
+ * nama/subtype/pilar + sub_indeks — BUKAN indeks global (hook bisa
+ * 2 micro-slot, reveal tetap slot pertamanya sendiri).
+ *
+ * - Slot pertama segmen reveal/solusi/pengenalan = pengenalan_utama:
+ *   wajib keadaan pengenalan, gerbang bertingkat full unboxing
+ *   sequence + merek cocok bila ada.
+ * - Slot berikutnya segmen yang sama = pengenalan_lanjutan: boleh
+ *   detail curiosity/close-up/demo awal sesuai klausa, tetapi tidak
+ *   menghabiskan satu-satunya full sequence.
+ * - Di luar segmen = bukan_pengenalan: full sequence dicadangkan
+ *   selama utama belum terpenuhi (ditegakkan beam/reservasi).
+ * - Panduan tahap 4 eksplisit meminta lain (hasil dipakai/detail/CTA)
+ *   dihormati, kecuali nama segmennya sendiri reveal — panduan
+ *   campuran reveal+detail tidak memveto slot utama.
+ */
+export function tandaiPeranPengenalanSlot(
+  slots: Array<InputPeranSlotPengenalan | null | undefined>,
+  opsi: { aktif?: boolean } = {}
+): HasilPeranSlotPengenalan[] {
+  const daftar = Array.isArray(slots) ? slots : [];
+  const hasil: HasilPeranSlotPengenalan[] = daftar.map((slot, i) => {
+    const s = slot ?? {};
+    const segIdxRaw = s.segmen_indeks ?? s.segmentIndex ?? s.segment_index;
+    const segmenIndeks =
+      typeof segIdxRaw === 'number' && Number.isFinite(segIdxRaw)
+        ? segIdxRaw
+        : null;
+    const subRaw = s.sub_indeks ?? s.subIndex ?? s.sub_index;
+    return {
+      peran: 'bukan_pengenalan' as PeranPengenalanSlot,
+      segmenKunci: segmenIndeks != null ? `seg:${segmenIndeks}` : null,
+      segmenIndeks,
+      subIndeks:
+        typeof subRaw === 'number' && Number.isFinite(subRaw) ? subRaw : i,
+      namaSegmenReveal: false,
+      alasan: 'bukan segmen reveal/solusi/pengenalan',
+    };
+  });
+  if (opsi.aktif === false || !daftar.length) return hasil;
+
+  // Kelompokkan per segmen; tanpa segmen_indeks, kelompokkan run
+  // berurutan dengan nama/subtype/pilar yang sama.
+  interface Kelompok {
+    kunci: string;
+    anggota: number[];
+    reveal: boolean;
+    namaReveal: boolean;
+    alasan: string;
+  }
+  const kelompok: Kelompok[] = [];
+  const perKunci = new Map<string, Kelompok>();
+  daftar.forEach((slot, i) => {
+    const s = slot ?? {};
+    const t = teksSlotPeran(s);
+    let kunci = hasil[i].segmenKunci;
+    if (!kunci) {
+      const identitas = `${t.nama}|${t.subtype}|${t.pillar}|${t.anchor}`;
+      const terakhir = kelompok[kelompok.length - 1];
+      kunci =
+        terakhir && terakhir.kunci === `run:${identitas}` && identitas !== '|||'
+          ? terakhir.kunci
+          : `run:${identitas}:${i}`;
+      if (identitas === '|||') kunci = `run:tanpa-identitas:${i}`;
+      hasil[i].segmenKunci = kunci;
+    }
+    let grup = perKunci.get(kunci);
+    if (!grup) {
+      grup = { kunci, anggota: [], reveal: false, namaReveal: false, alasan: '' };
+      perKunci.set(kunci, grup);
+      kelompok.push(grup);
+    }
+    grup.anggota.push(i);
+  });
+
+  for (const grup of kelompok) {
+    const slotGrup = grup.anggota.map((i) => daftar[i] ?? {});
+    const teksGrup = slotGrup.map(teksSlotPeran);
+    const namaReveal = teksGrup.some((t) => RE_NAMA_SEGMEN_REVEAL.test(t.nama));
+    const subtypeReveal = teksGrup.some((t) => RE_SUBTYPE_REVEAL.test(t.subtype));
+    const subtypeBukan = teksGrup.some((t) => RE_SUBTYPE_BUKAN_REVEAL.test(t.subtype));
+    const pilarSolusi = teksGrup.some(
+      (t) => t.pillar === 'solusi produk' || t.anchor === 'solusi produk'
+    );
+    // AFTER+PRODUCT REVEAL: subtype after/before menang atas kata
+    // reveal di nama — visual hasil dipakai tidak dipaksa unboxing.
+    const afterBefore = teksGrup.some((t) => /^(after|before)$/.test(t.subtype));
+    const panduanLainEksplisit = teksGrup.every(
+      (t) => t.panduan && RE_PANDUAN_EKSPLISIT_LAIN.test(t.panduan)
+    );
+    const panduanAdaIntro = teksGrup.some((t) => RE_PANDUAN_PENGENALAN.test(t.panduan));
+    grup.namaReveal = namaReveal && !afterBefore;
+    if (afterBefore) {
+      grup.reveal = false;
+      grup.alasan = 'segmen before/after: hasil dipakai, bukan unboxing';
+    } else if (namaReveal || subtypeReveal) {
+      // Nama segmen reveal sendiri: panduan campuran tidak memveto.
+      grup.reveal = true;
+      grup.alasan = namaReveal
+        ? 'nama segmen reveal/solusi/pengenalan'
+        : 'subtype segmen reveal/solusi/unboxing';
+    } else if (subtypeBukan) {
+      grup.reveal = false;
+      grup.alasan = 'subtype segmen bukan reveal';
+    } else if (pilarSolusi) {
+      if (panduanLainEksplisit && !panduanAdaIntro) {
+        grup.reveal = false;
+        grup.alasan = 'panduan tahap 4 eksplisit meminta visual lain';
+      } else {
+        grup.reveal = true;
+        grup.alasan = 'pilar/anchor solusi produk';
+      }
+    }
+  }
+
+  const grupReveal = kelompok.filter((g) => g.reveal);
+  if (!grupReveal.length) {
+    // Tanpa identitas segmen sama sekali: fallback deteksi per slot G8,
+    // slot pengenalan pertama = utama, berikutnya = lanjutan.
+    let utamaSudah = false;
+    daftar.forEach((slot, i) => {
+      if (!isSlotPengenalanProduk(slot as InputSlotPengenalan)) return;
+      hasil[i].peran = utamaSudah ? 'pengenalan_lanjutan' : 'pengenalan_utama';
+      hasil[i].alasan = utamaSudah
+        ? 'slot pengenalan berikutnya (tanpa identitas segmen)'
+        : 'slot pengenalan pertama (tanpa identitas segmen)';
+      utamaSudah = true;
+    });
+    return hasil;
+  }
+
+  // Hanya segmen reveal paling awal yang memegang slot utama; segmen
+  // reveal berikutnya adalah lanjutan (full sequence tidak diulang).
+  grupReveal.forEach((grup, grupIdx) => {
+    const terurut = [...grup.anggota].sort((a, b) => {
+      const sa = hasil[a].subIndeks;
+      const sb = hasil[b].subIndeks;
+      return sa !== sb ? sa - sb : a - b;
+    });
+    terurut.forEach((slotIdx, urutan) => {
+      const utama = grupIdx === 0 && urutan === 0;
+      hasil[slotIdx].peran = utama
+        ? 'pengenalan_utama'
+        : 'pengenalan_lanjutan';
+      hasil[slotIdx].namaSegmenReveal = grup.namaReveal;
+      hasil[slotIdx].alasan = utama
+        ? `slot pertama segmen reveal (${grup.alasan}): kemasan utuh -> unboxing -> merek terbaca wajib di sini`
+        : `slot lanjutan segmen reveal (${grup.alasan}): menyesuaikan narasi, tidak menghabiskan full sequence`;
+    });
+  });
+  return hasil;
+}
+
+export type TingkatKontrakPengenalan =
+  | 'penuh'
+  | 'pengenalan'
+  | 'fallback_qc'
+  | 'gagal'
+  | 'tidak_berlaku';
+
+export interface HasilKontrakPeranPengenalan {
+  peran: PeranPengenalanSlot;
+  tingkat: TingkatKontrakPengenalan;
+  /** Lolos penuh: full unboxing sequence + merek cocok (utama). */
+  lolosPenuh: boolean;
+  /** Lolos keadaan pengenalan (boleh tetap terflag QC). */
+  lolos: boolean;
+  flagQc: string | null;
+  pesan: string;
+}
+
+/**
+ * Kontrak bertingkat per peran. Lolos G8 saja BUKAN lolos penuh:
+ * terbungkus tanpa OCR merek tidak sama dengan rangkaian utuh +
+ * merek cocok. Bila full sequence bermerek tersedia, utama wajib
+ * memakainya; bila tidak ada, fallback QC terflag — bukan lolos diam.
+ */
+export function nilaiKontrakPeranPengenalan(params: {
+  peran: PeranPengenalanSlot;
+  nilai: NilaiPengenalanProduk | null | undefined;
+  /** Ada kandidat full unboxing sequence + merek cocok di stok. */
+  adaFullBermerek?: boolean;
+  /** Ada kandidat full unboxing sequence (merek apa pun terbaca/tidak). */
+  adaFullSequence?: boolean;
+}): HasilKontrakPeranPengenalan {
+  const { peran, nilai } = params;
+  if (peran === 'bukan_pengenalan') {
+    return {
+      peran,
+      tingkat: 'tidak_berlaku',
+      lolosPenuh: false,
+      lolos: true,
+      flagQc: null,
+      pesan: 'slot di luar segmen reveal',
+    };
+  }
+  if (!nilai || !nilai.lolos) {
+    return {
+      peran,
+      tingkat: peran === 'pengenalan_utama' ? 'fallback_qc' : 'gagal',
+      lolosPenuh: false,
+      lolos: false,
+      flagQc:
+        peran === 'pengenalan_utama'
+          ? 'reveal_awal_belum_terpenuhi'
+          : 'pengenalan_lanjutan_belum_terpenuhi',
+      pesan:
+        peran === 'pengenalan_utama'
+          ? 'Awal bagian reveal belum memperlihatkan kemasan utuh/unboxing/merek — tambah shot unboxing bermerek.'
+          : 'Slot lanjutan reveal belum selaras narasi pengenalan.',
+    };
+  }
+  if (peran === 'pengenalan_lanjutan') {
+    return {
+      peran,
+      tingkat: 'pengenalan',
+      lolosPenuh: false,
+      lolos: true,
+      flagQc: nilai.rangkaianLengkap ? 'full_sequence_di_lanjutan' : null,
+      pesan: nilai.rangkaianLengkap
+        ? 'Rangkaian unboxing lengkap tampil di slot lanjutan reveal, bukan di awalnya.'
+        : 'Slot lanjutan reveal selaras (detail curiosity/close-up/demo awal).',
+    };
+  }
+  // pengenalan_utama
+  const merekCocok = nilai.merek.status === 'cocok' || !nilai.merek.disebut;
+  if (nilai.rangkaianLengkap && nilai.merek.status === 'cocok') {
+    return {
+      peran,
+      tingkat: 'penuh',
+      lolosPenuh: true,
+      lolos: true,
+      flagQc: null,
+      pesan: 'Awal reveal: kemasan utuh dibuka dan merek terbaca cocok.',
+    };
+  }
+  if (nilai.rangkaianLengkap && !nilai.merek.disebut) {
+    return {
+      peran,
+      tingkat: 'penuh',
+      lolosPenuh: true,
+      lolos: true,
+      flagQc: null,
+      pesan: 'Awal reveal: rangkaian unboxing lengkap tampil.',
+    };
+  }
+  if (params.adaFullBermerek) {
+    return {
+      peran,
+      tingkat: 'fallback_qc',
+      lolosPenuh: false,
+      lolos: true,
+      flagQc: 'reveal_awal_tanpa_full_bermerek',
+      pesan:
+        'Ada shot unboxing lengkap bermerek, tetapi awal reveal belum memakainya — pindahkan ke slot pertama reveal.',
+    };
+  }
+  if (params.adaFullSequence && !nilai.rangkaianLengkap) {
+    return {
+      peran,
+      tingkat: 'fallback_qc',
+      lolosPenuh: false,
+      lolos: true,
+      flagQc: 'reveal_awal_tanpa_full_sequence',
+      pesan:
+        'Ada rangkaian unboxing lengkap, tetapi awal reveal belum memakainya.',
+    };
+  }
+  return {
+    peran,
+    tingkat: 'fallback_qc',
+    lolosPenuh: false,
+    lolos: true,
+    flagQc: merekCocok
+      ? 'reveal_awal_tanpa_full_sequence'
+      : 'reveal_awal_merek_belum_terbaca',
+    pesan: merekCocok
+      ? 'Awal reveal sudah pengenalan produk, tetapi belum rangkaian unboxing lengkap bermerek — tambah shot kemasan utuh dibuka sampai merek terbaca.'
+      : 'Awal reveal sudah kemasan/unboxing, tetapi merek pada bungkus belum terbaca — tambah shot merek terbaca.',
+  };
+}
+
+export interface HasilJendelaRevealUtama {
+  puncakTerlihat: boolean;
+  kemasanUtuhTerlihat: boolean;
+  /** Awal jendela hasil geser agar puncak terlihat, null bila mustahil. */
+  mulaiGeser: number | null;
+  penalti: number;
+  flagQc: string | null;
+  pesan: string;
+}
+
+/**
+ * Nilai jendela tayang final slot utama sesudah batas durasi: puncak
+ * reveal + merek harus benar-benar terlihat di dalam jendela, bukan
+ * hanya lolos metadata. Bila puncak di luar jendela, geser awal
+ * mendekati puncak sambil kemasan utuh tetap terlihat sesaat; bila
+ * mustahil, penalti + flag QC.
+ */
+export function nilaiJendelaRevealUtama(params: {
+  mulai: number;
+  durasi: number;
+  /** Momen puncak reveal/merek terbaca di sumber. */
+  puncak?: number | null;
+  /** Awal rangkaian (kemasan masih utuh) di sumber. */
+  awalRangkaian?: number | null;
+  rentangMulai?: number | null;
+  rentangAkhir?: number | null;
+}): HasilJendelaRevealUtama {
+  const mulai = Number(params.mulai);
+  const durasi = Math.max(0, Number(params.durasi));
+  const akhir = mulai + durasi;
+  const puncak =
+    params.puncak != null && Number.isFinite(params.puncak)
+      ? params.puncak
+      : null;
+  const awalRangkaian =
+    params.awalRangkaian != null && Number.isFinite(params.awalRangkaian)
+      ? params.awalRangkaian
+      : null;
+  if (puncak == null || !(durasi > 0)) {
+    return {
+      puncakTerlihat: false,
+      kemasanUtuhTerlihat: false,
+      mulaiGeser: null,
+      penalti: 0.4,
+      flagQc: 'puncak_reveal_tidak_diketahui',
+      pesan: 'Momen puncak reveal/merek tidak diketahui untuk jendela awal reveal.',
+    };
+  }
+  const puncakDi = (m: number) => puncak >= m && puncak <= m + durasi;
+  const kemasanDi = (m: number) =>
+    awalRangkaian == null || (awalRangkaian >= m - 0.05 && awalRangkaian < puncak);
+  if (puncakDi(mulai)) {
+    return {
+      puncakTerlihat: true,
+      kemasanUtuhTerlihat: kemasanDi(mulai),
+      mulaiGeser: null,
+      penalti: kemasanDi(mulai) ? 0 : 0.25,
+      flagQc: kemasanDi(mulai) ? null : 'kemasan_utuh_tidak_terlihat',
+      pesan: kemasanDi(mulai)
+        ? 'Puncak reveal dan kemasan utuh terlihat di jendela awal reveal.'
+        : 'Puncak reveal terlihat, tetapi kemasan utuh di awal rangkaian tidak sempat terlihat.',
+    };
+  }
+  // Geser: puncak mendarat menjelang akhir jendela (tahan merek
+  // sesaat), awal sedekat mungkin ke awal rangkaian.
+  const tahanSesudahPuncak = Math.min(0.35, durasi * 0.3);
+  let diinginkan = puncak - (durasi - tahanSesudahPuncak);
+  if (awalRangkaian != null) {
+    // Kemasan utuh terlihat sesaat: awal tidak jauh sesudah awal
+    // rangkaian, selama puncak tetap di dalam jendela.
+    diinginkan = Math.min(diinginkan, awalRangkaian + 0.3);
+    diinginkan = Math.max(diinginkan, puncak - durasi);
+  }
+  const lo = params.rentangMulai ?? -Infinity;
+  const hi = (params.rentangAkhir ?? Infinity) - durasi;
+  const geser = Math.max(lo, Math.min(hi, diinginkan));
+  if (Number.isFinite(geser) && puncakDi(geser)) {
+    return {
+      puncakTerlihat: false,
+      kemasanUtuhTerlihat: kemasanDi(geser),
+      mulaiGeser: bulat3(geser),
+      penalti: 0.15,
+      flagQc: null,
+      pesan: 'Jendela awal reveal digeser agar puncak reveal/merek terlihat.',
+    };
+  }
+  return {
+    puncakTerlihat: false,
+    kemasanUtuhTerlihat: false,
+    mulaiGeser: null,
+    penalti: 1.2,
+    flagQc: 'puncak_reveal_di_luar_jendela',
+    pesan:
+      'Puncak reveal/merek berada di luar jendela tayang awal reveal — metadata lolos tidak menutupi reveal yang tidak terlihat.',
+  };
 }

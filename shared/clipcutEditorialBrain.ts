@@ -17,8 +17,18 @@ import {
   isKeadaanPengenalan,
   isSlotPengenalanProduk,
   prioritasKeadaanPengenalan,
+  revealAwalAktif,
   saranShotPengenalanProduk,
+  tandaiPeranPengenalanSlot,
+  type PeranPengenalanSlot,
 } from './clipcutProductIntro.ts';
+import {
+  antiUlangAktif,
+  bentrok as bentrokJendela,
+  type JendelaSumber,
+} from './clipcutAntiUlangAdegan.ts';
+
+export type { PeranPengenalanSlot };
 
 export const CURRENT_EDITORIAL_VISION_VERSION = 8;
 
@@ -1088,25 +1098,28 @@ export function evaluateTrueFootageShortage(params: {
         const bDur = Math.max(0.25, Number(b.sumber_durasi || b.durasi || 0.6));
         const ov = Math.max(0, Math.min(aStart + aDur, bStart + bDur) - Math.max(aStart, bStart));
         const srcDur = videoDurationsById?.get(Number(a.video_id)) ?? 99;
-        // Same timestamp window reused (> 0.25s overlap) or identical short clip looped
-        if (ov > 0.25 || srcDur < 2.6) {
+        // Gelombang 10: overlap > 0,12 dtk adalah adegan berulang,
+        // berapa pun total durasi stoknya.
+        if (ov > 0.12 || srcDur < 2.6) {
           detectedOverlapCount++;
         }
       }
     }
   }
 
+  // Gelombang 10: overlap adegan TIDAK ditelan durasi total yang
+  // cukup — stok panjang yang jendelanya tumpang tindih tetap
+  // kekurangan adegan unik dan wajib terflag.
+  if (detectedOverlapCount > 0 || slots.some((s) => Boolean(s.pakai_ulang_slot))) {
+    return true;
+  }
   // If total unique footage >= VO audio (even from 1 or 2 long videos) and there are NO timestamp overlaps,
   // stock is sufficient! Do NOT show false "Stok footage lebih pendek dari durasi VO".
   if (totalUniqueSourceDuration > 0 && totalUniqueSourceDuration + 0.15 >= durAudio) {
     return false;
   }
-
-  // Genuine shortage: total unique footage is meaningfully shorter than VO AND slots collide/overlap
   if (totalUniqueSourceDuration > 0 && totalUniqueSourceDuration + 0.35 < durAudio) {
-    if (detectedOverlapCount > 0 || slots.some((s) => Boolean(s.pakai_ulang_slot)) || params.hasExplicitShortageFlag) {
-      return true;
-    }
+    if (params.hasExplicitShortageFlag) return true;
   }
 
   return false;
@@ -1198,6 +1211,13 @@ export interface UnifiedBeamCandidate {
   pengenalanGagal?: string[] | null;
   /** cocok | beda | tidak_terbaca | tidak_disebut terhadap merek disebut. */
   merekStatus?: string | null;
+  /** Gelombang 10: rangkaian unboxing lengkap (kemasan utuh -> merek). */
+  rangkaianLengkap?: boolean | null;
+  /** Identitas adegan/event untuk anti-ulang (disjoint tetap sama). */
+  sceneKey?: string | null;
+  /** Kunci file sumber (duplikat file = kunci sama). */
+  kunciSumber?: string | null;
+  holdGroupId?: string | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -1238,6 +1258,14 @@ export interface UnifiedBeamSlotMeta {
   productIntroAktif?: boolean | null;
   /** Indeks slot (untuk isSlotPengenalanProduk). */
   slotIndex?: number | null;
+  /** Gelombang 10: peran reveal slot (utama/lanjutan/bukan). Bila tidak
+   * diisi, beam menurunkannya dari segmen/nama/subtype/pilar/sub. */
+  pengenalanPeran?: PeranPengenalanSlot | null;
+  segmenNama?: string | null;
+  segmenSubtype?: string | null;
+  pengenalanSubIndeks?: number | null;
+  /** Callback/loop eksplisit panduan: pengulangan diizinkan. */
+  callbackEksplisit?: boolean | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -1253,6 +1281,14 @@ export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
   unusableFallbackSlots?: number[];
   /** Slot pengenalan tanpa satu pun kandidat lolos (fallback terflag QC). */
   pengenalanFallbackSlots?: number[];
+  /** Gelombang 10: peran reveal per slot hasil penandaan. */
+  pengenalanPeranPerSlot?: PeranPengenalanSlot[];
+  /** Slot utama reveal yang tidak lolos penuh (full+merek) -> flag QC. */
+  revealUtamaFallbackSlots?: number[];
+  /** Slot yang pool-nya dilebarkan turun gate demi adegan berbeda. */
+  poolGateFallbackSlots?: number[];
+  /** Slot terpilih yang adegannya berulang (kekurangan adegan unik). */
+  adeganBerulangSlots?: number[];
 }
 
 function unboxingStageOrderRank(raw?: UnboxingStage | string | null): number {
@@ -1289,6 +1325,10 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   topBranch?: number;
   /** Unit terlarang per indeks slot (re-pick verifier). */
   bannedUnitsPerSlot?: Map<number, Set<number>> | Record<number, number[]>;
+  /** false = kill-switch KATAKLIP_REVEAL_AWAL=0. */
+  revealAwal?: boolean;
+  /** false = kill-switch KATAKLIP_ANTI_ULANG=0. */
+  antiUlang?: boolean;
 }): UnifiedBeamSelection<T> {
   const {
     slots,
@@ -1305,6 +1345,34 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     topBranch = 8,
   } = params;
 
+  const revealAktif = params.revealAwal ?? revealAwalAktif();
+  const antiUlang = params.antiUlang ?? antiUlangAktif();
+  // Gelombang 10: peran reveal per slot dari identitas segmen, bukan
+  // indeks global. Slot pertama segmen reveal = utama.
+  const peranPerSlot: PeranPengenalanSlot[] = revealAktif
+    ? tandaiPeranPengenalanSlot(
+        slots.map((m, i) => ({
+          segmen_indeks: m.segmentIndex ?? null,
+          segmen_nama: m.segmenNama ?? null,
+          segmen_subtype: m.segmenSubtype ?? null,
+          pillar: m.pillar ?? null,
+          anchorType: m.anchorType ?? null,
+          sub_indeks: m.pengenalanSubIndeks ?? i,
+          indeks: m.slotIndex ?? i,
+          maksud: m.maksudKlausa ?? null,
+          teks: m.narrationText ?? null,
+          visualDirection: m.visualDirection ?? null,
+        }))
+      ).map((h, i) => slots[i].pengenalanPeran ?? h.peran)
+    : slots.map((m) => m.pengenalanPeran ?? 'bukan_pengenalan');
+  const kandidatFull = (c: T): boolean =>
+    Boolean(c.rangkaianLengkap) ||
+    normalizeUnboxingStage(c.unboxingStage) === 'full_unboxing_sequence';
+  const unitFullUnik = new Set<number>();
+  for (const baris of scoredMatrix) {
+    for (const c of baris || []) if (kandidatFull(c)) unitFullUnik.add(c.unitId);
+  }
+  const adaSurplusFull = unitFullUnik.size > 1;
   const nSlots = slots.length;
   if (nSlots === 0) {
     return {
@@ -1313,6 +1381,10 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       nonOverlappingSliceReuseCount: 0,
       unusableFallbackSlots: [],
       pengenalanFallbackSlots: [],
+      pengenalanPeranPerSlot: [],
+      revealUtamaFallbackSlots: [],
+      poolGateFallbackSlots: [],
+      adeganBerulangSlots: [],
     };
   }
 
@@ -1325,6 +1397,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     endSec: number;
     unitId: number;
     dhash?: string | null;
+    sceneKey?: string | null;
+    kunciSumber?: string | null;
+    holdGroupId?: string | null;
   }
 
   interface BeamState {
@@ -1350,6 +1425,11 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     maxAnchorRank: number;
     /** Gelombang 8: meta kemasan/produk slot pengenalan terpilih. */
     kemasanPengenalan: Record<string, unknown> | null;
+    /** Gelombang 10: jumlah branch emergency/bentrok di beam ini. */
+    bentrokCount: number;
+    /** Slot utama reveal sudah terpenuhi full sequence + merek cocok. */
+    utamaFullTerpenuhi: boolean;
+    utamaTerpenuhi: boolean;
   }
 
   let beams: BeamState[] = [
@@ -1374,6 +1454,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       varianMapan: null,
       maxAnchorRank: -1,
       kemasanPengenalan: null,
+      bentrokCount: 0,
+      utamaFullTerpenuhi: false,
+      utamaTerpenuhi: false,
     },
   ];
 
@@ -1383,7 +1466,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   ): { collides: boolean; overlapAmount: number; nearTimeDist: number; adjacentDup: boolean } => {
     const useCnt = beam.usedUnits.get(cand.unitId) || 0;
     const candEnd = cand.startSec + cand.durationSec;
-    let collides = useCnt > 0;
+    let collides = useCnt > 0 && !cand.holdGroupId;
     let overlapAmount = 0;
     let adjacentDup = false;
     let minTimeDist = Infinity;
@@ -1391,6 +1474,32 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
 
     for (let k = 0; k < beam.usedIntervals.length; k++) {
       const prev = beam.usedIntervals[k];
+      if (antiUlang) {
+        const jCand: JendelaSumber = {
+          videoId: cand.videoId, kunciSumber: cand.kunciSumber ?? null,
+          mulai: cand.startSec, durasi: cand.durationSec,
+          unitId: cand.unitId, sceneKey: cand.sceneKey ?? null,
+          dhash: cand.dhash ?? null, holdGroupId: cand.holdGroupId ?? null,
+        };
+        const jPrev: JendelaSumber = {
+          videoId: prev.videoId, kunciSumber: prev.kunciSumber ?? null,
+          mulai: prev.startSec, durasi: prev.endSec - prev.startSec,
+          unitId: prev.unitId, sceneKey: prev.sceneKey ?? null,
+          dhash: prev.dhash ?? null, holdGroupId: prev.holdGroupId ?? null,
+        };
+        const hasilBentrok = bentrokJendela(jCand, jPrev, {
+          bufferCelahDetik: safetyBufferSec,
+        });
+        if (hasilBentrok.bentrok) {
+          collides = true;
+          if (k === lastIdx) adjacentDup = true;
+        }
+        overlapAmount += hasilBentrok.overlapDetik;
+        if (Number.isFinite(hasilBentrok.celahDetik) && hasilBentrok.celahDetik >= 0) {
+          if (hasilBentrok.celahDetik < minTimeDist) minTimeDist = hasilBentrok.celahDetik;
+        }
+        continue;
+      }
       if (cand.videoId === prev.videoId) {
         const rawOv = Math.max(0, Math.min(candEnd, prev.endSec) - Math.max(cand.startSec, prev.startSec));
         overlapAmount += rawOv;
@@ -1422,6 +1531,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
 
   const unusableFallbackSlots: number[] = [];
   const pengenalanFallbackSlots: number[] = [];
+  const poolGateFallbackSlots: number[] = [];
 
   for (let i = 0; i < nSlots; i++) {
     const rawCands = scoredMatrix[i] || [];
@@ -1473,7 +1583,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     // ada kandidat lolos pengenalan (terbungkus/dibuka/reveal/kemasan
     // bermerek + merek cocok). Panduan visual eksplisit lain dihormati
     // lewat isSlotPengenalanProduk; kill-switch productIntroAktif=false.
-    const slotPengenalan =
+    const peranSlot = peranPerSlot[i];
+    const slotPengenalanLama =
       slotMeta.productIntroAktif !== false &&
       (slotMeta.slotPengenalanProduk ??
         isSlotPengenalanProduk({
@@ -1484,6 +1595,15 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           teks: slotMeta.narrationText,
           visualDirection: slotMeta.visualDirection,
         }));
+    // Gelombang 10: gerbang keras pengenalan hanya slot utama reveal.
+    // Lanjutan boleh detail curiosity/close-up/demo awal sesuai klausa.
+    const slotPengenalan = revealAktif
+      ? slotMeta.productIntroAktif !== false && peranSlot === 'pengenalan_utama'
+      : slotPengenalanLama;
+    const slotLanjutan =
+      revealAktif &&
+      slotMeta.productIntroAktif !== false &&
+      peranSlot === 'pengenalan_lanjutan';
     // Metadata lama (cache sebelum Gelombang 8) tanpa nilai pengenalan:
     // flag unboxing/reveal/keadaan pengenalan tetap bukti lolos, selama
     // bukan merek beda dan bukan produk dipakai/detail eksplisit.
@@ -1507,7 +1627,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       // jangan diam-diam lolos seolah shot unboxing/merek tersedia.
       pengenalanFallbackSlots.push(i);
     }
-    const allMatrixCands = adaPengenalanLolos
+    let allMatrixCands = adaPengenalanLolos
       ? pengenalanLolosPool
       : hardGatePassingBukti.length > 0
         ? hardGatePassingBukti
@@ -1522,6 +1642,30 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           : nonUnusableOnly.length > 0
             ? nonUnusableOnly
             : rawCands;
+    // Gelombang 10 gerbang bertingkat slot utama: full unboxing
+    // sequence + merek cocok bila ada; bila tidak, full sequence;
+    // bila tidak ada keduanya, pool pengenalan biasa + flag fallback.
+    if (revealAktif && peranSlot === 'pengenalan_utama' && adaPengenalanLolos) {
+      const fullPool = pengenalanLolosPool.filter((c) => kandidatFull(c));
+      const fullBermerekPool = fullPool.filter(
+        (c) => c.merekStatus === 'cocok' || !slotMeta.merekDisebut
+      );
+      if (fullBermerekPool.length > 0) allMatrixCands = fullBermerekPool;
+      else if (fullPool.length > 0) allMatrixCands = fullPool;
+    }
+    // Reservasi: satu-satunya full sequence tidak boleh dihabiskan
+    // slot lanjutan / slot sebelum utama selama ada kandidat lain.
+    const indeksUtama = peranPerSlot.indexOf('pengenalan_utama');
+    if (
+      revealAktif &&
+      indeksUtama >= 0 &&
+      peranSlot !== 'pengenalan_utama' &&
+      !adaSurplusFull &&
+      (slotLanjutan || i < indeksUtama)
+    ) {
+      const tanpaFull = allMatrixCands.filter((c) => !kandidatFull(c));
+      if (tanpaFull.length > 0) allMatrixCands = tanpaFull;
+    }
     // Honest shortage policy: NEVER silently hide a missing-class or contradictory slot.
     // Flag it in unusableFallbackSlots whenever no contract-valid candidate exists.
     // Slot anchor ketat tanpa satu pun kandidat lolos syarat keras dinyatakan gap,
@@ -1594,34 +1738,56 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         if (!cleanEntries.includes(e)) cleanEntries.push(e);
       }
 
-      const branchPool: Array<{ cand: T; candIdx: number; emergency: boolean; overlapAmount: number }> =
+      // Gelombang 10: pool bersih kosong -> lebarkan pool turunkan
+      // gate satu tingkat SEBELUM memakai ulang adegan. Shot
+      // kedua-terbaik yang berbeda + flag fallback lebih baik
+      // daripada adegan berulang.
+      let branchPool: Array<{ cand: T; candIdx: number; emergency: boolean; overlapAmount: number; poolGate: boolean }> =
         cleanEntries.length > 0
-          ? cleanEntries.map((e) => ({ ...e, emergency: false, overlapAmount: 0 }))
-          : allMatrixCands
-              .filter((cand) => !bannedUnits.has(cand.unitId))
-              .map((cand) => {
-                const col = checkCollision(cand, beam);
-                return { cand, candIdx: rawCands.indexOf(cand), col };
-              })
-              .sort((a, b) => {
-                if (a.col.adjacentDup !== b.col.adjacentDup) return a.col.adjacentDup ? 1 : -1;
-                if (Math.abs(a.col.overlapAmount - b.col.overlapAmount) > 0.12) {
-                  return a.col.overlapAmount - b.col.overlapAmount;
-                }
-                const aUse = beam.usedUnits.get(a.cand.unitId) || 0;
-                const bUse = beam.usedUnits.get(b.cand.unitId) || 0;
-                if (aUse !== bUse) return aUse - bUse;
-                return b.cand.score - a.cand.score;
-              })
-              .slice(0, Math.min(topBranch, allMatrixCands.length))
-              .map((e) => ({
-                cand: e.cand,
-                candIdx: e.candIdx,
-                emergency: true,
-                overlapAmount: e.col.overlapAmount,
-              }));
+          ? cleanEntries.map((e) => ({ ...e, emergency: false, overlapAmount: 0, poolGate: false }))
+          : [];
+      if (branchPool.length === 0 && antiUlang && !slotMeta.callbackEksplisit) {
+        const lebarPool = [...nonUnusableOnly, ...rawCands.filter((c) => !c.isUnusable && !c.sceneForbidden)]
+          .filter((cand, idx, arr) => arr.indexOf(cand) === idx && !bannedUnits.has(cand.unitId));
+        const bersihLebar = lebarPool
+          .filter((cand) => !checkCollision(cand, beam).collides)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, topBranch);
+        if (bersihLebar.length > 0) {
+          if (!poolGateFallbackSlots.includes(i)) poolGateFallbackSlots.push(i);
+          branchPool = bersihLebar.map((cand) => ({
+            cand, candIdx: rawCands.indexOf(cand), emergency: false, overlapAmount: 0, poolGate: true,
+          }));
+        }
+      }
+      if (branchPool.length === 0) {
+        branchPool = allMatrixCands
+          .filter((cand) => !bannedUnits.has(cand.unitId))
+          .map((cand) => {
+            const col = checkCollision(cand, beam);
+            return { cand, candIdx: rawCands.indexOf(cand), col };
+          })
+          .sort((a, b) => {
+            if (a.col.adjacentDup !== b.col.adjacentDup) return a.col.adjacentDup ? 1 : -1;
+            if (Math.abs(a.col.overlapAmount - b.col.overlapAmount) > 0.12) {
+              return a.col.overlapAmount - b.col.overlapAmount;
+            }
+            const aUse = beam.usedUnits.get(a.cand.unitId) || 0;
+            const bUse = beam.usedUnits.get(b.cand.unitId) || 0;
+            if (aUse !== bUse) return aUse - bUse;
+            return b.cand.score - a.cand.score;
+          })
+          .slice(0, Math.min(topBranch, allMatrixCands.length))
+          .map((e) => ({
+            cand: e.cand,
+            candIdx: e.candIdx,
+            emergency: true,
+            overlapAmount: e.col.overlapAmount,
+            poolGate: false,
+          }));
+      }
 
-      for (const { cand, candIdx, emergency, overlapAmount } of branchPool) {
+      for (const { cand, candIdx, emergency, overlapAmount, poolGate } of branchPool) {
         const useCnt = beam.usedUnits.get(cand.unitId) || 0;
         let adj = cand.score;
         const candEnd = cand.startSec + cand.durationSec;
@@ -1691,6 +1857,26 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         } else if (cand.merekStatus === 'beda' && slotMeta.productIntroAktif !== false) {
           adj -= 0.6;
         }
+        // Gelombang 10: bonus full+merek HANYA slot utama; full di
+        // bukan-utama dihukum besar selama utama belum terpenuhi.
+        if (revealAktif && slotMeta.productIntroAktif !== false && kandidatFull(cand)) {
+          if (peranSlot === 'pengenalan_utama') {
+            adj += cand.merekStatus === 'cocok' ? 1.7 : 1.05;
+          } else if (!beam.utamaFullTerpenuhi && !adaSurplusFull) {
+            adj -= 2.6;
+          } else if (peranSlot === 'pengenalan_lanjutan') {
+            adj -= 0.7;
+          } else {
+            adj -= 0.45;
+          }
+        }
+        if (slotLanjutan) {
+          // Lanjutan menyesuaikan klausa: pengenalan tetap dihargai,
+          // detail/demo awal tidak dihukum seperti slot utama.
+          if (skorPengenalan != null) adj += skorPengenalan * 0.35;
+          if (cand.merekStatus === 'beda') adj -= 1.2;
+        }
+        if (poolGate) adj -= 0.35;
         // Kesinambungan kemasan slot pengenalan -> slot berikut: warna/
         // varian yang eksplisit beda dari kemasan yang diperkenalkan kena
         // penalti/kontradiksi (di atas konsistensi varian mapan biasa).
@@ -1714,7 +1900,11 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
 
         if (emergency) {
           const col = checkCollision(cand, beam);
-          const ovPen = overlapAmount > 0.08 ? (strictNoReuse ? 0.95 : 0.65) : 0.15;
+          // Penalti emergency jauh di atas bonus pengenalan mana pun:
+          // beam emergency tidak boleh menang atas beam bersih.
+          const ovPen = antiUlang
+            ? strictNoReuse ? 3.2 : 2.4
+            : overlapAmount > 0.08 ? (strictNoReuse ? 0.95 : 0.65) : 0.15;
           adj -= ovPen * Math.max(1, useCnt);
           if (col.adjacentDup) adj -= 0.72;
           if (Number.isFinite(col.nearTimeDist) && col.nearTimeDist > 0) {
@@ -1749,8 +1939,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           if (cand.isScrollStopper || cand.unitPillar === 'hook') adj += 0.16;
         } else if (slotMeta.pillar === 'solusi_produk') {
           const unboxRankCur = unboxingStageOrderRank(cand.unboxingStage);
-          if (unboxRankCur > 0 || cand.isUnboxingReveal) adj += 0.18;
-          if (cand.isBrandHero) adj += 0.16;
+          if ((unboxRankCur > 0 || cand.isUnboxingReveal) && peranSlot !== 'bukan_pengenalan') adj += 0.18;
+          if (cand.isBrandHero && peranSlot === 'pengenalan_utama') adj += 0.16;
         } else if (slotMeta.pillar === 'penjelasan_produk') {
           if (cand.isMacroDetail || (slotMeta.preferDetail && cand.shotType === 'close-up')) {
             adj += 0.16;
@@ -1909,6 +2099,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
               endSec: candEnd,
               unitId: cand.unitId,
               dhash: cand.dhash,
+              sceneKey: cand.sceneKey ?? null,
+              kunciSumber: cand.kunciSumber ?? null,
+              holdGroupId: cand.holdGroupId ?? null,
             },
           ],
           lastEndByVideo: nextLastEndByVideo,
@@ -1926,6 +2119,15 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           recentBins: [...beam.recentBins, cand.binKey].slice(-3),
           varianMapan: varianEval.varianMapanBerikutnya,
           maxAnchorRank: Math.max(beam.maxAnchorRank, anchorRank),
+          bentrokCount: beam.bentrokCount + (emergency ? 1 : 0),
+          utamaFullTerpenuhi:
+            beam.utamaFullTerpenuhi ||
+            (peranSlot === 'pengenalan_utama' &&
+              kandidatFull(cand) &&
+              (cand.merekStatus === 'cocok' || !slotMeta.merekDisebut)),
+          utamaTerpenuhi:
+            beam.utamaTerpenuhi ||
+            (peranSlot === 'pengenalan_utama' && cand.pengenalanLolos === true),
           kemasanPengenalan: slotPengenalan
             ? {
                 keadaan_produk: cand.keadaanProduk || null,
@@ -1940,8 +2142,20 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       }
     }
 
-    nextBeams.sort((a, b) => b.score - a.score);
-    beams = nextBeams.slice(0, beamWidth);
+    // Gelombang 10 emergency global: ada beam bersih -> branch
+    // emergency beam lain dibuang, berapa pun skornya. strictNoReuse
+    // adalah larangan keras branch bertabrakan selama ada yang bersih.
+    let kandidatBeam = nextBeams;
+    if (antiUlang && kandidatBeam.length > 0) {
+      const minBentrok = Math.min(...kandidatBeam.map((b) => b.bentrokCount));
+      if (minBentrok === 0) {
+        kandidatBeam = kandidatBeam.filter((b) => b.bentrokCount === 0);
+      } else if (strictNoReuse) {
+        kandidatBeam = kandidatBeam.filter((b) => b.bentrokCount === minBentrok);
+      }
+    }
+    kandidatBeam.sort((a, b) => b.score - a.score);
+    beams = kandidatBeam.slice(0, beamWidth);
   }
 
   const bestBeam = beams[0];
@@ -1969,7 +2183,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         ),
       0
     );
-    const overlapReuse = ovSec > 0.2;
+    const overlapReuse = ovSec > 0.12;
     if (overlapReuse) {
       overlapReuseCount++;
     } else if (existingIntervals.length > 0) {
@@ -1989,12 +2203,33 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     };
   });
 
+  const adeganBerulangSlots = chosenPerSlot
+    .map((c, i) => (c.overlapReuse ? i : -1))
+    .filter((i) => i >= 0);
+  const revealUtamaFallbackSlots = revealAktif
+    ? peranPerSlot
+        .map((peran, i) => {
+          if (peran !== 'pengenalan_utama') return -1;
+          const cand = chosenPerSlot[i]?.candidate;
+          if (!cand) return i;
+          const lolosPenuh =
+            kandidatFull(cand) &&
+            (cand.merekStatus === 'cocok' || !slots[i].merekDisebut) &&
+            cand.pengenalanLolos !== false;
+          return lolosPenuh ? -1 : i;
+        })
+        .filter((i) => i >= 0)
+    : [];
   return {
     chosenPerSlot,
     overlapReuseCount,
     nonOverlappingSliceReuseCount,
     unusableFallbackSlots,
     pengenalanFallbackSlots,
+    pengenalanPeranPerSlot: peranPerSlot,
+    revealUtamaFallbackSlots,
+    poolGateFallbackSlots,
+    adeganBerulangSlots,
   };
 }
 

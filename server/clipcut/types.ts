@@ -116,7 +116,7 @@ export interface GagaswaraBlueprintSegment {
   audio_note?: string;
   pillar?: "hook" | "solusi_produk" | "penjelasan_produk" | "penutup";
   required_shot_type?: "wide" | "medium" | "close-up" | "action";
-  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal" | "full_unboxing_sequence";
   must_show_product?: boolean;
   target_emotion?: string;
   target_energy?: "low" | "medium" | "high";
@@ -669,7 +669,7 @@ export interface SlotRencana {
   unusable_fallback?: boolean;
   stt_confidence_high?: boolean;
   required_shot_type?: "wide" | "medium" | "close-up" | "action";
-  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal" | "full_unboxing_sequence";
   must_show_product?: boolean;
   target_duration_sec?: number | null;
   audio_note?: string | null;
