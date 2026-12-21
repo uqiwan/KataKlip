@@ -513,13 +513,17 @@ test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing and backfill exte
   assert.equal(rencana.slot[0].boomerang, true);
 });
 
-test("pilihKlipGlobalOptimal balances demo and detail clips across mixed-role footage", () => {
+test("Gelombang 4: slot Detail hanya dari footage dekat, slot lain hanya dari jauh", () => {
   const cfg = buatKonfigurasiDefault();
   const slots = Array.from({ length: 6 }, (_, i) => ({
     mulai: i * 2,
     akhir: (i + 1) * 2,
-    teks_asli: `Narasi produk bagian ${i + 1}`,
-    peran_alur: i === 0 ? "Hook" : i === 5 ? "CTA" : "Solusi",
+    teks_asli:
+      i === 2 || i === 3
+        ? "Lihat detail jahitan dan tekstur bahannya dari dekat"
+        : `Narasi produk bagian ${i + 1}`,
+    peran_alur: i === 0 ? "Hook" : i === 5 ? "CTA" : i === 2 || i === 3 ? "Detail" : "Solusi",
+    affiliate_pillar: i === 2 || i === 3 ? "penjelasan_produk" : undefined,
     fase_pacing: (i === 0 ? "opening" : i === 5 ? "closing" : "body") as "opening" | "body" | "closing",
     label_bukti: [],
   }));
@@ -556,9 +560,12 @@ test("pilihKlipGlobalOptimal balances demo and detail clips across mixed-role fo
     cfg,
     videoRoles: ["demo", "detail"],
   });
-  const demoCount = chosenPerSlot.filter((c) => c.video === 0).length;
-  const detailCount = chosenPerSlot.filter((c) => c.video === 1).length;
-  assert.ok(demoCount >= 2, `Expected at least 2 demo clips out of 6, got ${demoCount}`);
-  assert.ok(detailCount >= 2, `Expected at least 2 detail clips out of 6, got ${detailCount}`);
+  // Slot Detail (indeks 2,3) wajib dari footage dekat (video 1);
+  // slot lain wajib dari footage jauh/model (video 0). Tidak ada kuota campur.
+  assert.equal(chosenPerSlot[2].video, 1, "slot Detail harus dari footage dekat");
+  assert.equal(chosenPerSlot[3].video, 1, "slot Detail harus dari footage dekat");
+  for (const i of [0, 1, 4, 5]) {
+    assert.equal(chosenPerSlot[i].video, 0, `slot ${i} harus dari footage jauh`);
+  }
 });
 

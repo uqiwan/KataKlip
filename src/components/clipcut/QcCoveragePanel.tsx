@@ -22,6 +22,7 @@ import type { Rencana } from '../../types/clipcut';
 import {
   buildSlotAlignmentRows,
   summarizeQcCoverage,
+  summarizeQcVerifier,
   type QcCoverageTone,
 } from './qcCoverageView';
 
@@ -69,9 +70,13 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
     () => buildSlotAlignmentRows(rencana?.slot),
     [rencana?.slot]
   );
+  const verifier = useMemo(
+    () => summarizeQcVerifier(rencana?.ringkasan?.qc_verifier_slot),
+    [rencana?.ringkasan?.qc_verifier_slot]
+  );
   const [expanded, setExpanded] = useState(defaultExpanded);
 
-  if (!summary && slotRows.length === 0) return null;
+  if (!summary && slotRows.length === 0 && !verifier) return null;
 
   const countsText = summary
     ? [
@@ -136,6 +141,16 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
             pada rencana ini.
           </p>
         )}
+        {verifier && verifier.slotTakYakin.length > 0 && (
+          <p className="text-amber-200/90 leading-relaxed">
+            Verifier tak yakin pada{' '}
+            {verifier.slotTakYakin.map((s) => s.slotLabel).join(', ')} (
+            {verifier.slotTakYakin
+              .map((s) => s.statusLabel.toLowerCase())
+              .join(', ')}
+            ) — periksa/tukar klip slot tersebut.
+          </p>
+        )}
         <p className="text-zinc-500">QC tidak memblokir render — Anda tetap bisa lanjut.</p>
       </div>
 
@@ -164,6 +179,9 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                     </span>
                   </div>
                   {seg.pesan && <p className="text-zinc-300 leading-relaxed">{seg.pesan}</p>}
+                  {seg.takYakinLabel && (
+                    <p className="text-amber-200/90 font-bold">{seg.takYakinLabel}</p>
+                  )}
                   {seg.shotDisarankan && (
                     <p className="text-amber-200/90 leading-relaxed">
                       <span className="font-bold">Shot disarankan:</span> {seg.shotDisarankan}
@@ -188,6 +206,52 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
             </p>
           )}
 
+          {verifier && (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-zinc-200">
+                <span>Verifier vision per slot</span>
+                <span
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold ${TONE_BADGE[verifier.tone]}`}
+                >
+                  <ToneIcon tone={verifier.tone} />
+                  {verifier.statusLabel}
+                  {verifier.mode === 'selective' ? ' · selektif' : ''}
+                </span>
+              </div>
+              <p className="text-zinc-300 leading-relaxed">{verifier.ringkasan}</p>
+              {verifier.slotTakYakin.length > 0 ? (
+                <div className="space-y-1.5">
+                  {verifier.slotTakYakin.map((slot) => (
+                    <div
+                      key={slot.slotIndex}
+                      className="rounded-lg bg-black/25 border border-white/10 px-2.5 py-2 space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white">{slot.slotLabel}</span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-extrabold shrink-0 ${TONE_TEXT[slot.tone]}`}
+                        >
+                          <ToneIcon tone={slot.tone} />
+                          Tak yakin · {slot.statusLabel}
+                          {slot.skor != null ? ` · ${Math.round(slot.skor)}` : ''}
+                        </span>
+                      </div>
+                      {(slot.masalah || slot.alasan) && (
+                        <p className="text-zinc-300 leading-relaxed">
+                          {slot.masalah || slot.alasan}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-emerald-200">
+                  Tidak ada slot tak yakin dari verifier.
+                </p>
+              )}
+            </div>
+          )}
+
           {slotRows.length > 0 && (
             <div className="space-y-1.5">
               <div className="font-bold text-zinc-200">Skor keselarasan per slot</div>
@@ -204,6 +268,17 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                         {row.alasan && (
                           <span className="block text-zinc-400 leading-snug mt-0.5">
                             {row.alasan}
+                          </span>
+                        )}
+                        {(row.verifierLabel || row.takYakin) && (
+                          <span
+                            className={`block leading-snug mt-0.5 font-bold ${
+                              row.takYakin ? 'text-amber-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {row.takYakin ? 'Tak yakin' : ''}
+                            {row.takYakin && row.verifierLabel ? ' · ' : ''}
+                            {row.verifierLabel || ''}
                           </span>
                         )}
                         {row.komponen.length > 0 && (

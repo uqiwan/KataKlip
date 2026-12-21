@@ -12,7 +12,703 @@
  * 4. Unified Pro Vision & Director Critique Prompt Builders
  */
 
-export const CURRENT_EDITORIAL_VISION_VERSION = 6;
+export const CURRENT_EDITORIAL_VISION_VERSION = 7;
+
+/**
+ * ─── Gelombang 4: representasi varian warna produk ───
+ *
+ * Vision wajib melaporkan `warna_dominan_produk` + `varian_label` per
+ * sub-event (lihat buildUnifiedLocalVisionPrompt). Helper murni di bawah
+ * menormalisasi warna bebas menjadi kunci varian kanonis, mengekstrak warna
+ * yang disebut narasi/panduan visual, dan menilai konsistensi varian antar
+ * slot. Planner/server/lokal cukup meneruskan `variantKey` (atau
+ * warnaDominanProduk/varianLabel mentah) ke kandidat kontrak/beam dan teks
+ * slot ke meta beam; gate + beam di file ini yang menegakkannya.
+ */
+
+/** Alias warna (Indonesia + Inggris) -> kunci kanonis. Urutan: frasa panjang dulu. */
+const WARNA_ALIAS: Array<[string, string]> = [
+  ['abu-abu', 'abu'],
+  ['abu abu', 'abu'],
+  ['biru dongker', 'navy'],
+  ['biru tua', 'navy'],
+  ['biru muda', 'biru_muda'],
+  ['merah muda', 'pink'],
+  ['merah marun', 'marun'],
+  ['hijau tosca', 'toska'],
+  ['hijau toska', 'toska'],
+  ['cokelat muda', 'krem'],
+  ['coklat muda', 'krem'],
+  ['broken white', 'putih'],
+  ['off white', 'putih'],
+  ['dusty pink', 'pink'],
+  ['sage green', 'hijau'],
+  ['navy', 'navy'],
+  ['dongker', 'navy'],
+  ['marun', 'marun'],
+  ['maroon', 'marun'],
+  ['toska', 'toska'],
+  ['tosca', 'toska'],
+  ['teal', 'toska'],
+  ['abu', 'abu'],
+  ['grey', 'abu'],
+  ['gray', 'abu'],
+  ['charcoal', 'abu'],
+  ['silver', 'silver'],
+  ['perak', 'silver'],
+  ['hitam', 'hitam'],
+  ['black', 'hitam'],
+  ['putih', 'putih'],
+  ['white', 'putih'],
+  ['merah', 'merah'],
+  ['red', 'merah'],
+  ['pink', 'pink'],
+  ['biru', 'biru'],
+  ['blue', 'biru'],
+  ['hijau', 'hijau'],
+  ['green', 'hijau'],
+  ['sage', 'hijau'],
+  ['olive', 'hijau'],
+  ['kuning', 'kuning'],
+  ['yellow', 'kuning'],
+  ['emas', 'emas'],
+  ['gold', 'emas'],
+  ['cokelat', 'cokelat'],
+  ['coklat', 'cokelat'],
+  ['brown', 'cokelat'],
+  ['krem', 'krem'],
+  ['cream', 'krem'],
+  ['beige', 'krem'],
+  ['khaki', 'khaki'],
+  ['ungu', 'ungu'],
+  ['purple', 'ungu'],
+  ['oranye', 'oranye'],
+  ['orange', 'oranye'],
+  ['jingga', 'oranye'],
+];
+
+/** Keluarga warna: penyebutan generik cocok dengan turunan spesifiknya. */
+const WARNA_KELUARGA: Record<string, string> = {
+  navy: 'biru',
+  biru_muda: 'biru',
+  marun: 'merah',
+  pink: 'merah',
+  toska: 'hijau',
+  krem: 'cokelat',
+  silver: 'abu',
+  emas: 'kuning',
+};
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Warna yang disebut eksplisit dalam teks (narasi VO / panduan visual),
+ * sebagai kunci kanonis unik urut kemunculan. Mis. "warna abu-abu ini"
+ * -> ["abu"], "pilihan navy dan hitam" -> ["navy", "hitam"].
+ */
+export function ekstrakWarnaDisebut(
+  teks?: string | string[] | null
+): string[] {
+  const blob = (Array.isArray(teks) ? teks.join(' ') : String(teks || ''))
+    .toLowerCase()
+    .replace(/[_/]+/g, ' ');
+  if (!blob.trim()) return [];
+  const found: Array<{ key: string; idx: number }> = [];
+  const claimed: Array<[number, number]> = [];
+  for (const [alias, key] of WARNA_ALIAS) {
+    const re = new RegExp(`\\b${escapeRegExp(alias)}\\b`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(blob)) !== null) {
+      const start = m.index;
+      const end = start + m[0].length;
+      // Frasa panjang yang sudah diklaim (abu-abu, biru dongker) tidak
+      // boleh dihitung ulang sebagai warna generik di dalamnya.
+      if (claimed.some(([a, b]) => start >= a && end <= b)) continue;
+      claimed.push([start, end]);
+      found.push({ key, idx: start });
+    }
+  }
+  found.sort((a, b) => a.idx - b.idx);
+  return Array.from(new Set(found.map((f) => f.key)));
+}
+
+/**
+ * Normalisasi label warna/varian bebas dari vision menjadi kunci varian.
+ * Label dikenal -> kunci kanonis; label tak dikenal tetap dipertahankan
+ * sebagai slug (varian_label bebas, mis. "mocha" -> "mocha") agar
+ * konsistensi antar slot tetap bisa dilacak. Kosong/multi -> null.
+ */
+export function normalisasiWarnaProduk(
+  raw?: string | null
+): string | null {
+  const text = String(raw || '').trim().toLowerCase();
+  if (!text || text === '-' || text === 'null' || text === 'tidak_ada') return null;
+  if (/^(multi|beragam|aneka|semua|pilihan)\b/.test(text)) return null;
+  const disebut = ekstrakWarnaDisebut(text);
+  if (disebut.length === 1) return disebut[0];
+  if (disebut.length > 1) return null; // showcase beberapa warna, bukan satu varian
+  const slug = text
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  return slug || null;
+}
+
+/** Dua kunci varian dianggap cocok bila sama atau satu keluarga generik. */
+export function warnaVarianCocok(
+  a?: string | null,
+  b?: string | null
+): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return WARNA_KELUARGA[a] === b || WARNA_KELUARGA[b] === a;
+}
+
+/**
+ * Kunci varian satu kandidat/sub-event dari field vision mentah.
+ * Showcase multi-varian (hasColorVariants tanpa warna dominan tunggal)
+ * mengembalikan null: ia tidak menetapkan varian dominan video.
+ */
+export function buatVariantKey(params: {
+  variantKey?: string | null;
+  warnaDominanProduk?: string | null;
+  warna_dominan_produk?: string | null;
+  varianLabel?: string | null;
+  varian_label?: string | null;
+  hasColorVariants?: boolean | null;
+}): string | null {
+  const langsung = normalisasiWarnaProduk(params.variantKey);
+  if (langsung) return langsung;
+  const dominan = normalisasiWarnaProduk(
+    params.warnaDominanProduk ?? params.warna_dominan_produk
+  );
+  if (dominan) return dominan;
+  return normalisasiWarnaProduk(params.varianLabel ?? params.varian_label);
+}
+
+/** Sub-event vision (skema v7): field warna dominan + label varian bebas. */
+export interface EditorialVisionSubEvent {
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
+  has_color_variants?: boolean | null;
+  [key: string]: unknown;
+}
+
+const VARIAN_LAIN_RE =
+  /\b(pilihan\s+(?:warna|varian)|beberapa\s+(?:warna|varian)|aneka\s+warna|macam\s+warna|warna\s+lain|varian\s+lain|ganti\s+warna|semua\s+warna|tersedia\s+(?:dalam|warna|varian)|color\s+options?|other\s+colou?rs?|showcase\s+(?:warna|varian)|deretan\s+(?:warna|varian))\b/i;
+
+/**
+ * True bila teks slot secara eksplisit mengizinkan varian/warna lain tampil
+ * (menyebut >=2 warna, atau frasa pilihan/beberapa warna/varian lain).
+ * Penyebutan satu warna spesifik BUKAN izin varian lain.
+ */
+export function teksMengizinkanVarianLain(
+  teks?: string | string[] | null
+): boolean {
+  const blob = Array.isArray(teks) ? teks.join(' ') : String(teks || '');
+  if (!blob.trim()) return false;
+  if (ekstrakWarnaDisebut(blob).length >= 2) return true;
+  return VARIAN_LAIN_RE.test(blob);
+}
+
+export interface PenaltiVarianResult {
+  /** Delta skor beam/kandidat (negatif = penalti keras, 0 = netral, kecil positif = konsisten). */
+  delta: number;
+  /** True bila warna kandidat bertentangan dengan warna yang disebut narasi/panduan. */
+  hardContradiction: boolean;
+  alasan: string | null;
+  /** Varian dominan mapan setelah slot ini (untuk BeamState / slot berikutnya). */
+  varianMapanBerikutnya: string | null;
+  warnaDisebut: string[];
+  variantKeyKandidat: string | null;
+}
+
+/**
+ * Penilaian konsistensi varian satu kandidat terhadap (a) warna yang
+ * disebut narasi/panduan slot dan (b) varian dominan yang sudah mapan dari
+ * slot sebelumnya. Murni; dipakai beam di file ini dan bisa dipakai
+ * planner/server untuk skor kandidat per slot.
+ *
+ * Aturan:
+ * - Narasi/panduan menyebut warna tertentu + kandidat warna lain yang
+ *   diketahui -> hardContradiction (kecuali showcase varian di CTA).
+ * - Varian mapan ada + kandidat varian berbeda -> penalti keras, kecuali
+ *   slot CTA showcase (hasColorVariants) atau teks menyebut varian/warna
+ *   lain.
+ * - Kandidat tanpa warna diketahui tidak dihukum dan tidak mengubah
+ *   varian mapan (ketidakpastian ditangani QC/verifier, bukan gate).
+ */
+export function penaltiVarianKonsistensi(params: {
+  varianMapan?: string | null;
+  variantKeyKandidat?: string | null;
+  warnaDominanProduk?: string | null;
+  varianLabel?: string | null;
+  hasColorVariants?: boolean | null;
+  /** Anchor slot: HOOK | SOLUSI_PRODUK | DETAIL_PRODUK | CTA | PENDUKUNG. */
+  anchorType?: string | null;
+  pillar?: string | null;
+  /** Narasi VO + panduan visual slot (satu string atau daftar). */
+  teksSlot?: string | string[] | null;
+  warnaDisebut?: string[] | null;
+  izinkanVarianLain?: boolean | null;
+}): PenaltiVarianResult {
+  const variantKeyKandidat = buatVariantKey({
+    variantKey: params.variantKeyKandidat,
+    warnaDominanProduk: params.warnaDominanProduk,
+    varianLabel: params.varianLabel,
+    hasColorVariants: params.hasColorVariants,
+  });
+  const warnaDisebut =
+    params.warnaDisebut && params.warnaDisebut.length > 0
+      ? Array.from(
+          new Set(
+            params.warnaDisebut
+              .map((w) => normalisasiWarnaProduk(w))
+              .filter(Boolean) as string[]
+          )
+        )
+      : ekstrakWarnaDisebut(params.teksSlot);
+  const varianMapan = normalisasiWarnaProduk(params.varianMapan);
+  const isCta =
+    String(params.anchorType || '').toUpperCase() === 'CTA' ||
+    String(params.pillar || '').toLowerCase() === 'penutup';
+  const showcaseCta = isCta && Boolean(params.hasColorVariants);
+  const izinkanLain =
+    Boolean(params.izinkanVarianLain) ||
+    teksMengizinkanVarianLain(params.teksSlot);
+
+  // (a) Warna disebut eksplisit: kandidat warna lain adalah kontradiksi keras.
+  if (
+    warnaDisebut.length > 0 &&
+    variantKeyKandidat &&
+    !showcaseCta &&
+    !warnaDisebut.some((w) => warnaVarianCocok(w, variantKeyKandidat))
+  ) {
+    return {
+      delta: -1.8,
+      hardContradiction: true,
+      alasan: `Warna produk kandidat (${variantKeyKandidat}) bertentangan dengan warna yang disebut narasi/panduan (${warnaDisebut.join(', ')}).`,
+      varianMapanBerikutnya: varianMapan,
+      warnaDisebut,
+      variantKeyKandidat,
+    };
+  }
+
+  if (!variantKeyKandidat || showcaseCta) {
+    return {
+      delta: 0,
+      hardContradiction: false,
+      alasan: showcaseCta
+        ? 'Showcase varian di CTA diizinkan tanpa mengganti varian dominan.'
+        : null,
+      varianMapanBerikutnya: varianMapan,
+      warnaDisebut,
+      variantKeyKandidat,
+    };
+  }
+
+  // Warna disebut dan cocok: tetapkan sebagai varian mapan.
+  if (warnaDisebut.some((w) => warnaVarianCocok(w, variantKeyKandidat))) {
+    return {
+      delta: 0.08,
+      hardContradiction: false,
+      alasan: `Warna kandidat (${variantKeyKandidat}) sesuai warna yang disebut narasi/panduan.`,
+      varianMapanBerikutnya: variantKeyKandidat,
+      warnaDisebut,
+      variantKeyKandidat,
+    };
+  }
+
+  // (b) Konsistensi terhadap varian mapan dari slot sebelumnya.
+  if (varianMapan && !warnaVarianCocok(varianMapan, variantKeyKandidat)) {
+    if (izinkanLain) {
+      return {
+        delta: 0,
+        hardContradiction: false,
+        alasan: 'Narasi/panduan menyebut varian/warna lain; peralihan varian diizinkan.',
+        varianMapanBerikutnya: variantKeyKandidat,
+        warnaDisebut,
+        variantKeyKandidat,
+      };
+    }
+    return {
+      delta: -1.4,
+      hardContradiction: false,
+      alasan: `Varian kandidat (${variantKeyKandidat}) beralih dari varian dominan yang sudah mapan (${varianMapan}) tanpa disebut narasi/panduan.`,
+      varianMapanBerikutnya: varianMapan,
+      warnaDisebut,
+      variantKeyKandidat,
+    };
+  }
+
+  return {
+    delta: varianMapan ? 0.06 : 0,
+    hardContradiction: false,
+    alasan: varianMapan
+      ? `Varian kandidat konsisten dengan varian dominan (${varianMapan}).`
+      : null,
+    varianMapanBerikutnya: variantKeyKandidat,
+    warnaDisebut,
+    variantKeyKandidat,
+  };
+}
+
+/**
+ * ─── Gelombang 4: panduan visual + teks VO benar-benar dinilai ───
+ *
+ * Token benda/bagian dan aksi yang disebut panduan visual tahap 4 dan
+ * narasi VO diturunkan menjadi required parts/actions turunan. Kandidat
+ * yang anti-match-nya menyebut isi slot, atau aksinya bertentangan dengan
+ * aksi yang disebut, adalah kontradiksi keras — ketajaman tidak menolong.
+ */
+
+const BAGIAN_LEKSIKON: Record<string, string[]> = {
+  jahitan: ['jahitan', 'jahit'],
+  kerah: ['kerah'],
+  kancing: ['kancing'],
+  resleting: ['resleting', 'ritsleting', 'zipper'],
+  saku: ['saku', 'kantong'],
+  lengan: ['lengan'],
+  manset: ['manset'],
+  kelim: ['kelim', 'hem'],
+  tekstur: ['tekstur', 'texture'],
+  bahan: ['bahan', 'material', 'kain', 'fabric'],
+  motif: ['motif', 'pola', 'corak'],
+  bordir: ['bordir', 'bordiran', 'sulam'],
+  sablon: ['sablon', 'printing'],
+  label: ['label', 'nametag', 'name tag'],
+  merek: ['merek', 'merk', 'logo', 'brand'],
+  kemasan: ['kemasan', 'packaging', 'kotak', 'box'],
+  segel: ['segel', 'seal'],
+  botol: ['botol'],
+  pipet: ['pipet', 'dropper'],
+  pompa: ['pompa', 'pump'],
+  sol: ['sol', 'outsole'],
+  tali: ['tali', 'strap'],
+  gesper: ['gesper', 'buckle'],
+  tumit: ['tumit'],
+  alas: ['alas', 'insole'],
+  pegangan: ['pegangan', 'handle', 'gagang'],
+  tombol: ['tombol', 'button'],
+  layar: ['layar', 'screen', 'display'],
+  baterai: ['baterai', 'battery'],
+  kabel: ['kabel'],
+  permukaan: ['permukaan'],
+  serat: ['serat'],
+  anyaman: ['anyaman', 'rajutan', 'rajut'],
+  bantalan: ['bantalan', 'busa', 'foam'],
+  lapisan: ['lapisan', 'layer'],
+  komponen: ['komponen'],
+  ukuran: ['ukuran', 'size'],
+};
+
+const AKSI_LEKSIKON: Record<string, string[]> = {
+  membuka: ['membuka', 'buka', 'unboxing', 'unbox', 'dibuka'],
+  menutup: ['menutup', 'ditutup'],
+  memakai: ['memakai', 'pakai', 'dipakai', 'menggunakan', 'digunakan', 'mengenakan', 'try on'],
+  melepas: ['melepas', 'melepaskan', 'lepas', 'dilepas'],
+  mengoles: ['mengoles', 'mengoleskan', 'oleskan', 'oles', 'dioles'],
+  menyemprot: ['menyemprot', 'semprot', 'spray'],
+  menetes: ['menetes', 'meneteskan', 'tetes'],
+  meregangkan: ['meregangkan', 'meregang', 'regang', 'menarik', 'tarik', 'ditarik', 'stretch'],
+  menekan: ['menekan', 'tekan', 'ditekan', 'memencet', 'pencet'],
+  menggosok: ['menggosok', 'gosok', 'mengusap', 'usap'],
+  mencuci: ['mencuci', 'cuci', 'dicuci'],
+  membilas: ['membilas', 'bilas'],
+  memasang: ['memasang', 'memasangkan', 'pasang', 'dipasang'],
+  mengancingkan: ['mengancingkan', 'kancingkan'],
+  melipat: ['melipat', 'lipat'],
+  menuang: ['menuang', 'tuang'],
+  mengaduk: ['mengaduk', 'aduk'],
+  memeras: ['memeras', 'peras'],
+  menyikat: ['menyikat', 'sikat'],
+  mengelap: ['mengelap', 'lap', 'menyeka', 'seka'],
+  mengeringkan: ['mengeringkan', 'keringkan'],
+  membasahi: ['membasahi', 'basahi'],
+  berjalan: ['berjalan', 'melangkah'],
+  berputar: ['berputar', 'memutar', 'putar'],
+  mengangkat: ['mengangkat', 'angkat'],
+  memegang: ['memegang', 'pegang'],
+  menggantung: ['menggantung', 'gantung'],
+  mengemas: ['mengemas', 'packing', 'membungkus', 'bungkus'],
+  mengikat: ['mengikat', 'ikat'],
+  menjahit: ['menjahit'],
+  mengukur: ['mengukur', 'ukur'],
+  memotong: ['memotong', 'potong'],
+  menempel: ['menempel', 'tempel', 'merekatkan', 'rekat'],
+  mengocok: ['mengocok', 'kocok', 'menggoyang', 'goyang'],
+};
+
+/** Pasangan aksi yang saling bertentangan bila slot menyebut salah satunya. */
+const AKSI_BERTENTANGAN: Record<string, string[]> = {
+  membuka: ['menutup', 'mengemas'],
+  menutup: ['membuka'],
+  memasang: ['melepas'],
+  memakai: ['melepas'],
+  mengancingkan: ['melepas'],
+  mengemas: ['membuka'],
+  menempel: ['melepas'],
+  mengikat: ['melepas'],
+  mengeringkan: ['membasahi'],
+  membasahi: ['mengeringkan'],
+};
+
+function normalisasiTeksToken(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\u00c0-\u024f]+/g, ' ')
+    .trim();
+}
+
+function teksMengandungAlias(blobNorm: string, alias: string): boolean {
+  if (!blobNorm) return false;
+  // Izinkan sufiks posesif -nya (jahitannya, bahannya, pipetnya).
+  const re = new RegExp(`\\b${escapeRegExp(alias)}(?:nya)?\\b`);
+  return re.test(blobNorm);
+}
+
+function ekstrakDariLeksikon(
+  teks: string,
+  leksikon: Record<string, string[]>
+): string[] {
+  const blob = normalisasiTeksToken(teks);
+  if (!blob) return [];
+  const out: string[] = [];
+  for (const [kanonis, aliases] of Object.entries(leksikon)) {
+    if (aliases.some((a) => teksMengandungAlias(blob, a))) out.push(kanonis);
+  }
+  return out;
+}
+
+export interface SyaratTurunanPanduanNarasi {
+  /** Explicit required_parts + bagian turunan panduan/VO (unik). */
+  requiredParts: string[];
+  /** Explicit required_actions + aksi turunan panduan/VO (unik). */
+  requiredActions: string[];
+  bagianTurunan: string[];
+  aksiTurunan: string[];
+  warnaDisebut: string[];
+}
+
+/**
+ * Menurunkan required parts/actions dari panduan visual tahap 4 + teks VO
+ * (dan required_visual_proof bila ada), digabung dengan syarat eksplisit
+ * kontrak. Murni; planner bisa memakainya untuk mengisi kontrak, dan
+ * evaluateContractVisualMatch/evaluateSlotHardRequirements memakainya
+ * langsung sehingga panduan/VO tidak lagi hanya disimpan.
+ */
+export function turunkanSyaratDariPanduanDanNarasi(params: {
+  visualDirection?: string | null;
+  narrationText?: string | null;
+  requiredVisualProof?: string | null;
+  required_parts?: string[] | null;
+  required_actions?: string[] | null;
+}): SyaratTurunanPanduanNarasi {
+  const teks = [
+    params.visualDirection || '',
+    params.narrationText || '',
+    params.requiredVisualProof || '',
+  ].join(' ');
+  const eksplisitParts = (params.required_parts || [])
+    .map((p) => normalisasiTeksToken(p))
+    .filter((p) => p.length >= 2);
+  const eksplisitActions = (params.required_actions || [])
+    .map((a) => normalisasiTeksToken(a))
+    .filter((a) => a.length >= 2);
+  // Bagian/aksi eksplisit yang sudah tercakup leksikon tidak diduplikasi
+  // sebagai turunan (mis. required 'tarik' vs turunan 'meregangkan').
+  const eksplisitPartKanonis = new Set(
+    eksplisitParts.flatMap((p) => ekstrakDariLeksikon(p, BAGIAN_LEKSIKON))
+  );
+  const eksplisitActionKanonis = new Set(
+    eksplisitActions.flatMap((a) => ekstrakDariLeksikon(a, AKSI_LEKSIKON))
+  );
+  const bagianTurunan = ekstrakDariLeksikon(teks, BAGIAN_LEKSIKON).filter(
+    (b) =>
+      !eksplisitPartKanonis.has(b) &&
+      !eksplisitParts.some((p) => p.split(' ').includes(b))
+  );
+  const aksiTurunan = ekstrakDariLeksikon(teks, AKSI_LEKSIKON).filter(
+    (a) =>
+      !eksplisitActionKanonis.has(a) &&
+      !eksplisitActions.some((x) => x.split(' ').includes(a))
+  );
+  return {
+    requiredParts: Array.from(new Set([...eksplisitParts, ...bagianTurunan])),
+    requiredActions: Array.from(
+      new Set([...eksplisitActions, ...aksiTurunan])
+    ),
+    bagianTurunan,
+    aksiTurunan,
+    warnaDisebut: ekstrakWarnaDisebut(teks),
+  };
+}
+
+const TOKEN_STOPWORD = new Set([
+  'yang', 'dan', 'ini', 'itu', 'dengan', 'untuk', 'dari', 'pada', 'produk',
+  'klip', 'visual', 'close', 'shot', 'model', 'terlihat', 'tampak', 'saat',
+  'ketika', 'atau', 'lebih', 'sangat', 'banget', 'bikin', 'buat', 'jadi',
+  'ada', 'tidak', 'bukan', 'jangan', 'sekarang', 'langsung', 'dalam',
+  'menampilkan', 'menunjukkan', 'memperlihatkan', 'detail', 'demo', 'hook',
+  'cta', 'broll', 'medium', 'wide', 'action', 'up', 'ke', 'di', 'nya',
+]);
+
+function stemTokenSederhana(token: string): string {
+  let t = token;
+  t = t.replace(/(nya|lah|kah)$/, '');
+  t = t.replace(/^(meng|meny|men|mem|me|di|ber|ter|pe)/, '');
+  t = t.replace(/(kan|an|i)$/, '');
+  return t.length >= 3 ? t : token;
+}
+
+function tokenKontenTeks(teks: string): Set<string> {
+  const out = new Set<string>();
+  for (const tok of normalisasiTeksToken(teks).split(' ')) {
+    if (tok.length < 4 || TOKEN_STOPWORD.has(tok)) continue;
+    out.add(tok);
+    out.add(stemTokenSederhana(tok));
+  }
+  return out;
+}
+
+export interface KontradiksiPanduanNarasi {
+  hardContradiction: boolean;
+  codes: string[];
+  alasan: string[];
+  warnaDisebut: string[];
+  variantKeyKandidat: string | null;
+  bagianTurunan: string[];
+  aksiTurunan: string[];
+  antiMatchHits: string[];
+  aksiBertentangan: string[];
+}
+
+/**
+ * Deteksi kontradiksi keras kandidat terhadap panduan visual + narasi VO:
+ * warna disebut vs warna kandidat, anti_match_tags yang menyebut isi slot,
+ * dan aksi kandidat yang berlawanan dengan aksi yang disebut slot.
+ * Murni; dipakai gate syarat keras dan evaluasi kontrak di file ini, dan
+ * bisa dipakai planner untuk mengisi hardContradiction kandidat beam.
+ */
+export function deteksiKontradiksiPanduanNarasi(
+  slot: {
+    visualDirection?: string | null;
+    narrationText?: string | null;
+    requiredVisualProof?: string | null;
+    required_parts?: string[] | null;
+    required_actions?: string[] | null;
+    anchorType?: string | null;
+    pillar?: string | null;
+  },
+  cand: {
+    variantKey?: string | null;
+    warnaDominanProduk?: string | null;
+    varianLabel?: string | null;
+    hasColorVariants?: boolean | null;
+    antiMatchTags?: string[] | null;
+    anti_match_tags?: string[] | null;
+    visibleParts?: string[] | null;
+    visibleObjects?: string[] | null;
+    visibleActions?: string[] | null;
+    visualTags?: string[] | null;
+    eventLabel?: string | null;
+    visualSummary?: string | null;
+  }
+): KontradiksiPanduanNarasi {
+  const turunan = turunkanSyaratDariPanduanDanNarasi(slot);
+  const teksSlot = [
+    slot.visualDirection || '',
+    slot.narrationText || '',
+    slot.requiredVisualProof || '',
+  ].join(' ');
+  const codes: string[] = [];
+  const alasan: string[] = [];
+
+  const varian = penaltiVarianKonsistensi({
+    variantKeyKandidat: cand.variantKey,
+    warnaDominanProduk: cand.warnaDominanProduk,
+    varianLabel: cand.varianLabel,
+    hasColorVariants: cand.hasColorVariants,
+    anchorType: slot.anchorType,
+    pillar: slot.pillar,
+    teksSlot,
+    warnaDisebut: turunan.warnaDisebut,
+  });
+  if (varian.hardContradiction) {
+    codes.push('warna_varian_bertentangan');
+    if (varian.alasan) alasan.push(varian.alasan);
+  }
+
+  // Anti-match: tag konteks yang salah dipasangkan dengan klip ini. Bila
+  // tag itu menyebut isi narasi/panduan slot, pasangan ini kontradiksi.
+  const slotTokens = tokenKontenTeks(teksSlot);
+  for (const b of turunan.requiredParts) slotTokens.add(b);
+  for (const a of turunan.requiredActions) slotTokens.add(a);
+  for (const w of turunan.warnaDisebut) slotTokens.add(w);
+  const antiTags = [...(cand.antiMatchTags || []), ...(cand.anti_match_tags || [])];
+  const antiMatchHits: string[] = [];
+  for (const rawTag of antiTags) {
+    const tagTokens = normalisasiTeksToken(String(rawTag || ''))
+      .split(' ')
+      .filter((t) => t.length >= 4 && !TOKEN_STOPWORD.has(t));
+    if (tagTokens.length === 0) continue;
+    const semuaCocok = tagTokens.every(
+      (t) => slotTokens.has(t) || slotTokens.has(stemTokenSederhana(t))
+    );
+    if (semuaCocok) antiMatchHits.push(String(rawTag).trim());
+  }
+  if (antiMatchHits.length > 0) {
+    codes.push('anti_match_bertentangan');
+    alasan.push(
+      `Klip ditandai anti-match untuk konteks "${antiMatchHits[0]}" yang justru dibahas narasi/panduan slot ini.`
+    );
+  }
+
+  // Aksi bertentangan: slot menyebut aksi X, kandidat melakukan lawan X
+  // (dan tidak melakukan X).
+  const teksKandidat = [
+    ...(cand.visibleActions || []),
+    ...(cand.visualTags || []),
+    cand.eventLabel || '',
+    cand.visualSummary || '',
+  ].join(' ');
+  const aksiKandidat = new Set(ekstrakDariLeksikon(teksKandidat, AKSI_LEKSIKON));
+  const aksiSlotKanonis = new Set([
+    ...turunan.aksiTurunan,
+    ...turunan.requiredActions.flatMap((a) =>
+      ekstrakDariLeksikon(a, AKSI_LEKSIKON)
+    ),
+  ]);
+  const aksiBertentangan: string[] = [];
+  for (const aksi of aksiSlotKanonis) {
+    if (aksiKandidat.has(aksi)) continue;
+    for (const lawan of AKSI_BERTENTANGAN[aksi] || []) {
+      if (aksiKandidat.has(lawan)) {
+        aksiBertentangan.push(`${lawan}≠${aksi}`);
+      }
+    }
+  }
+  if (aksiBertentangan.length > 0) {
+    codes.push('aksi_bertentangan');
+    alasan.push(
+      `Aksi klip bertentangan dengan aksi yang disebut narasi/panduan (${aksiBertentangan.join(', ')}).`
+    );
+  }
+
+  return {
+    hardContradiction: codes.length > 0,
+    codes,
+    alasan,
+    warnaDisebut: turunan.warnaDisebut,
+    variantKeyKandidat: varian.variantKeyKandidat,
+    bagianTurunan: turunan.bagianTurunan,
+    aksiTurunan: turunan.aksiTurunan,
+    antiMatchHits,
+    aksiBertentangan,
+  };
+}
 
 export type EmptyMomentType =
   | 'empty_background'
@@ -407,6 +1103,12 @@ export interface UnifiedBeamCandidate {
   isUnboxingReveal?: boolean;
   isProductInUse?: boolean;
   hasColorVariants?: boolean;
+  /** Kunci varian/warna dominan kandidat (lihat buatVariantKey). */
+  variantKey?: string | null;
+  /** Warna dominan produk mentah dari vision (warna_dominan_produk). */
+  warnaDominanProduk?: string | null;
+  /** Label varian bebas dari vision (varian_label). */
+  varianLabel?: string | null;
   isPackingHero?: boolean;
   unmatchedVisualGap?: boolean;
   hardContradiction?: boolean;
@@ -440,6 +1142,14 @@ export interface UnifiedBeamSlotMeta {
   anchorType?: FourAnchorType | string | null;
   /** true bila syarat keras anchor wajib ditegakkan sebagai gate (bukan bonus kecil). */
   hardGateStrict?: boolean;
+  /** Teks narasi VO slot: warna yang disebut menjadi syarat keras varian. */
+  narrationText?: string | null;
+  /** Panduan visual tahap 4 slot: warna/varian yang disebut dinilai beam. */
+  visualDirection?: string | null;
+  /** Warna disebut slot (bila planner sudah mengekstraknya). */
+  warnaDisebut?: string[] | null;
+  /** true bila slot eksplisit mengizinkan peralihan varian. */
+  izinkanVarianLain?: boolean | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -542,6 +1252,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     lastMotionDir: string | null;
     recentVideos: number[];
     recentBins: string[];
+    /** Varian/warna dominan yang sudah mapan dari slot sebelumnya. */
+    varianMapan: string | null;
   }
 
   let beams: BeamState[] = [
@@ -563,6 +1275,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       lastMotionDir: null,
       recentVideos: [],
       recentBins: [],
+      varianMapan: null,
     },
   ];
 
@@ -739,6 +1452,23 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         if (slotMeta.hardGateStrict && cand.hardGatePass === false) {
           adj -= 1.35;
         }
+        // Konsistensi varian warna: warna disebut narasi/panduan adalah
+        // syarat keras; peralihan varian setelah mapan kena penalti keras
+        // (kecuali showcase CTA / teks menyebut varian lain). Ketajaman
+        // kandidat tidak boleh menukar warna produk di tengah video.
+        const varianEval = penaltiVarianKonsistensi({
+          varianMapan: beam.varianMapan,
+          variantKeyKandidat: cand.variantKey,
+          warnaDominanProduk: cand.warnaDominanProduk,
+          varianLabel: cand.varianLabel,
+          hasColorVariants: cand.hasColorVariants,
+          anchorType: slotMeta.anchorType,
+          pillar: slotMeta.pillar,
+          teksSlot: [slotMeta.narrationText || '', slotMeta.visualDirection || ''],
+          warnaDisebut: slotMeta.warnaDisebut,
+          izinkanVarianLain: slotMeta.izinkanVarianLain,
+        });
+        adj += varianEval.delta;
 
         if (emergency) {
           const col = checkCollision(cand, beam);
@@ -949,6 +1679,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           lastMotionDir: cand.motionDirection ?? null,
           recentVideos: [...beam.recentVideos, cand.videoId].slice(-3),
           recentBins: [...beam.recentBins, cand.binKey].slice(-3),
+          varianMapan: varianEval.varianMapanBerikutnya,
         });
       }
     }
@@ -1046,6 +1777,8 @@ Evaluasi visual klip dan SETIAP rentang waktu kronologisnya secara ketat agar ZE
 - brand_visibility_score: angka 0.0-1.0 seberapa fokus & terbaca kemasan/label/merek (>=0.7 jika tampak jelas).
 - is_packaging_hero: boolean true jika menampakkan kemasan produk utuh, label, atau merek yang cocok untuk segmen SOLUSI / kenalin produk.
 - brand_focus_box: {x,y,w,h} rasio 0..1 kotak posisi label/kemasan/merek utama jika terlihat jelas, atau null.
+- warna_dominan_produk: warna dominan produk yang BENAR-BENAR terlihat di klip (mis. "abu-abu", "navy", "hitam", "krem"), atau "" jika produk tidak terlihat / beberapa warna tampil setara. Jangan menebak dari nama produk atau brief.
+- varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "navy", "ukuran L"), atau "" jika tidak diketahui.
 
 2. Daftar sub_events kronologis (2-6 event terpisah sesuai contact sheet):
 Setiap objek di array sub_events wajib berisi:
@@ -1078,7 +1811,9 @@ Setiap objek di array sub_events wajib berisi:
 - empty_moment_type ("none" | "empty_background" | "empty_transition" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked")
 - usable (WAJIB false untuk exit_winddown / model meninggalkan frame / mau matikan kamera / segmen transisi kosong / geser kamera / tanpa produk & tanpa aktivitas / blur / gelap!)
 - unusable_reason (string)
-- is_scroll_stopper, is_packaging_hero, is_unboxing_reveal, is_packing_hero, is_product_in_use, has_color_variants (boolean)
+- is_scroll_stopper, is_packaging_hero, is_unboxing_reveal, is_packing_hero, is_product_in_use, has_color_variants (boolean; has_color_variants HANYA true jika >=2 warna/varian produk terlihat bersamaan dalam event ini, bukan karena produk punya varian lain di luar frame)
+- warna_dominan_produk (string warna dominan produk yang terlihat dalam event ini, mis. "abu-abu" / "navy" / "hitam"; "" jika produk tidak terlihat atau beberapa warna tampil setara; jangan menebak dari nama produk)
+- varian_label (string label varian bebas yang terbaca/terlihat, mis. "abu muda" / "navy" / "ukuran L"; "" jika tidak diketahui)
 - brand_visibility_score (0..1), macro_detail_quality (0..1), scroll_stop_score (0..1)
 - visible_parts (daftar 0-6 bagian spesifik produk yang tampak jelas, mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"])
 - visible_text_ocr, visible_actions, visible_objects, visual_tags, anti_match_tags (array string)
@@ -2201,6 +2936,15 @@ export interface ContractMatchCandidate {
   unitPillar?: string | null;
   freezeRatio?: number | null;
   humanPresence?: string | null;
+  /** Kunci varian/warna dominan kandidat (lihat buatVariantKey). */
+  variantKey?: string | null;
+  /** Warna dominan produk mentah dari vision (warna_dominan_produk). */
+  warnaDominanProduk?: string | null;
+  /** Label varian bebas dari vision (varian_label). */
+  varianLabel?: string | null;
+  /** Tag konteks yang salah dipasangkan dengan klip ini (anti_match_tags). */
+  antiMatchTags?: string[] | null;
+  anti_match_tags?: string[] | null;
 }
 
 export interface ContractMatchResult {
@@ -2213,6 +2957,19 @@ export interface ContractMatchResult {
   gapHint: string | null;
   /** Hasil syarat keras anchor (gate menentukan untuk slot anchor ketat). */
   hardGate: HardGateResult;
+  /**
+   * True bila kandidat bertentangan keras dengan panduan/VO (warna disebut
+   * vs warna kandidat, anti-match, aksi berlawanan). Planner meneruskan
+   * ini ke hardContradiction kandidat beam.
+   */
+  hardContradiction?: boolean;
+  /** Kunci varian kandidat untuk diteruskan ke kandidat beam. */
+  variantKey?: string | null;
+  /** Warna yang disebut narasi/panduan slot. */
+  warnaDisebut?: string[];
+  /** Bagian/aksi turunan dari panduan visual + teks VO yang dinilai. */
+  bagianTurunan?: string[];
+  aksiTurunan?: string[];
 }
 
 function normalizeContractToken(raw: string): string {
@@ -2220,6 +2977,96 @@ function normalizeContractToken(raw: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9\u00c0-\u024f]+/g, ' ')
     .trim();
+}
+
+function candidateCorpus(cand: ContractMatchCandidate): string {
+  return [
+    ...(cand.visibleParts || []),
+    ...(cand.visibleObjects || []),
+    ...(cand.visibleActions || []),
+    ...(cand.visualTags || []),
+    cand.eventLabel || '',
+    cand.visualSummary || '',
+    cand.warnaDominanProduk || '',
+    cand.varianLabel || '',
+  ]
+    .map(normalizeContractToken)
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * Bagian wajib (eksplisit + turunan panduan/VO) yang terbukti pada
+ * kandidat: lewat korpus teks vision, alias leksikon, atau flag vision
+ * (merek/label terbaca, kemasan hero, pilihan warna).
+ */
+function matchRequiredParts(
+  required: string[],
+  cand: ContractMatchCandidate,
+  corpus: string
+): string[] {
+  const brandReadable =
+    Boolean(cand.isPackagingHero) ||
+    Number(cand.brandVisibilityScore ?? 0) >= 0.45 ||
+    (Array.isArray(cand.visibleTextOcr) && cand.visibleTextOcr.length > 0);
+  const out: string[] = [];
+  for (const raw of required) {
+    const part = normalizeContractToken(raw);
+    if (part.length < 2) continue;
+    const words = part.split(' ').filter((w) => w.length >= 3);
+    const aliases = BAGIAN_LEKSIKON[part] || [];
+    const flagHit =
+      ((part === 'merek' || part === 'label') && brandReadable) ||
+      (part === 'kemasan' && Boolean(cand.isPackagingHero)) ||
+      (part === 'ukuran' && Boolean(cand.hasColorVariants));
+    if (
+      flagHit ||
+      corpus.includes(part) ||
+      aliases.some((a) => teksMengandungAlias(corpus, a)) ||
+      (words.length > 0 && words.every((w) => corpus.includes(w)))
+    ) {
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+/**
+ * Aksi wajib (eksplisit + turunan panduan/VO) yang terbukti pada kandidat:
+ * lewat korpus teks vision, alias leksikon aksi, atau flag vision
+ * (produk dipakai, unboxing/reveal, packing hero).
+ */
+function matchRequiredActions(
+  required: string[],
+  cand: ContractMatchCandidate,
+  corpus: string
+): string[] {
+  const unboxStage = normalizeUnboxingStage(cand.unboxingStage);
+  const out: string[] = [];
+  for (const raw of required) {
+    const act = normalizeContractToken(raw);
+    if (act.length < 2) continue;
+    const kanonis = ekstrakDariLeksikon(act, AKSI_LEKSIKON);
+    const flagHit = kanonis.some(
+      (k) =>
+        (k === 'memakai' && Boolean(cand.isProductInUse)) ||
+        (k === 'membuka' &&
+          (unboxStage !== 'none' || Boolean(cand.isUnboxingReveal))) ||
+        (k === 'mengemas' && Boolean(cand.isPackingHero))
+    );
+    const words = act.split(' ').filter((w) => w.length >= 3);
+    if (
+      flagHit ||
+      corpus.includes(act) ||
+      kanonis.some((k) =>
+        (AKSI_LEKSIKON[k] || []).some((a) => teksMengandungAlias(corpus, a))
+      ) ||
+      (words.length > 0 && words.some((w) => corpus.includes(w)))
+    ) {
+      out.push(act);
+    }
+  }
+  return out;
 }
 
 /**
@@ -2248,6 +3095,36 @@ export function evaluateContractVisualMatch(
   const macroQ = Number(cand.macroDetailQuality ?? 0);
   const stopScore = Number(cand.scrollStopScore ?? (cand.isScrollStopper ? 0.82 : 0));
 
+  // Panduan visual tahap 4 + teks VO dinilai, bukan hanya disimpan: token
+  // benda/aksi darinya menjadi required parts/actions turunan, dan warna
+  // yang disebut menjadi syarat varian.
+  const turunan = turunkanSyaratDariPanduanDanNarasi({
+    visualDirection: contract.visualDirection,
+    narrationText: contract.narrationText,
+    requiredVisualProof: contract.required_visual_proof,
+    required_parts: contract.required_parts,
+    required_actions: contract.required_actions,
+  });
+  const kontradiksi = deteksiKontradiksiPanduanNarasi(
+    {
+      visualDirection: contract.visualDirection,
+      narrationText: contract.narrationText,
+      requiredVisualProof: contract.required_visual_proof,
+      required_parts: contract.required_parts,
+      required_actions: contract.required_actions,
+      anchorType: contract.anchorType,
+      pillar,
+    },
+    cand
+  );
+  const hasilEkstra = {
+    hardContradiction: kontradiksi.hardContradiction,
+    variantKey: kontradiksi.variantKeyKandidat,
+    warnaDisebut: kontradiksi.warnaDisebut,
+    bagianTurunan: turunan.bagianTurunan,
+    aksiTurunan: turunan.aksiTurunan,
+  };
+
   if (actPhase === 'exit_winddown') {
     return {
       score: -0.55,
@@ -2257,39 +3134,33 @@ export function evaluateContractVisualMatch(
       reason: 'Ditolak: model meninggalkan frame / mengakhiri aktivitas',
       gapHint: 'Butuh rekaman model masuk frame / aktif berinteraksi, bukan berjalan pergi.',
       hardGate,
+      ...hasilEkstra,
     };
   }
 
-  const candCorpus = [
-    ...(cand.visibleParts || []),
-    ...(cand.visibleObjects || []),
-    ...(cand.visibleActions || []),
-    ...(cand.visualTags || []),
-    cand.eventLabel || '',
-    cand.visualSummary || '',
-  ]
-    .map(normalizeContractToken)
-    .filter(Boolean)
-    .join(' ');
-
-  const reqParts = (contract.required_parts || []).map(normalizeContractToken).filter((w) => w.length >= 2);
-  const reqActions = (contract.required_actions || []).map(normalizeContractToken).filter((w) => w.length >= 2);
-  const matchedParts: string[] = [];
-
-  for (const part of reqParts) {
-    const words = part.split(' ').filter((w) => w.length >= 3);
-    if (candCorpus.includes(part) || (words.length > 0 && words.every((w) => candCorpus.includes(w)))) {
-      matchedParts.push(part);
-    }
-  }
-  const matchedActionList: string[] = [];
-  for (const act of reqActions) {
-    const words = act.split(' ').filter((w) => w.length >= 3);
-    if (candCorpus.includes(act) || (words.length > 0 && words.some((w) => candCorpus.includes(w)))) {
-      matchedActionList.push(act);
-    }
-  }
+  const candCorpus = candidateCorpus(cand);
+  const reqParts = turunan.requiredParts;
+  const reqActions = turunan.requiredActions;
+  const matchedParts = matchRequiredParts(reqParts, cand, candCorpus);
+  const matchedActionList = matchRequiredActions(reqActions, cand, candCorpus);
   const matchedActions = matchedActionList.length;
+
+  // Kontradiksi keras panduan/VO (warna lain, anti-match, aksi berlawanan):
+  // kalah berapa pun tajam/bergeraknya kandidat.
+  if (kontradiksi.hardContradiction) {
+    return {
+      score: -0.55,
+      meetsContract: false,
+      matchedParts,
+      matchedActions: matchedActionList,
+      hardGate,
+      ...hasilEkstra,
+      reason: kontradiksi.alasan[0] || 'Visual bertentangan dengan narasi/panduan visual.',
+      gapHint:
+        kontradiksi.alasan.join(' ') ||
+        'Butuh klip yang benar-benar memperlihatkan isi narasi dan panduan visual slot ini.',
+    };
+  }
 
   // Forbidden visual check
   const forbiddenHits = (contract.forbidden_visuals || [])
@@ -2302,6 +3173,8 @@ export function evaluateContractVisualMatch(
       matchedParts,
       matchedActions: matchedActionList,
       hardGate,
+      ...hasilEkstra,
+      hardContradiction: true,
       reason: `Kontradiksi kontrak (${forbiddenHits[0]})`,
       gapHint: contract.required_visual_proof
         ? `Visual terpilih bertentangan; butuh: ${contract.required_visual_proof}`
@@ -2389,8 +3262,13 @@ export function evaluateContractVisualMatch(
       (role === 'demo' || Boolean(cand.isProductInUse)) &&
       (matchedParts.length > 0 || matchedActions > 0 || macroQ >= 0.4 || Boolean(cand.isActionPeak));
 
+    const bagianGenerik = new Set(['bahan', 'permukaan', 'komponen']);
+    const reqSpesifik = reqParts.filter((part) => !bagianGenerik.has(part));
+    const matchedSpesifik = matchedParts.filter((part) =>
+      reqSpesifik.includes(part)
+    );
     if (reqParts.length > 0) {
-      if (matchedParts.length > 0) {
+      if (matchedSpesifik.length > 0 || (reqSpesifik.length === 0 && matchedParts.length > 0)) {
         const cov = Math.min(1, matchedParts.length / Math.max(1, reqParts.length));
         score += Number((0.28 + 0.18 * cov).toFixed(3));
         reason = `Menampilkan bagian spesifik: ${matchedParts.join(', ')}`;
@@ -2411,6 +3289,11 @@ export function evaluateContractVisualMatch(
 
     if (reqActions.length > 0 && matchedActions > 0) {
       score += 0.14;
+    } else if (reqActions.length > 0 && strict) {
+      score -= 0.1;
+      gapHint =
+        gapHint ||
+        `Aksi pembuktian yang disebut narasi/panduan (${reqActions.join(', ')}) belum terbukti pada klip ini.`;
     }
     if (contract.preferred_shot_scale && contract.preferred_shot_scale !== 'any') {
       if (shot === contract.preferred_shot_scale) {
@@ -2457,6 +3340,38 @@ export function evaluateContractVisualMatch(
     }
   }
 
+  // Kecocokan turunan panduan/VO di luar pilar detail (detail sudah
+  // menilainya lewat required parts/actions di atas): bagian/aksi yang
+  // disebut narasi/panduan dan terbukti memberi bonus; bila tidak satu pun
+  // terbukti, kandidat dihukum dan gap dinyatakan — panduan/VO tidak lagi
+  // sekadar disimpan di kontrak.
+  if (pillar !== 'penjelasan_produk') {
+    const turunanTotal = turunan.bagianTurunan.length + turunan.aksiTurunan.length;
+    const turunanCocok =
+      turunan.bagianTurunan.filter((b) => matchedParts.includes(b)).length +
+      turunan.aksiTurunan.filter((a) => matchedActionList.includes(a)).length;
+    if (turunanTotal > 0 && turunanCocok > 0) {
+      score += Math.min(0.16, 0.08 * turunanCocok);
+      reason = reason || 'Memperlihatkan bagian/aksi yang disebut narasi/panduan visual';
+    } else if (turunanTotal > 0 && strict) {
+      score -= 0.18;
+      gapHint =
+        gapHint ||
+        `Bagian/aksi yang disebut narasi/panduan (${[...turunan.bagianTurunan, ...turunan.aksiTurunan].join(', ')}) belum terbukti pada klip ini.`;
+    }
+  }
+  // Warna disebut dan cocok: bukti keselarasan varian yang eksplisit.
+  if (
+    turunan.warnaDisebut.length > 0 &&
+    kontradiksi.variantKeyKandidat &&
+    turunan.warnaDisebut.some((w) =>
+      warnaVarianCocok(w, kontradiksi.variantKeyKandidat)
+    )
+  ) {
+    score += 0.1;
+    reason = reason || `Warna produk sesuai narasi/panduan (${kontradiksi.variantKeyKandidat})`;
+  }
+
   // Syarat keras anchor adalah gate menentukan: kegagalan menekan skor ke
   // wilayah negatif dan membatalkan meetsContract, berapa pun tajam/bergeraknya.
   if (strict && !hardGate.pass) {
@@ -2476,6 +3391,7 @@ export function evaluateContractVisualMatch(
     matchedParts,
     matchedActions: matchedActionList,
     hardGate,
+    ...hasilEkstra,
     reason: reason || `Evaluasi kontrak ${pillar}`,
     gapHint: meetsContract ? null : gapHint,
   };
@@ -2626,6 +3542,12 @@ export interface HardGateResult {
   anchor: FourAnchorType;
   failures: HardGateFailure[];
   satisfied: string[];
+  /** True bila kegagalan berupa kontradiksi panduan/VO (warna/anti-match/aksi). */
+  hardContradiction?: boolean;
+  warnaDisebut?: string[];
+  variantKey?: string | null;
+  bagianTurunan?: string[];
+  aksiTurunan?: string[];
 }
 
 export function resolveContractAnchor(
@@ -2730,22 +3652,6 @@ export function buildSlotSemanticContract(params: {
   };
 }
 
-function matchRequiredTokens(required: string[], corpus: string): string[] {
-  const out: string[] = [];
-  for (const raw of required) {
-    const token = normalizeContractToken(raw);
-    if (token.length < 2) continue;
-    const words = token.split(' ').filter((w) => w.length >= 3);
-    if (
-      corpus.includes(token) ||
-      (words.length > 0 && words.every((w) => corpus.includes(w)))
-    ) {
-      out.push(token);
-    }
-  }
-  return out;
-}
-
 /** Shot spesifik yang perlu direkam untuk kontrak ini (pesan QC/gap). */
 export function buildSuggestedShotForContract(
   contract: VisualRequirementContract,
@@ -2795,19 +3701,30 @@ export function evaluateSlotHardRequirements(
   const macroQ = Number(cand.macroDetailQuality ?? 0);
   const stopScore = Number(cand.scrollStopScore ?? (cand.isScrollStopper ? 0.82 : 0));
   const sceneClass = String(cand.sceneClass || '').trim().toUpperCase();
-  const corpus = [
-    ...(cand.visibleParts || []),
-    ...(cand.visibleObjects || []),
-    ...(cand.visibleActions || []),
-    ...(cand.visualTags || []),
-    cand.eventLabel || '',
-    cand.visualSummary || '',
-  ]
-    .map(normalizeContractToken)
-    .filter(Boolean)
-    .join(' ');
-  const matchedParts = matchRequiredTokens(contract.required_parts || [], corpus);
-  const matchedActions = matchRequiredTokens(contract.required_actions || [], corpus);
+  const corpus = candidateCorpus(cand);
+  // Panduan visual + teks VO menurunkan required parts/actions tambahan;
+  // gate menilai keduanya, bukan hanya syarat eksplisit kontrak.
+  const turunan = turunkanSyaratDariPanduanDanNarasi({
+    visualDirection: contract.visualDirection,
+    narrationText: contract.narrationText,
+    requiredVisualProof: contract.required_visual_proof,
+    required_parts: contract.required_parts,
+    required_actions: contract.required_actions,
+  });
+  const kontradiksi = deteksiKontradiksiPanduanNarasi(
+    {
+      visualDirection: contract.visualDirection,
+      narrationText: contract.narrationText,
+      requiredVisualProof: contract.required_visual_proof,
+      required_parts: contract.required_parts,
+      required_actions: contract.required_actions,
+      anchorType: anchor,
+      pillar: contract.pillar,
+    },
+    cand
+  );
+  const matchedParts = matchRequiredParts(turunan.requiredParts, cand, corpus);
+  const matchedActions = matchRequiredActions(turunan.requiredActions, cand, corpus);
   const brandReadable =
     Boolean(cand.isPackagingHero) ||
     brandVis >= 0.45 ||
@@ -2833,6 +3750,23 @@ export function evaluateSlotHardRequirements(
       pesan,
       shot_disarankan: buildSuggestedShotForContract(contract),
     });
+
+  // Kontradiksi keras panduan/VO: warna disebut vs warna kandidat,
+  // anti-match yang menyebut isi slot, aksi berlawanan. Berlaku semua
+  // anchor (termasuk PENDUKUNG): klip yang bertentangan dengan narasi
+  // tidak boleh lolos hanya karena tajam.
+  kontradiksi.codes.forEach((code, i) => {
+    fail(code, kontradiksi.alasan[i] || 'Visual bertentangan dengan narasi/panduan visual.');
+  });
+  if (
+    turunan.warnaDisebut.length > 0 &&
+    kontradiksi.variantKeyKandidat &&
+    turunan.warnaDisebut.some((w) =>
+      warnaVarianCocok(w, kontradiksi.variantKeyKandidat)
+    )
+  ) {
+    satisfied.push(`warna sesuai narasi/panduan (${kontradiksi.variantKeyKandidat})`);
+  }
 
   // Syarat universal: tanpa frame kosong/transisi/setup kamera.
   const emptyType = normalizeEmptyMomentType(cand.emptyMomentType);
@@ -2956,14 +3890,25 @@ export function evaluateSlotHardRequirements(
           'detail_bukan_closeup',
           'Segmen Detail belum berupa close-up/macro jarak dekat bagian produk.'
         );
-      const requiredParts = (contract.required_parts || []).filter(Boolean);
-      if (requiredParts.length > 0) {
-        if (matchedParts.length > 0)
-          satisfied.push(`bagian spesifik terlihat: ${matchedParts.join(', ')}`);
+      const requiredParts = turunan.requiredParts;
+      // Bagian generik (bahan/permukaan/komponen) tidak boleh menutupi
+      // hilangnya bagian spesifik yang disebut narasi/panduan (jahitan).
+      const bagianGenerik = new Set(['bahan', 'permukaan', 'komponen']);
+      const requiredSpesifik = requiredParts.filter(
+        (part) => !bagianGenerik.has(part)
+      );
+      const partsUntukGate =
+        requiredSpesifik.length > 0 ? requiredSpesifik : requiredParts;
+      const matchedUntukGate = matchedParts.filter((part) =>
+        partsUntukGate.includes(part)
+      );
+      if (partsUntukGate.length > 0) {
+        if (matchedUntukGate.length > 0)
+          satisfied.push(`bagian spesifik terlihat: ${matchedUntukGate.join(', ')}`);
         else
           fail(
             'detail_bagian_tidak_terlihat',
-            `Bagian spesifik "${requiredParts.join(', ')}" yang dibahas narasi belum terlihat.`
+            `Bagian spesifik "${partsUntukGate.join(', ')}" yang dibahas narasi belum terlihat.`
           );
       } else if (
         (Array.isArray(cand.visibleParts) && cand.visibleParts.length > 0) ||
@@ -3021,7 +3966,18 @@ export function evaluateSlotHardRequirements(
     }
   }
 
-  return { pass: failures.length === 0, strict, anchor, failures, satisfied };
+  return {
+    pass: failures.length === 0,
+    strict,
+    anchor,
+    failures,
+    satisfied,
+    hardContradiction: kontradiksi.hardContradiction,
+    warnaDisebut: turunan.warnaDisebut,
+    variantKey: kontradiksi.variantKeyKandidat,
+    bagianTurunan: turunan.bagianTurunan,
+    aksiTurunan: turunan.aksiTurunan,
+  };
 }
 
 export interface SlotAlignmentAudit {
@@ -3264,7 +4220,19 @@ export interface CoverageQcSlotInput {
   chosenGatePass?: boolean | null;
   candidates: CoverageQcCandidateInput[];
   suggestedShot?: string | null;
+  /**
+   * Skor keselarasan klip terpilih 0..1 (nilai >1 dianggap persen).
+   * Di bawah 0,62 segmen minimal peringatan: QC tidak boleh bilang lolos
+   * untuk pilihan yang tak yakin.
+   */
+  chosenAlignment?: number | null;
+  /** Status verifier vision slot terpilih: cocok|ragu|tidak_cocok|tidak_dinilai|dilewati. */
+  verifierStatus?: string | null;
+  verifierSkor?: number | null;
 }
+
+/** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
+export const AMBANG_ALIGNMENT_QC = 0.62;
 
 export interface CoverageQcSegment {
   segment_key: string;
@@ -3277,6 +4245,11 @@ export interface CoverageQcSegment {
   kandidat_layak_berbeda: number;
   durasi_layak_detik: number;
   slot_terpilih_gagal_syarat: number[];
+  /** Slot terpilih dengan alignment < 0,62 (tak yakin). */
+  slot_alignment_rendah?: number[];
+  /** Slot terpilih yang verifier-nya ragu/tidak_cocok. */
+  slot_verifier_ragu?: number[];
+  alignment_terendah?: number | null;
   pesan: string;
   shot_disarankan: string | null;
 }
@@ -3344,19 +4317,62 @@ export function evaluateCoverageQc(
       .map((s) => s.slotIndex);
     const suggestedShot =
       group.map((s) => s.suggestedShot).find(Boolean) || null;
+    // Ketidakpastian pilihan terpilih: alignment rendah atau verifier
+    // ragu/tidak_cocok tidak boleh tampil sebagai lolos.
+    const alignmentOf = (s: CoverageQcSlotInput): number | null => {
+      const raw = s.chosenAlignment;
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+      return raw > 1 ? raw / 100 : raw;
+    };
+    const lowAlignment = group.filter((s) => {
+      const a = alignmentOf(s);
+      return a != null && a < AMBANG_ALIGNMENT_QC;
+    });
+    const veryLowAlignment = lowAlignment.filter(
+      (s) => (alignmentOf(s) ?? 1) < 0.45
+    );
+    const verifierDoubt = group.filter((s) =>
+      ['ragu', 'tidak_cocok'].includes(
+        String(s.verifierStatus || '').trim().toLowerCase()
+      )
+    );
+    const verifierMismatch = verifierDoubt.filter(
+      (s) => String(s.verifierStatus || '').trim().toLowerCase() === 'tidak_cocok'
+    );
+    const alignments = group
+      .map(alignmentOf)
+      .filter((a): a is number => a != null);
+    const alignmentTerendah =
+      alignments.length > 0 ? Math.min(...alignments) : null;
+    const uncertaintyText = [
+      ...lowAlignment.map(
+        (s) =>
+          `slot ${s.slotIndex + 1} alignment keselarasan rendah (${(alignmentOf(s) ?? 0).toFixed(2).replace('.', ',')} < 0,62)`
+      ),
+      ...verifierDoubt.map(
+        (s) =>
+          `slot ${s.slotIndex + 1} verifier ${String(s.verifierStatus).replace('_', ' ')}${typeof s.verifierSkor === 'number' ? ` (skor ${Math.round(s.verifierSkor)})` : ''}`
+      ),
+    ].join('; ');
 
     let status: CoverageQcStatus;
     let pesan: string;
     const coverageText = `kandidat layak berbeda ${eligibleDistinct}, durasi layak ${eligibleDur.toFixed(1)} dtk dari kebutuhan ${required.toFixed(1)} dtk`;
     if (eligibleDistinct === 0) {
       status = 'perlu_footage';
-      pesan = `${label}: tidak ada kandidat yang lolos syarat keras (${coverageText}). Perlu footage baru.`;
+      pesan = `${label}: tidak ada kandidat yang lolos syarat keras (${coverageText}). Perlu footage baru.${uncertaintyText ? ` Pilihan saat ini juga tak yakin: ${uncertaintyText}.` : ''}`;
     } else if (required > 0 && eligibleDur < required * 0.5) {
       status = 'perlu_footage';
-      pesan = `${label}: durasi kandidat layak jauh kurang (${coverageText}). Perlu footage tambahan.`;
+      pesan = `${label}: durasi kandidat layak jauh kurang (${coverageText}). Perlu footage tambahan.${uncertaintyText ? ` Pilihan saat ini juga tak yakin: ${uncertaintyText}.` : ''}`;
     } else if (failedChosen.length > 0) {
       status = 'perlu_swap';
-      pesan = `${label}: slot ${failedChosen.map((i) => i + 1).join(', ')} terpilih belum lolos syarat keras, tetapi ada kandidat layak lain (${coverageText}). Tukar klip slot tersebut.`;
+      pesan = `${label}: slot ${failedChosen.map((i) => i + 1).join(', ')} terpilih belum lolos syarat keras, tetapi ada kandidat layak lain (${coverageText}). Tukar klip slot tersebut.${uncertaintyText ? ` Selain itu ${uncertaintyText}.` : ''}`;
+    } else if (verifierMismatch.length > 0 || veryLowAlignment.length > 0) {
+      status = 'perlu_swap';
+      pesan = `${label}: pilihan klip tak yakin — ${uncertaintyText}. Periksa/tukar klip slot tersebut (${coverageText}).`;
+    } else if (lowAlignment.length > 0 || verifierDoubt.length > 0) {
+      status = 'peringatan';
+      pesan = `${label}: pilihan klip tak yakin — ${uncertaintyText}. Render bisa lanjut, tetapi pertimbangkan menukar klip slot tersebut (${coverageText}).`;
     } else if (
       (required > 0 && eligibleDur < required * 0.85) ||
       (eligibleDistinct < group.length && eligibleDur < required * 1.1)
@@ -3379,6 +4395,12 @@ export function evaluateCoverageQc(
       kandidat_layak_berbeda: eligibleDistinct,
       durasi_layak_detik: Number(eligibleDur.toFixed(3)),
       slot_terpilih_gagal_syarat: failedChosen,
+      slot_alignment_rendah: lowAlignment.map((s) => s.slotIndex),
+      slot_verifier_ragu: verifierDoubt.map((s) => s.slotIndex),
+      alignment_terendah:
+        alignmentTerendah == null
+          ? null
+          : Number(alignmentTerendah.toFixed(4)),
       pesan,
       shot_disarankan:
         status === 'perlu_footage' || status === 'perlu_swap'
@@ -3417,15 +4439,25 @@ export function evaluateCoverageQc(
                 segmen.length
         );
   const slotBermasalah = Array.from(
-    new Set(
-      segmen
+    new Set([
+      ...segmen
         .filter((s) => s.status === 'perlu_swap' || s.status === 'perlu_footage')
-        .flatMap((s) =>
-          s.slot_terpilih_gagal_syarat.length > 0
-            ? s.slot_terpilih_gagal_syarat
-            : s.slot_indices
-        )
-    )
+        .flatMap((s) => {
+          const spesifik = [
+            ...s.slot_terpilih_gagal_syarat,
+            ...(s.slot_alignment_rendah || []),
+            ...(s.slot_verifier_ragu || []),
+          ];
+          return spesifik.length > 0 ? spesifik : s.slot_indices;
+        }),
+      // Segmen peringatan karena tak yakin: slotnya tetap ditandai.
+      ...segmen
+        .filter((s) => s.status === 'peringatan')
+        .flatMap((s) => [
+          ...(s.slot_alignment_rendah || []),
+          ...(s.slot_verifier_ragu || []),
+        ]),
+    ])
   ).sort((a, b) => a - b);
   const pesan = segmen
     .filter((s) => s.status !== 'lolos')

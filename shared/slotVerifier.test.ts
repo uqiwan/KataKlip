@@ -9,7 +9,9 @@ import {
   buildSlotVerifierCacheKey,
   buildSlotVerifierPrompt,
   createMemorySlotVerifierCache,
+  nilaiKeraguanSlotVerifier,
   parseSlotVerifierResponse,
+  pilihSlotVerifierRagu,
   verifySlotsWithVision,
   type SlotVerifierSlotInput,
 } from './slotVerifier.ts';
@@ -114,7 +116,7 @@ test('verifier nonaktif: dilewati tanpa menyentuh frame/vision', async () => {
   assert.equal(report.statistik.panggilan_vision, 0);
 });
 
-test('verifier tanpa API key: cache miss dilewati tanpa panggilan', async () => {
+test('verifier tanpa API key: cache miss tidak_dinilai tanpa panggilan', async () => {
   let visionCalls = 0;
   const report = await verifySlotsWithVision({
     slots: [slotInput(0)],
@@ -128,7 +130,7 @@ test('verifier tanpa API key: cache miss dilewati tanpa panggilan', async () => 
     },
   });
   assert.equal(visionCalls, 0);
-  assert.equal(report.slot[0].status, 'dilewati');
+  assert.equal(report.slot[0].status, 'tidak_dinilai');
   assert.match(report.slot[0].alasan, /API key/);
 });
 
@@ -222,4 +224,171 @@ test('verifier hasil gagal tidak di-cache sehingga bisa dicoba lagi', async () =
   assert.equal(cache.size(), 0);
   assert.equal((await run()).slot[0].status, 'cocok');
   assert.equal(visionCalls, 2);
+});
+
+test('verifier selektif: kriteria ragu, slot yakin tidak dipilih, cap dihormati', () => {
+  const yakin = nilaiKeraguanSlotVerifier({
+    slotIndex: 0, chosenAlignment: 0.9, alignmentMargin: 0.2,
+    conceptHits: 3, variantKey: 'abu', establishedVariantKey: 'abu',
+  });
+  assert.equal(yakin.ragu, false);
+
+  const kriteria = [
+    nilaiKeraguanSlotVerifier({ slotIndex: 1, chosenAlignment: 0.61 }),
+    nilaiKeraguanSlotVerifier({ slotIndex: 2, alignmentMargin: 0.07 }),
+    nilaiKeraguanSlotVerifier({ slotIndex: 3, conceptHits: 0 }),
+    nilaiKeraguanSlotVerifier({
+      slotIndex: 4, variantKey: 'navy', establishedVariantKey: 'abu',
+    }),
+    nilaiKeraguanSlotVerifier({ slotIndex: 5, variantKey: null }),
+  ];
+  assert.deepEqual(
+    kriteria.map((k) => k.alasan[0]),
+    [
+      'alignment_rendah',
+      'margin_tipis',
+      'concept_hits_nol',
+      'varian_beralih',
+      'varian_tak_dikenal',
+    ]
+  );
+  // Sinyal tidak diisi tidak menghukum; produk tanpa varian bisa ditandai.
+  assert.equal(nilaiKeraguanSlotVerifier({ slotIndex: 6 }).ragu, false);
+  assert.equal(
+    nilaiKeraguanSlotVerifier({ slotIndex: 7, variantKey: null, variantKnown: true }).ragu,
+    false
+  );
+
+  const pilihan = pilihSlotVerifierRagu(
+    [
+      { slotIndex: 0, chosenAlignment: 0.95, alignmentMargin: 0.3, conceptHits: 2 },
+      { slotIndex: 1, chosenAlignment: 0.5 },
+      { slotIndex: 2, chosenAlignment: 0.4 },
+      { slotIndex: 3, conceptHits: 0 },
+    ],
+    2
+  );
+  assert.equal(pilihan.terpilih.length, 2, 'cap 2 dihormati');
+  assert.ok(!pilihan.terpilih.some((a) => a.slotIndex === 0));
+  assert.deepEqual(
+    pilihan.dilewatiYakin.map((a) => a.slotIndex),
+    [0]
+  );
+});
+
+test('verifier selektif: slot yakin tidak diverifikasi, slot ragu diverifikasi', async () => {
+  let frameCalls = 0;
+  let visionCalls = 0;
+  const yakin = {
+    ...slotInput(0),
+    chosenAlignment: 0.92, alignmentMargin: 0.25, conceptHits: 3,
+    variantKey: 'abu',
+  };
+  const ragu = {
+    ...slotInput(1),
+    chosenAlignment: 0.5, alignmentMargin: 0.2, conceptHits: 2,
+    variantKey: 'abu',
+  };
+  const report = await verifySlotsWithVision({
+    slots: [yakin, ragu],
+    enabled: true,
+    mode: 'selective',
+    hasApiKey: true,
+    cache: createMemorySlotVerifierCache(),
+    frameProvider: async () => {
+      frameCalls++;
+      return frameProvider();
+    },
+    callVision: async () => {
+      visionCalls++;
+      return { status: 'ragu', skor: 60, alasan: 'Kurang dekat' };
+    },
+  });
+  assert.equal(visionCalls, 1);
+  assert.equal(frameCalls, 1, 'frame slot yakin tidak diekstrak');
+  assert.equal(report.slot[0].status, 'dilewati');
+  assert.match(report.slot[0].alasan, /cukup yakin/);
+  assert.equal(report.slot[1].status, 'ragu');
+  assert.deepEqual(report.slot_dipilih, [1]);
+  assert.deepEqual(report.slot_dilewati_yakin, [0]);
+  assert.deepEqual(report.slot[1].alasan_keraguan, ['alignment_rendah']);
+});
+
+test('verifier selektif: cap membatasi panggilan dan tanpa API key tidak_dinilai nol panggilan', async () => {
+  let visionCalls = 0;
+  const slots = [0, 1, 2].map((i) => ({
+    ...slotInput(i),
+    chosenAlignment: 0.4 + i * 0.05,
+  }));
+  const capped = await verifySlotsWithVision({
+    slots,
+    enabled: true,
+    mode: 'selective',
+    maxSlots: 1,
+    hasApiKey: true,
+    cache: createMemorySlotVerifierCache(),
+    frameProvider,
+    callVision: async () => {
+      visionCalls++;
+      return { status: 'cocok', skor: 90 };
+    },
+  });
+  assert.equal(visionCalls, 1, 'cap 1 = satu panggilan vision');
+  assert.equal(capped.slot_dipilih?.length, 1);
+  assert.ok(
+    capped.slot.some((s) => /di luar cap/.test(s.alasan)),
+    'slot ragu di luar cap dinyatakan eksplisit'
+  );
+
+  let frameCalls = 0;
+  const noKey = await verifySlotsWithVision({
+    slots: [{ ...slotInput(0), chosenAlignment: 0.5 }],
+    enabled: true,
+    mode: 'selective',
+    hasApiKey: false,
+    cache: createMemorySlotVerifierCache(),
+    frameProvider: async () => {
+      frameCalls++;
+      return frameProvider();
+    },
+    callVision: async () => {
+      visionCalls++;
+      return { status: 'cocok', skor: 90 };
+    },
+  });
+  assert.equal(frameCalls, 0);
+  assert.equal(visionCalls, 1, 'tanpa API key tidak ada panggilan baru');
+  assert.equal(noKey.slot[0].status, 'tidak_dinilai');
+});
+
+test('verifier prompt memuat konteks varian slot tetangga', async () => {
+  const prompt = buildSlotVerifierPrompt({
+    ...slotInput(1),
+    variantKey: 'navy',
+    neighborVariants: [
+      { slotIndex: 0, variantKey: 'abu' },
+      { slotIndex: 2, variantKey: 'abu' },
+    ],
+  });
+  assert.match(prompt, /Varian\/warna dominan produk yang diharapkan.*navy/);
+  assert.match(prompt, /Konteks varian slot tetangga: slot 1=abu, slot 3=abu/);
+
+  // Konteks tetangga juga diisi otomatis dari variantKey slot sekitar.
+  let promptTertangkap = '';
+  await verifySlotsWithVision({
+    slots: [
+      { ...slotInput(0), variantKey: 'abu', chosenAlignment: 0.9 },
+      { ...slotInput(1), variantKey: 'navy', chosenAlignment: 0.5 },
+    ],
+    enabled: true,
+    mode: 'selective',
+    hasApiKey: true,
+    cache: createMemorySlotVerifierCache(),
+    frameProvider,
+    callVision: async ({ prompt: p }) => {
+      promptTertangkap = p;
+      return { status: 'ragu', skor: 55, alasan: 'Varian beralih' };
+    },
+  });
+  assert.match(promptTertangkap, /slot 1=abu/);
 });

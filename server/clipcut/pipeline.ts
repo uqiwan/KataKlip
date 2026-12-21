@@ -35,6 +35,7 @@ import {
   rapikanAudioVoOtomatis,
   ukurLoudnessEbur128,
   verifikasiTigaTitikKlip,
+  infoEncoderTerpilih,
 } from "./ffmpeg.ts";
 import { analisisNarasi, extractBlueprintIntent, type TranskripMeta } from "./narration.ts";
 import { hitungRencanaOverlay } from "./overlay.ts";
@@ -2280,7 +2281,9 @@ export function pilihKlipGlobalOptimal(params: {
   const hasUsableDetail = analyzedUnits.some(
     (u) => !u.is_unusable && videoRoles?.[u.video] === "detail"
   );
-  const enforceRoleQuota = hasDetailAndDemo && hasUsableDemo && hasUsableDetail && nSlots >= 2;
+  // Gelombang 4: kuota peran 40/58% dimatikan — ia memaksa pencampuran
+  // dekat+jauh. Kategori pasangan memakai filter jarak keras per slot.
+  const enforceRoleQuota = false;
   const targetRoleFloor = enforceRoleQuota ? Math.max(1, Math.floor(nSlots * 0.4)) : 0;
   const softRoleCap = enforceRoleQuota ? Math.max(1, Math.ceil(nSlots * 0.58)) : nSlots;
 
@@ -2317,10 +2320,28 @@ export function pilihKlipGlobalOptimal(params: {
         : usableUnits.length > 0
           ? usableUnits
           : analyzedUnits;
-    const eligible = candidateSource.filter(
+    const anchorSlot = resolveFourAnchorType({
+      slotIdx,
+      totalSlots: slots.length,
+      pillar: slotPillarCur,
+      peranAlur: slotInfo.peran_alur,
+      segmenNama: slotInfo.segmen_nama,
+      fasePacing: slotInfo.fase_pacing,
+      teks: String(slotInfo.teks_asli || ""),
+    });
+    // Pasangan dekat+jauh: slot Detail hanya dari footage dekat (detail),
+    // slot lain hanya dari footage jauh/model (demo).
+    const roleFiltered =
+      hasDetailAndDemo && hasUsableDemo && hasUsableDetail
+        ? candidateSource.filter(
+            (u) => videoRoles?.[u.video] === (anchorSlot === "DETAIL_PRODUK" ? "detail" : "demo")
+          )
+        : candidateSource;
+    const jarakSource = roleFiltered.length > 0 ? roleFiltered : candidateSource;
+    const eligible = jarakSource.filter(
       (u) => u.durasi * cfg.slowmo_maks >= butuh - 1e-6
     );
-    const pool = eligible.length ? eligible : candidateSource;
+    const pool = eligible.length ? eligible : jarakSource;
     const simRow = semanticSimMatrix?.[slotIdx];
     const priorSig = rerollSeed ? priorSlotMap.get(slotIdx) : undefined;
     const list = pool.map((u) => {
@@ -2519,6 +2540,8 @@ export function pilihKlipGlobalOptimal(params: {
       ).intent,
       anchorType: anchorCur,
       hardGateStrict: anchorCur !== "PENDUKUNG",
+      narrationText: String(s.teks_asli || ""),
+      visualDirection: String(s.arahan_visual || s.visual_cue || ""),
     };
   });
 
@@ -2550,6 +2573,9 @@ export function pilihKlipGlobalOptimal(params: {
         isUnboxingReveal: Boolean(unitObj?.is_unboxing_reveal),
         isProductInUse: Boolean(unitObj?.is_product_in_use),
         hasColorVariants: Boolean(unitObj?.has_color_variants),
+        variantKey: (unitObj as any)?.variant_key || null,
+        warnaDominanProduk: (unitObj as any)?.warna_dominan_produk || null,
+        varianLabel: (unitObj as any)?.varian_label || null,
         isPackingHero: Boolean(unitObj?.is_packing_hero),
         isBrandHero: Boolean(cand.is_packaging_hero || (cand.brand_visibility_score ?? 0) >= 0.6),
         isMacroDetail: Boolean((unitObj?.macro_detail_quality ?? 0) >= 0.55 || cand.jenis_bidikan === "close-up"),
@@ -4097,6 +4123,10 @@ async function jalankanPipelineInternal(params: {
       requiredDurationSec: Math.max(0, Number(slotInfo.akhir) - Number(slotInfo.mulai)),
       chosenKey: picked.unit != null ? `unit:${picked.unit}` : null,
       chosenGatePass: picked.hard_gate_pass ?? null,
+      chosenAlignment:
+        typeof picked.skor_keselarasan?.total === "number"
+          ? picked.skor_keselarasan.total
+          : null,
       candidates: (scoredMatrix[i] || []).map((c) => ({
         key: `unit:${c.unit}`,
         durationSec: unitDurById.get(c.unit) ?? c.panjang,
@@ -4126,8 +4156,9 @@ async function jalankanPipelineInternal(params: {
 
   // Verifier vision per slot (opsional, ter-cache, tidak memblokir):
   // menilai frame awal/tengah/akhir klip terpilih terhadap narasi +
-  // panduan visual tahap 4 + struktur slot. Default MATI; aktif hanya bila
-  // KATAKLIP_SLOT_VERIFIER=1. Hasil masuk metadata QC qc_verifier_slot;
+  // panduan visual tahap 4 + struktur slot. Default SELEKTIF hanya slot
+  // ragu (cap 4/video, ter-cache); KATAKLIP_SLOT_VERIFIER=0 mematikan,
+  // =all memverifikasi semua slot. Hasil masuk metadata QC qc_verifier_slot;
   // verifier tidak menukar klip dan kegagalannya tidak menggagalkan render.
   const tSlotVerifier0 = Date.now();
   const slotVerifierInputs: SlotVerifierSlotInput[] = slots.map((slotInfo: any, i: number) => {
@@ -4162,6 +4193,11 @@ async function jalankanPipelineInternal(params: {
       },
       requiredParts: slotInfo.visual_contract?.required_parts || [],
       requiredActions: slotInfo.visual_contract?.required_actions || [],
+      chosenAlignment:
+        typeof picked.skor_keselarasan?.total === "number"
+          ? picked.skor_keselarasan.total
+          : undefined,
+      variantKey: (picked as any).variant_key || undefined,
       frames: [frameAt("awal", 0.12), frameAt("tengah", 0.5), frameAt("akhir", 0.88)],
     };
   });
@@ -4622,6 +4658,8 @@ async function jalankanPipelineInternal(params: {
     benchmark.noteRenderInfo({
       encodePasses: exp.encode_passes ?? 1,
       fastCopyAssembly: Boolean(exp.fast_copy_assembly),
+      // Diagnosis M1: encoder + konkurensi + memori yang benar-benar dipakai.
+      ...(await infoEncoderTerpilih(cfg).catch(() => ({}))),
     });
     outputPath = exp.output_path;
     loudness = exp.loudness;

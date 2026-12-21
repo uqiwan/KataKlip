@@ -11,6 +11,7 @@ import {
   normalizeAlignmentScore,
   qcStatusMeta,
   summarizeQcCoverage,
+  summarizeQcVerifier,
 } from './qcCoverageView.ts';
 import type { SlotRencana } from '../../types/clipcut.ts';
 
@@ -270,4 +271,89 @@ test('buildSlotAlignmentRows: tanpa audit sama sekali menghasilkan array kosong'
   assert.deepEqual(buildSlotAlignmentRows([]), []);
   assert.deepEqual(buildSlotAlignmentRows(null), []);
   assert.deepEqual(buildSlotAlignmentRows([slotFixture({ peran_alur: 'hook' })]), []);
+});
+
+test('summarizeQcVerifier: status tak yakin ditampilkan, slot yakin dilewati tidak bermasalah', () => {
+  assert.equal(summarizeQcVerifier(null), null);
+  assert.equal(summarizeQcVerifier({}), null);
+  const summary = summarizeQcVerifier({
+    status: 'ragu',
+    aktif: true,
+    mode: 'selective',
+    memblokir_render: false,
+    ringkasan: 'Verifier selektif: 1 slot ragu.',
+    slot: [
+      { slot_index: 0, status: 'dilewati', skor: null, alasan: 'Slot cukup yakin.', masalah: null, sumber: 'dilewati' },
+      { slot_index: 1, status: 'ragu', skor: 60, alasan: 'Jahitan agak jauh', masalah: 'Kurang dekat', sumber: 'vision' },
+      { slot_index: 2, status: 'tidak_dinilai', skor: null, alasan: 'API key tidak tersedia', masalah: null, sumber: 'dilewati' },
+      { slot_index: 3, status: 'cocok', skor: 91, alasan: 'Selaras', masalah: null, sumber: 'cache' },
+    ],
+    slot_bermasalah: [1],
+    statistik: { panggilan_vision: 1, dari_cache: 1 },
+  });
+  assert.ok(summary);
+  assert.equal(summary.statusLabel, 'Ragu');
+  assert.equal(summary.mode, 'selective');
+  assert.deepEqual(
+    summary.slotTakYakin.map((s) => s.slotIndex),
+    [1, 2]
+  );
+  assert.equal(summary.slotTakYakin[0].statusLabel, 'Ragu');
+  assert.equal(summary.slotTakYakin[1].statusLabel, 'Tidak dinilai');
+  assert.equal(summary.panggilanVision, 1);
+  assert.equal(summary.memblokirRender, false);
+});
+
+test('summarizeQcCoverage: segmen tak yakin membawa label slot', () => {
+  const summary = summarizeQcCoverage({
+    status: 'peringatan',
+    skor: 75,
+    segmen: [
+      {
+        segment_key: 'segmen:1', label: 'Detail', anchor: 'DETAIL_PRODUK',
+        subtype: null, slot_indices: [2], status: 'peringatan',
+        kebutuhan_durasi_detik: 2, kandidat_layak_berbeda: 2,
+        durasi_layak_detik: 6, slot_terpilih_gagal_syarat: [],
+        slot_alignment_rendah: [2], slot_verifier_ragu: [2],
+        alignment_terendah: 0.54,
+        pesan: 'Detail: pilihan klip tak yakin — slot 3 alignment rendah.',
+        shot_disarankan: null,
+      },
+    ],
+    slot_bermasalah: [2],
+    pesan: [],
+  });
+  assert.ok(summary);
+  assert.deepEqual(summary.segmen[0].slotTakYakin, [2]);
+  assert.equal(summary.segmen[0].takYakinLabel, 'Tak yakin: Slot 3');
+});
+
+test('buildSlotAlignmentRows: verifier ragu dan alignment rendah ditandai tak yakin', () => {
+  const rows = buildSlotAlignmentRows([
+    slotFixture({
+      segmen_nama: 'Detail',
+      qc_verifier_status: 'ragu',
+      qc_verifier_skor: 60,
+      skor_keselarasan: {
+        total: 0.54,
+        komponen: {
+          panduan_visual: null, narasi: null, struktur: 0.5,
+          coverage_bagian_aksi: null, kontrak_khusus: null, timing: null,
+          kualitas: null, kontinuitas: null,
+        },
+        penalti: 0,
+        syarat_keras: {
+          anchor: 'DETAIL_PRODUK', ketat: true, lolos: true,
+          kegagalan: [], terpenuhi: [],
+        },
+        bagian_cocok: [], aksi_cocok: [], alasan_pilihan: ['Close-up detail'],
+        struktur_asli: { nama_segmen: 'Detail', subtype: null, nama_struktur: null },
+        pilar_kanonis: 'penjelasan_produk',
+      },
+    }),
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].verifierStatus, 'ragu');
+  assert.equal(rows[0].verifierLabel, 'Verifier: Ragu · 60');
+  assert.equal(rows[0].takYakin, true);
 });

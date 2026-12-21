@@ -119,6 +119,10 @@ export interface QcSegmentView {
   kandidatLayak: number | null;
   durasiLayakDetik: number | null;
   kebutuhanDetik: number | null;
+  /** Slot tak yakin di segmen ini (alignment rendah / verifier ragu). */
+  slotTakYakin: number[];
+  /** Label siap tampil, mis. "Tak yakin: Slot 3". */
+  takYakinLabel: string | null;
 }
 
 export interface QcCoverageSummaryView {
@@ -161,6 +165,12 @@ function asIndexArray(value: unknown): number[] {
 function segmentView(raw: Partial<CoverageQcSegment>, idx: number): QcSegmentView {
   const meta = qcStatusMeta(raw.status);
   const slotIndices = asIndexArray(raw.slot_indices);
+  const slotTakYakin = Array.from(
+    new Set([
+      ...asIndexArray(raw.slot_alignment_rendah),
+      ...asIndexArray(raw.slot_verifier_ragu),
+    ])
+  ).sort((a, b) => a - b);
   return {
     key: typeof raw.segment_key === 'string' && raw.segment_key ? raw.segment_key : `segmen-${idx}`,
     label:
@@ -185,6 +195,11 @@ function segmentView(raw: Partial<CoverageQcSegment>, idx: number): QcSegmentVie
     kandidatLayak: asFiniteNumber(raw.kandidat_layak_berbeda),
     durasiLayakDetik: asFiniteNumber(raw.durasi_layak_detik),
     kebutuhanDetik: asFiniteNumber(raw.kebutuhan_durasi_detik),
+    slotTakYakin,
+    takYakinLabel:
+      slotTakYakin.length > 0
+        ? `Tak yakin: Slot ${slotTakYakin.map((i) => i + 1).join(', ')}`
+        : null,
   };
 }
 
@@ -266,6 +281,12 @@ export interface SlotAlignmentRowView {
   alasan: string;
   /** Rincian komponen yang punya bukti, untuk lipatan detail. */
   komponen: Array<{ label: string; percent: number }>;
+  /** Status verifier vision slot ini, bila ada. */
+  verifierStatus: QcVerifierStatus | null;
+  /** Label siap tampil, mis. "Verifier: Ragu · 60". */
+  verifierLabel: string | null;
+  /** True bila verifier ragu/tidak cocok/tidak dinilai atau alignment < 62%. */
+  takYakin: boolean;
 }
 
 const KOMPONEN_LABEL: Record<string, string> = {
@@ -293,7 +314,13 @@ export function buildSlotAlignmentRows(
   slots: SlotRencana[] | null | undefined
 ): SlotAlignmentRowView[] {
   if (!Array.isArray(slots) || slots.length === 0) return [];
-  if (!slots.some((s) => s?.skor_keselarasan || s?.syarat_keras)) return [];
+  if (
+    !slots.some(
+      (s) => s?.skor_keselarasan || s?.syarat_keras || s?.qc_verifier_status
+    )
+  ) {
+    return [];
+  }
 
   return slots.map((slot, index) => {
     const audit = slot?.skor_keselarasan;
@@ -332,13 +359,165 @@ export function buildSlotAlignmentRows(
           }))
       : [];
 
+    const score = normalizeAlignmentScore(audit?.total, syarat?.lolos);
+    const verifierStatus = isQcVerifierStatus(slot?.qc_verifier_status)
+      ? slot.qc_verifier_status
+      : null;
+    const verifierMeta = verifierStatus
+      ? QC_VERIFIER_META[verifierStatus]
+      : null;
     return {
       index,
       slotLabel: `Slot ${index + 1}`,
       struktur: String(struktur),
-      score: normalizeAlignmentScore(audit?.total, syarat?.lolos),
+      score,
       alasan: truncate(alasan || ''),
       komponen,
+      verifierStatus,
+      verifierLabel: verifierMeta
+        ? `Verifier: ${verifierMeta.label}${typeof slot?.qc_verifier_skor === 'number' ? ` · ${Math.round(slot.qc_verifier_skor)}` : ''}`
+        : null,
+      takYakin:
+        Boolean(verifierMeta?.takYakin) ||
+        (score.percent != null && score.percent < 62 && !score.gagalSyarat),
     };
   });
+}
+
+/**
+ * ─── Verifier vision per slot (`ringkasan.qc_verifier_slot`) ───
+ * Status tak yakin (ragu/tidak_cocok/tidak_dinilai) ditampilkan eksplisit;
+ * slot yakin yang dilewati verifier selektif tidak ditandai bermasalah.
+ */
+
+export type QcVerifierStatus =
+  | 'cocok'
+  | 'ragu'
+  | 'tidak_cocok'
+  | 'tidak_dinilai'
+  | 'dilewati';
+
+const QC_VERIFIER_META: Record<
+  QcVerifierStatus,
+  { label: string; tone: QcCoverageTone; takYakin: boolean }
+> = {
+  cocok: { label: 'Cocok', tone: 'ok', takYakin: false },
+  ragu: { label: 'Ragu', tone: 'warn', takYakin: true },
+  tidak_cocok: { label: 'Tidak cocok', tone: 'swap', takYakin: true },
+  tidak_dinilai: { label: 'Tidak dinilai', tone: 'warn', takYakin: true },
+  dilewati: { label: 'Dilewati', tone: 'ok', takYakin: false },
+};
+
+export function isQcVerifierStatus(value: unknown): value is QcVerifierStatus {
+  return (
+    value === 'cocok' ||
+    value === 'ragu' ||
+    value === 'tidak_cocok' ||
+    value === 'tidak_dinilai' ||
+    value === 'dilewati'
+  );
+}
+
+export interface QcVerifierSlotView {
+  slotIndex: number;
+  slotLabel: string;
+  status: QcVerifierStatus;
+  statusLabel: string;
+  tone: QcCoverageTone;
+  /** ragu / tidak_cocok / tidak_dinilai: pilihan belum meyakinkan. */
+  takYakin: boolean;
+  skor: number | null;
+  alasan: string;
+  masalah: string | null;
+  sumber: string | null;
+}
+
+export interface QcVerifierSummaryView {
+  status: QcVerifierStatus;
+  statusLabel: string;
+  tone: QcCoverageTone;
+  aktif: boolean;
+  mode: string | null;
+  ringkasan: string;
+  slot: QcVerifierSlotView[];
+  /** Slot tak yakin saja (ragu/tidak cocok/tidak dinilai). */
+  slotTakYakin: QcVerifierSlotView[];
+  slotBermasalah: number[];
+  panggilanVision: number | null;
+  dariCache: number | null;
+  /** QC verifier tidak pernah memblokir render. */
+  memblokirRender: false;
+}
+
+function verifierSlotView(raw: Record<string, unknown>, idx: number): QcVerifierSlotView {
+  const slotIndex =
+    typeof raw.slot_index === 'number' && Number.isFinite(raw.slot_index)
+      ? raw.slot_index
+      : idx;
+  const status = isQcVerifierStatus(raw.status) ? raw.status : 'tidak_dinilai';
+  const meta = QC_VERIFIER_META[status];
+  return {
+    slotIndex,
+    slotLabel: `Slot ${slotIndex + 1}`,
+    status,
+    statusLabel: meta.label,
+    tone: meta.tone,
+    takYakin: meta.takYakin,
+    skor: asFiniteNumber(raw.skor),
+    alasan: typeof raw.alasan === 'string' ? raw.alasan.trim() : '',
+    masalah:
+      typeof raw.masalah === 'string' && raw.masalah.trim()
+        ? raw.masalah.trim()
+        : null,
+    sumber: typeof raw.sumber === 'string' ? raw.sumber : null,
+  };
+}
+
+/**
+ * Ringkasan verifier per slot siap tampil, atau null bila rencana belum
+ * membawa `qc_verifier_slot` (proyek lama).
+ */
+export function summarizeQcVerifier(
+  report: unknown
+): QcVerifierSummaryView | null {
+  if (!report || typeof report !== 'object') return null;
+  const raw = report as Record<string, unknown>;
+  const rawSlot = Array.isArray(raw.slot) ? raw.slot : [];
+  if (rawSlot.length === 0 && !isQcVerifierStatus(raw.status)) return null;
+  const slot = rawSlot.map((s, i) =>
+    verifierSlotView((s || {}) as Record<string, unknown>, i)
+  );
+  const status = isQcVerifierStatus(raw.status)
+    ? raw.status
+    : slot.some((s) => s.status === 'tidak_cocok')
+      ? 'tidak_cocok'
+      : slot.some((s) => s.status === 'ragu')
+        ? 'ragu'
+        : slot.some((s) => s.status === 'tidak_dinilai')
+          ? 'tidak_dinilai'
+          : slot.some((s) => s.status === 'cocok')
+            ? 'cocok'
+            : 'dilewati';
+  const meta = QC_VERIFIER_META[status];
+  const statistik =
+    raw.statistik && typeof raw.statistik === 'object'
+      ? (raw.statistik as Record<string, unknown>)
+      : {};
+  return {
+    status,
+    statusLabel: meta.label,
+    tone: meta.tone,
+    aktif: raw.aktif === true,
+    mode: typeof raw.mode === 'string' ? raw.mode : null,
+    ringkasan:
+      typeof raw.ringkasan === 'string' && raw.ringkasan.trim()
+        ? raw.ringkasan.trim()
+        : 'Verifier vision per slot tersedia.',
+    slot,
+    slotTakYakin: slot.filter((s) => s.takYakin),
+    slotBermasalah: asIndexArray(raw.slot_bermasalah),
+    panggilanVision: asFiniteNumber(statistik.panggilan_vision),
+    dariCache: asFiniteNumber(statistik.dari_cache),
+    memblokirRender: false,
+  };
 }

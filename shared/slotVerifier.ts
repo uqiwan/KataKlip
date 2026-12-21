@@ -15,12 +15,19 @@
  * oleh jalur server (`server/clipcut/services/slot_verifier.ts`), sehingga
  * inti ini bisa diuji tanpa API key, tanpa ffmpeg, dan tanpa jaringan.
  *
- * Aturan panggilan:
- * - Nonaktif (flag env mati) => semua slot `dilewati`, penyedia frame dan
- *   pemanggil vision tidak disentuh sama sekali.
+ * Aturan panggilan (Gelombang 4, verifier selektif):
+ * - Mode `off` (kill-switch KATAKLIP_SLOT_VERIFIER=0) => semua slot
+ *   `dilewati`, penyedia frame dan pemanggil vision tidak disentuh sama
+ *   sekali (nol panggilan).
+ * - Mode `selective` (default server): hanya slot ragu yang dinilai —
+ *   alignment terpilih < 0,62, margin peringkat 1-2 < 0,08, conceptHits=0,
+ *   atau varian beralih/tak dikenal — dengan cap jumlah slot. Slot yakin
+ *   `dilewati` tanpa ekstraksi frame/panggilan vision.
+ * - Mode `all`: semua slot dinilai (perilaku lama).
  * - Cache dicek sebelum API key: cache hit tidak menambah panggilan Gemini
  *   dan tetap terbaca tanpa API key.
- * - Tanpa API key, cache miss => `dilewati` (bukan error).
+ * - Tanpa API key, cache miss pada slot terpilih => `tidak_dinilai`
+ *   tanpa panggilan jaringan (bukan error, tidak memblokir render).
  * - Kegagalan/timeout pemanggil => `tidak_dinilai` untuk slot itu saja;
  *   hasil gagal tidak di-cache agar bisa dicoba lagi pada run berikutnya.
  */
@@ -59,6 +66,152 @@ export interface SlotVerifierSlotInput {
   requiredParts?: string[];
   requiredActions?: string[];
   frames: SlotVerifierFrameRef[];
+  /**
+   * Sinyal keraguan untuk mode selektif (diisi planner/server). Field yang
+   * tidak diisi (undefined) tidak dianggap ragu; `variantKey: null`
+   * eksplisit berarti varian tak dikenal kecuali `variantKnown: true`
+   * (produk memang tanpa varian / warna tidak relevan).
+   */
+  chosenAlignment?: number | null;
+  alignmentMargin?: number | null;
+  conceptHits?: number | null;
+  variantKey?: string | null;
+  variantLabel?: string | null;
+  warnaDominanProduk?: string | null;
+  variantKnown?: boolean | null;
+  establishedVariantKey?: string | null;
+  variantSwitched?: boolean | null;
+  neighborVariantKeys?: Array<string | null> | null;
+  /** Konteks varian slot tetangga untuk prompt (diisi otomatis bila kosong). */
+  neighborVariants?: Array<{
+    slotIndex: number;
+    variantKey?: string | null;
+    label?: string | null;
+  }> | null;
+}
+
+export type SlotVerifierMode = 'off' | 'selective' | 'all';
+
+export const SLOT_VERIFIER_ALIGNMENT_THRESHOLD = 0.62;
+export const SLOT_VERIFIER_MARGIN_THRESHOLD = 0.08;
+export const SLOT_VERIFIER_DEFAULT_MAX = 4;
+
+export interface SlotVerifierDoubtSignal {
+  slotIndex: number;
+  chosenAlignment?: number | null;
+  alignmentMargin?: number | null;
+  conceptHits?: number | null;
+  variantKey?: string | null;
+  variantKnown?: boolean | null;
+  establishedVariantKey?: string | null;
+  variantSwitched?: boolean | null;
+  neighborVariantKeys?: Array<string | null> | null;
+}
+
+export interface SlotVerifierDoubtAssessment {
+  slotIndex: number;
+  ragu: boolean;
+  /** Kode alasan: alignment_rendah|margin_tipis|concept_hits_nol|varian_beralih|varian_tak_dikenal. */
+  alasan: string[];
+  /** Prioritas penilaian; lebih besar = lebih ragu (untuk cap). */
+  prioritas: number;
+}
+
+function normalizeVariantKey(raw: unknown): string | null {
+  const v = String(raw || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return v || null;
+}
+
+/**
+ * Menilai apakah satu slot cukup ragu untuk diverifikasi vision.
+ * Murni; sinyal yang tidak diisi tidak menghukum slot.
+ */
+export function nilaiKeraguanSlotVerifier(
+  signal: SlotVerifierDoubtSignal
+): SlotVerifierDoubtAssessment {
+  const alasan: string[] = [];
+  let prioritas = 0;
+  const alignment =
+    typeof signal.chosenAlignment === 'number' &&
+    Number.isFinite(signal.chosenAlignment)
+      ? signal.chosenAlignment > 1
+        ? signal.chosenAlignment / 100
+        : signal.chosenAlignment
+      : null;
+  if (alignment != null && alignment < SLOT_VERIFIER_ALIGNMENT_THRESHOLD) {
+    alasan.push('alignment_rendah');
+    prioritas += 2 + (SLOT_VERIFIER_ALIGNMENT_THRESHOLD - alignment) * 4;
+  }
+  if (
+    typeof signal.alignmentMargin === 'number' &&
+    Number.isFinite(signal.alignmentMargin) &&
+    signal.alignmentMargin < SLOT_VERIFIER_MARGIN_THRESHOLD
+  ) {
+    alasan.push('margin_tipis');
+    prioritas += 1 + (SLOT_VERIFIER_MARGIN_THRESHOLD - signal.alignmentMargin) * 6;
+  }
+  if (signal.conceptHits === 0) {
+    alasan.push('concept_hits_nol');
+    prioritas += 1.5;
+  }
+  const variantKey = normalizeVariantKey(signal.variantKey);
+  const established = normalizeVariantKey(signal.establishedVariantKey);
+  const neighborKeys = (signal.neighborVariantKeys || [])
+    .map(normalizeVariantKey)
+    .filter(Boolean) as string[];
+  const switched =
+    signal.variantSwitched === true ||
+    (signal.variantSwitched !== false &&
+      Boolean(variantKey) &&
+      ((Boolean(established) && established !== variantKey) ||
+        neighborKeys.some((k) => k !== variantKey)));
+  if (switched) {
+    alasan.push('varian_beralih');
+    prioritas += 1.25;
+  }
+  const variantUnknown =
+    signal.variantKnown === false ||
+    (signal.variantKnown !== true &&
+      'variantKey' in signal &&
+      signal.variantKey != null &&
+      !variantKey) ||
+    (signal.variantKnown !== true &&
+      'variantKey' in signal &&
+      signal.variantKey === null);
+  if (variantUnknown) {
+    alasan.push('varian_tak_dikenal');
+    prioritas += 0.75;
+  }
+  return {
+    slotIndex: signal.slotIndex,
+    ragu: alasan.length > 0,
+    alasan,
+    prioritas: Number(prioritas.toFixed(4)),
+  };
+}
+
+/**
+ * Memilih slot ragu untuk diverifikasi, terurut paling ragu dulu,
+ * dibatasi cap (default 4). Slot yakin tidak pernah terpilih.
+ */
+export function pilihSlotVerifierRagu(
+  signals: SlotVerifierDoubtSignal[],
+  cap: number = SLOT_VERIFIER_DEFAULT_MAX
+): {
+  terpilih: SlotVerifierDoubtAssessment[];
+  dilewatiYakin: SlotVerifierDoubtAssessment[];
+  cap: number;
+} {
+  const batas = Math.max(0, Math.floor(Number.isFinite(cap) ? cap : SLOT_VERIFIER_DEFAULT_MAX));
+  const assessed = (signals || []).map(nilaiKeraguanSlotVerifier);
+  const ragu = assessed
+    .filter((a) => a.ragu)
+    .sort((a, b) => b.prioritas - a.prioritas || a.slotIndex - b.slotIndex);
+  return {
+    terpilih: ragu.slice(0, batas),
+    dilewatiYakin: assessed.filter((a) => !a.ragu),
+    cap: batas,
+  };
 }
 
 export interface SlotVerifierFrameImage {
@@ -86,6 +239,8 @@ export interface SlotVerifierSlotResult {
   catatan_frame: Partial<Record<SlotFramePosition, string>>;
   sumber: 'cache' | 'vision' | 'dilewati' | 'gagal';
   cache_key: string;
+  /** Alasan slot dipilih verifier selektif (kosong untuk slot yakin). */
+  alasan_keraguan?: string[];
 }
 
 export interface SlotVerifierReport {
@@ -105,6 +260,11 @@ export interface SlotVerifierReport {
     dilewati: number;
     gagal: number;
   };
+  mode?: SlotVerifierMode;
+  /** Indeks slot yang dipilih untuk dinilai (mode selektif: slot ragu saja). */
+  slot_dipilih?: number[];
+  /** Indeks slot yakin yang dilewati mode selektif. */
+  slot_dilewati_yakin?: number[];
 }
 
 export interface SlotVerifierCache {
@@ -197,6 +357,15 @@ export function buildSlotVerifierCacheKey(
     },
     requiredParts: [...(slot.requiredParts || [])].sort(),
     requiredActions: [...(slot.requiredActions || [])].sort(),
+    variantKey: normalizeVariantKey(
+      slot.variantKey || slot.warnaDominanProduk || slot.variantLabel
+    ),
+    neighborVariants: [...(slot.neighborVariants || [])]
+      .sort((a, b) => a.slotIndex - b.slotIndex)
+      .map(
+        (n) =>
+          `${n.slotIndex}=${normalizeVariantKey(n.variantKey || n.label) || '?'}`
+      ),
     frames: [...(slot.frames || [])]
       .sort((a, b) => a.position.localeCompare(b.position))
       .map((f) => `${f.position}=${frameIdentity(f)}`),
@@ -218,6 +387,12 @@ export function buildSlotVerifierPrompt(slot: SlotVerifierSlotInput): string {
     .join(', ');
   const parts = (slot.requiredParts || []).filter(Boolean);
   const actions = (slot.requiredActions || []).filter(Boolean);
+  const variantLabel =
+    slot.variantLabel || slot.warnaDominanProduk || slot.variantKey || null;
+  const tetangga = (slot.neighborVariants || [])
+    .filter((n) => n && (n.variantKey || n.label))
+    .map((n) => `slot ${n.slotIndex + 1}=${n.label || n.variantKey}`)
+    .join(', ');
   return (
     `Kamu adalah pemeriksa QC visual video affiliate. Gambar terlampir adalah frame AWAL, TENGAH, dan AKHIR (berurutan) dari klip yang terpilih untuk satu slot.\n` +
     `Narasi voice over slot ini: "${String(slot.narration || '').trim()}"\n` +
@@ -227,6 +402,12 @@ export function buildSlotVerifierPrompt(slot: SlotVerifierSlotInput): string {
     (struktur ? `Struktur slot: ${struktur}.\n` : '') +
     (parts.length ? `Bagian produk yang wajib tampak: ${parts.join(', ')}.\n` : '') +
     (actions.length ? `Aksi yang wajib tampak: ${actions.join(', ')}.\n` : '') +
+    (variantLabel
+      ? `Varian/warna dominan produk yang diharapkan pada slot ini: ${variantLabel}. Periksa warna dominan produk pada frame benar-benar varian tersebut.\n`
+      : '') +
+    (tetangga
+      ? `Konteks varian slot tetangga: ${tetangga}. Laporkan sebagai masalah bila warna dominan produk pada frame beralih dari varian tetangga/dominan tanpa disebut narasi atau panduan visual (showcase pilihan warna di CTA adalah pengecualian).\n`
+      : '') +
     `Nilai apakah ketiga frame benar-benar memperlihatkan isi narasi dan panduan visual di atas, sesuai peran struktur slot (Hook penghenti scroll; produk sebagai solusi/unboxing/merek terbaca; detail produk jarak dekat; CTA produk dalam keadaan terbaik). ` +
     `Periksa juga frame kosong/transisi, blur/gelap, produk tidak tampak, atau adegan yang bertentangan dengan narasi.\n` +
     `Jawab HANYA JSON: {"status":"cocok"|"ragu"|"tidak_cocok","skor":0-100,"alasan":"1 kalimat konkret bahasa Indonesia","masalah":"ringkasan masalah atau string kosong","catatan_frame":{"awal":"...","tengah":"...","akhir":"..."}}`
@@ -386,7 +567,14 @@ async function withTimeout<T>(
  */
 export async function verifySlotsWithVision(params: {
   slots: SlotVerifierSlotInput[];
+  /** Kompatibilitas lama: true = mode all, false = off (bila mode kosong). */
   enabled: boolean;
+  /** Mode verifier; server mengisinya dari env (default selektif). */
+  mode?: SlotVerifierMode;
+  /** Cap slot ragu pada mode selektif (default 4). */
+  maxSlots?: number;
+  /** Sinyal keraguan per slotIndex, menimpa/melengkapi sinyal di slot. */
+  selectionSignals?: SlotVerifierDoubtSignal[];
   hasApiKey: boolean | (() => boolean);
   cache?: SlotVerifierCache | null;
   cacheSalt?: string | null;
@@ -395,23 +583,100 @@ export async function verifySlotsWithVision(params: {
   concurrency?: number;
   timeoutMs?: number;
 }): Promise<SlotVerifierReport> {
-  const slots = params.slots || [];
+  const mode: SlotVerifierMode =
+    params.mode || (params.enabled ? 'all' : 'off');
+  const rawSlots = params.slots || [];
+  // Konteks varian tetangga untuk prompt: diisi dari slot sebelum/sesudah
+  // bila pemanggil belum mengisinya.
+  const slots: SlotVerifierSlotInput[] = rawSlots.map((slot, i) => {
+    if (slot.neighborVariants && slot.neighborVariants.length > 0) return slot;
+    const tetangga = [rawSlots[i - 1], rawSlots[i + 1]]
+      .filter(Boolean)
+      .filter((n) => n.variantKey || n.variantLabel || n.warnaDominanProduk)
+      .map((n) => ({
+        slotIndex: n.slotIndex,
+        variantKey: n.variantKey ?? null,
+        label: n.variantLabel || n.warnaDominanProduk || n.variantKey || null,
+      }));
+    return tetangga.length > 0 ? { ...slot, neighborVariants: tetangga } : slot;
+  });
   const results: SlotVerifierSlotResult[] = new Array(slots.length);
   let visionCalls = 0;
 
   const keyOf = (slot: SlotVerifierSlotInput) =>
     buildSlotVerifierCacheKey(slot, params.cacheSalt);
 
-  if (!params.enabled) {
+  if (mode === 'off') {
     slots.forEach((slot, i) => {
       results[i] = skippedResult(
         slot,
         keyOf(slot),
-        'Verifier vision per slot nonaktif (aktifkan KATAKLIP_SLOT_VERIFIER=1).'
+        'Verifier vision per slot nonaktif (KATAKLIP_SLOT_VERIFIER=0).'
       );
     });
-    return buildReport(results, false, 0);
+    return buildReport(results, false, 0, {
+      mode,
+      slotDipilih: [],
+      slotDilewatiYakin: [],
+    });
   }
+
+  // Pemilihan slot ragu (mode selektif). Varian mapan diturunkan dari slot
+  // sebelumnya bila pemanggil tidak mengisinya, agar peralihan varian
+  // terdeteksi hanya dari variantKey per slot.
+  const signalByIndex = new Map(
+    (params.selectionSignals || []).map((s) => [s.slotIndex, s])
+  );
+  let varianMapanSebelumnya: string | null = null;
+  const signals: SlotVerifierDoubtSignal[] = slots.map((slot) => {
+    const override = signalByIndex.get(slot.slotIndex) || ({} as SlotVerifierDoubtSignal);
+    const signal: SlotVerifierDoubtSignal = {
+      slotIndex: slot.slotIndex,
+      chosenAlignment: override.chosenAlignment ?? slot.chosenAlignment,
+      alignmentMargin: override.alignmentMargin ?? slot.alignmentMargin,
+      conceptHits: override.conceptHits ?? slot.conceptHits,
+      variantKnown: override.variantKnown ?? slot.variantKnown,
+      variantSwitched: override.variantSwitched ?? slot.variantSwitched,
+      neighborVariantKeys:
+        override.neighborVariantKeys ??
+        slot.neighborVariantKeys ??
+        (slot.neighborVariants || []).map((n) => n.variantKey ?? n.label ?? null),
+      establishedVariantKey:
+        override.establishedVariantKey ??
+        slot.establishedVariantKey ??
+        varianMapanSebelumnya,
+    };
+    // Pertahankan beda undefined (tak ada sinyal) vs null (tak dikenal).
+    if ('variantKey' in override) signal.variantKey = override.variantKey;
+    else if ('variantKey' in slot) signal.variantKey = slot.variantKey;
+    else if (slot.warnaDominanProduk || slot.variantLabel) {
+      signal.variantKey = slot.warnaDominanProduk || slot.variantLabel;
+    }
+    const ownKey = normalizeVariantKey(signal.variantKey);
+    if (ownKey && !varianMapanSebelumnya) varianMapanSebelumnya = ownKey;
+    return signal;
+  });
+  const pemilihan =
+    mode === 'selective'
+      ? pilihSlotVerifierRagu(
+          signals,
+          params.maxSlots ?? SLOT_VERIFIER_DEFAULT_MAX
+        )
+      : null;
+  const terpilihSet = new Set(
+    pemilihan
+      ? pemilihan.terpilih.map((a) => a.slotIndex)
+      : slots.map((s) => s.slotIndex)
+  );
+  const alasanByIndex = new Map(
+    (pemilihan?.terpilih || []).map((a) => [a.slotIndex, a.alasan])
+  );
+  const slotDipilih = slots
+    .filter((s) => terpilihSet.has(s.slotIndex))
+    .map((s) => s.slotIndex);
+  const slotDilewatiYakin = pemilihan
+    ? pemilihan.dilewatiYakin.map((a) => a.slotIndex)
+    : [];
 
   const hasKey =
     typeof params.hasApiKey === 'function'
@@ -421,21 +686,55 @@ export async function verifySlotsWithVision(params: {
 
   const runSlot = async (slot: SlotVerifierSlotInput, idx: number) => {
     const cacheKey = keyOf(slot);
+    const alasanKeraguan = alasanByIndex.get(slot.slotIndex) || [];
     try {
       const cached = params.cache?.get(cacheKey);
       if (cached && cached.status !== 'dilewati' && cached.status !== 'tidak_dinilai') {
-        results[idx] = { ...cached, slot_index: slot.slotIndex, sumber: 'cache' };
+        results[idx] = {
+          ...cached,
+          slot_index: slot.slotIndex,
+          sumber: 'cache',
+          alasan_keraguan: alasanKeraguan,
+        };
         return;
       }
     } catch {
       // cache rusak tidak boleh menggagalkan verifier
     }
+    if (!terpilihSet.has(slot.slotIndex)) {
+      // Slot yakin (atau ragu di luar cap): tidak diekstrak framenya dan
+      // tidak dipanggil vision-nya.
+      const diLuarCap =
+        mode === 'selective' &&
+        nilaiKeraguanSlotVerifier(signals[idx]).ragu;
+      results[idx] = {
+        ...skippedResult(
+          slot,
+          cacheKey,
+          diLuarCap
+            ? 'Slot ragu tetapi di luar cap verifier selektif; tidak dinilai pada run ini.'
+            : 'Slot cukup yakin (alignment/margin/concept/varian) sehingga tidak dipilih verifier selektif.'
+        ),
+        alasan_keraguan: diLuarCap
+          ? nilaiKeraguanSlotVerifier(signals[idx]).alasan
+          : [],
+      };
+      return;
+    }
     if (!hasKey) {
-      results[idx] = skippedResult(
-        slot,
-        cacheKey,
-        'API key Gemini tidak tersedia; verifier dilewati tanpa panggilan.'
-      );
+      // Tanpa API key: tetap tidak_dinilai, nol panggilan jaringan/frame.
+      results[idx] = {
+        slot_index: slot.slotIndex,
+        status: 'tidak_dinilai',
+        skor: null,
+        alasan:
+          'API key Gemini tidak tersedia; slot ragu tidak dinilai tanpa panggilan jaringan.',
+        masalah: null,
+        catatan_frame: {},
+        sumber: 'dilewati',
+        cache_key: cacheKey,
+        alasan_keraguan: alasanKeraguan,
+      };
       return;
     }
     try {
@@ -453,6 +752,7 @@ export async function verifySlotsWithVision(params: {
           catatan_frame: {},
           sumber: 'gagal',
           cache_key: cacheKey,
+          alasan_keraguan: alasanKeraguan,
         };
         return;
       }
@@ -478,6 +778,7 @@ export async function verifySlotsWithVision(params: {
           catatan_frame: {},
           sumber: 'gagal',
           cache_key: cacheKey,
+          alasan_keraguan: alasanKeraguan,
         };
         return;
       }
@@ -490,6 +791,7 @@ export async function verifySlotsWithVision(params: {
         catatan_frame: verdict.catatanFrame,
         sumber: 'vision',
         cache_key: cacheKey,
+        alasan_keraguan: alasanKeraguan,
       };
       results[idx] = result;
       try {
@@ -509,6 +811,7 @@ export async function verifySlotsWithVision(params: {
         catatan_frame: {},
         sumber: 'gagal',
         cache_key: cacheKey,
+        alasan_keraguan: alasanKeraguan,
       };
     }
   };
@@ -525,13 +828,22 @@ export async function verifySlotsWithVision(params: {
     }
   );
   await Promise.all(workers);
-  return buildReport(results, true, visionCalls);
+  return buildReport(results, true, visionCalls, {
+    mode,
+    slotDipilih,
+    slotDilewatiYakin,
+  });
 }
 
 function buildReport(
   slotResults: SlotVerifierSlotResult[],
   aktif: boolean,
-  visionCalls: number
+  visionCalls: number,
+  extra?: {
+    mode: SlotVerifierMode;
+    slotDipilih: number[];
+    slotDilewatiYakin: number[];
+  }
 ): SlotVerifierReport {
   const rank: Record<SlotVerifierStatus, number> = {
     dilewati: 0,
@@ -571,13 +883,18 @@ function buildReport(
       (r) =>
         `Slot ${r.slot_index + 1} (${r.status.replace('_', ' ')}${r.skor != null ? `, skor ${r.skor}` : ''}): ${r.masalah || r.alasan}`
     );
+  const mode = extra?.mode || (aktif ? 'all' : 'off');
   const ringkasan = !aktif
-    ? 'Verifier vision per slot nonaktif; QC coverage pra-render tetap berjalan dan render tidak diblokir.'
-    : status === 'dilewati'
-      ? 'Verifier vision dilewati (API key tidak tersedia dan tidak ada hasil cache); render tidak diblokir.'
-      : status === 'cocok'
-        ? `Verifier vision: semua ${assessed.length} slot yang dinilai cocok dengan narasi/panduan visual.`
-        : `Verifier vision: status ${status.replace('_', ' ')} (${bermasalah.length} slot perlu perhatian dari ${slotResults.length} slot). Render tidak diblokir; pertimbangkan menukar klip slot tersebut.`;
+    ? 'Verifier vision per slot nonaktif (KATAKLIP_SLOT_VERIFIER=0); QC coverage pra-render tetap berjalan dan render tidak diblokir.'
+    : mode === 'selective' && (extra?.slotDipilih.length || 0) === 0
+      ? 'Verifier selektif: semua slot cukup yakin sehingga tidak ada slot yang perlu dinilai vision; render tidak diblokir.'
+      : status === 'tidak_dinilai' && assessed.length === 0
+        ? 'Verifier vision: slot terpilih tidak dinilai (API key tidak tersedia/gagal dan tidak ada hasil cache) tanpa panggilan tambahan; render tidak diblokir.'
+        : status === 'dilewati'
+          ? 'Verifier vision dilewati; render tidak diblokir.'
+          : status === 'cocok'
+            ? `Verifier vision${mode === 'selective' ? ' selektif' : ''}: semua ${assessed.length} slot yang dinilai cocok dengan narasi/panduan visual${mode === 'selective' ? ` (${extra?.slotDilewatiYakin.length || 0} slot yakin dilewati)` : ''}.`
+            : `Verifier vision${mode === 'selective' ? ' selektif' : ''}: status ${status.replace('_', ' ')} (${bermasalah.length} slot perlu perhatian dari ${slotResults.length} slot). Render tidak diblokir; pertimbangkan menukar klip slot tersebut.`;
   return {
     status,
     memblokir_render: false,
@@ -594,5 +911,8 @@ function buildReport(
       dilewati: slotResults.filter((r) => r.status === 'dilewati').length,
       gagal: slotResults.filter((r) => r.sumber === 'gagal').length,
     },
+    mode,
+    slot_dipilih: extra?.slotDipilih || [],
+    slot_dilewati_yakin: extra?.slotDilewatiYakin || [],
   };
 }
