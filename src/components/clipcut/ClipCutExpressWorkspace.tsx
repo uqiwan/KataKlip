@@ -246,7 +246,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
   // Satu area unggah campuran sebagai bawaan; ember Demo/Detail di Lanjutan.
   const [showMixedAiUpload, setShowMixedAiUpload] = useState(true);
-  const [showBucketAdvanced, setShowBucketAdvanced] = useState(false);
+  const [showBucketAdvanced, setShowBucketAdvanced] = useState(true); // G9: zona seret demo/detail terbuka langsung
   const autoRender = true;
   const [useAiVision, setUseAiVision] = useState(true);
   const [modeUpdating, setModeUpdating] = useState(false);
@@ -1651,7 +1651,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                           {opts.progress
                             ? `Mengunggah ${opts.progress.count} video · ${opts.progress.pct}%`
                             : isDragActive
-                              ? 'Lepaskan file video di sini'
+                              ? 'Lepaskan file/folder video di sini'
                               : isOff || isCompletedOnly
                                 ? opts.hasClipsLabel
                                 : opts.emptyLabel}
@@ -1662,7 +1662,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                               ? `Video langsung masuk ke kolom ${opts.title}`
                               : isCompletedOnly
                                 ? 'Sudah dipakai render · Seret video ke sini atau klik untuk tambah'
-                                : 'Seret file video (.mp4 / .mov) ke area ini atau klik untuk unggah'}
+                                : 'Seret file atau folder video ke sini, atau klik untuk memilih'}
                           </span>
                         )}
                       </button>
@@ -1860,8 +1860,8 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     >
                       <span>
                         {showBucketAdvanced
-                          ? 'Tutup Lanjutan ember Demo/Detail'
-                          : 'Lanjutan: ember Demo/Detail'}
+                          ? 'Tutup klip demo & detail'
+                          : 'Klip demo & detail'}
                       </span>
                       {showBucketAdvanced ? (
                         <ChevronUp className="w-3 h-3" />
