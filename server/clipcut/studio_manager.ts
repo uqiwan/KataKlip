@@ -41,6 +41,7 @@ import {
 import { evaluateDualFootageRequirements } from "../../src/utils/clipcutProEditorRules.ts";
 import { assignCameraMotionToSlots } from "../../shared/clipcutCameraMotion.ts";
 import { allocateFootage, type FootageCategory } from "../../shared/clipcutFootageAllocator.ts";
+import { ekstrakMerekDisebut } from "../../shared/clipcutProductIntro.ts";
 import type { ZipEntryInput } from "./zip_stream.ts";
 import { atomicWriteJsonSync, hashFileStream } from "./utils/fs_safe.ts";
 import type {
@@ -3378,6 +3379,7 @@ export function previewAutoPair(
         .filter(Boolean)
         .join(" "),
       targetDurationSec: Math.max(3, Number(cand.vo.durasi || 15)),
+      merekDisebut: ekstrakMerekDisebut(String(campDefaults?.nama_produk || "")),
     })),
     sources: usableAll.map((e) => ({
       id: e.id,
@@ -3389,6 +3391,16 @@ export function previewAutoPair(
       sourceGroupId: (e as any).source_group_id,
       durationSec: Number(e.durasi || 0) || undefined,
       semanticText: String((e as any).visual_summary || (e as any).shot_type || ""),
+      keadaan_produk: (e as any).keadaan_produk,
+      unboxing_stage: (e as any).unboxing_stage,
+      is_unboxing_reveal: (e as any).is_unboxing_reveal,
+      is_packaging_hero: (e as any).is_packaging_hero,
+      is_product_in_use: (e as any).is_product_in_use,
+      content_category: (e as any).content_category,
+      visible_text_ocr: (e as any).visible_text_ocr,
+      brand_visibility_score: (e as any).brand_visibility_score,
+      visual_summary: (e as any).visual_summary,
+      visual_events: (e as any).visual_events || (e as any).peak_events,
     })),
   });
   const planByVoId = new Map(allocation.plans.map((pl) => [pl.scriptId, pl]));
