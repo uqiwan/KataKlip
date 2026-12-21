@@ -2550,12 +2550,12 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
             : `Antrekan Render (${activeUploadTasks.length})`
           : !quotaGateBlocked && readyToPairCount > 0
             ? autoRender
-              ? `Buat & Render ${readyToPairCount} Video`
+              ? `Buat ${readyToPairCount} Video`
               : `Susun Draft ${readyToPairCount} Video`
             : !quotaGateBlocked && activeOrPendingVideos > 0
               ? `Proses ${activeOrPendingVideos} Video Siap`
               : autoRender
-                ? 'Buat & Render Video'
+                ? 'Buat Video'
                 : 'Susun Draft Video';
 
         return (

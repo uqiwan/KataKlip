@@ -201,14 +201,14 @@ export function getClipCutSubStageLabel(
   const readyCount = Math.max(0, Math.floor(opts?.readyCount || 0));
   switch (stage) {
     case 'results': {
-      const base = compact ? 'Selesai · Hasil' : 'Selesai · Hasil & Render';
+      const base = 'Hasil';
       return readyCount > 0 ? `${base} (${readyCount})` : base;
     }
     case 'editor':
       return compact ? 'Edit Manual' : 'Edit Manual Video';
     case 'setup':
     default:
-      return compact ? 'Siapkan Video' : 'Visual · Siapkan Video';
+      return 'Siapkan';
   }
 }
 

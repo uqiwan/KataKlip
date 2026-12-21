@@ -1105,7 +1105,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     <div ref={containerRef} className="flex-1 flex flex-col gap-4">
       <div className="space-y-4">
         <SectionCard
-        title={`Selesai · Hasil & Render (${readyVideos.length})`}
+        title={`Hasil (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
             {approvedUnrenderedIds.length > 0 && (

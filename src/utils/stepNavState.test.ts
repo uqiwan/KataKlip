@@ -259,15 +259,15 @@ test('resolveClipCutStageAvailability locks Stage 2 & 3 until Stage 1 produces v
 
 
 test('getClipCutSubStageLabel: sub-tahap hasil selalu berlabel Selesai, termasuk label ringkas', () => {
-  assert.equal(getClipCutSubStageLabel('results'), 'Selesai · Hasil & Render');
-  assert.equal(getClipCutSubStageLabel('results', { readyCount: 3 }), 'Selesai · Hasil & Render (3)');
-  assert.equal(getClipCutSubStageLabel('results', { compact: true }), 'Selesai · Hasil');
+  assert.equal(getClipCutSubStageLabel('results'), 'Hasil');
+  assert.equal(getClipCutSubStageLabel('results', { readyCount: 3 }), 'Hasil (3)');
+  assert.equal(getClipCutSubStageLabel('results', { compact: true }), 'Hasil');
   assert.equal(
     getClipCutSubStageLabel('results', { compact: true, readyCount: 2 }),
-    'Selesai · Hasil (2)'
+    'Hasil (2)'
   );
-  assert.equal(getClipCutSubStageLabel('setup'), 'Visual · Siapkan Video');
-  assert.equal(getClipCutSubStageLabel('setup', { compact: true }), 'Siapkan Video');
+  assert.equal(getClipCutSubStageLabel('setup'), 'Siapkan');
+  assert.equal(getClipCutSubStageLabel('setup', { compact: true }), 'Siapkan');
   assert.equal(getClipCutSubStageLabel('editor', { compact: true }), 'Edit Manual');
   // Nilai tersimpan lama tetap dinormalisasi ke sub-tahap yang sama.
   assert.equal(normalizeClipCutSubStage('videos'), 'results');
