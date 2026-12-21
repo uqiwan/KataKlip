@@ -16,6 +16,11 @@ import type {
   CoverageQcSegment,
   CoverageQcStatus,
 } from '../../../shared/clipcutEditorialBrain';
+import {
+  bangunStoryboard,
+  type KlausaQcStoryboardInput,
+  type Storyboard,
+} from '../../../shared/clipcutStoryboard';
 import type { KandidatItem, SlotRencana } from '../../types/clipcut';
 
 export type QcCoverageTone = 'ok' | 'warn' | 'swap' | 'footage';
@@ -548,4 +553,180 @@ export function summarizeQcVerifier(
     dariCache: asFiniteNumber(statistik.dari_cache),
     memblokirRender: false,
   };
+}
+
+/**
+ * ─── Storyboard per klausa (Gelombang 7) ───
+ * Menggabungkan QC per klausa (`qc_coverage_pra_render.klausa`) dengan data
+ * slot yang sudah ada (teks asli, saran rekaman, status bukti, maksud
+ * opsional) lalu menyerahkannya ke modul murni `bangunStoryboard`.
+ * Rencana lama tanpa data QC klausa/slot menghasilkan storyboard kosong
+ * agar panel lama tidak berubah.
+ */
+
+function maksudOpsionalDari(raw: Record<string, unknown> | null | undefined): string | null {
+  if (!raw) return null;
+  for (const key of [
+    'maksud',
+    'maksud_klausa',
+    'maksudKlausa',
+    'clause_intent',
+    'clauseIntent',
+    'intent_klausa',
+    'intent',
+  ]) {
+    const v = raw[key];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+export function buildStoryboardView(
+  report: CoverageQcReport | null | undefined | unknown,
+  slots: SlotRencana[] | null | undefined
+): Storyboard {
+  const raw =
+    report && typeof report === 'object'
+      ? (report as Record<string, unknown>)
+      : null;
+  const klausa = Array.isArray(raw?.klausa)
+    ? (raw.klausa as Array<Record<string, unknown>>)
+    : [];
+  const daftarSlot = Array.isArray(slots) ? slots : [];
+
+  // Saran shot per slot dari segmen QC (shot_disarankan) sebagai cadangan.
+  const shotPerSlot = new Map<number, string>();
+  const statusSegmenPerSlot = new Map<number, string>();
+  const segmen = Array.isArray(raw?.segmen)
+    ? (raw.segmen as Array<Record<string, unknown>>)
+    : [];
+  for (const seg of segmen) {
+    const indices = asIndexArray(seg?.slot_indices);
+    const shot =
+      typeof seg?.shot_disarankan === 'string' && seg.shot_disarankan.trim()
+        ? seg.shot_disarankan.trim()
+        : null;
+    const status = typeof seg?.status === 'string' ? seg.status : null;
+    for (const idx of indices) {
+      if (shot && !shotPerSlot.has(idx)) shotPerSlot.set(idx, shot);
+      if (status && !statusSegmenPerSlot.has(idx)) {
+        statusSegmenPerSlot.set(idx, status);
+      }
+    }
+  }
+
+  const dariSlot = (slot: SlotRencana | undefined, idx: number) => {
+    const s = (slot || {}) as SlotRencana & Record<string, unknown>;
+    return {
+      teks: typeof s.teks_asli === 'string' ? s.teks_asli : null,
+      maksud: maksudOpsionalDari(s),
+      buktiAda:
+        s.footage_kurang === true ||
+        s.unmatched_visual_gap === true ||
+        (typeof s.missing_reason === 'string' && s.missing_reason.trim())
+          ? false
+          : s.status_bukti === 'kuat' || s.status_bukti === 'cukup'
+            ? true
+            : null,
+      saranShot:
+        (typeof s.suggested_shot_to_record === 'string' &&
+          s.suggested_shot_to_record.trim()) ||
+        shotPerSlot.get(idx) ||
+        null,
+      adeganLabel:
+        (typeof s.scene_id === 'string' && s.scene_id.trim()) ||
+        (typeof s.video_file === 'string' && s.video_file.trim()) ||
+        null,
+      alasan:
+        typeof s.missing_reason === 'string' && s.missing_reason.trim()
+          ? s.missing_reason.trim()
+          : typeof s.gap_hint === 'string' && s.gap_hint.trim()
+            ? s.gap_hint.trim()
+            : null,
+    };
+  };
+
+  if (klausa.length > 0) {
+    const input: KlausaQcStoryboardInput[] = klausa.map((k, posisi) => {
+      const idx =
+        typeof k?.slot_index === 'number' && Number.isFinite(k.slot_index)
+          ? k.slot_index
+          : posisi;
+      const slot = dariSlot(daftarSlot[idx], idx);
+      const punyaJudgeAtauVerifier =
+        typeof k?.judge_skor === 'number' ||
+        typeof k?.judge_gate_pass === 'boolean' ||
+        (typeof k?.verifier_status === 'string' && k.verifier_status.trim());
+      return {
+        ...(k as KlausaQcStoryboardInput),
+        slot_index: idx,
+        teks_klausa:
+          (typeof k?.teks_klausa === 'string' && k.teks_klausa.trim()) ||
+          slot.teks,
+        maksud: maksudOpsionalDari(k) || slot.maksud,
+        buktiAda: slot.buktiAda,
+        saranShot: slot.saranShot,
+        adeganLabel:
+          (typeof k?.klip_terpilih === 'string' && k.klip_terpilih.trim()) ||
+          slot.adeganLabel,
+        // Status segmen hanya cadangan bila klausa belum dinilai judge/
+        // verifier, agar segmen perlu_footage (mis. durasi) tidak menimpa
+        // penilaian klausa yang sebenarnya lolos.
+        status: punyaJudgeAtauVerifier
+          ? null
+          : statusSegmenPerSlot.get(idx) || null,
+        alasan: [
+          ...(Array.isArray(k?.judge_failures) ? k.judge_failures : []),
+          ...(typeof k?.verifier_alasan === 'string' && k.verifier_alasan.trim()
+            ? [k.verifier_alasan]
+            : []),
+          ...(slot.alasan ? [slot.alasan] : []),
+        ],
+      };
+    });
+    return bangunStoryboard(input);
+  }
+
+  // Tanpa QC per klausa: storyboard hanya bila slot membawa data QC,
+  // supaya rencana lama tanpa QC tidak tiba-tiba menampilkan panel baru.
+  const adaDataQcSlot = daftarSlot.some(
+    (s) =>
+      s?.skor_keselarasan ||
+      s?.syarat_keras ||
+      s?.qc_verifier_status ||
+      s?.brief_klausa ||
+      s?.status_bukti ||
+      s?.footage_kurang ||
+      s?.suggested_shot_to_record
+  );
+  if (!adaDataQcSlot) return bangunStoryboard([]);
+
+  const input: KlausaQcStoryboardInput[] = daftarSlot.map((s, idx) => {
+    const slot = dariSlot(s, idx);
+    return {
+      slot_index: idx,
+      teks: slot.teks,
+      maksud: slot.maksud,
+      buktiAda: slot.buktiAda,
+      saranShot: slot.saranShot,
+      adeganLabel: slot.adeganLabel,
+      status: s?.qc_verifier_status || s?.status_bukti || null,
+      alignment:
+        typeof s?.skor_keselarasan?.total === 'number'
+          ? s.skor_keselarasan.total
+          : null,
+      judgeGatePass:
+        typeof s?.syarat_keras?.lolos === 'boolean'
+          ? s.syarat_keras.lolos
+          : null,
+      alasan: [
+        ...(slot.alasan ? [slot.alasan] : []),
+        ...(typeof s?.qc_verifier_alasan === 'string' && s.qc_verifier_alasan.trim()
+          ? [s.qc_verifier_alasan]
+          : []),
+      ],
+      brief: s?.brief_klausa?.ringkasan || null,
+    };
+  });
+  return bangunStoryboard(input);
 }

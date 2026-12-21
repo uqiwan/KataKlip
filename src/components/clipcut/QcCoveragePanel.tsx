@@ -20,11 +20,23 @@ import {
 } from 'lucide-react';
 import type { Rencana } from '../../types/clipcut';
 import {
+  LABEL_STATUS_BUKTI,
+  type StatusBuktiStoryboard,
+} from '../../../shared/clipcutStoryboard';
+import {
   buildSlotAlignmentRows,
+  buildStoryboardView,
   summarizeQcCoverage,
   summarizeQcVerifier,
   type QcCoverageTone,
 } from './qcCoverageView';
+
+const BUKTI_BADGE: Record<StatusBuktiStoryboard, string> = {
+  ada: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/35',
+  sebagian: 'bg-amber-500/20 text-amber-200 border-amber-400/35',
+  belum_ada: 'bg-rose-500/20 text-rose-200 border-rose-400/35',
+  tidak_diketahui: 'bg-white/10 text-zinc-300 border-white/20',
+};
 
 const TONE_BADGE: Record<QcCoverageTone, string> = {
   ok: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/35',
@@ -74,9 +86,24 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
     () => summarizeQcVerifier(rencana?.ringkasan?.qc_verifier_slot),
     [rencana?.ringkasan?.qc_verifier_slot]
   );
+  const storyboard = useMemo(
+    () =>
+      buildStoryboardView(
+        rencana?.ringkasan?.qc_coverage_pra_render,
+        rencana?.slot
+      ),
+    [rencana?.ringkasan?.qc_coverage_pra_render, rencana?.slot]
+  );
   const [expanded, setExpanded] = useState(defaultExpanded);
 
-  if (!summary && slotRows.length === 0 && !verifier) return null;
+  if (
+    !summary &&
+    slotRows.length === 0 &&
+    !verifier &&
+    storyboard.baris.length === 0
+  ) {
+    return null;
+  }
 
   const countsText = summary
     ? [
@@ -151,11 +178,106 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
             ) — periksa/tukar klip slot tersebut.
           </p>
         )}
+        {storyboard.baris.length > 0 && (
+          <p className="text-zinc-400 tabular-nums">
+            Storyboard: {storyboard.ringkasan.total} klausa
+            {storyboard.ringkasan.belumAda > 0
+              ? ` · ${storyboard.ringkasan.belumAda} belum ada bukti`
+              : ''}
+            {storyboard.ringkasan.sebagian > 0
+              ? ` · ${storyboard.ringkasan.sebagian} bukti sebagian`
+              : ''}
+            {storyboard.ringkasan.siapRender ? ' · semua klausa terbukti' : ''}
+          </p>
+        )}
         <p className="text-zinc-500">QC tidak memblokir render — Anda tetap bisa lanjut.</p>
       </div>
 
       {expanded && (
         <div className="border-t border-white/10 px-3 py-2.5 space-y-3 max-h-[46dvh] overflow-y-auto overscroll-contain">
+          {storyboard.baris.length > 0 && (
+            <div className="space-y-1.5" data-testid="clipcut-storyboard">
+              <div className="font-bold text-zinc-200">
+                Storyboard per klausa
+                <span className="font-medium text-zinc-400 tabular-nums">
+                  {' '}
+                  · {storyboard.ringkasan.total} klausa
+                  {storyboard.ringkasan.belumAda > 0
+                    ? ` · ${storyboard.ringkasan.belumAda} belum ada bukti`
+                    : ''}
+                  {storyboard.ringkasan.sebagian > 0
+                    ? ` · ${storyboard.ringkasan.sebagian} sebagian`
+                    : ''}
+                </span>
+              </div>
+              <div className="divide-y divide-white/5 rounded-lg bg-black/25 border border-white/10">
+                {storyboard.baris.map((row) => {
+                  const isSelected = selectedSlotIdx === row.indeks;
+                  const content = (
+                    <>
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-bold text-white shrink-0 tabular-nums">
+                            {row.indeks + 1}.
+                          </span>
+                          <span className="text-zinc-200 leading-snug">
+                            “{row.teks}”
+                          </span>
+                        </span>
+                        {row.maksud && (
+                          <span className="block text-zinc-400 leading-snug mt-0.5">
+                            Maksud: {row.maksud}
+                          </span>
+                        )}
+                        {row.adeganLabel && (
+                          <span className="block text-zinc-500 leading-snug mt-0.5 truncate">
+                            Adegan: {row.adeganLabel}
+                          </span>
+                        )}
+                        {row.statusBukti === 'belum_ada' && row.saranShot && (
+                          <span className="block text-rose-200/90 leading-snug mt-0.5">
+                            <span className="font-bold">Shot yang perlu direkam:</span>{' '}
+                            {row.saranShot}
+                          </span>
+                        )}
+                      </span>
+                      <span className="flex flex-col items-end gap-0.5 shrink-0">
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold ${BUKTI_BADGE[row.statusBukti]}`}
+                        >
+                          {LABEL_STATUS_BUKTI[row.statusBukti]}
+                        </span>
+                        {row.skorJudge != null && (
+                          <span className="text-zinc-400 tabular-nums">
+                            Judge {row.skorJudge}%
+                          </span>
+                        )}
+                      </span>
+                    </>
+                  );
+                  const rowClass = `w-full px-2.5 py-2 flex items-start justify-between gap-2 text-left ${
+                    isSelected ? 'bg-sky-500/15' : ''
+                  }`;
+                  return onSelectSlot ? (
+                    <button
+                      key={row.indeks}
+                      type="button"
+                      data-testid={`clipcut-storyboard-row-${row.indeks}`}
+                      onClick={() => onSelectSlot(row.indeks)}
+                      className={`${rowClass} cursor-pointer hover:bg-white/5 transition-colors`}
+                    >
+                      {content}
+                    </button>
+                  ) : (
+                    <div key={row.indeks} className={rowClass}>
+                      {content}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {summary && summary.segmenBermasalah.length > 0 && (
             <div className="space-y-1.5">
               <div className="font-bold text-zinc-200">Segmen yang perlu perhatian</div>
