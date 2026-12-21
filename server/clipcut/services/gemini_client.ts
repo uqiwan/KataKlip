@@ -44,6 +44,52 @@ import type {
   VisualContrastRole,
 } from "../types.ts";
 
+/** Gelombang 8: 7 golongan keadaan produk eksplisit dari vision server. */
+export const KEADAAN_PRODUK_VISION = [
+  "terbungkus",
+  "dikeluarkan",
+  "baru_dibuka",
+  "merek_ditunjukkan",
+  "detail_bahan",
+  "dipakai_model",
+  "lainnya",
+] as const;
+
+export function normalizeKeadaanProdukVision(raw: unknown): string | undefined {
+  const v = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return (KEADAAN_PRODUK_VISION as readonly string[]).includes(v) ? v : undefined;
+}
+
+function parseKeadaanMerekVision(row: any): {
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+} {
+  const keadaan = normalizeKeadaanProdukVision(row?.keadaan_produk);
+  const keyRaw = Number(row?.keadaan_produk_keyakinan);
+  const merek = String(row?.merek_terbaca || "").trim().slice(0, 64);
+  const warna = String(row?.warna_dominan_produk || "").trim().slice(0, 48);
+  const varian = String(row?.varian_label || "").trim().slice(0, 64);
+  return {
+    ...(keadaan ? { keadaan_produk: keadaan } : {}),
+    ...(keadaan && Number.isFinite(keyRaw)
+      ? { keadaan_produk_keyakinan: Number(Math.max(0, Math.min(1, keyRaw)).toFixed(3)) }
+      : {}),
+    ...(merek ? { merek_terbaca: merek } : {}),
+    ...(warna ? { warna_dominan_produk: warna } : {}),
+    ...(varian ? { varian_label: varian } : {}),
+  };
+}
+
+const PROMPT_KEADAAN_PRODUK =
+  `- keadaan_produk: TEPAT SATU dari 7 golongan keadaan produk yang BENAR-BENAR terlihat: terbungkus (masih di kemasan/segel/plastik, belum dibuka) | dikeluarkan (sedang/baru dikeluarkan dari kotak/kemasan, belum dipakai) | baru_dibuka (sedang/baru membuka kemasan/segel) | merek_ditunjukkan (merek/nametag/label ditunjuk/didekatkan sampai terbaca jelas, belum dipakai) | dipakai_model (sudah dipakai/dikenakan/digunakan model) | detail_bahan (close-up bagian/tekstur/jahitan/fitur) | lainnya. Produk yang sudah dipakai model WAJIB dipakai_model meskipun merek terbaca; close-up bagian WAJIB detail_bahan. Jangan menebak dari nama produk/brief.\n` +
+  `- keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.\n` +
+  `- merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag, atau "" jika tidak terbaca jelas (jangan mengisi dari brief/nama produk).\n` +
+  `- warna_dominan_produk: warna dominan produk yang benar-benar terlihat (mis. "abu-abu", "navy"), atau "" jika tidak terlihat/beberapa warna setara; jangan menebak dari brief.\n` +
+  `- varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "ukuran L"), atau "" jika tidak diketahui.\n`;
+
 const clipcutGeminiKeyStorage = new AsyncLocalStorage<string[]>();
 const MAX_CACHED_CLIP_AI_CLIENTS = 32;
 const clipcutAiClients = new Map<string, GoogleGenAI>();
@@ -888,6 +934,11 @@ export interface UnitStoryboardVerdict {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: { x: number; y: number; w: number; h: number } | null;
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
   has_product_visible?: boolean;
   has_meaningful_activity?: boolean;
   empty_moment_type?: EmptyMomentType;
@@ -917,7 +968,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       const videoContentHash = computeFileContentSha256(videoPath, folderCache);
       const key = cryptoMod.default
         .createHash("sha256")
-        .update(`${videoContentHash}:${sig}:sb_v4_sha`)
+        .update(`${videoContentHash}:${sig}:sb_v5_keadaan_produk`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -966,6 +1017,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
             `- brand_visibility_score: angka 0.0-1.0 seberapa fokus, jelas, dan terbaca merek/label/kemasan utuh di frame (>=0.7 jika kemasan & merek tampak sangat jelas)\n` +
             `- is_packaging_hero: true jika frame ini menonjolkan kemasan utuh, label, name tag, atau merek produk secara jelas & fokus\n` +
             `- brand_focus_box_x, brand_focus_box_y, brand_focus_box_w, brand_focus_box_h: rasio 0.0-1.0 kotak posisi label/kemasan/merek jika terlihat jelas (isi 0 semua jika tidak terlihat)\n` +
+            PROMPT_KEADAAN_PRODUK +
             `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di frame, false jika produk tidak terlihat\n` +
             `- has_meaningful_activity: boolean true jika ada pemakaian, demonstrasi, ekspresi, atau sorotan produk bermakna; false jika hanya ruangan/meja/background kosong, diam menunggu, atau orang baru berjalan ke kamera\n` +
             `- empty_moment_type: TEPAT SATU dari "none" | "empty_background" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked"\n` +
@@ -1053,6 +1105,11 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     brand_focus_box_y: { type: Type.NUMBER },
                     brand_focus_box_w: { type: Type.NUMBER },
                     brand_focus_box_h: { type: Type.NUMBER },
+                    keadaan_produk: { type: Type.STRING },
+                    keadaan_produk_keyakinan: { type: Type.NUMBER },
+                    merek_terbaca: { type: Type.STRING },
+                    warna_dominan_produk: { type: Type.STRING },
+                    varian_label: { type: Type.STRING },
                     has_product_visible: { type: Type.BOOLEAN },
                     has_meaningful_activity: { type: Type.BOOLEAN },
                     empty_moment_type: { type: Type.STRING },
@@ -1184,6 +1241,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
               ...(brand_visibility_score > 0 ? { brand_visibility_score } : {}),
               ...(isPkgHero ? { is_packaging_hero: true } : {}),
               ...(brand_focus_box ? { brand_focus_box } : {}),
+              ...parseKeadaanMerekVision(row),
             });
           }
         }
@@ -1243,7 +1301,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       // so renaming the file, copying to a new batch, or renaming the product NEVER invalidates analysis.
       const key = crypto
         .createHash("sha256")
-        .update(`${sourceVideoSha256}:peak_events_v7_5class`)
+        .update(`${sourceVideoSha256}:peak_events_v8_keadaan_produk`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -1391,6 +1449,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `- brand_visibility_score: angka 0.0-1.0 seberapa jelas & fokus merek/label/kemasan utuh tampak di frame (>=0.7 jika terbaca jelas).\n` +
       `- is_packaging_hero: true jika momen ini menampakkan kemasan produk utuh, label, name tag, atau merek yang terbaca jelas.\n` +
       `- brand_focus_box_x, brand_focus_box_y, brand_focus_box_w, brand_focus_box_h: rasio 0.0-1.0 posisi label/kemasan/name tag di frame (isi 0 jika tidak ada).\n` +
+      PROMPT_KEADAAN_PRODUK +
       `- fit_roles: 1-3 kecocokan peran (opening, detail_bahan, demo_pemakaian, before_problem, after_result, produk_hero, emotional_broll, closing).\n` +
       `- polarity: TEPAT SATU dari problem | process | payoff | neutral (problem=kondisi kusam/keluhan/before, process=sedang dioles/dipakai/uji/tekstur, payoff=hasil cerah/senyum puas/kemasan hero).\n` +
       `- visible_actions: 0-5 kata kerja aksi nyata yang terlihat (mis. ["mengoles", "menekan", "membuka", "tersenyum"]).\n` +
@@ -1473,6 +1532,11 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 brand_focus_box_y: { type: Type.NUMBER },
                 brand_focus_box_w: { type: Type.NUMBER },
                 brand_focus_box_h: { type: Type.NUMBER },
+                keadaan_produk: { type: Type.STRING },
+                keadaan_produk_keyakinan: { type: Type.NUMBER },
+                merek_terbaca: { type: Type.STRING },
+                warna_dominan_produk: { type: Type.STRING },
+                varian_label: { type: Type.STRING },
                 fit_roles: { type: Type.ARRAY, items: { type: Type.STRING } },
                 polarity: { type: Type.STRING },
                 visible_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -1719,6 +1783,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         ...(brand_visibility_score > 0 ? { brand_visibility_score } : {}),
         ...(isPkgHero ? { is_packaging_hero: true } : {}),
         ...(brand_focus_box ? { brand_focus_box } : {}),
+        ...parseKeadaanMerekVision(row),
         polarity,
         ...(visible_actions.length ? { visible_actions } : {}),
         ...(visible_objects.length ? { visible_objects } : {}),

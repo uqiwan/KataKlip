@@ -473,6 +473,13 @@ export interface PeakVisualEvent {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   polarity?: "problem" | "process" | "payoff" | "neutral";
   visible_actions?: string[];
   visible_objects?: string[];
@@ -533,6 +540,13 @@ export interface KandidatAlternatif {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   affiliate_pillar?: AffiliateStoryPillar;
   visual_hold_group_id?: string | null;
   hold_with_prev?: boolean;
@@ -629,6 +643,13 @@ export interface SlotRencana {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   affiliate_pillar?: AffiliateStoryPillar;
   visual_hold_group_id?: string | null;
   hold_with_prev?: boolean;
@@ -679,6 +700,17 @@ export interface SlotRencana {
   qc_verifier_status?: string;
   qc_verifier_skor?: number | null;
   qc_verifier_alasan?: string;
+  /** Gelombang 8: metadata slot pengenalan produk (storyboard/QC). */
+  slot_pengenalan_produk?: boolean;
+  merek_disebut?: string | null;
+  merek_status?: "cocok" | "beda" | "tidak_terbaca" | "tidak_disebut" | string | null;
+  pengenalan_lolos?: boolean | null;
+  pengenalan_skor?: number | null;
+  pengenalan_alasan?: string | null;
+  pengenalan_fallback?: boolean;
+  jangkar_kata?: string | null;
+  jangkar_merek?: string | null;
+  jangkar_tercapai?: boolean;
 }
 
 export interface OverlayInfo {
@@ -966,6 +998,13 @@ export interface VisualUnitAnalysis {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   polarity?: "problem" | "process" | "payoff" | "neutral";
   visible_actions?: string[];
   visible_objects?: string[];

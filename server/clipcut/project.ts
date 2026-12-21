@@ -823,6 +823,29 @@ export function susunRencana(params: {
         : {}),
       ...(p.is_packaging_hero ? { is_packaging_hero: true } : {}),
       ...(p.brand_focus_box ? { brand_focus_box: p.brand_focus_box } : {}),
+      ...(p.keadaan_produk ? { keadaan_produk: p.keadaan_produk } : {}),
+      ...(p.keadaan_produk_keyakinan != null
+        ? { keadaan_produk_keyakinan: Number(p.keadaan_produk_keyakinan) }
+        : {}),
+      ...(p.merek_terbaca ? { merek_terbaca: p.merek_terbaca } : {}),
+      ...(p.warna_dominan_produk ? { warna_dominan_produk: p.warna_dominan_produk } : {}),
+      ...(p.varian_label ? { varian_label: p.varian_label } : {}),
+      ...(p.slot_pengenalan_produk
+        ? {
+            slot_pengenalan_produk: true,
+            merek_disebut: p.merek_disebut || null,
+            merek_status: p.merek_status || null,
+            pengenalan_lolos: p.pengenalan_lolos ?? null,
+            pengenalan_skor: p.pengenalan_skor ?? null,
+            pengenalan_alasan: p.pengenalan_alasan || null,
+            ...(p.pengenalan_fallback ? { pengenalan_fallback: true } : {}),
+            ...(p.jangkar_kata ? { jangkar_kata: p.jangkar_kata } : {}),
+            ...(p.jangkar_merek ? { jangkar_merek: p.jangkar_merek } : {}),
+            ...(typeof p.jangkar_tercapai === "boolean"
+              ? { jangkar_tercapai: p.jangkar_tercapai }
+              : {}),
+          }
+        : {}),
       ...(s.emotion_tone ? { emotion_tone: s.emotion_tone } : {}),
       ...(s.energy_score != null ? { energy_score: Number(s.energy_score) } : {}),
       ...(s.vocal_stress_time != null ? { vocal_stress_time: Number(s.vocal_stress_time) } : {}),
