@@ -1403,10 +1403,10 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       <SectionCard title="Unggah Footage Video">
         <div className="space-y-4">
           {/* Pola footage: keputusan lanjutan, bawaan sistem dipakai */}
-          <details className="group" data-testid="clipcut-pattern-advanced">
-            <summary className="cursor-pointer text-[11px] font-bold text-slate-500 dark:text-zinc-400 hover:text-[#0F1E45] dark:hover:text-white list-none">
-              Lanjutan: pola footage ({shootingMode === 'single_per_video' ? '1 Klip / Video' : 'Demo + Detail'})
-            </summary>
+          <div data-testid="clipcut-pattern-advanced">
+            <p className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">
+              Sumber footage per video — 1 skrip = 1 voice over, footage seragam dan tidak dipakai ulang untuk video lain.
+            </p>
           <div className="space-y-1.5 mt-2" data-testid="clipcut-phase-pattern-select">
             <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800" role="radiogroup" aria-label="Pola Video Produk">
               <button
@@ -1423,9 +1423,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 }`}
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-extrabold truncate">1 Klip / Video</div>
+                  <div className="text-xs font-extrabold truncate">Satu sumber</div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                    1 video utuh
+                    1 footage untuk 1 video
                   </div>
                 </div>
                 {shootingMode === 'single_per_video' && (
@@ -1447,9 +1447,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 }`}
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-extrabold truncate">Demo + Detail</div>
+                  <div className="text-xs font-extrabold truncate">Pasangan dekat + jauh</div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                    Gabung 2+ klip
+                    Produk besar: detail dekat + model jauh
                   </div>
                 </div>
                 {shootingMode === 'multi_demo_detail' && (
@@ -1464,7 +1464,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
               </div>
             )}
           </div>
-          </details>
+          </div>
 
           {/* Reuse Product Footage Banner (Batch 2+ without re-upload) */}
           {relatedProductClips.length > 0 && (

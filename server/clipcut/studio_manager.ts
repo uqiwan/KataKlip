@@ -20,7 +20,7 @@ import {
   buatDanSimpanPaketUpload,
   labelPlatform,
 } from "./export_package.ts";
-import { ambilThumbnailSlot, durasiFile, ensureRenderableVideoFile, jadwalkanNormalisasiSumberProyek } from "./ffmpeg.ts";
+import { ambilThumbnailSlot, durasiFile, ensureRenderableVideoFile, jadwalkanNormalisasiSumberProyek, memoriTersediaGb } from "./ffmpeg.ts";
 import {
   buatKonfigurasiDefault,
   terapkanPresetKualitas,
@@ -40,6 +40,7 @@ import {
 } from "../../shared/scriptNaming.ts";
 import { evaluateDualFootageRequirements } from "../../src/utils/clipcutProEditorRules.ts";
 import { assignCameraMotionToSlots } from "../../shared/clipcutCameraMotion.ts";
+import { allocateFootage, type FootageCategory } from "../../shared/clipcutFootageAllocator.ts";
 import type { ZipEntryInput } from "./zip_stream.ts";
 import { atomicWriteJsonSync, hashFileStream } from "./utils/fs_safe.ts";
 import type {
@@ -207,7 +208,7 @@ export function defaultStudioSettings(): StudioSettings {
     output_naming_format: "product_title",
     render_quality_preset: "cepat_720p",
     jumlah_worker_render:
-      os.freemem() / (1024 * 1024 * 1024) < 2.2 || (os.cpus()?.length || 1) <= 2
+      memoriTersediaGb() < 2.2 || (os.cpus()?.length || 1) <= 2
         ? 1
         : Math.min(3, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2))),
     brand_kit: defaultBrandKit(),
@@ -1066,7 +1067,7 @@ function writeVideoProyekJson(
         ? campCfg.pairing_policy
         : campCfg.larang_pakai_ulang_ketat
           ? "strict_unique"
-          : "share_pool",
+          : "strict_unique",
     media_roles: mediaRoles,
     pengaturan: {
       platform_target: campCfg.platform_target || "universal",
@@ -1256,7 +1257,7 @@ export function createCampaign(
           ? params.larang_pakai_ulang_ketat
             ? "strict_unique"
             : "share_pool"
-          : "share_pool",
+          : "strict_unique",
     larang_pakai_ulang_ketat:
       params.pairing_policy !== undefined
         ? params.pairing_policy === "strict_unique"
@@ -3360,524 +3361,89 @@ export function previewAutoPair(
   let needFootageTotal = 0;
   let needDurTotal = 0;
 
-  if (footageMode === "single_per_video") {
-    const masterOrder = [...hybridPool, ...pureUmumPool, ...detailPool, ...demoPool];
-    const singleQueue = [...masterOrder];
-
-    if (singleQueue.length === 0) {
-      for (let i = 0; i < targetCount; i++) {
-        const cand = combinedVoCandidates[i];
-        const vo = cand.vo;
-        const voDur = Math.max(3, Number(vo.durasi || 15));
-        const targetDur = Number((voDur * rasio).toFixed(1));
-        needFootageTotal += 1;
-        needDurTotal += targetDur;
-        sisaKurang.push({
-          vo,
-          alasan: "Menunggu minimal 1 video footage (1-Shot Lengkap)",
-          kurang_detail: 0,
-          kurang_demo: 0,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-      }
-    } else {
-      const ownedCount = Math.min(targetCount, singleQueue.length);
-      for (let i = 0; i < ownedCount; i++) {
-        const cand = combinedVoCandidates[i];
-        const vo = cand.vo;
-        const voDur = Math.max(3, Number(vo.durasi || 15));
-        const targetDur = Number((voDur * rasio).toFixed(1));
-        const clip = singleQueue.shift()!;
-        siapDibuat.push({
-          vo,
-          skrip_file: vo.script_file || null,
-          detail: clip.bucket === "detail" ? [clip] : [],
-          demo: clip.bucket === "demo" ? [clip] : [],
-          umum: clip.bucket === "umum" ? [clip] : [],
-          total_durasi_footage: Number(Number(clip.durasi || 4).toFixed(1)),
-          target_durasi: targetDur,
-          mode_used: "single_per_video",
-          pairing_strategy: "single_shot",
-          virtual_punch_in_detail: false,
-          ...(cand.existingVideoId
-            ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
-            : {}),
-        });
-      }
-
-      if (
-        siapDibuat.length > 0 &&
-        singleQueue.length > 0 &&
-        ownedCount >= combinedVoCandidates.length
-      ) {
-        let progressMade = true;
-        while (singleQueue.length > 0 && progressMade) {
-          progressMade = false;
-          const orderIdx = siapDibuat
-            .map((_, idx) => idx)
-            .sort((a, b) => {
-              const needA = siapDibuat[a].total_durasi_footage < siapDibuat[a].target_durasi ? 0 : 1;
-              const needB = siapDibuat[b].total_durasi_footage < siapDibuat[b].target_durasi ? 0 : 1;
-              if (needA !== needB) return needA - needB;
-              const countA =
-                siapDibuat[a].detail.length + siapDibuat[a].demo.length + siapDibuat[a].umum.length;
-              const countB =
-                siapDibuat[b].detail.length + siapDibuat[b].demo.length + siapDibuat[b].umum.length;
-              if (countA !== countB) return countA - countB;
-              return siapDibuat[a].total_durasi_footage - siapDibuat[b].total_durasi_footage;
-            });
-
-          for (const idx of orderIdx) {
-            if (!singleQueue.length) break;
-            const targetItem = siapDibuat[idx];
-            const countClips =
-              targetItem.detail.length + targetItem.demo.length + targetItem.umum.length;
-            if (targetItem.total_durasi_footage >= targetItem.target_durasi * 1.5 && countClips >= 3) {
-              continue;
-            }
-            const extra = singleQueue.shift()!;
-            if (extra.bucket === "detail") targetItem.detail.push(extra);
-            else if (extra.bucket === "demo") targetItem.demo.push(extra);
-            else targetItem.umum.push(extra);
-            targetItem.total_durasi_footage = Number(
-              (targetItem.total_durasi_footage + Number(extra.durasi || 4)).toFixed(1)
-            );
-            progressMade = true;
-          }
-        }
-      }
-
-      for (let i = ownedCount; i < targetCount; i++) {
-        const cand = combinedVoCandidates[i];
-        const vo = cand.vo;
-        const voDur = Math.max(3, Number(vo.durasi || 15));
-        const targetDur = Number((voDur * rasio).toFixed(1));
-        if (strictUniquePerScript) {
-          needFootageTotal += 1;
-          needDurTotal += targetDur;
-          sisaKurang.push({
-            vo,
-            alasan: "Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)",
-            kurang_detail: 0,
-            kurang_demo: 0,
-            kurang_footage: 1,
-            kurang_durasi_detik: targetDur,
-          });
-        } else {
-          const master = masterOrder[i % masterOrder.length];
-          siapDibuat.push({
-            vo,
-            skrip_file: vo.script_file || null,
-            detail: master.bucket === "detail" ? [master] : [],
-            demo: master.bucket === "demo" ? [master] : [],
-            umum: master.bucket === "umum" ? [master] : [],
-            total_durasi_footage: Number(Number(master.durasi || 4).toFixed(1)),
-            target_durasi: targetDur,
-            mode_used: "single_per_video",
-            pairing_strategy: "shared_master_slice",
-            shared_entry_ids: [master.id],
-            virtual_punch_in_detail: false,
-            ...(cand.existingVideoId
-              ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
-              : {}),
-          });
-        }
-      }
-
-      if (!strictUniquePerScript) {
-        // In share_pool mode, mark any master referenced by >= 2 scripts as shared
-        // so the original file stays intact inside _bank_bahan (hardlink/copy only).
-        const useCounts = new Map<string, number>();
-        for (const item of siapDibuat) {
-          for (const e of [...item.detail, ...item.demo, ...item.umum]) {
-            useCounts.set(e.id, (useCounts.get(e.id) || 0) + 1);
-          }
-        }
-        for (const item of siapDibuat) {
-          const sharedIds = [...item.detail, ...item.demo, ...item.umum]
-            .filter((e) => (useCounts.get(e.id) || 0) > 1)
-            .map((e) => e.id);
-          if (sharedIds.length > 0) {
-            item.shared_entry_ids = Array.from(new Set([...(item.shared_entry_ids || []), ...sharedIds]));
-            if (item.pairing_strategy === "single_shot") {
-              item.pairing_strategy = "shared_master_slice";
-            }
-          }
-        }
-      }
-
-      finalizeSliceMetadata(siapDibuat);
-    }
-  } else if (wajibKeduanya) {
-    const detWork = [...detailPool];
-    const demWork = [...demoPool];
-    const umWork = [...umumPool];
-    const sharedDemoAnchor = demoPool;
-    const sharedDetailAnchor = detailPool;
-
-    for (let i = 0; i < targetCount; i++) {
-      const cand = combinedVoCandidates[i];
-      const vo = cand.vo;
-      const voDur = Math.max(3, Number(vo.durasi || 15));
-      const targetDur = Number((voDur * rasio).toFixed(1));
-      const reqDet = Math.max(1, minDetail);
-      const reqDem = Math.max(1, minDemo);
-
-      if (detWork.length < reqDet || demWork.length < reqDem) {
-        if (!strictUniquePerScript && sharedDetailAnchor.length >= reqDet && sharedDemoAnchor.length >= reqDem) {
-          const detClip = sharedDetailAnchor[i % sharedDetailAnchor.length];
-          const demClip = sharedDemoAnchor[i % sharedDemoAnchor.length];
-          siapDibuat.push({
-            vo,
-            skrip_file: vo.script_file || null,
-            detail: [detClip],
-            demo: [demClip],
-            umum: [],
-            total_durasi_footage: Number((Number(detClip.durasi || 4) + Number(demClip.durasi || 4)).toFixed(1)),
-            target_durasi: targetDur,
-            mode_used: "multi_demo_detail",
-            pairing_strategy: "shared_master_slice",
-            shared_entry_ids: [detClip.id, demClip.id],
-            virtual_punch_in_detail: false,
-            note: "Berbagi pasangan klip Demo & Detail asli",
-            ...(cand.existingVideoId
-              ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
-              : {}),
-          });
-          continue;
-        }
-        const kDet = Math.max(0, reqDet - detWork.length);
-        const kDem = Math.max(0, reqDem - demWork.length);
-        needDetailTotal += kDet;
-        needDemoTotal += kDem;
-        needFootageTotal += kDet + kDem;
-        needDurTotal += targetDur;
-        const alasanParts: string[] = [];
-        if (kDet > 0) {
-          alasanParts.push(
-            detailPool.length === 0 && detailPoolAll.length > 0
-              ? "semua video Detail tidak layak (blur/gelap/freeze)"
-              : `kurang ${kDet} video detail`
-          );
-        }
-        if (kDem > 0) {
-          alasanParts.push(
-            demoPool.length === 0 && demoPoolAll.length > 0
-              ? "semua video Demo tidak layak (blur/gelap/freeze)"
-              : `kurang ${kDem} video demo`
-          );
-        }
-        sisaKurang.push({
-          vo,
-          alasan: alasanParts.join(" & "),
-          kurang_detail: kDet,
-          kurang_demo: kDem,
-          kurang_footage: kDet + kDem,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-
-      const pickedDetail: LedgerEntry[] = detWork.slice(0, reqDet);
-      const pickedDemo: LedgerEntry[] = demWork.slice(0, reqDem);
-      const pickedUmum: LedgerEntry[] = [];
-      detWork.splice(0, reqDet);
-      demWork.splice(0, reqDem);
-
-      // Only absorb surplus clips into earlier scripts if enough remain for all upcoming VOs
-      const remainingVos = Math.max(0, combinedVoCandidates.length - i - 1);
-      const sumDur = () =>
-        [...pickedDetail, ...pickedDemo, ...pickedUmum].reduce(
-          (s, x) => s + Number(x.durasi || 4),
-          0
-        );
-
-      let turnDemo = true;
-      while (sumDur() < targetDur) {
-        let added = false;
-        const canTakeDemo = demWork.length > remainingVos * reqDem;
-        const canTakeDetail = detWork.length > remainingVos * reqDet;
-        if (turnDemo && canTakeDemo) {
-          pickedDemo.push(demWork.shift()!);
-          added = true;
-        } else if (!turnDemo && canTakeDetail) {
-          pickedDetail.push(detWork.shift()!);
-          added = true;
-        } else if (canTakeDemo) {
-          pickedDemo.push(demWork.shift()!);
-          added = true;
-        } else if (canTakeDetail) {
-          pickedDetail.push(detWork.shift()!);
-          added = true;
-        } else if (umWork.length > 0) {
-          pickedUmum.push(umWork.shift()!);
-          added = true;
-        }
-        turnDemo = !turnDemo;
-        if (!added) break;
-      }
-
-      const totalDur = Number(sumDur().toFixed(1));
-      siapDibuat.push({
+  // Gelombang 4: alokasi terkunci per skrip (allocator bersama server+loka).
+  // Satu video hanya memakai sumber seragam miliknya; footage tidak dipakai
+  // ulang antar-video; kekurangan dilaporkan, bukan ditambal share_pool.
+  const kategoriFootage: FootageCategory =
+    footageMode === "multi_demo_detail" && (detailPool.length > 0 || demoPool.length > 0)
+      ? "paired_near_far"
+      : "single_source";
+  const usableAll = [...detailPool, ...demoPool, ...umumPool];
+  const entryById = new Map(usableAll.map((e) => [e.id, e]));
+  const allocation = allocateFootage({
+    category: kategoriFootage,
+    scripts: combinedVoCandidates.map((cand) => ({
+      id: cand.vo.id,
+      semanticText: [cand.vo.filename, cand.vo.script_file, campDefaults?.nama_produk]
+        .filter(Boolean)
+        .join(" "),
+      targetDurationSec: Math.max(3, Number(cand.vo.durasi || 15)),
+    })),
+    sources: usableAll.map((e) => ({
+      id: e.id,
+      filename: e.filename,
+      bucket: e.bucket,
+      mediaRole: e.media_role,
+      distanceRole: (e as any).distance_role,
+      pairId: (e as any).pair_id,
+      sourceGroupId: (e as any).source_group_id,
+      durationSec: Number(e.durasi || 0) || undefined,
+      semanticText: String((e as any).visual_summary || (e as any).shot_type || ""),
+    })),
+  });
+  const planByVoId = new Map(allocation.plans.map((pl) => [pl.scriptId, pl]));
+  for (let i = 0; i < targetCount; i++) {
+    const cand = combinedVoCandidates[i];
+    const vo = cand.vo;
+    const voDur = Math.max(3, Number(vo.durasi || 15));
+    const targetDur = Number((voDur * rasio).toFixed(1));
+    const plan = planByVoId.get(vo.id);
+    if (!plan) {
+      const kurangDetail = kategoriFootage === "paired_near_far" ? 1 : 0;
+      const kurangDemo = kategoriFootage === "paired_near_far" ? 1 : 0;
+      needDetailTotal += kurangDetail;
+      needDemoTotal += kurangDemo;
+      needFootageTotal += kategoriFootage === "paired_near_far" ? 2 : 1;
+      needDurTotal += targetDur;
+      sisaKurang.push({
         vo,
-        skrip_file: vo.script_file || null,
-        detail: pickedDetail,
-        demo: pickedDemo,
-        umum: pickedUmum,
-        total_durasi_footage: totalDur,
-        target_durasi: targetDur,
-        mode_used: "multi_demo_detail",
-        pairing_strategy: "balanced_demo_detail",
-        virtual_punch_in_detail: false,
-        ...(cand.existingVideoId
-          ? { existing_video_id: cand.existingVideoId, existing_video_title: cand.existingVideoTitle }
-          : {}),
+        alasan:
+          allocation.shortage?.message ||
+          "Footage unik tidak cukup; footage tidak dipakai ulang antar-video.",
+        kurang_detail: kurangDetail,
+        kurang_demo: kurangDemo,
+        kurang_footage: kategoriFootage === "paired_near_far" ? 2 : 1,
+        kurang_durasi_detik: targetDur,
       });
+      continue;
     }
-    if (!strictUniquePerScript) {
-      const useCounts = new Map<string, number>();
-      for (const item of siapDibuat) {
-        for (const e of [...item.detail, ...item.demo, ...item.umum]) {
-          useCounts.set(e.id, (useCounts.get(e.id) || 0) + 1);
-        }
-      }
-      for (const item of siapDibuat) {
-        const sharedIds = [...item.detail, ...item.demo, ...item.umum]
-          .filter((e) => (useCounts.get(e.id) || 0) > 1)
-          .map((e) => e.id);
-        if (sharedIds.length > 0) {
-          item.shared_entry_ids = Array.from(new Set([...(item.shared_entry_ids || []), ...sharedIds]));
-          if (item.pairing_strategy === "balanced_demo_detail" && siapDibuat.length > 1) {
-            item.pairing_strategy = "shared_master_slice";
-          }
-        }
-      }
-    }
-    if (siapDibuat.some((it) => (it.shared_entry_ids?.length || 0) > 0)) {
-      finalizeSliceMetadata(siapDibuat);
-    }
-  } else {
-    // Multi-script fair balanced pairing for 1 Video = 2+ Footage:
-    // When strictUniquePerScript is active (default), guarantee every ready script receives
-    // distinct unique source video files without sharing across sibling scripts.
-    const allMasters = [...demoPool, ...detailPool, ...pureUmumPool, ...hybridPool];
-    if (allMasters.length === 0) {
-      for (let i = 0; i < targetCount; i++) {
-        const cand = combinedVoCandidates[i];
-        const vo = cand.vo;
-        const voDur = Math.max(3, Number(vo.durasi || 15));
-        const targetDur = Number((voDur * rasio).toFixed(1));
-        needFootageTotal += 1;
-        needDurTotal += targetDur;
-        sisaKurang.push({
-          vo,
-          alasan: "Menunggu minimal 1 video bahan (Demo / Detail)",
-          kurang_detail: 1,
-          kurang_demo: 1,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-      }
-    } else if (targetCount > 0) {
-      const detQ = [...detailPool];
-      const demQ = [...demoPool];
-      const umQ = [...pureUmumPool, ...hybridPool];
-
-      const readyCount = strictUniquePerScript
-        ? Math.min(targetCount, allMasters.length)
-        : targetCount;
-
-      const plans = Array.from({ length: readyCount }, (_, i) => {
-        const cand = combinedVoCandidates[i];
-        const vo = cand.vo;
-        const voDur = Math.max(3, Number(vo.durasi || 15));
-        return {
-          vo,
-          existingVideoId: cand.existingVideoId,
-          existingVideoTitle: cand.existingVideoTitle,
-          targetDur: Number((voDur * rasio).toFixed(1)),
-          detail: [] as LedgerEntry[],
-          demo: [] as LedgerEntry[],
-          umum: [] as LedgerEntry[],
-          sharedIds: new Set<string>(),
-          dur: 0,
-        };
-      });
-
-      const addClipToPlan = (
-        p: (typeof plans)[number],
-        clip: LedgerEntry,
-        isShared = false
-      ) => {
-        if (clip.bucket === "detail") p.detail.push(clip);
-        else if (clip.bucket === "demo") p.demo.push(clip);
-        else p.umum.push(clip);
-        if (isShared) p.sharedIds.add(clip.id);
-        p.dur = Number((p.dur + Number(clip.durasi || 4)).toFixed(1));
-      };
-
-      if (strictUniquePerScript) {
-        // Pass 0: Guarantee 1 unique source video file for every ready script
-        for (const p of plans) {
-          if (demQ.length > 0) addClipToPlan(p, demQ.shift()!);
-          else if (umQ.length > 0) addClipToPlan(p, umQ.shift()!);
-          else if (detQ.length > 0) addClipToPlan(p, detQ.shift()!);
-        }
-
-        // Pass 1: Complement missing Demo or Detail using remaining unique clips
-        for (const p of plans) {
-          if (p.demo.length === 0 && demQ.length > 0) {
-            addClipToPlan(p, demQ.shift()!);
-          }
-          if (p.detail.length === 0 && detQ.length > 0) {
-            addClipToPlan(p, detQ.shift()!);
-          }
-        }
-      } else {
-        // share_pool mode: give every script access to the combined Scene Library (demo + detail + umum)
-        // so all N scripts produce N distinct videos drawing from both demo & detail angles.
-        const maxPerPlanPool = 12;
-        const shareDemo = demoPool.slice(0, maxPerPlanPool);
-        const shareDetail = detailPool.slice(0, maxPerPlanPool);
-        const shareUmum = [...pureUmumPool, ...hybridPool].slice(0, maxPerPlanPool);
-        const totalSharedPool = shareDemo.length + shareDetail.length + shareUmum.length;
-
-        if (totalSharedPool <= maxPerPlanPool) {
-          for (const p of plans) {
-            const seenInPlan = new Set<string>();
-            for (const c of [...shareDemo, ...shareDetail, ...shareUmum]) {
-              if (seenInPlan.has(c.id)) continue;
-              seenInPlan.add(c.id);
-              addClipToPlan(p, c, plans.length > 1);
-            }
-          }
-        } else {
-          // Larger library: give each script a balanced rotated slice combining demo + detail + umum
-          for (let pi = 0; pi < plans.length; pi++) {
-            const p = plans[pi];
-            const takeFrom = (arr: LedgerEntry[], count: number) => {
-              if (arr.length === 0) return;
-              const n = Math.min(arr.length, count);
-              for (let k = 0; k < n; k++) {
-                addClipToPlan(p, arr[(pi + k) % arr.length], plans.length > 1);
-              }
-            };
-            takeFrom(shareDemo, 3);
-            takeFrom(shareDetail, 3);
-            takeFrom(shareUmum, 2);
-          }
-        }
-        // Drain queues so Pass 3 does not duplicate clips already assigned
-        detQ.length = 0;
-        demQ.length = 0;
-        umQ.length = 0;
-      }
-
-      // Pass 3: Evenly distribute surplus clips only when no other scripts are still waiting for footage
-      const hasWaitingVosBeyondPlans = combinedVoCandidates.length > readyCount;
-      let progressMade = !hasWaitingVosBeyondPlans;
-      while (detQ.length + demQ.length + umQ.length > 0 && progressMade) {
-        progressMade = false;
-        const sortedIdx = plans
-          .map((_, idx) => idx)
-          .sort((a, b) => {
-            const pa = plans[a];
-            const pb = plans[b];
-            const lackA =
-              (pa.detail.length === 0 && detQ.length > 0) || (pa.demo.length === 0 && demQ.length > 0)
-                ? 0
-                : 1;
-            const lackB =
-              (pb.detail.length === 0 && detQ.length > 0) || (pb.demo.length === 0 && demQ.length > 0)
-                ? 0
-                : 1;
-            if (lackA !== lackB) return lackA - lackB;
-            const needA = pa.dur < pa.targetDur ? 0 : 1;
-            const needB = pb.dur < pb.targetDur ? 0 : 1;
-            if (needA !== needB) return needA - needB;
-            const cntA = pa.detail.length + pa.demo.length + pa.umum.length;
-            const cntB = pb.detail.length + pb.demo.length + pb.umum.length;
-            if (cntA !== cntB) return cntA - cntB;
-            return pa.dur - pb.dur;
-          });
-
-        for (const idx of sortedIdx) {
-          if (detQ.length + demQ.length + umQ.length === 0) break;
-          const p = plans[idx];
-          const cnt = p.detail.length + p.demo.length + p.umum.length;
-          if (p.dur >= p.targetDur * 1.5 && cnt >= 4) continue;
-
-          let extra: LedgerEntry | undefined;
-          if (p.detail.length === 0 && detQ.length > 0) extra = detQ.shift();
-          else if (p.demo.length === 0 && demQ.length > 0) extra = demQ.shift();
-          else if (demQ.length >= detQ.length && demQ.length > 0) extra = demQ.shift();
-          else if (detQ.length > 0) extra = detQ.shift();
-          else if (umQ.length > 0) extra = umQ.shift();
-
-          if (extra) {
-            addClipToPlan(p, extra);
-            progressMade = true;
-          }
-        }
-      }
-
-      for (const p of plans) {
-        const sharedArr = Array.from(p.sharedIds);
-        const hasDet = p.detail.length > 0;
-        const hasDem = p.demo.length > 0;
-        let strategy: AutoPairPlanItem["pairing_strategy"] = "balanced_demo_detail";
-        let note: string | undefined;
-
-        if (sharedArr.length > 0) {
-          strategy = "shared_master_slice";
-          note = "Berbagi potongan waktu unik dari master footage";
-        } else if (hasDet && hasDem) {
-          strategy = "balanced_demo_detail";
-        } else {
-          strategy = "single_shot";
-        }
-
-        siapDibuat.push({
-          vo: p.vo,
-          skrip_file: p.vo.script_file || null,
-          detail: p.detail,
-          demo: p.demo,
-          umum: p.umum,
-          total_durasi_footage: p.dur,
-          target_durasi: p.targetDur,
-          mode_used: "multi_demo_detail",
-          pairing_strategy: strategy,
-          ...(sharedArr.length ? { shared_entry_ids: sharedArr } : {}),
-          virtual_punch_in_detail: false,
-          ...(p.existingVideoId
-            ? { existing_video_id: p.existingVideoId, existing_video_title: p.existingVideoTitle }
-            : {}),
-          ...(note ? { note } : {}),
-        });
-      }
-
-      if (strictUniquePerScript && readyCount < targetCount) {
-        for (let i = readyCount; i < targetCount; i++) {
-          const cand = combinedVoCandidates[i];
-          const vo = cand.vo;
-          const voDur = Math.max(3, Number(vo.durasi || 15));
-          const targetDur = Number((voDur * rasio).toFixed(1));
-          needFootageTotal += 1;
-          needDurTotal += targetDur;
-          sisaKurang.push({
-            vo,
-            alasan: "Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)",
-            kurang_detail: 0,
-            kurang_demo: 0,
-            kurang_footage: 1,
-            kurang_durasi_detik: targetDur,
-          });
-        }
-      }
-
-      finalizeSliceMetadata(siapDibuat);
-    }
+    const pick = (ids: string[]) =>
+      ids.map((id) => entryById.get(id)).filter((e): e is LedgerEntry => Boolean(e));
+    const chosenDetail = pick(plan.nearIds);
+    const chosenDemo = pick(plan.farIds);
+    const chosenUmum = pick(plan.singleIds);
+    const totalDur = [...chosenDetail, ...chosenDemo, ...chosenUmum].reduce(
+      (acc, f) => acc + Math.max(1, Number(f.durasi || 4)),
+      0
+    );
+    siapDibuat.push({
+      vo,
+      skrip_file: vo.script_file || null,
+      detail: chosenDetail,
+      demo: chosenDemo,
+      umum: chosenUmum,
+      total_durasi_footage: Number(totalDur.toFixed(2)),
+      target_durasi: targetDur,
+      mode_used: footageMode,
+      pairing_strategy: plan.kind === "pair" ? "balanced_demo_detail" : "single_shot",
+      shared_entry_ids: undefined,
+      segment_slice_index: undefined,
+      segment_slice_total: undefined,
+      virtual_punch_in_detail: false,
+      existing_video_id: cand.existingVideoId,
+      existing_video_title: cand.existingVideoTitle,
+      note: allocation.warnings.length > 0 ? allocation.warnings.join(" ") : undefined,
+    } as AutoPairPlanItem);
   }
 
   const dualSourcesEval = [...demoPoolAll, ...detailPoolAll].map((e) => ({
@@ -3929,7 +3495,7 @@ export function previewAutoPair(
   }
 
   const quotaBlockingReasons: string[] = [];
-  if (targetCount > 0 && strictUniquePerScript && !allowPreflightOverride) {
+  if (targetCount > 0 && !allowPreflightOverride) {
     if (footageMode === "single_per_video") {
       if (totalFootageAvail < targetCount) {
         const missingSingle = targetCount - totalFootageAvail;
@@ -3963,6 +3529,7 @@ export function previewAutoPair(
   }
 
   const gateBlocked =
+    (sisaKurang.length > 0 && !(params as any).allowPartial) ||
     quotaBlockingReasons.length > 0 ||
     (dualRequiredCheck &&
       !allowPreflightOverride &&

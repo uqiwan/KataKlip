@@ -1032,6 +1032,10 @@ export interface LedgerEntry {
   filename: string;
   bucket: AssetBucket;
   media_role?: MediaRole;
+  // Gelombang 4: identitas sumber seragam + pasangan dekat/jauh.
+  source_group_id?: string;
+  distance_role?: 'single' | 'near' | 'far';
+  pair_id?: string;
   status: AssetStatus;
   durasi: number | null;
   size_bytes: number;

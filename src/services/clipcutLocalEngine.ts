@@ -1903,7 +1903,7 @@ function buildDefaultCampaignConfig(
         ? partial.pairing_policy
         : partial.larang_pakai_ulang_ketat
           ? 'strict_unique'
-          : 'share_pool',
+          : 'strict_unique',
     larang_pakai_ulang_ketat:
       partial.pairing_policy !== undefined
         ? partial.pairing_policy === 'strict_unique'

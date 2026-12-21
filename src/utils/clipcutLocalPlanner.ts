@@ -63,6 +63,7 @@ import {
   splitIntoVisualIdeaSentences,
 } from './clipcutProEditorRules';
 import { inferRecommendedFootageMode } from './clipcutAdapter';
+import { allocateFootage, type FootageCategory } from '../../shared/clipcutFootageAllocator';
 import { recomputeSlotTimings } from './clipcutTimelineHelpers';
 import {
   auditAndAutoFixLocalRencana,
@@ -418,157 +419,80 @@ export function buildLocalAutoPairPreview(
       ? Math.min(voPool.length, params.maks_video)
       : voPool.length;
 
+  // Gelombang 4: alokasi terkunci per skrip. Satu video hanya memakai sumber
+  // seragam miliknya; footage tidak pernah dipakai ulang antar-video dan
+  // kekurangan dilaporkan apa adanya (tidak ada share_pool/modulo lagi).
+  const allowPartial = Boolean((params as any)?.allow_partial);
+  const kategoriFootage: FootageCategory =
+    modeUsed === 'multi_demo_detail' && (usableDetailPool.length > 0 || usableDemoPool.length > 0)
+      ? 'paired_near_far'
+      : 'single_source';
+  const usableAll = [...usableDetailPool, ...usableDemoPool, ...usableUmumPool];
+  const entryById = new Map(usableAll.map((e) => [e.id, e]));
+  const semanticOfEntry = (e: LocalLedgerRecord): string =>
+    [
+      (e as any).visual_summary,
+      (e as any).content_category,
+      ...(((e as any).visible_actions as string[] | undefined) || []),
+      ...(((e as any).visible_objects as string[] | undefined) || []),
+      ...(((e as any).fit_roles as string[] | undefined) || []),
+    ]
+      .filter(Boolean)
+      .join(' ');
+  const allocation = allocateFootage({
+    category: kategoriFootage,
+    scripts: voPool.map((vo) => ({
+      id: vo.id,
+      semanticText: [vo.filename, vo.script_file, campaign.nama_produk].filter(Boolean).join(' '),
+      targetDurationSec: Math.max(4, Number(vo.durasi || 15)),
+    })),
+    sources: usableAll.map((e) => ({
+      id: e.id,
+      filename: e.filename,
+      bucket: e.bucket,
+      mediaRole: e.media_role,
+      distanceRole: (e as any).distance_role,
+      pairId: (e as any).pair_id,
+      sourceGroupId: (e as any).source_group_id,
+      durationSec: Number(e.durasi || 0) || undefined,
+      semanticText: semanticOfEntry(e),
+    })),
+  });
   let sharedReuseCount = 0;
   let needDetailTotal = 0;
   let needDemoTotal = 0;
-  const detQueue = [...usableDetailPool];
-  const demQueue = [...usableDemoPool];
-
+  const planByVoId = new Map(allocation.plans.map((pl) => [pl.scriptId, pl]));
   for (let i = 0; i < maxVideos; i++) {
     const vo = voPool[i];
     const targetDur = Math.max(4, Number(vo.durasi || 15));
     const existing = existingByVoId.get(vo.id);
-
-    if (wajibKeduanya) {
-      if (usableDetailPool.length === 0 || usableDemoPool.length === 0) {
-        const kurangDet = usableDetailPool.length === 0 ? 1 : 0;
-        const kurangDem = usableDemoPool.length === 0 ? 1 : 0;
-        needDetailTotal += kurangDet;
-        needDemoTotal += kurangDem;
-        const reasonParts: string[] = [];
-        if (kurangDem > 0) {
-          reasonParts.push(
-            demoPool.length === 0 ? 'kurang 1 video Demo' : 'semua video Demo tidak layak (blur/gelap/freeze)'
-          );
-        }
-        if (kurangDet > 0) {
-          reasonParts.push(
-            detailPool.length === 0 ? 'kurang 1 video Detail' : 'semua video Detail tidak layak (blur/gelap/freeze)'
-          );
-        }
-        sisaVoKurang.push({
-          vo,
-          alasan: reasonParts.join(' & '),
-          kurang_detail: kurangDet,
-          kurang_demo: kurangDem,
-          kurang_footage: kurangDet + kurangDem,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-      if (strictUniquePerScript && (detQueue.length === 0 || demQueue.length === 0)) {
-        const kurangDet = detQueue.length === 0 ? 1 : 0;
-        const kurangDem = demQueue.length === 0 ? 1 : 0;
-        needDetailTotal += kurangDet;
-        needDemoTotal += kurangDem;
-        const reasonParts: string[] = [];
-        if (kurangDem > 0) reasonParts.push('stok video Demo unik habis');
-        if (kurangDet > 0) reasonParts.push('stok video Detail unik habis');
-        sisaVoKurang.push({
-          vo,
-          alasan: `${reasonParts.join(' & ')} (tambah klip atau ubah ke 1 Klip/Video)`,
-          kurang_detail: kurangDet,
-          kurang_demo: kurangDem,
-          kurang_footage: kurangDet + kurangDem,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-    } else if (modeUsed === 'single_per_video') {
-      const poolSingleAll = [
-        ...usableUmumPool,
-        ...usableDetailPool,
-        ...usableDemoPool,
-      ];
-      if (poolSingleAll.length === 0 || (strictUniquePerScript && i >= poolSingleAll.length)) {
-        sisaVoKurang.push({
-          vo,
-          alasan:
-            poolSingleAll.length === 0
-              ? 'Menunggu minimal 1 video footage (1-Shot Lengkap)'
-              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
-          kurang_detail: 0,
-          kurang_demo: 0,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-    } else {
-      const poolAllMixed = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
-      if (strictUniquePerScript && !allowPreflightOverride && i >= poolAllMixed.length) {
-        sisaVoKurang.push({
-          vo,
-          alasan:
-            poolAllMixed.length === 0
-              ? 'Menunggu minimal 1 video footage layak pakai'
-              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
-          kurang_detail: 0,
-          kurang_demo: 0,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
+    const plan = planByVoId.get(vo.id);
+    if (!plan) {
+      const kurangDetail = kategoriFootage === 'paired_near_far' ? 1 : 0;
+      const kurangDemo = kategoriFootage === 'paired_near_far' ? 1 : 0;
+      needDetailTotal += kurangDetail;
+      needDemoTotal += kurangDemo;
+      sisaVoKurang.push({
+        vo,
+        alasan:
+          allocation.shortage?.message ||
+          'Footage unik tidak cukup; footage tidak dipakai ulang antar-video.',
+        kurang_detail: kurangDetail,
+        kurang_demo: kurangDemo,
+        kurang_footage: kategoriFootage === 'paired_near_far' ? 2 : 1,
+        kurang_durasi_detik: targetDur,
+      });
+      continue;
     }
-
-    const chosenDetail: LocalLedgerRecord[] = [];
-    const chosenDemo: LocalLedgerRecord[] = [];
-    const chosenUmum: LocalLedgerRecord[] = [];
-
-    if (modeUsed === 'single_per_video' || (hasHybridAvail && allFootage.length === 1)) {
-      const usableAll = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
-      const poolSingle = usableAll.length > 0 ? usableAll : allFootage;
-      const clip = poolSingle[i % poolSingle.length];
-      if (clip.bucket === 'detail') chosenDetail.push(clip);
-      else if (clip.bucket === 'demo') chosenDemo.push(clip);
-      else chosenUmum.push(clip);
-    } else if (!strictUniquePerScript && (wajibKeduanya || usableDetailPool.length + usableDemoPool.length + usableUmumPool.length > 0)) {
-      // share_pool mode: give every script access to the combined Scene Library (demo + detail + umum)
-      const detSrc = usableDetailPool.slice(0, 12);
-      const demSrc = usableDemoPool.slice(0, 12);
-      const umSrc = (usableUmumPool.length > 0 ? usableUmumPool : umumPool).slice(0, 12);
-      chosenDetail.push(...detSrc);
-      chosenDemo.push(...demSrc);
-      chosenUmum.push(...umSrc);
-    } else if (wajibKeduanya) {
-      const detClip = detQueue.length > 0 ? detQueue.shift()! : usableDetailPool[i % usableDetailPool.length];
-      const demClip = demQueue.length > 0 ? demQueue.shift()! : usableDemoPool[i % usableDemoPool.length];
-      chosenDetail.push(detClip);
-      chosenDemo.push(demClip);
-    } else if (strictUniquePerScript && !allowPreflightOverride) {
-      const poolUnique = [...usableUmumPool, ...usableDemoPool, ...usableDetailPool];
-      const clip = poolUnique[i];
-      if (clip.bucket === 'detail') chosenDetail.push(clip);
-      else if (clip.bucket === 'demo') chosenDemo.push(clip);
-      else chosenUmum.push(clip);
-    } else {
-      const detSrc = usableDetailPool;
-      const demSrc = usableDemoPool;
-      if (detSrc.length > 0) chosenDetail.push(detSrc[i % detSrc.length]);
-      if (demSrc.length > 0) chosenDemo.push(demSrc[i % demSrc.length]);
-      const umSrc = usableUmumPool.length > 0 ? usableUmumPool : umumPool;
-      if (chosenDetail.length === 0 && chosenDemo.length === 0 && umSrc.length > 0) {
-        chosenUmum.push(umSrc[i % umSrc.length]);
-      } else if (umSrc.length > 0 && chosenDetail.length + chosenDemo.length < 2) {
-        chosenUmum.push(umSrc[i % umSrc.length]);
-      }
-    }
-
+    const pick = (ids: string[]) =>
+      ids.map((id) => entryById.get(id)).filter((e): e is LocalLedgerRecord => Boolean(e));
+    const chosenDetail = pick(plan.nearIds);
+    const chosenDemo = pick(plan.farIds);
+    const chosenUmum = pick(plan.singleIds);
     const totalFootageDur = [...chosenDetail, ...chosenDemo, ...chosenUmum].reduce(
       (acc, f) => acc + Math.max(1, Number(f.durasi || 4)),
       0
     );
-
-    const strategy: AutoPairPlanItem['pairing_strategy'] =
-      !strictUniquePerScript && maxVideos > 1 && allFootage.length < maxVideos
-        ? 'shared_master_slice'
-        : chosenDetail.length > 0 && chosenDemo.length > 0
-        ? 'balanced_demo_detail'
-        : allFootage.length === 1
-        ? 'shared_master_slice'
-        : 'single_shot';
-
     siapDibuat.push({
       vo,
       skrip_file: vo.script_file || null,
@@ -578,15 +502,20 @@ export function buildLocalAutoPairPreview(
       total_durasi_footage: Number(totalFootageDur.toFixed(2)),
       target_durasi: Number(targetDur.toFixed(2)),
       mode_used: modeUsed,
-      pairing_strategy: strategy,
+      pairing_strategy: plan.kind === 'pair' ? 'balanced_demo_detail' : 'single_shot',
       shared_entry_ids: undefined,
-      segment_slice_index: maxVideos > 1 ? i : undefined,
-      segment_slice_total: maxVideos > 1 ? maxVideos : undefined,
+      segment_slice_index: undefined,
+      segment_slice_total: undefined,
       virtual_punch_in_detail: false,
       existing_video_id: existing?.id,
       existing_video_title: existing?.title,
-    });
+      note:
+        allocation.warnings.length > 0
+          ? allocation.warnings.join(' ')
+          : undefined,
+    } as AutoPairPlanItem);
   }
+  void allowPartial;
 
   // Compute exact per-entry usage across all plans so only truly shared clips are marked.
   const entryUseCount = new Map<string, number>();
@@ -640,7 +569,7 @@ export function buildLocalAutoPairPreview(
 
   const usableSingleTotal = usableUmumPool.length + usableDetailPool.length + usableDemoPool.length;
   const quotaBlockingReasons: string[] = [];
-  if (maxVideos > 0 && strictUniquePerScript && !allowPreflightOverride) {
+  if (maxVideos > 0 && !allowPreflightOverride) {
     if (modeUsed === 'single_per_video') {
       if (usableSingleTotal < maxVideos) {
         const missingSingle = maxVideos - usableSingleTotal;
@@ -674,6 +603,7 @@ export function buildLocalAutoPairPreview(
   }
 
   const gateBlocked =
+    (sisaVoKurang.length > 0 && !Boolean((params as any)?.allow_partial)) ||
     quotaBlockingReasons.length > 0 ||
     (dualRequiredCheck &&
       !allowPreflightOverride &&
@@ -1931,6 +1861,9 @@ export function buildLocalRencanaForVideo(params: {
           isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
           isProductInUse: Boolean(subEv?.is_product_in_use),
           hasColorVariants: Boolean(subEv?.has_color_variants),
+          variantKey: (subEv as any)?.variant_key || (entry as any)?.variant_key || null,
+          warnaDominanProduk: (subEv as any)?.warna_dominan_produk || null,
+          varianLabel: (subEv as any)?.varian_label || null,
           brandVisibilityScore: unit.brandVis,
           macroDetailQuality: subEv?.macro_detail_quality ?? entry?.macro_detail_quality,
           motionScore: subEv?.motion_score ?? entry?.motion_score,
@@ -2215,6 +2148,9 @@ export function buildLocalRencanaForVideo(params: {
           isUnboxingReveal: Boolean(subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
           isProductInUse: Boolean(subEv?.is_product_in_use),
           hasColorVariants: Boolean(subEv?.has_color_variants),
+          variantKey: (subEv as any)?.variant_key || (entry as any)?.variant_key || null,
+          warnaDominanProduk: (subEv as any)?.warna_dominan_produk || null,
+          varianLabel: (subEv as any)?.varian_label || null,
           isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
           pillarFitScore: pillarAlign.score,
           isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
@@ -2265,8 +2201,15 @@ export function buildLocalRencanaForVideo(params: {
         };
       });
 
-      slotCands.sort((a, b) => b.rawScore - a.rawScore);
-      scoredMatrix.push(slotCands);
+      // Pasangan dekat+jauh: Detail hanya dari dekat, slot lain hanya jauh.
+      const jarakCands = hasBothDemoAndDetail
+        ? slotCands.filter(
+            (c) => c.role === (c.anchorType === 'DETAIL_PRODUK' ? 'detail' : 'demo')
+          )
+        : slotCands;
+      const finalCands = jarakCands.length > 0 ? jarakCands : slotCands;
+      finalCands.sort((a, b) => b.rawScore - a.rawScore);
+      scoredMatrix.push(finalCands);
     });
 
     groups.forEach((grp, i) => {
@@ -2288,7 +2231,7 @@ export function buildLocalRencanaForVideo(params: {
       videoCount: videoSumber.length,
       heroUnitIds: usableHeroIds,
       hasDetailAndDemo: hasBothDemoAndDetail,
-      enforceRoleQuota: hasBothDemoAndDetail && groups.length >= 3,
+      enforceRoleQuota: false, // Gelombang 4: filter jarak keras, bukan kuota campur
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
       strictAffiliateGate: true,
       enforceChronological: true,
@@ -3194,7 +3137,7 @@ export function buildLocalRencanaForVideo(params: {
       videoCount: videoSumber.length,
       heroUnitIds: fbHeroIds,
       hasDetailAndDemo: fbDualAvailable,
-      enforceRoleQuota: fbDualAvailable && safeSegs.length >= 3,
+      enforceRoleQuota: false,
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
       strictAffiliateGate: true,
       enforceChronological: true,
@@ -3884,6 +3827,10 @@ export function buildLocalRencanaForVideo(params: {
         chosenGatePass:
           slot.syarat_keras?.lolos ??
           (slot.unmatched_visual_gap ? false : null),
+        chosenAlignment:
+          typeof (slot as any).skor_keselarasan?.total === 'number'
+            ? (slot as any).skor_keselarasan.total
+            : null,
         candidates: qcPoolBySegmentLocal.get(poolKey) || [],
         suggestedShot: slot.suggested_shot_to_record || null,
       };

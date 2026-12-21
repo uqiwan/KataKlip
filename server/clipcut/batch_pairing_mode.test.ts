@@ -227,7 +227,7 @@ test("imbalanced multi_demo_detail (7 Demo + 3 Detail for 5 VOs) enforces strict
   }
 });
 
-test("explicit strict_unique prevents repeating footage across 5 scripts, while default share_pool allows shared_master_slice across N=1..30 scripts", () => {
+test("Gelombang 4: footage tidak dipakai ulang antar-video walau pairing_policy lama share_pool", () => {
   const { ws, out, cleanup } = makeTempWorkspace();
   try {
     const camp = createCampaign(
@@ -341,25 +341,29 @@ test("explicit strict_unique prevents repeating footage across 5 scripts, while 
     );
     assert.equal(new Set(assignedFiles).size, 5, "All 5 scripts must use 5 different video pairs");
 
-    // 3. Explicit share_pool (`larang_pakai_ulang_ketat: false`) enables shared_master_slice for all 5 scripts
+    // 3. Gelombang 4: pairing_policy lama share_pool tidak lagi mengizinkan
+    // pakai ulang; 2 footage unik untuk 5 skrip = terblokir dengan pesan jelas.
     const cfgPath = path.join(campaignDir(camp.id, ws), "_project.json");
     const campCfg = loadCampaignConfig(camp.id, ws);
     campCfg.pairing_policy = "share_pool";
     campCfg.larang_pakai_ulang_ketat = false;
     fs.writeFileSync(cfgPath, JSON.stringify(campCfg, null, 2), "utf8");
 
-    const resOptOut = autoPairVideos({ campaignId: camp.id }, ws, out);
-    assert.equal(resOptOut.created.length, 5);
-    assert.ok((resOptOut.preview.ringkasan.shared_reuse_count || 0) >= 3);
+    const previewShareLama = previewAutoPair({ campaignId: camp.id }, ws);
+    assert.equal(previewShareLama.siap_dibuat.length, 2);
+    assert.equal(previewShareLama.sisa_vo_kurang.length, 3);
+    assert.equal(previewShareLama.ringkasan.shared_reuse_count, 0);
+    assert.equal(previewShareLama.preflight_gate?.status, "blocked");
+    assert.throws(() => autoPairVideos({ campaignId: camp.id }, ws, out), /tidak dipakai ulang|kurang/i);
 
-    // 4. Default share_pool matrix: N=1, 5, 10, 20, 30 scripts with 1 demo + 1 detail ALWAYS create N videos
-    for (const n of [1, 5, 10, 20, 30]) {
+    // 4. Default campaign baru strict_unique: 1 pasangan untuk N skrip hanya
+    // membuat 1 video, sisanya kekurangan eksplisit (bukan reuse).
+    for (const n of [1, 5, 10]) {
       const cShare = createCampaign(
-        { title: `Share Pool ${n}`, nama_produk: "Jaket", footage_mode: "multi_demo_detail" },
+        { title: `Anti Reuse ${n}`, nama_produk: "Jaket", footage_mode: "multi_demo_detail" },
         ws
       );
-      assert.equal(cShare.pairing_policy, "share_pool");
-      assert.equal(cShare.larang_pakai_ulang_ketat, false);
+      assert.equal(cShare.pairing_policy, "strict_unique");
       const lShare = loadLedger(cShare.id, ws);
       for (let i = 1; i <= n; i++) {
         lShare.entries.push(
@@ -394,14 +398,14 @@ test("explicit strict_unique prevents repeating footage across 5 scripts, while 
         })
       );
       saveLedger(lShare, ws);
-      const shareRes = autoPairVideos({ campaignId: cShare.id }, ws, out);
-      assert.equal(shareRes.created.length, n, `Expected ${n} videos for ${n} scripts in share_pool`);
-      assert.equal(shareRes.preview.sisa_vo_kurang.length, 0);
-      assert.equal(shareRes.preview.preflight_gate?.can_proceed, true);
-      if (n > 1) {
-        for (const vid of shareRes.created) {
-          assert.ok(vid.demo_files.length >= 1 && vid.detail_files.length >= 1, "Every video gets both demo + detail");
-        }
+      const sharePreview = previewAutoPair({ campaignId: cShare.id }, ws);
+      assert.equal(sharePreview.siap_dibuat.length, 1, `1 pasangan hanya untuk 1 dari ${n} skrip`);
+      assert.equal(sharePreview.sisa_vo_kurang.length, n - 1);
+      assert.equal(sharePreview.ringkasan.shared_reuse_count, 0);
+      if (n === 1) {
+        const shareRes = autoPairVideos({ campaignId: cShare.id }, ws, out);
+        assert.equal(shareRes.created.length, 1);
+        assert.ok(shareRes.created[0].demo_files.length >= 1 && shareRes.created[0].detail_files.length >= 1);
       }
     }
   } finally {

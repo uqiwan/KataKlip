@@ -9,6 +9,7 @@ import type {
   FourAnchorType,
   SlotAlignmentAudit,
 } from '../../shared/clipcutEditorialBrain';
+import type { SlotVerifierReport } from '../../shared/slotVerifier';
 
 export type FootageMode = 'single_per_video' | 'multi_demo_detail';
 export type AssetBucket = 'vo' | 'detail' | 'demo' | 'umum' | 'bgm';
@@ -130,6 +131,10 @@ export interface LedgerEntry {
   filename: string;
   bucket: AssetBucket;
   media_role?: MediaRole;
+  // Gelombang 4: identitas sumber seragam + pasangan dekat/jauh.
+  source_group_id?: string;
+  distance_role?: 'single' | 'near' | 'far';
+  pair_id?: string;
   status: AssetStatus;
   durasi: number | null;
   size_bytes: number;
@@ -264,6 +269,7 @@ export interface CampaignConfig {
   subtitle_aktif: boolean;
   larang_pakai_ulang_ketat: boolean;
   pairing_policy?: 'share_pool' | 'strict_unique';
+  footage_category?: 'single_source' | 'paired_near_far';
   variasi_strategi_hook?: boolean;
   hook_gaya_teks?: HookGaya;
   hook_animasi_mode?: HookAnimasi;
@@ -779,8 +785,8 @@ export interface Rencana {
   ringkasan?: Record<string, any> & {
     /** QC coverage pra-render (server & lokal); tidak memblokir render. */
     qc_coverage_pra_render?: CoverageQcReport;
-    /** Verifier vision per slot (opsional, flag server); tidak memblokir render. */
-    qc_verifier_slot?: Record<string, any>;
+    /** Verifier vision selektif per slot; tidak memblokir render. */
+    qc_verifier_slot?: SlotVerifierReport;
   };
   struktur_sumber?: 'gagaswara' | 'manual';
   struktur_id?: string | null;
