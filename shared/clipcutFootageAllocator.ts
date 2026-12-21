@@ -13,7 +13,23 @@
  * - Surplus dibagikan merata (selisih jumlah unit antarskrip paling banyak 1);
  *   unit yang tidak muat karena batas grup menjadi leftover.
  * - Tanpa Date/random: urutan input yang diacak menghasilkan alokasi yang sama.
+ *
+ * Gelombang 8 (cadangan shot perkenalan): bila sumber membawa metadata
+ * keadaan produk, unit beradegan perkenalan (terbungkus/dikeluarkan/
+ * baru dibuka/merek ditunjukkan, merek tidak berbeda) dicadangkan
+ * sebagai unit minimum tiap skrip lebih dulu — tidak habis sebagai
+ * surplus satu video sementara video lain tidak kebagian. Pasangan
+ * dinilai dari kedua sisi: jauh (far) yang mengeluarkan produk dan
+ * dekat (near) detail kemasan/merek sama-sama menguatkan cadangan.
+ * Tanpa metadata keadaan sama sekali, perilaku lama persis (status
+ * pengenalan "tidak_diketahui", tanpa peringatan baru).
  */
+
+import {
+  nilaiPengenalanProduk,
+  saranShotPengenalanProduk,
+  type MetadataKeadaanProduk,
+} from './clipcutProductIntro.ts';
 
 export type FootageCategory = 'single_source' | 'paired_near_far';
 export type DistanceRole = 'single' | 'near' | 'far';
@@ -28,13 +44,53 @@ export interface AllocatorSource {
   sourceGroupId?: string;
   durationSec?: number;
   semanticText?: string;
+  /**
+   * Metadata keadaan produk (Gelombang 8, semua opsional): field
+   * keadaan eksplisit, flag vision lama, OCR merek, atau daftar event
+   * visual. Sumber tanpa metadata ini tidak dinilai pengenalannya.
+   */
+  keadaanProduk?: string | null;
+  keadaan_produk?: string | null;
+  productState?: string | null;
+  unboxingStage?: string | null;
+  unboxing_stage?: string | null;
+  isUnboxingReveal?: boolean | null;
+  is_unboxing_reveal?: boolean | null;
+  isPackagingHero?: boolean | null;
+  is_packaging_hero?: boolean | null;
+  isProductInUse?: boolean | null;
+  is_product_in_use?: boolean | null;
+  contentCategory?: string | null;
+  content_category?: string | null;
+  visibleTextOcr?: string[] | null;
+  visible_text_ocr?: string[] | null;
+  brandVisibilityScore?: number | null;
+  brand_visibility_score?: number | null;
+  visualSummary?: string | null;
+  visual_summary?: string | null;
+  /** Event visual per adegan; satu event pengenalan cukup mencadangkan sumber. */
+  visualEvents?: MetadataKeadaanProduk[] | null;
+  visual_events?: MetadataKeadaanProduk[] | null;
+  /** Metadata keadaan mentah (bentuk MetadataKeadaanProduk apa adanya). */
+  metadataKeadaan?: MetadataKeadaanProduk | null;
+  /** Penanda eksplisit pemanggil: sumber ini shot perkenalan. */
+  isProductIntroShot?: boolean | null;
 }
 
 export interface AllocatorScript {
   id: string;
   semanticText?: string;
   targetDurationSec?: number;
+  /** Merek yang disebut skrip; shot bermerek beda tidak dicadangkan. */
+  merekDisebut?: string | null;
+  /** Default true bila metadata keadaan tersedia; false = tanpa cadangan. */
+  butuhPengenalanProduk?: boolean;
 }
+
+export type StatusPengenalanAlokasi =
+  | 'ada'
+  | 'belum_ada_shot'
+  | 'tidak_diketahui';
 
 export interface FootageAllocationPlan {
   scriptId: string;
@@ -45,6 +101,15 @@ export interface FootageAllocationPlan {
   farIds: string[];
   sourceGroupIds: string[];
   score: number;
+  /** Sumber beradegan perkenalan yang dicadangkan untuk video ini. */
+  introSourceIds?: string[];
+  /** True bila video ini kebagian shot perkenalan. */
+  hasProductIntroShot?: boolean;
+  /**
+   * 'ada' | 'belum_ada_shot' (metadata ada tetapi tidak kebagian) |
+   * 'tidak_diketahui' (tidak ada metadata keadaan sama sekali).
+   */
+  productIntroStatus?: StatusPengenalanAlokasi;
 }
 
 export interface FootageAllocationResult {
@@ -75,6 +140,8 @@ interface AllocationUnit {
   sortName: string;
   /** Kunci tie-break stabil berikutnya: id sumber. */
   sortId: string;
+  /** Ada metadata keadaan pada salah satu sumber unit ini. */
+  punyaMetadataKeadaan: boolean;
 }
 
 function compareText(a: string, b: string): number {
@@ -187,6 +254,95 @@ export function scoreScriptSource(script: AllocatorScript, source: AllocatorSour
   return roundScore(semanticOverlap * 10 + filenameOverlap * 6 + durationBonus);
 }
 
+/** Metadata keadaan satu sumber sebagai daftar kandidat meta (event + klip). */
+function metaKeadaanSumber(source: AllocatorSource): MetadataKeadaanProduk[] {
+  const metas: MetadataKeadaanProduk[] = [];
+  const events = source.visualEvents || source.visual_events;
+  if (Array.isArray(events)) {
+    for (const ev of events) {
+      if (ev && typeof ev === 'object') metas.push(ev);
+    }
+  }
+  if (source.metadataKeadaan && typeof source.metadataKeadaan === 'object') {
+    metas.push(source.metadataKeadaan);
+  }
+  const metaKlip: MetadataKeadaanProduk = {
+    keadaan_produk: source.keadaan_produk ?? source.keadaanProduk ?? source.productState,
+    unboxing_stage: source.unboxing_stage ?? source.unboxingStage,
+    is_unboxing_reveal: source.is_unboxing_reveal ?? source.isUnboxingReveal,
+    is_packaging_hero: source.is_packaging_hero ?? source.isPackagingHero,
+    is_product_in_use: source.is_product_in_use ?? source.isProductInUse,
+    content_category: source.content_category ?? source.contentCategory,
+    visible_text_ocr: source.visible_text_ocr ?? source.visibleTextOcr,
+    brand_visibility_score:
+      source.brand_visibility_score ?? source.brandVisibilityScore,
+    visual_summary: source.visual_summary ?? source.visualSummary,
+  };
+  if (Object.values(metaKlip).some((v) => v != null && v !== '')) {
+    metas.push(metaKlip);
+  }
+  return metas;
+}
+
+function sumberPunyaMetadataKeadaan(source: AllocatorSource): boolean {
+  return (
+    source.isProductIntroShot != null || metaKeadaanSumber(source).length > 0
+  );
+}
+
+/**
+ * Nilai cadangan pengenalan satu sumber untuk satu skrip: 0 bila bukan
+ * adegan perkenalan / merek terbaca beda; selain itu skor
+ * nilaiPengenalanProduk terbaik dari event/klipnya (merek cocok
+ * tertinggi). Penanda eksplisit isProductIntroShot bernilai setara
+ * keadaan merek ditunjukkan.
+ */
+function nilaiIntroSumber(
+  script: AllocatorScript,
+  source: AllocatorSource
+): number {
+  if (script.butuhPengenalanProduk === false) return 0;
+  if (source.isProductIntroShot === true) return 90;
+  if (source.isProductIntroShot === false) return 0;
+  let terbaik = 0;
+  for (const meta of metaKeadaanSumber(source)) {
+    const nilai = nilaiPengenalanProduk({
+      meta,
+      merekDisebut: script.merekDisebut || null,
+    });
+    if (nilai.lolos) terbaik = Math.max(terbaik, nilai.skor);
+  }
+  return terbaik;
+}
+
+/**
+ * Nilai cadangan unit: single = nilai sumbernya. Pasangan = sisi
+ * terbaik ditambah bonus sisi lain yang juga perkenalan, dengan bobot
+ * peran: far mengeluarkan produk adalah pengenalan utama slot kedua,
+ * near detail kemasan/merek menguatkannya (dan sebaliknya near
+ * kemasan/merek tetap cadangan sah bila far bukan perkenalan).
+ */
+function nilaiIntroUnit(
+  script: AllocatorScript,
+  unit: AllocationUnit
+): { nilai: number; introSourceIds: string[] } {
+  if (unit.kind === 'single') {
+    const nilai = nilaiIntroSumber(script, unit.sources[0]);
+    return { nilai, introSourceIds: nilai > 0 ? [unit.sources[0].id] : [] };
+  }
+  const [near, far] = unit.sources;
+  const nilaiNear = nilaiIntroSumber(script, near);
+  const nilaiFar = nilaiIntroSumber(script, far);
+  const introSourceIds = [
+    ...(nilaiNear > 0 ? [near.id] : []),
+    ...(nilaiFar > 0 ? [far.id] : []),
+  ];
+  if (introSourceIds.length === 0) return { nilai: 0, introSourceIds };
+  const utama = Math.max(nilaiFar, nilaiNear * 0.92);
+  const penguat = Math.min(nilaiFar, nilaiNear) * 0.25;
+  return { nilai: utama + penguat, introSourceIds };
+}
+
 function makeUnit(kind: 'single' | 'pair', sources: AllocatorSource[]): AllocationUnit {
   return {
     kind,
@@ -198,6 +354,7 @@ function makeUnit(kind: 'single' | 'pair', sources: AllocatorSource[]): Allocati
     durationSec: sources.reduce((total, s) => total + durationOf(s), 0),
     sortName: sources.map(sortNameOf).join('\u0000'),
     sortId: sources.map((s) => s.id).join('\u0000'),
+    punyaMetadataKeadaan: sources.some(sumberPunyaMetadataKeadaan),
   };
 }
 
@@ -327,21 +484,50 @@ export function allocateFootage(input: {
   const unitScore = (script: AllocatorScript, unit: AllocationUnit): number =>
     unit.sources.reduce((total, source) => total + scoreScriptSource(script, source), 0);
 
-  // Jatah minimum: greedy global atas semua pasangan (skrip, unit),
-  // skor tertinggi lebih dulu; tie-break nama file -> id unit -> id skrip.
+  // Cadangan perkenalan hanya aktif bila ada metadata keadaan; tanpa
+  // itu alokasi persis perilaku lama.
+  const metadataKeadaanAda =
+    units.some((unit) => unit.punyaMetadataKeadaan) ||
+    orphans.some(sumberPunyaMetadataKeadaan);
+  const introNilaiCache = new Map<string, { nilai: number; introSourceIds: string[] }>();
+  const introUnit = (scriptIndex: number, unit: AllocationUnit) => {
+    const key = `${scriptIndex}\u0000${unit.sortId}`;
+    let hit = introNilaiCache.get(key);
+    if (!hit) {
+      hit = metadataKeadaanAda
+        ? nilaiIntroUnit(eligibleScripts[scriptIndex], unit)
+        : { nilai: 0, introSourceIds: [] };
+      introNilaiCache.set(key, hit);
+    }
+    return hit;
+  };
+
+  // Jatah minimum: greedy global atas semua pasangan (skrip, unit).
+  // Unit perkenalan adalah tier di atas skor semantik: selama unit
+  // perkenalan cukup untuk semua skrip, tiap skrip kebagian satu
+  // sebagai unit minimumnya (tidak habis di video lain); di dalam
+  // tier, nilai pengenalan (merek cocok tertinggi) lalu skor semantik.
   interface Candidate {
     scriptIndex: number;
     unit: AllocationUnit;
     score: number;
+    introNilai: number;
   }
   const candidates: Candidate[] = [];
   eligibleScripts.forEach((script, scriptIndex) => {
     for (const unit of units) {
-      candidates.push({ scriptIndex, unit, score: unitScore(script, unit) });
+      candidates.push({
+        scriptIndex,
+        unit,
+        score: unitScore(script, unit),
+        introNilai: introUnit(scriptIndex, unit).nilai,
+      });
     }
   });
   candidates.sort(
     (a, b) =>
+      Number(b.introNilai > 0) - Number(a.introNilai > 0) ||
+      b.introNilai - a.introNilai ||
       b.score - a.score ||
       compareUnits(a.unit, b.unit) ||
       compareText(eligibleScripts[a.scriptIndex].id, eligibleScripts[b.scriptIndex].id) ||
@@ -350,14 +536,19 @@ export function allocateFootage(input: {
 
   const assignedUnits: AllocationUnit[][] = eligibleScripts.map(() => []);
   const assignedScores: number[] = eligibleScripts.map(() => 0);
+  const assignedIntroIds: string[][] = eligibleScripts.map(() => []);
   const usedUnits = new Set<AllocationUnit>();
+  const catatUnit = (scriptIndex: number, unit: AllocationUnit, score: number) => {
+    assignedUnits[scriptIndex].push(unit);
+    assignedScores[scriptIndex] += score;
+    assignedIntroIds[scriptIndex].push(...introUnit(scriptIndex, unit).introSourceIds);
+    usedUnits.add(unit);
+  };
 
   for (const candidate of candidates) {
     if (assignedUnits[candidate.scriptIndex].length > 0) continue;
     if (usedUnits.has(candidate.unit)) continue;
-    assignedUnits[candidate.scriptIndex].push(candidate.unit);
-    assignedScores[candidate.scriptIndex] += candidate.score;
-    usedUnits.add(candidate.unit);
+    catatUnit(candidate.scriptIndex, candidate.unit, candidate.score);
   }
 
   // Surplus: round-robin ke skrip berunit terkecil lalu berdurasi total
@@ -388,9 +579,30 @@ export function allocateFootage(input: {
         const script = eligibleScripts[entry.index];
         let chosen: AllocationUnit | null = null;
         let chosenScore = 0;
+        let chosenSemantik = 0;
+        // Anti-timbun cadangan: skrip yang belum kebagian perkenalan
+        // didahulukan menerima unit perkenalan surplus; skrip yang
+        // sudah punya tidak mengambil unit perkenalan lain selama ada
+        // skrip lain yang belum kebagian (mis. terkunci grup minimum).
+        const adaSkripTanpaIntro = eligibleScripts.some(
+          (s, idx) =>
+            s.butuhPengenalanProduk !== false &&
+            assignedIntroIds[idx].length === 0
+        );
         for (const unit of units) {
           if (usedUnits.has(unit) || unit.groupId !== groupId) continue;
-          const score = unitScore(script, unit);
+          const semantik = unitScore(script, unit);
+          const introNilai = introUnit(entry.index, unit).nilai;
+          let score = semantik;
+          if (introNilai > 0 && assignedIntroIds[entry.index].length === 0) {
+            score += 100000 + introNilai * 100;
+          } else if (
+            introNilai > 0 &&
+            assignedIntroIds[entry.index].length > 0 &&
+            adaSkripTanpaIntro
+          ) {
+            score -= 100000;
+          }
           if (
             !chosen ||
             score > chosenScore ||
@@ -398,20 +610,19 @@ export function allocateFootage(input: {
           ) {
             chosen = unit;
             chosenScore = score;
+            chosenSemantik = semantik;
           }
         }
         if (chosen) {
           bestScriptIndex = entry.index;
           bestUnit = chosen;
-          bestUnitScore = chosenScore;
+          bestUnitScore = chosenSemantik;
           break;
         }
       }
 
       if (!bestUnit || bestScriptIndex < 0) break;
-      assignedUnits[bestScriptIndex].push(bestUnit);
-      assignedScores[bestScriptIndex] += bestUnitScore;
-      usedUnits.add(bestUnit);
+      catatUnit(bestScriptIndex, bestUnit, bestUnitScore);
     }
   }
 
@@ -426,8 +637,30 @@ export function allocateFootage(input: {
       farIds: scriptUnits.flatMap((unit) => unit.farIds),
       sourceGroupIds: [...new Set(scriptUnits.map((unit) => unit.groupId))],
       score: roundScore(assignedScores[index]),
+      introSourceIds: [...new Set(assignedIntroIds[index])],
+      hasProductIntroShot: assignedIntroIds[index].length > 0,
+      productIntroStatus: !metadataKeadaanAda
+        ? 'tidak_diketahui'
+        : assignedIntroIds[index].length > 0
+          ? 'ada'
+          : 'belum_ada_shot',
     };
   });
+
+  // Belum ada shot perkenalan harus eksplisit, bukan lolos diam-diam.
+  if (metadataKeadaanAda) {
+    eligibleScripts.forEach((script, index) => {
+      if (
+        script.butuhPengenalanProduk !== false &&
+        assignedIntroIds[index].length === 0
+      ) {
+        warnings.push(
+          `Skrip ${script.id} belum ada shot unboxing/merek untuk slot pengenalan produk. ` +
+            saranShotPengenalanProduk(script.merekDisebut)
+        );
+      }
+    });
+  }
 
   const leftoverSourceIds = units
     .filter((unit) => !usedUnits.has(unit))

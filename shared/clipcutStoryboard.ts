@@ -15,7 +15,55 @@
  * modul ini tidak bergantung pada modul maksud mana pun.
  *
  * Storyboard bersifat informasi QC saja: tidak pernah memblokir render.
+ *
+ * Gelombang 8: baris slot pengenalan produk membawa keadaan produk
+ * (terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan/dipakai
+ * model/detail/lainnya) dan status merek (cocok/beda/tidak
+ * terbaca/belum ada shot). Merek beda, keadaan bukan pengenalan, atau
+ * belum ada shot unboxing/merek = bukti belum ada + saran rekam
+ * eksplisit, bukan lolos diam-diam.
  */
+
+import {
+  isKeadaanPengenalan,
+  isSlotPengenalanProduk,
+  saranShotPengenalanProduk,
+  type KeadaanProduk,
+} from './clipcutProductIntro.ts';
+
+export type StatusMerekStoryboard =
+  | 'cocok'
+  | 'beda'
+  | 'tidak_terbaca'
+  | 'belum_ada_shot';
+
+export const LABEL_KEADAAN_PRODUK: Record<string, string> = {
+  terbungkus: 'Terbungkus',
+  dikeluarkan: 'Dikeluarkan dari kemasan',
+  baru_dibuka: 'Baru dibuka',
+  merek_ditunjukkan: 'Merek ditunjukkan',
+  dipakai_model: 'Sudah dipakai model',
+  detail_bahan: 'Detail bahan',
+  lainnya: 'Lainnya',
+};
+
+export const LABEL_STATUS_MEREK: Record<StatusMerekStoryboard, string> = {
+  cocok: 'Merek cocok',
+  beda: 'Merek beda',
+  tidak_terbaca: 'Merek tidak terbaca',
+  belum_ada_shot: 'Belum ada shot unboxing/merek',
+};
+
+export interface PengenalanProdukStoryboard {
+  keadaan?: KeadaanProduk | string;
+  keadaanLabel?: string;
+  statusMerek: StatusMerekStoryboard;
+  statusMerekLabel: string;
+  merekDisebut?: string;
+  /** Label ringkas siap tampil, mis. "Pengenalan: Terbungkus · Merek cocok". */
+  label: string;
+  saranShot?: string;
+}
 
 export type StatusBuktiStoryboard =
   | 'ada'
@@ -95,6 +143,43 @@ export interface KlausaQcStoryboardInput {
   kandidatTerlarang?: boolean | null;
   /** Brief visual klausa (konteks tambahan, bukan maksud). */
   brief?: string | null;
+  /** Konteks slot untuk deteksi pengenalan produk (Gelombang 8). */
+  pillar?: string | null;
+  affiliate_pillar?: string | null;
+  anchorType?: string | null;
+  anchor_type?: string | null;
+  panduanVisual?: string | null;
+  visualDirection?: string | null;
+  visual_direction?: string | null;
+  arahan_visual?: string | null;
+  /** Metadata pengenalan produk slot terpilih (planner lokal/server). */
+  slotPengenalan?: boolean | null;
+  slot_pengenalan?: boolean | null;
+  slot_pengenalan_produk?: boolean | null;
+  pengenalan_lolos?: boolean | null;
+  keadaanProduk?: string | null;
+  keadaan_produk?: string | null;
+  statusMerek?: string | null;
+  status_merek?: string | null;
+  merek_status?: string | null;
+  merekDisebut?: string | null;
+  merek_disebut?: string | null;
+  belumAdaShotPengenalan?: boolean | null;
+  belum_ada_shot_pengenalan?: boolean | null;
+  pengenalanProduk?: {
+    slot_pengenalan?: boolean | null;
+    slotPengenalan?: boolean | null;
+    lolos?: boolean | null;
+    keadaan?: string | null;
+    keadaan_produk?: string | null;
+    status_merek?: string | null;
+    statusMerek?: string | null;
+    merek_disebut?: string | null;
+    merekDisebut?: string | null;
+    saran_shot?: string | null;
+    saranShot?: string | null;
+  } | null;
+  pengenalan_produk?: KlausaQcStoryboardInput['pengenalanProduk'];
 }
 
 export interface BarisStoryboard {
@@ -111,6 +196,8 @@ export interface BarisStoryboard {
   saranShot?: string;
   /** True bila baris perlu perhatian (bukti belum penuh/belum dinilai). */
   perluPerhatian: boolean;
+  /** Keadaan + status merek, hanya untuk slot pengenalan produk. */
+  pengenalanProduk?: PengenalanProdukStoryboard;
 }
 
 export interface RingkasanStoryboard {
@@ -121,6 +208,8 @@ export interface RingkasanStoryboard {
   tidakDiketahui: number;
   /** Semua klausa punya bukti penuh (dan minimal satu klausa). */
   siapRender: boolean;
+  /** Slot pengenalan bermasalah (beda/belum ada shot/bukan pengenalan). */
+  pengenalanBermasalah?: number;
 }
 
 export interface Storyboard {
@@ -322,6 +411,114 @@ function statusBuktiKlausa(params: {
   return 'tidak_diketahui';
 }
 
+function normalisasiStatusMerek(
+  raw: string | null | undefined
+): StatusMerekStoryboard | null {
+  const s = String(raw || '')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (s === 'cocok' || s === 'beda' || s === 'tidak_terbaca') return s;
+  if (
+    s === 'belum_ada_shot' ||
+    s === 'belum_ada' ||
+    s === 'tidak_ada_shot' ||
+    s === 'belum_ada_shot_unboxing_merek'
+  ) {
+    return 'belum_ada_shot';
+  }
+  return null;
+}
+
+/**
+ * Baca metadata pengenalan produk satu klausa/slot. Null bila slot ini
+ * bukan slot pengenalan. Status merek belum_ada_shot dan keadaan
+ * bukan pengenalan adalah kegagalan eksplisit; merek tidak terbaca
+ * pada keadaan pengenalan yang sah adalah bukti sebagian.
+ */
+function pengenalanDariKlausa(
+  k: KlausaQcStoryboardInput,
+  indeks: number,
+  maksud: string | null,
+  teks: string
+): PengenalanProdukStoryboard | null {
+  const nested = k.pengenalanProduk || k.pengenalan_produk || null;
+  const eksplisit =
+    k.slotPengenalan ?? k.slot_pengenalan ?? k.slot_pengenalan_produk ??
+    nested?.slotPengenalan ?? nested?.slot_pengenalan;
+  const keadaanRaw = teksBersih(
+    k.keadaanProduk,
+    k.keadaan_produk,
+    nested?.keadaan,
+    nested?.keadaan_produk
+  );
+  const statusRaw = normalisasiStatusMerek(
+    teksBersih(k.statusMerek, k.status_merek, k.merek_status, nested?.statusMerek, nested?.status_merek)
+  );
+  const belumAda =
+    k.belumAdaShotPengenalan === true ||
+    k.belum_ada_shot_pengenalan === true ||
+    statusRaw === 'belum_ada_shot';
+  // Tanpa metadata keadaan/status sama sekali (rencana lama) tidak
+  // ada status pengenalan yang bisa ditampilkan dengan jujur.
+  const adaMetadata =
+    eksplisit != null || belumAda || nested != null ||
+    keadaanRaw != null || statusRaw != null;
+  const adalahSlotPengenalan =
+    adaMetadata &&
+    eksplisit !== false &&
+    (eksplisit === true ||
+      belumAda ||
+      nested != null ||
+      isSlotPengenalanProduk({
+        pillar: k.pillar ?? k.affiliate_pillar,
+        anchorType: k.anchorType ?? k.anchor_type,
+        maksud,
+        indeks,
+        teks,
+        visualDirection:
+          k.visualDirection ?? k.visual_direction ?? k.panduanVisual ??
+          k.arahan_visual ?? k.brief,
+      }));
+  if (!adalahSlotPengenalan) return null;
+
+  const merekDisebut =
+    teksBersih(k.merekDisebut, k.merek_disebut, nested?.merekDisebut, nested?.merek_disebut) ||
+    undefined;
+  const keadaan = keadaanRaw
+    ? keadaanRaw.toLowerCase().replace(/[\s-]+/g, '_')
+    : undefined;
+  const keadaanSah =
+    keadaan != null && isKeadaanPengenalan(keadaan as KeadaanProduk);
+  const statusMerek: StatusMerekStoryboard = belumAda
+    ? 'belum_ada_shot'
+    : statusRaw || 'tidak_terbaca';
+  const bermasalah =
+    statusMerek === 'belum_ada_shot' ||
+    statusMerek === 'beda' ||
+    (keadaan != null && !keadaanSah) ||
+    nested?.lolos === false ||
+    k.pengenalan_lolos === false;
+  const saranShot = bermasalah
+    ? teksBersih(nested?.saranShot, nested?.saran_shot) ||
+      saranShotPengenalanProduk(merekDisebut)
+    : undefined;
+  const keadaanLabel = keadaan
+    ? LABEL_KEADAAN_PRODUK[keadaan] || keadaan.replace(/_/g, ' ')
+    : undefined;
+  const label =
+    statusMerek === 'belum_ada_shot'
+      ? `Pengenalan: ${LABEL_STATUS_MEREK.belum_ada_shot}`
+      : `Pengenalan: ${keadaanLabel ? `${keadaanLabel} · ` : ''}${LABEL_STATUS_MEREK[statusMerek]}`;
+  return {
+    ...(keadaan ? { keadaan, keadaanLabel } : {}),
+    statusMerek,
+    statusMerekLabel: LABEL_STATUS_MEREK[statusMerek],
+    ...(merekDisebut ? { merekDisebut } : {}),
+    label,
+    ...(saranShot ? { saranShot } : {}),
+  };
+}
+
 /**
  * Bangun storyboard dari QC per klausa. Baris terurut mengikuti indeks
  * klausa/slot (stabil untuk indeks sama/kosong). Input kosong/rusak
@@ -378,7 +575,7 @@ export function bangunStoryboard(
       const bagianCocok = daftarTeks(k.bagian_cocok, k.bagianCocok);
       const bagianHilang = daftarTeks(k.bagian_hilang, k.bagianHilang);
 
-      const statusBukti = statusBuktiKlausa({
+      let statusBukti = statusBuktiKlausa({
         maksud,
         teks,
         buktiAda,
@@ -393,6 +590,20 @@ export function bangunStoryboard(
           k.semuaKandidatTerlarang === true || k.kandidatTerlarang === true,
       });
 
+      // Pengenalan produk (Gelombang 8): belum ada shot / merek beda /
+      // keadaan bukan pengenalan mengalahkan skor lain; merek tidak
+      // terbaca pada keadaan sah menurunkan bukti penuh jadi sebagian.
+      const pengenalan = pengenalanDariKlausa(k, indeks, maksud, teks);
+      if (pengenalan?.saranShot) {
+        statusBukti = 'belum_ada';
+      } else if (
+        pengenalan &&
+        pengenalan.statusMerek === 'tidak_terbaca' &&
+        statusBukti === 'ada'
+      ) {
+        statusBukti = 'sebagian';
+      }
+
       const saranAda = teksBersih(
         k.saranShot,
         k.saran_shot,
@@ -401,6 +612,7 @@ export function bangunStoryboard(
         k.suggested_shot_to_record
       );
       const saranShot =
+        pengenalan?.saranShot ||
         saranAda ||
         (statusBukti === 'belum_ada'
           ? saranShotUntukKlausa(maksud, teks)
@@ -424,6 +636,7 @@ export function bangunStoryboard(
       if (adeganLabel) row.adeganLabel = adeganLabel;
       if (thumbnail) row.thumbnail = thumbnail;
       if (saranShot) row.saranShot = saranShot;
+      if (pengenalan) row.pengenalanProduk = pengenalan;
       return { row, posisi };
     })
     .sort((a, b) => a.row.indeks - b.row.indeks || a.posisi - b.posisi)
@@ -443,5 +656,11 @@ export function bangunStoryboard(
     ringkasan.belumAda === 0 &&
     ringkasan.sebagian === 0 &&
     ringkasan.tidakDiketahui === 0;
+  const pengenalanBermasalah = baris.filter(
+    (b) => b.pengenalanProduk?.saranShot
+  ).length;
+  if (pengenalanBermasalah > 0) {
+    ringkasan.pengenalanBermasalah = pengenalanBermasalah;
+  }
   return { baris, ringkasan };
 }

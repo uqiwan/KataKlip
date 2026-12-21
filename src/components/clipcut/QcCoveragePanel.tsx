@@ -187,6 +187,9 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
             {storyboard.ringkasan.sebagian > 0
               ? ` · ${storyboard.ringkasan.sebagian} bukti sebagian`
               : ''}
+            {storyboard.ringkasan.pengenalanBermasalah
+              ? ` · ${storyboard.ringkasan.pengenalanBermasalah} pengenalan produk bermasalah`
+              : ''}
             {storyboard.ringkasan.siapRender ? ' · semua klausa terbukti' : ''}
           </p>
         )}
@@ -232,6 +235,19 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                         {row.adeganLabel && (
                           <span className="block text-zinc-500 leading-snug mt-0.5 truncate">
                             Adegan: {row.adeganLabel}
+                          </span>
+                        )}
+                        {row.pengenalanProduk && (
+                          <span
+                            className={`block leading-snug mt-0.5 font-bold ${
+                              row.pengenalanProduk.saranShot
+                                ? 'text-rose-300'
+                                : row.pengenalanProduk.statusMerek === 'cocok'
+                                  ? 'text-emerald-300'
+                                  : 'text-amber-300'
+                            }`}
+                          >
+                            {row.pengenalanProduk.label}
                           </span>
                         )}
                         {row.statusBukti === 'belum_ada' && row.saranShot && (
@@ -393,6 +409,11 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                         {row.teksKlausa && (
                           <span className="block text-zinc-200 leading-snug mt-0.5">
                             “{row.teksKlausa}”
+                          </span>
+                        )}
+                        {row.pengenalanLabel && (
+                          <span className="block text-sky-300 leading-snug mt-0.5 font-bold">
+                            {row.pengenalanLabel}
                           </span>
                         )}
                         {row.briefRingkasan && (

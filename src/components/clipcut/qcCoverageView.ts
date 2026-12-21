@@ -18,7 +18,10 @@ import type {
 } from '../../../shared/clipcutEditorialBrain';
 import {
   bangunStoryboard,
+  LABEL_KEADAAN_PRODUK,
+  LABEL_STATUS_MEREK,
   type KlausaQcStoryboardInput,
+  type StatusMerekStoryboard,
   type Storyboard,
 } from '../../../shared/clipcutStoryboard';
 import type { KandidatItem, SlotRencana } from '../../types/clipcut';
@@ -313,6 +316,8 @@ export interface SlotAlignmentRowView {
   verifierAlasan: string | null;
   repickHasil: string | null;
   alasanPotong: string | null;
+  /** "Pengenalan: Terbungkus · Merek cocok" untuk slot pengenalan. */
+  pengenalanLabel: string | null;
 }
 
 const KOMPONEN_LABEL: Record<string, string> = {
@@ -342,7 +347,12 @@ export function buildSlotAlignmentRows(
   if (!Array.isArray(slots) || slots.length === 0) return [];
   if (
     !slots.some(
-      (s) => s?.skor_keselarasan || s?.syarat_keras || s?.qc_verifier_status
+      (s) =>
+        s?.skor_keselarasan ||
+        s?.syarat_keras ||
+        s?.qc_verifier_status ||
+        (s as unknown as Record<string, unknown>)?.pengenalan_produk ||
+        (s as unknown as Record<string, unknown>)?.status_merek
     )
   ) {
     return [];
@@ -413,6 +423,29 @@ export function buildSlotAlignmentRows(
         : null,
       repickHasil: slot?.repick_hasil || null,
       alasanPotong: slot?.alasan_potong || null,
+      pengenalanLabel: (() => {
+        const peng = pengenalanFieldsDari(
+          slot as unknown as Record<string, unknown>
+        );
+        const status = peng.belum_ada_shot_pengenalan
+          ? 'belum_ada_shot'
+          : peng.status_merek;
+        if (!peng.keadaan_produk && !status && !peng.pengenalan_produk) {
+          return null;
+        }
+        if (status === 'belum_ada_shot') {
+          return `Pengenalan: ${LABEL_STATUS_MEREK.belum_ada_shot}`;
+        }
+        const keadaanLabel = peng.keadaan_produk
+          ? LABEL_KEADAAN_PRODUK[peng.keadaan_produk] ||
+            peng.keadaan_produk.replace(/_/g, ' ')
+          : null;
+        const statusLabel =
+          status && status in LABEL_STATUS_MEREK
+            ? LABEL_STATUS_MEREK[status as StatusMerekStoryboard]
+            : LABEL_STATUS_MEREK.tidak_terbaca;
+        return `Pengenalan: ${keadaanLabel ? `${keadaanLabel} · ` : ''}${statusLabel}`;
+      })(),
     };
   });
 }
@@ -564,6 +597,54 @@ export function summarizeQcVerifier(
  * agar panel lama tidak berubah.
  */
 
+/**
+ * Metadata pengenalan produk (Gelombang 8) dari slot/klausa mentah:
+ * nested pengenalan_produk maupun field datar keadaan/status merek,
+ * plus konteks pillar/anchor/panduan untuk deteksi slot pengenalan.
+ */
+function pengenalanFieldsDari(
+  raw: Record<string, unknown> | null | undefined
+): Partial<KlausaQcStoryboardInput> {
+  if (!raw) return {};
+  const str = (v: unknown) =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+  const nested =
+    raw.pengenalan_produk && typeof raw.pengenalan_produk === 'object'
+      ? (raw.pengenalan_produk as Record<string, unknown>)
+      : raw.pengenalanProduk && typeof raw.pengenalanProduk === 'object'
+        ? (raw.pengenalanProduk as Record<string, unknown>)
+        : null;
+  return {
+    pillar: str(raw.affiliate_pillar) || str(raw.pillar),
+    anchor_type: str(raw.anchor_type) || str(raw.anchorType),
+    arahan_visual:
+      str(raw.arahan_visual) || str(raw.visual_direction) ||
+      str(raw.visualDirection) || str(raw.panduanVisual),
+    slot_pengenalan:
+      typeof raw.slot_pengenalan === 'boolean'
+        ? raw.slot_pengenalan
+        : typeof raw.slot_pengenalan_produk === 'boolean'
+          ? raw.slot_pengenalan_produk
+        : typeof nested?.slot_pengenalan === 'boolean'
+          ? (nested.slot_pengenalan as boolean)
+          : null,
+    keadaan_produk:
+      str(raw.keadaan_produk) || str(raw.keadaanProduk) ||
+      str(nested?.keadaan) || str(nested?.keadaan_produk),
+    status_merek:
+      str(raw.status_merek) || str(raw.statusMerek) || str(raw.merek_status) ||
+      str(nested?.status_merek) || str(nested?.statusMerek),
+    merek_disebut:
+      str(raw.merek_disebut) || str(raw.merekDisebut) ||
+      str(nested?.merek_disebut) || str(nested?.merekDisebut),
+    belum_ada_shot_pengenalan:
+      raw.belum_ada_shot_pengenalan === true ||
+      raw.belumAdaShotPengenalan === true ||
+      nested?.belum_ada_shot === true,
+    pengenalan_produk: nested as KlausaQcStoryboardInput['pengenalan_produk'],
+  };
+}
+
 function maksudOpsionalDari(raw: Record<string, unknown> | null | undefined): string | null {
   if (!raw) return null;
   for (const key of [
@@ -643,6 +724,7 @@ export function buildStoryboardView(
           : typeof s.gap_hint === 'string' && s.gap_hint.trim()
             ? s.gap_hint.trim()
             : null,
+      pengenalan: pengenalanFieldsDari(s),
     };
   };
 
@@ -653,12 +735,35 @@ export function buildStoryboardView(
           ? k.slot_index
           : posisi;
       const slot = dariSlot(daftarSlot[idx], idx);
+      const pengK = pengenalanFieldsDari(k);
       const punyaJudgeAtauVerifier =
         typeof k?.judge_skor === 'number' ||
         typeof k?.judge_gate_pass === 'boolean' ||
         (typeof k?.verifier_status === 'string' && k.verifier_status.trim());
       return {
+        ...slot.pengenalan,
         ...(k as KlausaQcStoryboardInput),
+        ...pengK,
+        // Field pengenalan klausa yang kosong tidak menimpa metadata slot.
+        keadaan_produk:
+          pengK.keadaan_produk || slot.pengenalan.keadaan_produk,
+        status_merek:
+          pengK.status_merek || slot.pengenalan.status_merek,
+        merek_disebut:
+          pengK.merek_disebut || slot.pengenalan.merek_disebut,
+        pengenalan_produk:
+          pengK.pengenalan_produk ||
+          slot.pengenalan.pengenalan_produk,
+        slot_pengenalan:
+          pengK.slot_pengenalan ?? slot.pengenalan.slot_pengenalan,
+        belum_ada_shot_pengenalan:
+          pengK.belum_ada_shot_pengenalan ||
+          slot.pengenalan.belum_ada_shot_pengenalan,
+        pillar: pengK.pillar || slot.pengenalan.pillar,
+        anchor_type:
+          pengK.anchor_type || slot.pengenalan.anchor_type,
+        arahan_visual:
+          pengK.arahan_visual || slot.pengenalan.arahan_visual,
         slot_index: idx,
         teks_klausa:
           (typeof k?.teks_klausa === 'string' && k.teks_klausa.trim()) ||
@@ -697,13 +802,17 @@ export function buildStoryboardView(
       s?.brief_klausa ||
       s?.status_bukti ||
       s?.footage_kurang ||
-      s?.suggested_shot_to_record
+      s?.suggested_shot_to_record ||
+      (s as unknown as Record<string, unknown>)?.pengenalan_produk ||
+      (s as unknown as Record<string, unknown>)?.keadaan_produk ||
+      (s as unknown as Record<string, unknown>)?.status_merek
   );
   if (!adaDataQcSlot) return bangunStoryboard([]);
 
   const input: KlausaQcStoryboardInput[] = daftarSlot.map((s, idx) => {
     const slot = dariSlot(s, idx);
     return {
+      ...slot.pengenalan,
       slot_index: idx,
       teks: slot.teks,
       maksud: slot.maksud,

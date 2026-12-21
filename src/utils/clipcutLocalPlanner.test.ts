@@ -497,3 +497,306 @@ test('Gelombang 5 irisan B lokal: fallback blueprint 1 segmen dipecah per kalima
     assert.ok(rencana.slot[i].mulai >= rencana.slot[i - 1].akhir - 0.05, 'urutan monotonic');
   }
 });
+
+function fixturePengenalanLokal() {
+  const campaign = makeCampaign();
+  const srtText = [
+    '1',
+    '00:00:00,000 --> 00:00:02,000',
+    'Stop scroll! Kulit kusam bikin nggak percaya diri.',
+    '',
+    '2',
+    '00:00:02,000 --> 00:00:05,000',
+    'Solusinya pakai Serum Glowvita ini.',
+    '',
+    '3',
+    '00:00:05,000 --> 00:00:08,000',
+    'Lihat detail label dan teksturnya dari dekat.',
+    '',
+    '4',
+    '00:00:08,000 --> 00:00:10,000',
+    'Klik keranjang kuning sekarang juga.',
+  ].join('\n');
+  const blueprint = {
+    version: 1,
+    source_origin: 'gagaswara_affiliate',
+    script_title: 'Serum Glowvita',
+    segments: [
+      {
+        segment_index: 0,
+        segment_name: 'Hook',
+        spoken_dialogue: 'Stop scroll! Kulit kusam bikin nggak percaya diri.',
+        visual_direction: 'Visual stop scroll ekspresif masalah kulit kusam',
+      },
+      {
+        segment_index: 1,
+        segment_name: 'Solusi',
+        spoken_dialogue: 'Solusinya pakai Serum Glowvita ini.',
+        visual_direction: 'Tunjukkan kemasan masih terbungkus dengan merek Glowvita terbaca',
+      },
+      {
+        segment_index: 2,
+        segment_name: 'Detail',
+        spoken_dialogue: 'Lihat detail label dan teksturnya dari dekat.',
+        visual_direction: 'Detail produk jarak dekat label dan tekstur',
+      },
+      {
+        segment_index: 3,
+        segment_name: 'CTA',
+        spoken_dialogue: 'Klik keranjang kuning sekarang juga.',
+        visual_direction: 'Produk keadaan terbaik ajakan checkout',
+      },
+    ],
+    cue_segment_map: [0, 1, 2, 3],
+  } as any;
+  const ev = (over: Record<string, unknown>) =>
+    ({
+      start_frac: 0.05,
+      end_frac: 0.9,
+      event_label: 'Adegan produk',
+      shot_type: 'medium',
+      polarity: 'payoff',
+      motion_score: 0.5,
+      sharpness_score: 0.9,
+      usable: true,
+      has_product_visible: true,
+      has_meaningful_activity: true,
+      ...over,
+    }) as any;
+  const hook = makeEntry({
+    id: 'clip_hook8',
+    filename: 'hook_kusam.mp4',
+    media_key: 'm_hook8',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 5,
+    is_scroll_stopper: true,
+    motion_score: 0.85,
+    sharpness_score: 0.9,
+    usable: true,
+    visual_summary: 'Wajah kusam kaget stop scroll masalah kulit',
+    visual_events: [
+      ev({
+        event_label: 'Ekspresi kaget kulit kusam stop scroll',
+        polarity: 'problem',
+        is_scroll_stopper: true,
+        motion_score: 0.85,
+      }),
+    ],
+  });
+  const terbungkus = makeEntry({
+    id: 'clip_terbungkus8',
+    filename: 'kemasan_terbungkus_merah.mp4',
+    media_key: 'm_terbungkus8',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 6,
+    is_scroll_stopper: true,
+    is_packaging_hero: true,
+    brand_visibility_score: 0.95,
+    visible_text_ocr: ['GLOWVITA'],
+    motion_score: 0.6,
+    sharpness_score: 0.94,
+    usable: true,
+    visual_summary: 'Kemasan Serum Glowvita masih terbungkus tersegel warna merah merek terbaca',
+    visual_events: [
+      ev({
+        start_frac: 0.1,
+        end_frac: 0.75,
+        event_label: 'Kemasan Glowvita masih terbungkus tersegel dipegang ke kamera',
+        unboxing_stage: 'sealed_package',
+        is_packaging_hero: true,
+        brand_visibility_score: 0.96,
+        visible_text_ocr: ['GLOWVITA'],
+        warna_dominan_produk: 'merah',
+        varian_label: 'merah',
+      }),
+    ],
+  });
+  const dipakai = makeEntry({
+    id: 'clip_dipakai8',
+    filename: 'model_memakai_merah.mp4',
+    media_key: 'm_dipakai8',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 6,
+    motion_score: 0.7,
+    sharpness_score: 0.92,
+    usable: true,
+    visual_summary: 'Model memakai Serum Glowvita di wajah kulit cerah glowing',
+    visual_events: [
+      ev({
+        event_label: 'Model memakai serum Glowvita di wajah sampai cerah',
+        is_product_in_use: true,
+        content_category: 'demo_pemakaian',
+        warna_dominan_produk: 'merah',
+        varian_label: 'merah',
+      }),
+    ],
+  });
+  const detailMerah = makeEntry({
+    id: 'clip_detail_merah8',
+    filename: 'detail_label_merah.mp4',
+    media_key: 'm_detail_merah8',
+    bucket: 'detail',
+    media_role: 'detail',
+    durasi: 5,
+    macro_detail_quality: 0.8,
+    motion_score: 0.4,
+    sharpness_score: 0.94,
+    usable: true,
+    visual_summary: 'Detail label tekstur botol merah jarak dekat',
+    visual_events: [
+      ev({
+        event_label: 'Detail label dan tekstur botol merah jarak dekat',
+        shot_type: 'close_up',
+        content_category: 'detail_produk',
+        macro_detail_quality: 0.85,
+        warna_dominan_produk: 'merah',
+        varian_label: 'merah',
+      }),
+    ],
+  });
+  const detailBiru = makeEntry({
+    id: 'clip_detail_biru8',
+    filename: 'detail_label_biru.mp4',
+    media_key: 'm_detail_biru8',
+    bucket: 'detail',
+    media_role: 'detail',
+    durasi: 5,
+    macro_detail_quality: 0.95,
+    motion_score: 0.65,
+    sharpness_score: 0.97,
+    usable: true,
+    visual_summary: 'Detail label tekstur botol biru jarak dekat sangat tajam',
+    visual_events: [
+      ev({
+        event_label: 'Detail label dan tekstur botol biru jarak dekat',
+        shot_type: 'close_up',
+        content_category: 'detail_produk',
+        macro_detail_quality: 0.95,
+        warna_dominan_produk: 'biru',
+        varian_label: 'biru',
+      }),
+    ],
+  });
+  const cta = makeEntry({
+    id: 'clip_cta8',
+    filename: 'cta_keadaan_terbaik.mp4',
+    media_key: 'm_cta8',
+    bucket: 'demo',
+    media_role: 'demo',
+    durasi: 5,
+    motion_score: 0.55,
+    sharpness_score: 0.92,
+    usable: true,
+    visual_summary: 'Produk Glowvita keadaan terbaik tersenyum checkout',
+    visual_events: [
+      ev({
+        event_label: 'Model tersenyum memakai produk keadaan terbaik',
+        is_product_in_use: true,
+        is_packing_hero: true,
+        warna_dominan_produk: 'merah',
+      }),
+    ],
+  });
+  const video = makeVideoUji('vid_pengenalan8', 10);
+  return { campaign, srtText, blueprint, video, hook, terbungkus, dipakai, detailMerah, detailBiru, cta };
+}
+
+test('Gelombang 8 lokal: slot pengenalan menolak dipakai, memilih terbungkus; cadangan tidak habis hook; warna selaras', () => {
+  const f = fixturePengenalanLokal();
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign: f.campaign,
+    video: f.video,
+    voEntry: null,
+    voDuration: 10,
+    scriptText:
+      'Stop scroll! Solusinya pakai Serum Glowvita ini. Lihat detailnya. Klik keranjang kuning.',
+    srtText: f.srtText,
+    blueprint: f.blueprint,
+    sourceEntries: [f.hook, f.dipakai, f.terbungkus, f.detailBiru, f.detailMerah, f.cta],
+    bgmFiles: [],
+  });
+  const idxIntro = rencana.slot.findIndex((s: any) => s.slot_pengenalan);
+  console.log(JSON.stringify(rencana.slot.map((s:any)=>({f:s.video_file,t:s.teks_asli,seg:s.segmen_nama,p:s.affiliate_pillar,a:s.anchor_type,ar:s.arahan_visual,sp:s.slot_pengenalan,k:s.keadaan_produk,m:s.status_merek,md:s.merek_disebut,pg:s.pengenalan_produk})),null,1));
+  assert.ok(idxIntro > 0, JSON.stringify(rencana.slot.map((s) => s.video_file)));
+  const intro = rencana.slot[idxIntro] as any;
+  assert.equal(intro.video_file, 'kemasan_terbungkus_merah.mp4');
+  assert.ok(
+    ['terbungkus', 'merek_ditunjukkan'].includes(intro.keadaan_produk),
+    `keadaan ${intro.keadaan_produk}`
+  );
+  assert.equal(intro.status_merek, 'cocok');
+  assert.equal(intro.pengenalan_produk?.lolos, true);
+  // Jendela mikro mulai di awal rangkaian event (0.1 * 6 dtk).
+  assert.ok(Math.abs(intro.sumber_mulai - 0.6) < 0.05, `mulai ${intro.sumber_mulai}`);
+  // Cadangan tidak dipakai slot lain.
+  assert.ok(
+    rencana.slot.every(
+      (s, i) => i === idxIntro || s.video_file !== 'kemasan_terbungkus_merah.mp4'
+    )
+  );
+  // Kesinambungan warna: detail merah, bukan biru yang lebih tajam.
+  assert.equal(rencana.slot[idxIntro + 1].video_file, 'detail_label_merah.mp4');
+  assert.equal(
+    (rencana.slot[idxIntro + 1] as any).kesinambungan_kemasan?.lolos,
+    true
+  );
+});
+
+test('Gelombang 8 lokal: tanpa shot pengenalan terflag eksplisit + saran rekam, bukan lolos diam-diam', () => {
+  const f = fixturePengenalanLokal();
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign: f.campaign,
+    video: f.video,
+    voEntry: null,
+    voDuration: 10,
+    scriptText:
+      'Stop scroll! Solusinya pakai Serum Glowvita ini. Lihat detailnya. Klik keranjang kuning.',
+    srtText: f.srtText,
+    blueprint: f.blueprint,
+    sourceEntries: [f.hook, f.dipakai, f.detailMerah, f.cta],
+    bgmFiles: [],
+  });
+  const idxIntro = rencana.slot.findIndex((s: any) => s.slot_pengenalan);
+  assert.ok(idxIntro > 0);
+  const intro = rencana.slot[idxIntro] as any;
+  assert.equal(intro.status_merek, 'belum_ada_shot');
+  assert.equal(intro.belum_ada_shot_pengenalan, true);
+  assert.equal(intro.pengenalan_produk?.lolos, false);
+  assert.equal(intro.footage_kurang, true);
+  assert.match(intro.missing_reason || '', /Belum ada shot unboxing\/merek/);
+  assert.match(intro.suggested_shot_to_record || '', /kemasan utuh/i);
+  const hints = (rencana.ringkasan?.missing_clip_hints as string[]) || [];
+  assert.ok(hints.some((h) => /Belum ada shot unboxing\/merek/.test(h)));
+  const klausa = (rencana.ringkasan?.qc_coverage_pra_render as any)?.klausa || [];
+  const klausaIntro = klausa.find((k: any) => k.slot_index === idxIntro);
+  assert.equal(klausaIntro?.merek_status, 'belum_ada_shot');
+  assert.equal(klausaIntro?.pengenalan_lolos, false);
+});
+
+test('Gelombang 8 lokal: panduan eksplisit model memakai dihormati, bukan slot pengenalan', () => {
+  const f = fixturePengenalanLokal();
+  const blueprint = JSON.parse(JSON.stringify(f.blueprint));
+  blueprint.segments[1].visual_direction =
+    'Model memakai produk di wajah, demo pemakaian langsung';
+  const { rencana } = buildLocalRencanaForVideo({
+    campaign: f.campaign,
+    video: f.video,
+    voEntry: null,
+    voDuration: 10,
+    scriptText:
+      'Stop scroll! Solusinya pakai Serum Glowvita ini. Lihat detailnya. Klik keranjang kuning.',
+    srtText: f.srtText,
+    blueprint,
+    sourceEntries: [f.hook, f.dipakai, f.detailMerah, f.cta],
+    bgmFiles: [],
+  });
+  assert.ok(
+    rencana.slot.every((s: any) => !s.belum_ada_shot_pengenalan),
+    'panduan dipakai model tidak ditandai belum ada shot unboxing'
+  );
+  const hints = (rencana.ringkasan?.missing_clip_hints as string[]) || [];
+  assert.ok(!hints.some((h) => /Belum ada shot unboxing\/merek/.test(h)));
+});

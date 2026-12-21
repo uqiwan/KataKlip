@@ -298,3 +298,96 @@ test('pasangan tanpa pairId dipasangkan se-grup secara deterministik; duplikat i
   assert.deepEqual(result.plans[0].farIds, ['far-a', 'far-b']);
   assert.ok(result.warnings.some((warning) => warning.includes('duplikat') && warning.includes('near-a')));
 });
+
+test('Gelombang 8: unit perkenalan dicadangkan tiap video, tidak habis surplus video lain', () => {
+  const intro = (id: string): AllocatorSource => ({
+    id,
+    filename: `${id}.mp4`,
+    keadaan_produk: 'terbungkus',
+    is_packaging_hero: true,
+    visible_text_ocr: ['GLOWVITA'],
+    brand_visibility_score: 0.9,
+    semanticText: 'kemasan terbungkus merek glowvita',
+  });
+  const dipakai = (id: string): AllocatorSource => ({
+    id,
+    filename: `${id}.mp4`,
+    is_product_in_use: true,
+    semanticText: 'model memakai serum glowvita wajah cerah glowing',
+  });
+  const result = allocateFootage({
+    scripts: [
+      { id: 's1', semanticText: 'model memakai serum glowvita wajah cerah glowing', merekDisebut: 'Glowvita' },
+      { id: 's2', semanticText: 'model memakai serum glowvita wajah cerah glowing', merekDisebut: 'Glowvita' },
+    ],
+    sources: [dipakai('pakai1'), intro('intro1'), dipakai('pakai2'), intro('intro2')],
+    category: 'single_source',
+  });
+  assert.equal(result.plans.length, 2);
+  for (const plan of result.plans) {
+    assert.equal(plan.productIntroStatus, 'ada');
+    assert.equal(plan.hasProductIntroShot, true);
+    // Tepat satu shot perkenalan per video: tidak menumpuk di surplus.
+    assert.equal(plan.introSourceIds?.length, 1);
+    assert.equal(plan.sourceIds.length, 2);
+  }
+  assert.notEqual(result.plans[0].introSourceIds?.[0], result.plans[1].introSourceIds?.[0]);
+  assert.ok(!result.warnings.some((w) => w.includes('belum ada shot unboxing')));
+});
+
+test('Gelombang 8: pasangan jauh mengeluarkan + dekat kemasan/merek jadi cadangan; video lain terflag', () => {
+  const result = allocateFootage({
+    scripts: [
+      { id: 's1', merekDisebut: 'Glowvita' },
+      { id: 's2', merekDisebut: 'Glowvita' },
+    ],
+    sources: [
+      { id: 'near-intro', filename: 'detail-kemasan.mp4', bucket: 'detail', pairId: 'p1', keadaan_produk: 'merek_ditunjukkan', visible_text_ocr: ['GLOWVITA'], brand_visibility_score: 0.95 },
+      { id: 'far-intro', filename: 'demo-unboxing.mp4', bucket: 'demo', pairId: 'p1', unboxing_stage: 'product_reveal', is_unboxing_reveal: true },
+      { id: 'near-bahan', filename: 'detail-bahan.mp4', bucket: 'detail', pairId: 'p2', content_category: 'detail_produk' },
+      { id: 'far-pakai', filename: 'demo-pakai.mp4', bucket: 'demo', pairId: 'p2', is_product_in_use: true },
+    ],
+    category: 'paired_near_far',
+  });
+  const denganIntro = result.plans.find((p) => p.productIntroStatus === 'ada');
+  const tanpaIntro = result.plans.find((p) => p.productIntroStatus === 'belum_ada_shot');
+  assert.ok(denganIntro && tanpaIntro);
+  assert.deepEqual(
+    [...(denganIntro.introSourceIds || [])].sort(),
+    ['far-intro', 'near-intro']
+  );
+  assert.equal(tanpaIntro.hasProductIntroShot, false);
+  assert.ok(
+    result.warnings.some(
+      (w) => w.includes(tanpaIntro.scriptId) && w.includes('belum ada shot unboxing/merek')
+    )
+  );
+});
+
+test('Gelombang 8: merek terbaca beda tidak dicadangkan; tanpa metadata status tidak_diketahui', () => {
+  const beda = allocateFootage({
+    scripts: [{ id: 's1', merekDisebut: 'Glowvita' }],
+    sources: [
+      {
+        id: 'intro-beda',
+        filename: 'kemasan-lain.mp4',
+        keadaan_produk: 'terbungkus',
+        is_packaging_hero: true,
+        visible_text_ocr: ['LUMINA'],
+        brand_visibility_score: 0.95,
+      },
+    ],
+    category: 'single_source',
+  });
+  assert.equal(beda.plans[0].productIntroStatus, 'belum_ada_shot');
+  assert.deepEqual(beda.plans[0].introSourceIds, []);
+  assert.ok(beda.warnings.some((w) => w.includes('belum ada shot unboxing/merek')));
+
+  const lama = allocateFootage({
+    scripts: makeScripts(1),
+    sources: makeSingles(1),
+    category: 'single_source',
+  });
+  assert.equal(lama.plans[0].productIntroStatus, 'tidak_diketahui');
+  assert.ok(!lama.warnings.some((w) => w.includes('unboxing')));
+});

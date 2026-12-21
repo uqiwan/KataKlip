@@ -199,3 +199,77 @@ test('saranShotUntukKlausa mengikuti maksud', () => {
   assert.equal(klausaMenjanjikanBukti('macro_proof', ''), true);
   assert.equal(klausaMenjanjikanBukti('sapaan', 'Halo semua'), false);
 });
+
+test('Gelombang 8 storyboard: keadaan + status merek slot pengenalan', () => {
+  const sb = bangunStoryboard([
+    {
+      slot_index: 1,
+      teks_klausa: 'Solusinya dari Glowvita',
+      slot_pengenalan: true,
+      keadaan_produk: 'terbungkus',
+      status_merek: 'cocok',
+      merek_disebut: 'Glowvita',
+      buktiAda: true,
+    },
+    {
+      slot_index: 2,
+      teks_klausa: 'Solusinya dari Glowvita',
+      slot_pengenalan: true,
+      keadaan_produk: 'merek_ditunjukkan',
+      status_merek: 'beda',
+      merek_disebut: 'Glowvita',
+      buktiAda: true,
+      judge_skor: 0.95,
+    },
+    {
+      slot_index: 3,
+      teks_klausa: 'Solusinya dari Glowvita',
+      slot_pengenalan: true,
+      keadaan_produk: 'baru_dibuka',
+      status_merek: 'tidak_terbaca',
+      buktiAda: true,
+    },
+    {
+      slot_index: 4,
+      teks_klausa: 'Solusinya dari Glowvita',
+      slot_pengenalan: true,
+      keadaan_produk: 'dipakai_model',
+      status_merek: 'belum_ada_shot',
+      merek_disebut: 'Glowvita',
+      buktiAda: true,
+    },
+  ]);
+  assert.equal(sb.baris[0].pengenalanProduk?.label, 'Pengenalan: Terbungkus · Merek cocok');
+  assert.equal(sb.baris[0].statusBukti, 'ada');
+  assert.equal(sb.baris[1].pengenalanProduk?.statusMerek, 'beda');
+  assert.equal(sb.baris[1].statusBukti, 'belum_ada');
+  assert.match(sb.baris[1].saranShot || '', /kemasan utuh/i);
+  assert.equal(sb.baris[2].pengenalanProduk?.statusMerekLabel, 'Merek tidak terbaca');
+  assert.equal(sb.baris[2].statusBukti, 'sebagian');
+  assert.equal(
+    sb.baris[3].pengenalanProduk?.label,
+    'Pengenalan: Belum ada shot unboxing/merek'
+  );
+  assert.equal(sb.baris[3].statusBukti, 'belum_ada');
+  assert.match(sb.baris[3].saranShot || '', /Glowvita/);
+  assert.equal(sb.ringkasan.pengenalanBermasalah, 2);
+  assert.equal(sb.ringkasan.siapRender, false);
+});
+
+test('Gelombang 8 storyboard: keadaan dipakai_model di slot pengenalan bukan bukti', () => {
+  const sb = bangunStoryboard([
+    {
+      teks: 'Kenalin produknya',
+      pengenalan_produk: {
+        slot_pengenalan: true,
+        lolos: false,
+        keadaan: 'dipakai_model',
+        status_merek: 'tidak_terbaca',
+      },
+      buktiAda: true,
+    },
+  ]);
+  assert.equal(sb.baris[0].statusBukti, 'belum_ada');
+  assert.equal(sb.baris[0].pengenalanProduk?.keadaanLabel, 'Sudah dipakai model');
+  assert.ok(sb.baris[0].saranShot);
+});

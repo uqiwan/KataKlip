@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSlotAlignmentRows,
+  buildStoryboardView,
   candidateAlignmentLabel,
   normalizeAlignmentScore,
   qcStatusMeta,
@@ -356,4 +357,54 @@ test('buildSlotAlignmentRows: verifier ragu dan alignment rendah ditandai tak ya
   assert.equal(rows[0].verifierStatus, 'ragu');
   assert.equal(rows[0].verifierLabel, 'Verifier: Ragu · 60');
   assert.equal(rows[0].takYakin, true);
+});
+
+test('Gelombang 8 QC view: storyboard + baris slot menampilkan status pengenalan', () => {
+  const slots = [
+    {
+      indeks: 0,
+      teks_asli: 'Kulit kusam bikin nggak pede',
+      affiliate_pillar: 'hook',
+      anchor_type: 'HOOK',
+      status_bukti: 'kuat',
+    },
+    {
+      indeks: 1,
+      teks_asli: 'Solusinya pakai Serum Glowvita',
+      affiliate_pillar: 'solusi_produk',
+      anchor_type: 'SOLUSI_PRODUK',
+      arahan_visual: 'Tunjukkan kemasan terbungkus merek Glowvita',
+      footage_kurang: true,
+      suggested_shot_to_record:
+        'Rekam kemasan utuh Glowvita masih terbungkus lalu dekatkan mereknya.',
+      keadaan_produk: 'dipakai_model',
+      status_merek: 'belum_ada_shot',
+      merek_disebut: 'Glowvita',
+      slot_pengenalan: true,
+      belum_ada_shot_pengenalan: true,
+      pengenalan_produk: {
+        slot_pengenalan: true,
+        lolos: false,
+        keadaan: 'dipakai_model',
+        status_merek: 'belum_ada_shot',
+        merek_disebut: 'Glowvita',
+        saran_shot:
+          'Rekam kemasan utuh Glowvita masih terbungkus lalu dekatkan mereknya.',
+      },
+    },
+  ] as unknown as SlotRencana[];
+  const sb = buildStoryboardView(null, slots);
+  assert.equal(sb.baris.length, 2);
+  assert.equal(
+    sb.baris[1].pengenalanProduk?.label,
+    'Pengenalan: Belum ada shot unboxing/merek'
+  );
+  assert.equal(sb.baris[1].statusBukti, 'belum_ada');
+  assert.match(sb.baris[1].saranShot || '', /kemasan utuh/i);
+  const rows = buildSlotAlignmentRows(slots);
+  assert.equal(
+    rows[1].pengenalanLabel,
+    'Pengenalan: Belum ada shot unboxing/merek'
+  );
+  assert.equal(rows[0].pengenalanLabel, null);
 });
