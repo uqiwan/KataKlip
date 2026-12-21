@@ -5746,6 +5746,8 @@ export default function App() {
               waveNumber={activeWaveMeta.waveNumber}
               scriptCount={scripts.length > 0 ? scripts.length : null}
               onClickProject={openGlobalProjectHub}
+              onClickProduct={() => setCurrentStep(1)}
+              onClickWave={() => setCurrentStep(scripts.length > 0 ? 4 : 3)}
               onNewWave={() => {
                 const matchedProd =
                   (activeProductId

@@ -425,7 +425,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           mode: modeAccent,
           stage: 'step5_sync',
           contextSummary: campaign.title,
-          liveStepText: 'Menyinkronkan skrip & Voice Over ke Edit Video 9:16...',
+          liveStepText: 'Sedang mencocokkan visual dengan narasi…',
           priority: 28,
           cancellable: false,
         }
@@ -1251,7 +1251,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
         {syncInfo?.isSyncing && (
           <div className="flex items-center gap-2 text-xs font-semibold text-blue-700 dark:text-sky-300">
             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            <span>Menyinkronkan skrip &amp; Voice Over dari halaman sebelumnya...</span>
+            <span>Sedang mencocokkan visual dengan narasi…</span>
           </div>
         )}
 
@@ -1405,7 +1405,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           {/* Pola footage: keputusan lanjutan, bawaan sistem dipakai */}
           <div data-testid="clipcut-pattern-advanced">
             <p className="text-[11px] font-bold text-slate-500 dark:text-zinc-400">
-              Sumber footage per video — 1 skrip = 1 voice over, footage seragam dan tidak dipakai ulang untuk video lain.
+              
             </p>
           <div className="space-y-1.5 mt-2" data-testid="clipcut-phase-pattern-select">
             <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800" role="radiogroup" aria-label="Pola Video Produk">
@@ -1910,13 +1910,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
                   {(availableFootage.length > 0 || Boolean(detail.stage4_blueprint_summary?.segments?.length)) && (
                     <BlueprintSyncPanel
-                      title={
-                        detail.stage4_blueprint_summary?.segments?.length
-                          ? 'Sinkronisasi Panduan Visual Tahap 4 → 5'
-                          : 'Cek Kesiapan 4 Bagian Panduan Visual'
-                      }
+                      title="Panduan visual"
                       compact
-                      defaultExpanded={Boolean(detail.stage4_blueprint_summary?.segments?.length)}
+                      defaultExpanded={false}
                       stage4Summary={detail.stage4_blueprint_summary || null}
                       preflight={
                         availableFootage.length > 0

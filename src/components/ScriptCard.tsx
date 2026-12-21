@@ -1843,7 +1843,7 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                             className={`interactive-btn w-full min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-bold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-50 ${primaryBtnCls}`}
                           >
                             <Volume2 className="w-4 h-4 shrink-0" />
-                            <span>Generate Voice Over</span>
+                            <span>Buat VO skrip ini</span>
                           </button>
                         )}
 
@@ -2088,8 +2088,8 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                 {isBusyAutoEdit
                   ? 'Membuat Voice Over...'
                   : hasMultiScripts
-                    ? `Generate Voice Over (${totalScriptCount})`
-                    : 'Generate Voice Over'}
+                    ? `Buat VO & Lanjut ke Visual (${totalScriptCount})`
+                    : 'Buat VO & Lanjut ke Visual'}
               </span>
             </button>
           </div>

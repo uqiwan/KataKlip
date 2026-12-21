@@ -37,7 +37,7 @@ export const BlueprintSyncPanel: React.FC<BlueprintSyncPanelProps> = ({
   stage4Summary,
   defaultExpanded = false,
   compact = false,
-  title = 'Sinkronisasi Tahap 4 → 5',
+  title = 'Panduan visual',
 }) => {
   const [expanded, setExpanded] = useState(defaultExpanded);
 
@@ -64,6 +64,9 @@ export const BlueprintSyncPanel: React.FC<BlueprintSyncPanelProps> = ({
         ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
         : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30';
 
+  // G9: laporan sinkronisasi tanpa tindakan pengguna tidak ditampilkan;
+  // prosesnya tetap berjalan di belakang layar. Detail dibuka eksplisit.
+  if (!defaultExpanded && warningCount === 0 && !hasCriticalWarning) return null;
   const statusText =
     readyScore != null
       ? `${readyScore}% Siap`

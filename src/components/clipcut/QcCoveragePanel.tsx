@@ -23,6 +23,7 @@ import {
   LABEL_STATUS_BUKTI,
   type StatusBuktiStoryboard,
 } from '../../../shared/clipcutStoryboard';
+import { qcOneLineSummary } from '../../utils/simpleFlowUi';
 import {
   buildSlotAlignmentRows,
   buildStoryboardView,
@@ -105,20 +106,6 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
     return null;
   }
 
-  const countsText = summary
-    ? [
-        summary.counts.lolos > 0 ? `${summary.counts.lolos} lolos` : null,
-        summary.counts.peringatan > 0 ? `${summary.counts.peringatan} peringatan` : null,
-        summary.counts.perlu_swap > 0
-          ? `${summary.counts.perlu_swap} perlu tukar klip`
-          : null,
-        summary.counts.perlu_footage > 0
-          ? `${summary.counts.perlu_footage} perlu footage`
-          : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : '';
 
   return (
     <div
@@ -134,14 +121,13 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
       >
         <span className="flex items-center gap-1.5 min-w-0 font-bold text-white">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-          <span className="truncate">QC Coverage Pra-Render</span>
+          <span className="truncate">Kesesuaian visual</span>
           {summary && (
             <span
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold shrink-0 ${TONE_BADGE[summary.tone]}`}
             >
               <ToneIcon tone={summary.tone} />
               {summary.statusLabel}
-              {summary.skor != null ? ` · ${summary.skor}%` : ''}
             </span>
           )}
         </span>
@@ -152,49 +138,17 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
         )}
       </button>
 
-      <div className="px-3 pb-2.5 space-y-1">
-        {summary ? (
-          <>
-            <p className="text-zinc-300 leading-relaxed">{summary.ringkasan}</p>
-            {countsText && (
-              <p className="text-zinc-400 tabular-nums">
-                {summary.totalSegmen} segmen: {countsText}
-              </p>
-            )}
-          </>
-        ) : (
-          <p className="text-zinc-300 leading-relaxed">
-            Skor keselarasan visual per slot tersedia; ringkasan coverage belum ada
-            pada rencana ini.
-          </p>
-        )}
-        {verifier && verifier.slotTakYakin.length > 0 && (
-          <p className="text-amber-200/90 leading-relaxed">
-            Verifier tak yakin pada{' '}
-            {verifier.slotTakYakin.map((s) => s.slotLabel).join(', ')} (
-            {verifier.slotTakYakin
-              .map((s) => s.statusLabel.toLowerCase())
-              .join(', ')}
-            ) — periksa/tukar klip slot tersebut.
-          </p>
-        )}
-        {storyboard.baris.length > 0 && (
-          <p className="text-zinc-400 tabular-nums">
-            Storyboard: {storyboard.ringkasan.total} klausa
-            {storyboard.ringkasan.belumAda > 0
-              ? ` · ${storyboard.ringkasan.belumAda} belum ada bukti`
-              : ''}
-            {storyboard.ringkasan.sebagian > 0
-              ? ` · ${storyboard.ringkasan.sebagian} bukti sebagian`
-              : ''}
-            {storyboard.ringkasan.pengenalanBermasalah
-              ? ` · ${storyboard.ringkasan.pengenalanBermasalah} pengenalan produk bermasalah`
-              : ''}
-            {storyboard.ringkasan.siapRender ? ' · semua klausa terbukti' : ''}
-          </p>
-        )}
-        <p className="text-zinc-500">QC tidak memblokir render — Anda tetap bisa lanjut.</p>
-      </div>
+      {!expanded && (
+        <p data-testid="clipcut-qc-one-line" className="px-3 pb-2.5 text-zinc-300">
+          {qcOneLineSummary({
+            belumAda: storyboard.ringkasan.belumAda,
+            sebagian: storyboard.ringkasan.sebagian,
+            perluSwap: summary?.counts.perlu_swap,
+            perluFootage: summary?.counts.perlu_footage,
+            pengenalanBermasalah: storyboard.ringkasan.pengenalanBermasalah,
+          }).text}
+        </p>
+      )}
 
       {expanded && (
         <div className="border-t border-white/10 px-3 py-2.5 space-y-3 max-h-[46dvh] overflow-y-auto overscroll-contain">

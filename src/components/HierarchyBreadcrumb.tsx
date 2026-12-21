@@ -112,7 +112,7 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
             <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <BreadcrumbCrumb
               onClick={onClickProduct}
-              title={`Produk: ${cleanProduct}`}
+              title={onClickProduct ? `Ke Ide/Produk · ${cleanProduct}` : `Produk: ${cleanProduct}`}
               className="inline-flex items-center gap-1 min-w-0 max-w-[190px] px-1.5 py-0.5 rounded-lg transition-colors text-slate-700 dark:text-zinc-200"
             >
               <Package className="w-3.5 h-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
@@ -126,6 +126,7 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
             <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <BreadcrumbCrumb
               onClick={onClickWave}
+              title={onClickWave ? 'Ke skrip & suara gelombang ini' : undefined}
               className={`inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded-lg tabular-nums transition-colors ${accentText} font-extrabold`}
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />

@@ -633,7 +633,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
           mode: modeAccent,
           stage: 'step5_sync',
           contextSummary: 'Menyiapkan Ruang Edit Video 9:16',
-          liveStepText: 'Menyinkronkan skrip, Voice Over, dan subtitle .srt ke Studio...',
+          liveStepText: 'Sedang mencocokkan visual dengan narasi…',
           priority: 28,
           cancellable: false,
         }
