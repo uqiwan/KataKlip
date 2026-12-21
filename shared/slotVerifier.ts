@@ -656,13 +656,33 @@ export async function verifySlotsWithVision(params: {
     if (ownKey && !varianMapanSebelumnya) varianMapanSebelumnya = ownKey;
     return signal;
   });
+  // Gelombang 7: mode all menilai semua slot, tetapi cap biaya tetap
+  // berlaku (maxSlots): slot ragu diprioritaskan, sisanya urut slot.
+  const capAll =
+    mode === 'all' && typeof params.maxSlots === 'number' && Number.isFinite(params.maxSlots)
+      ? Math.max(0, Math.floor(params.maxSlots))
+      : null;
   const pemilihan =
     mode === 'selective'
       ? pilihSlotVerifierRagu(
           signals,
           params.maxSlots ?? SLOT_VERIFIER_DEFAULT_MAX
         )
-      : null;
+      : capAll != null && slots.length > capAll
+        ? (() => {
+            const ragu = pilihSlotVerifierRagu(signals, capAll);
+            const terpilih = [...ragu.terpilih];
+            const sudah = new Set(terpilih.map((a) => a.slotIndex));
+            for (const slot of slots) {
+              if (terpilih.length >= capAll) break;
+              if (!sudah.has(slot.slotIndex)) {
+                terpilih.push({ slotIndex: slot.slotIndex, alasan: ['rerank semua slot (Gelombang 7)'] } as any);
+                sudah.add(slot.slotIndex);
+              }
+            }
+            return { terpilih, dilewatiYakin: [] as any[] };
+          })()
+        : null;
   const terpilihSet = new Set(
     pemilihan
       ? pemilihan.terpilih.map((a) => a.slotIndex)

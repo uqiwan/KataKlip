@@ -43,18 +43,20 @@ function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kataklip-slot-verifier-'));
 }
 
-test('slot verifier server: mode env 0=off, all=semua, selain itu selektif', () => {
-  assert.equal(resolveSlotVerifierMode({}), 'selective');
+test('slot verifier server: mode env 0=off, selective=ragu, selain itu semua slot (G7)', () => {
+  assert.equal(resolveSlotVerifierMode({}), 'all');
   assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: '0' }), 'off');
   assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: 'off' }), 'off');
   assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: 'all' }), 'all');
-  assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: '1' }), 'selective');
-  assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: ' TRUE ' }), 'selective');
+  assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: '1' }), 'all');
+  assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: ' TRUE ' }), 'all');
+  assert.equal(resolveSlotVerifierMode({ KATAKLIP_SLOT_VERIFIER: 'selective' }), 'selective');
   assert.equal(isSlotVerifierEnabled({}), true);
   assert.equal(isSlotVerifierEnabled({ KATAKLIP_SLOT_VERIFIER: '0' }), false);
-  assert.equal(resolveSlotVerifierMax({}), 4);
+  assert.equal(resolveSlotVerifierMax({}), 24);
   assert.equal(resolveSlotVerifierMax({ KATAKLIP_SLOT_VERIFIER_MAX: '2' }), 2);
-  assert.equal(resolveSlotVerifierMax({ KATAKLIP_SLOT_VERIFIER_MAX: 'rusak' }), 4);
+  assert.equal(resolveSlotVerifierMax({ KATAKLIP_SLOT_VERIFIER_MAX: 'rusak' }), 24);
+  assert.equal(resolveSlotVerifierMax({ KATAKLIP_SLOT_VERIFIER: 'selective' }), 4);
 });
 
 test('slot verifier server: kill-switch =0 nol panggilan vision/frame', async () => {
@@ -113,7 +115,7 @@ test('slot verifier server: cache file rusak diperlakukan kosong, bukan error', 
   assert.equal(cache.get('kunci-apa-pun'), null);
 });
 
-test('slot verifier server: default selektif slot yakin tidak diverifikasi, slot ragu ya', async () => {
+test('slot verifier server: mode selective slot yakin tidak diverifikasi, slot ragu ya', async () => {
   let visionCalls = 0;
   let frameCalls = 0;
   const report = await runServerSlotVerifier({
@@ -122,7 +124,7 @@ test('slot verifier server: default selektif slot yakin tidak diverifikasi, slot
       { ...slot, slotIndex: 1, chosenAlignment: 0.5, alignmentMargin: 0.3, conceptHits: 3, variantKey: 'abu' },
     ],
     folderCache: tempDir(),
-    env: {}, // tidak diset = selektif
+    env: { KATAKLIP_SLOT_VERIFIER: 'selective' },
     hasApiKey: true,
     frameProvider: async () => {
       frameCalls++;

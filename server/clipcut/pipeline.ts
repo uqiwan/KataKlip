@@ -77,6 +77,15 @@ import {
 } from "../../shared/swapLearning.ts";
 import type { SlotVerifierSlotInput } from "../../shared/slotVerifier.ts";
 import { shapeCandidateWindow, segmentShots, judgeClauseVisual, type SceneFrameSignal } from "../../shared/clipcutSceneStructure.ts";
+import {
+  klasifikasiMaksudKlausa,
+  skorBuktiAdegan,
+  fiturBuktiDariMetadata,
+  deteksiJangkarKata,
+  sejajarkanPuncakKeJangkar,
+  rencanakanAntisipasi,
+  saranShotUntukKlausa,
+} from "../../shared/clipcutHumanEdit.ts";
 import { runServerSlotVerifier } from "./services/slot_verifier.ts";
 import {
   analyzeSourceVideoPeakEventsWithGemini,
@@ -2632,11 +2641,17 @@ export function pilihKlipGlobalOptimal(params: {
       hardGateStrict: anchorCur !== "PENDUKUNG",
       narrationText: String(s.teks_asli || ""),
       visualDirection: String(s.arahan_visual || s.visual_cue || ""),
+      maksudKlausa: klasifikasiMaksudKlausa({
+        teksKlausa: String(s.teks_asli || ""),
+        panduanVisual: String(s.arahan_visual || s.visual_cue || ""),
+        pilar: slotPillarCur || s.peran_alur || null,
+        anchorType: anchorCur,
+      }).maksud,
     };
   });
 
   type ServerBeamCand = UnifiedBeamCandidate & { cand: ScoredCandidate; candIdx: number };
-  const unifiedMatrix: ServerBeamCand[][] = scoredMatrix.map((list) =>
+  const unifiedMatrix: ServerBeamCand[][] = scoredMatrix.map((list, slotIdxMatrix) =>
     list.map((cand, candIdx) => {
       const unitObj = unitById.get(cand.unit);
       return {
@@ -2679,6 +2694,16 @@ export function pilihKlipGlobalOptimal(params: {
         evidenceScore: cand.evidence_score ?? null,
         peakInsideWindow: cand.peak_inside_window ?? null,
         tailRatio: cand.tail_ratio ?? null,
+        ...(() => {
+          const maksud = unifiedSlotsMeta[slotIdxMatrix]?.maksudKlausa as any;
+          if (!maksud || !unitObj) return { buktiMaksudSkor: null, buktiMaksudLolos: null };
+          const bukti = skorBuktiAdegan(maksud, fiturBuktiDariMetadata(unitObj as any));
+          (cand as any).maksud_klausa = maksud;
+          (cand as any).bukti_maksud_skor = bukti.skor;
+          (cand as any).bukti_maksud_lolos = bukti.lolos;
+          (cand as any).bukti_maksud_kekurangan = bukti.kekurangan;
+          return { buktiMaksudSkor: bukti.skor, buktiMaksudLolos: bukti.lolos };
+        })(),
         polarity: unitObj?.polarity || null,
         cand,
         candIdx,
@@ -3606,6 +3631,20 @@ async function jalankanPipelineInternal(params: {
   }
   const gatedSlots = applyActionFirstHookGate(slots, analyzedUnits);
   slots.splice(0, slots.length, ...gatedSlots);
+  // Gelombang 7: maksud klausa per slot (deterministik, tanpa panggilan AI).
+  const maksudPerSlot = slots.map((s: any) =>
+    klasifikasiMaksudKlausa({
+      teksKlausa: String(s.teks_asli || ""),
+      panduanVisual: String(s.arahan_visual || s.visual_cue || s.visual_contract?.required_visual_proof || ""),
+      pilar: s.affiliate_pillar || s.peran_alur || null,
+      anchorType: s.anchor_type || null,
+    })
+  );
+  slots.forEach((s: any, i: number) => {
+    s.maksud_klausa = maksudPerSlot[i].maksud;
+    s.maksud_keyakinan = maksudPerSlot[i].keyakinan;
+    s.kontrak_bukti = maksudPerSlot[i].kontrakBukti.deskripsi;
+  });
 
   const videoRoles = videoSah.map((v) => infoProyek.media_roles?.[path.basename(v)]);
   const videoFilenameTokens = videoSah.map((v) => extractFilenameTokens(v));
@@ -3633,6 +3672,8 @@ async function jalankanPipelineInternal(params: {
     const slotQueries = slots.map((s) => {
       const vc = s.visual_contract;
       return [
+        `maksud klausa: ${s.maksud_klausa || ""}`,
+        s.kontrak_bukti,
         vc?.required_visual_proof,
         ...(vc?.required_parts || []),
         ...(vc?.required_actions || []),
@@ -3658,6 +3699,15 @@ async function jalankanPipelineInternal(params: {
         u.lighting_mood || "",
         u.content_category || "",
         u.jenis_bidikan || "",
+        // Gelombang 7: deskripsi adegan kaya untuk pencarian semantik.
+        u.human_presence ? `kehadiran manusia: ${u.human_presence}` : "",
+        u.activity_phase ? `fase aksi: ${u.activity_phase}` : "",
+        u.motion_direction ? `arah gerakan: ${u.motion_direction}` : "",
+        u.camera_motion ? `gerakan kamera: ${u.camera_motion}` : "",
+        u.is_product_in_use ? "produk sedang dipakai model" : "",
+        (u.macro_detail_quality ?? 0) >= 0.5 ? "detail dekat/macro terbaca" : "",
+        u.has_color_variants ? "deretan varian warna/ukuran" : "",
+        u.polarity && u.polarity !== "neutral" ? `polaritas: ${u.polarity}` : "",
       ]
         .filter(Boolean)
         .join(" | ")
@@ -4207,6 +4257,77 @@ async function jalankanPipelineInternal(params: {
       );
     }
   });
+  // Gelombang 7: sinkron kata penunjuk + antisipasi J/L-cut + bukti maksud
+  // pada jendela final. Geser jendela sumber dalam batas unit/shot, tidak
+  // masuk ekor (scene_trimmed_end), subtitle tetap sinkron VO karena yang
+  // digeser hanya jendela sumber, bukan timing slot.
+  if (process.env.KATAKLIP_HUMAN_EDIT !== "0") {
+    pilihan.forEach((picked: any, i: number) => {
+      const slotInfo: any = slots[i] || {};
+      const unit = analyzedUnits.find((u) => u.unit === picked.unit);
+      const maksud = (slotInfo.maksud_klausa || picked.maksud_klausa || null) as any;
+      if (maksud) picked.maksud_klausa = maksud;
+      if (unit && maksud) {
+        const bukti = skorBuktiAdegan(maksud, fiturBuktiDariMetadata(unit as any));
+        picked.bukti_maksud_skor = bukti.skor;
+        picked.bukti_maksud_lolos = bukti.lolos;
+        picked.bukti_maksud_kekurangan = bukti.kekurangan;
+        if (!bukti.lolos) {
+          picked.suggested_shot_to_record =
+            picked.suggested_shot_to_record ||
+            saranShotUntukKlausa(maksud, String(slotInfo.teks_asli || ""));
+        }
+      }
+      // Jangkar kata penunjuk: puncak aksi mendarat saat kata diucapkan.
+      if (process.env.KATAKLIP_DEICTIC_SYNC !== "0" && unit && !picked.terkunci) {
+        const jangkar = deteksiJangkarKata(Array.isArray(slotInfo.kata) ? slotInfo.kata : []);
+        const puncakSumber =
+          (unit as any).scene_peak_sec ?? unit.apex_peak_t ??
+          (typeof unit.peak_motion_offset === "number" ? unit.a + unit.peak_motion_offset : null);
+        if (jangkar.length > 0 && typeof puncakSumber === "number") {
+          const slotMulai = Number(slotInfo.mulai || 0);
+          const target = jangkar.find((j) => j.jenis === "penunjuk") || jangkar[0];
+          const offsetDiinginkan = Math.max(0, Math.min(Number(picked.panjang || 0), target.detik - slotMulai));
+          const hasil = sejajarkanPuncakKeJangkar({
+            mulaiJendela: Number(picked.mulai || 0),
+            panjang: Number(picked.panjang || 0),
+            puncakDiJendela: puncakSumber - Number(picked.mulai || 0),
+            jangkarDetik: Number(picked.mulai || 0) + offsetDiinginkan,
+            batasAwal: unit.a,
+            batasAkhir: Math.min(unit.b, (unit as any).scene_trimmed_end ?? unit.b),
+            ekorMulai: (unit as any).scene_trimmed_end ?? null,
+          });
+          if (Math.abs(hasil.geser) >= 0.04) {
+            picked.mulai = hasil.mulai;
+            picked.jangkar_kata = target.kata;
+            picked.jangkar_tercapai = hasil.tercapai;
+            // Evidence/peak dihitung ulang untuk jendela final (murah).
+            picked.peak_inside_window =
+              puncakSumber >= hasil.mulai && puncakSumber < hasil.mulai + Number(picked.panjang || 0);
+          }
+        }
+      }
+      // Antisipasi J/L di batas ke slot berikutnya (metadata + geser awal
+      // jendela sumber slot berikutnya sebesar offset, dalam batas unit).
+      if (process.env.KATAKLIP_JL_CUT !== "0" && i + 1 < pilihan.length) {
+        const nextSlot: any = slots[i + 1] || {};
+        const nextPicked: any = pilihan[i + 1];
+        const jeda = Math.max(0, Number(nextSlot.mulai || 0) - Number(slotInfo.akhir || 0));
+        const anti = rencanakanAntisipasi({
+          batasDetik: Number(nextSlot.mulai || 0),
+          maksudBerikut: (nextSlot.maksud_klausa || "menunjukkan") as any,
+          maksudKini: maksud,
+          jedaNapasDiBatas: jeda,
+          adaEkorAtauKosongDiAntisipasi: Boolean(nextPicked?.scene_forbidden),
+          ritmeCepat: Number(slotInfo.akhir || 0) - Number(slotInfo.mulai || 0) < 1.6,
+        });
+        if (anti.jenis !== "lurus") {
+          nextPicked.antisipasi_cut = anti.jenis;
+          nextPicked.antisipasi_offset_detik = anti.offsetDetik;
+        }
+      }
+    });
+  }
   const qcCoverageInputs: CoverageQcSlotInput[] = slots.map((slotInfo: any, i: number) => {
     const picked: any = pilihan[i] || {};
     return {
@@ -4253,12 +4374,21 @@ async function jalankanPipelineInternal(params: {
           isTailOrTransitionOrEmpty: picked.scene_forbidden ? true : unit ? false : null,
           peakInsideWindow: picked.peak_inside_window ?? null,
           evidenceScore: picked.evidence_score ?? null,
+          maksudKlausa: picked.maksud_klausa || slotInfo.maksud_klausa || null,
+          buktiMaksudSkor: picked.bukti_maksud_skor ?? null,
+          buktiMaksudLolos: picked.bukti_maksud_lolos ?? null,
         });
         return {
           judgeSkor: judge.score,
           judgeGatePass: judge.hardGatePass,
           judgeFailures: judge.failures,
           judgeAnswers: judge.answers,
+          maksudKlausa: picked.maksud_klausa || slotInfo.maksud_klausa || null,
+          buktiAda: typeof picked.bukti_maksud_lolos === "boolean" ? picked.bukti_maksud_lolos : null,
+          saranShot: picked.suggested_shot_to_record || null,
+          semuaKandidatTerlarang:
+            (scoredMatrix[i] || []).length > 0 &&
+            (scoredMatrix[i] || []).every((c: any) => c.scene_forbidden),
         };
       })(),
     };

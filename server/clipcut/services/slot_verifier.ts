@@ -4,11 +4,12 @@
  * Mode (Gelombang 4, verifier selektif):
  * - `KATAKLIP_SLOT_VERIFIER=0` (juga false/off/no): mati total, nol
  *   ekstraksi frame dan nol panggilan Gemini.
- * - `KATAKLIP_SLOT_VERIFIER=all`: semua slot dinilai (perilaku lama).
- * - Selain itu, termasuk tidak diset: SELEKTIF — hanya slot ragu
- *   (alignment < 0,62, margin 1-2 < 0,08, conceptHits=0, varian
- *   beralih/tak dikenal) yang dinilai, dibatasi
- *   `KATAKLIP_SLOT_VERIFIER_MAX` (default 4). Slot yakin tidak disentuh.
+ * - `KATAKLIP_SLOT_VERIFIER=selective`: hanya slot ragu yang dinilai,
+ *   dibatasi `KATAKLIP_SLOT_VERIFIER_MAX` (default 4).
+ * - Selain itu, termasuk tidak diset (Gelombang 7): SEMUA slot dinilai
+ *   (rerank vision semua slot), dibatasi cap biaya
+ *   `KATAKLIP_SLOT_VERIFIER_MAX` (default 24, slot ragu diprioritaskan),
+ *   ter-cache per slot sehingga run ulang tidak memanggil lagi.
  * Tanpa API key slot terpilih berstatus `tidak_dinilai` tanpa panggilan
  * jaringan. Verifier hanya metadata QC — tidak memblokir render dan tidak
  * menukar klip.
@@ -49,19 +50,20 @@ export function resolveSlotVerifierMode(
   if (raw === "0" || raw === "false" || raw === "off" || raw === "no") {
     return "off";
   }
-  if (raw === "all" || raw === "semua") return "all";
-  // Termasuk tidak diset, "1", "true", "selective": selektif slot ragu.
-  return "selective";
+  if (raw === "selective" || raw === "selektif") return "selective";
+  // Termasuk tidak diset, "1", "true", "all": semua slot (cap biaya).
+  return "all";
 }
 
-/** Cap slot ragu mode selektif dari KATAKLIP_SLOT_VERIFIER_MAX (default 4). */
+/** Cap biaya verifier dari KATAKLIP_SLOT_VERIFIER_MAX (selektif 4, semua 24). */
 export function resolveSlotVerifierMax(
   env: Record<string, string | undefined> = process.env
 ): number {
   const raw = String(env[SLOT_VERIFIER_MAX_ENV_FLAG] || "").trim();
-  if (!raw) return SLOT_VERIFIER_DEFAULT_MAX;
+  const bawaan = resolveSlotVerifierMode(env) === "all" ? 24 : SLOT_VERIFIER_DEFAULT_MAX;
+  if (!raw) return bawaan;
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) return SLOT_VERIFIER_DEFAULT_MAX;
+  if (!Number.isFinite(parsed) || parsed < 0) return bawaan;
   return Math.min(50, parsed);
 }
 

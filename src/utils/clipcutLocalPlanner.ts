@@ -108,6 +108,12 @@ import {
 } from '../../shared/clipcutEditorialBrain';
 import { computeSwapBias } from '../../shared/swapLearning';
 import { judgeClauseVisual } from '../../shared/clipcutSceneStructure';
+import {
+  klasifikasiMaksudKlausa,
+  skorBuktiAdegan,
+  fiturBuktiDariMetadata,
+  saranShotUntukKlausa,
+} from '../../shared/clipcutHumanEdit';
 import { loadSwapLearningState } from '../services/swapLearningStore';
 
 const MANUAL_FEEDBACK_STORAGE_KEY = 'clipcut_manual_feedback_v1';
@@ -2268,6 +2274,11 @@ export function buildLocalRencanaForVideo(params: {
           evidenceScore: unit.evidenceScore,
           peakInsideWindow: unit.peakInsideWindow,
           tailRatio: unit.tailRatio,
+          ...(() => {
+            const maksud = klasifikasiMaksudKlausa({ teksKlausa: joinedText, panduanVisual: seg?.visual_direction || '', pilar: slotPillar }).maksud;
+            const bukti = skorBuktiAdegan(maksud, fiturBuktiDariMetadata({ ...(entry as any), ...(subEv as any), shotType: unit.shotType }));
+            return { maksudKlausa: maksud, buktiMaksudSkor: bukti.skor, buktiMaksudLolos: bukti.lolos };
+          })(),
           isActionPeak: unit.isActionPeak,
           unitPillar: subEv?.affiliate_pillar || null,
           unboxingStage: subEv?.unboxing_stage || null,
@@ -3290,6 +3301,11 @@ export function buildLocalRencanaForVideo(params: {
           evidenceScore: unit.evidenceScore,
           peakInsideWindow: unit.peakInsideWindow,
           tailRatio: unit.tailRatio,
+          ...(() => {
+            const maksud = klasifikasiMaksudKlausa({ teksKlausa: seg?.text || seg?.name || '', panduanVisual: seg?.visual || '', pilar: seg?.pillar }).maksud;
+            const bukti = skorBuktiAdegan(maksud, fiturBuktiDariMetadata({ ...(entry as any), ...(ev as any), shotType: unit.shotType }));
+            return { maksudKlausa: maksud, buktiMaksudSkor: bukti.skor, buktiMaksudLolos: bukti.lolos };
+          })(),
           isActionPeak: unit.isActionPeak,
           unitPillar: ev?.affiliate_pillar || null,
           unboxingStage: ev?.unboxing_stage || null,
@@ -4085,12 +4101,22 @@ export function buildLocalRencanaForVideo(params: {
             isTailOrTransitionOrEmpty: (slot as any).scene_forbidden ? true : null,
             peakInsideWindow: (slot as any).peak_inside_window ?? null,
             evidenceScore: (slot as any).evidence_score ?? null,
+            maksudKlausa: (slot as any).maksud_klausa || klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+            buktiMaksudSkor: (slot as any).bukti_maksud_skor ?? null,
+            buktiMaksudLolos: (slot as any).bukti_maksud_lolos ?? null,
           });
           return {
             judgeSkor: judge.score,
             judgeGatePass: judge.hardGatePass,
             judgeFailures: judge.failures,
             judgeAnswers: judge.answers,
+            maksudKlausa: (slot as any).maksud_klausa || klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+            buktiAda: typeof (slot as any).bukti_maksud_lolos === 'boolean' ? (slot as any).bukti_maksud_lolos : null,
+            saranShot: slot.suggested_shot_to_record || saranShotUntukKlausa(
+              klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+              (slot as any).teks_asli || ''
+            ),
+            semuaKandidatTerlarang: Boolean((slot as any).scene_forbidden),
           };
         })(),
       };

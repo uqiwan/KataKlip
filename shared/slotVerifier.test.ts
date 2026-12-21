@@ -392,3 +392,25 @@ test('verifier prompt memuat konteks varian slot tetangga', async () => {
   });
   assert.match(promptTertangkap, /slot 1=abu/);
 });
+
+test('Gelombang 7: rerank semua slot menghormati cap biaya, slot ragu diprioritaskan', async () => {
+  let calls = 0;
+  const report = await verifySlotsWithVision({
+    slots: [0, 1, 2, 3].map((i) => ({
+      ...slotInput(i),
+      chosenAlignment: i === 3 ? 0.4 : 0.95,
+    })),
+    enabled: true,
+    mode: 'all',
+    maxSlots: 2,
+    hasApiKey: true,
+    cache: createMemorySlotVerifierCache(),
+    frameProvider,
+    callVision: async () => {
+      calls++;
+      return { status: 'cocok', skor: 90 };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.ok(report.slot_dipilih?.includes(3), 'slot ragu harus diprioritaskan dalam cap');
+});
