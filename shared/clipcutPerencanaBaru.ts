@@ -36,7 +36,7 @@
  *   produk utuh) didahulukan dari bukti generik kata kunci segmen itu.
  * - Deterministik: masukan sama, keluaran sama persis.
  *
- * Modul ini belum terhubung ke UI/render; mesin lama tidak diubah.
+ * Sejak Gelombang 16 modul ini satu-satunya perencana server+lokal.
  */
 
 import {
@@ -900,6 +900,31 @@ function skorKandidat(
         skor += 15;
       }
     }
+    // Gelombang 16A: bukti persis momen kunci mengalahkan detail
+    // biasa setara terbukti — uji kucek di atas elusan/tekstur untuk
+    // slot bahan, pilihan warna di atas detail biasa untuk CTA
+    // variasi warna, gestur keranjang untuk slot keranjang.
+    const idTuntutan = penentu.map((t) => t.id);
+    if (
+      adegan.labelBukti.includes('uji_kucek') &&
+      idTuntutan.some((id) => TUNTUTAN_BAHAN.includes(id))
+    ) {
+      skor += 60;
+    }
+    if (
+      adegan.labelBukti.includes('pilihan_warna') &&
+      idTuntutan.some((id) =>
+        ['pilihan_warna', 'warna_disebut', 'gestur_keranjang'].includes(id)
+      )
+    ) {
+      skor += 60;
+    }
+    if (
+      adegan.labelBukti.includes('gestur_keranjang') &&
+      idTuntutan.includes('gestur_keranjang')
+    ) {
+      skor += 40;
+    }
   }
   skor += (adegan.skorKualitas ?? 5) * 2;
   if (slot.peran === 'hook') {
@@ -961,13 +986,143 @@ function skorKandidat(
   return { tingkat, skor };
 }
 
-function layakUntukSlot(slot: SlotKerja, adegan: AdeganInventaris): boolean {
+/* ------------------------------------------------------------------ */
+/* Jendela bersih: tidak masuk kosong/ekor/buram (Gelombang 16A)       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Sub-rentang bersih satu adegan: rentangnya dikurangi rentang
+ * adegan terlarang (kosong/ekor/buram) di footage yang sama. Unit
+ * induk panjang yang ekornya meja kosong tetap bisa dipakai, tetapi
+ * jendela finalnya tidak pernah diperpanjang masuk segmen kosong.
+ */
+export function rentangBersihAdegan(
+  adegan: AdeganInventaris,
+  inventaris: AdeganInventaris[]
+): Array<{ mulai: number; selesai: number }> {
+  let rentang = [{ mulai: adegan.mulai, selesai: adegan.selesai }];
+  for (const lain of inventaris) {
+    if (
+      lain.id === adegan.id ||
+      lain.footageId !== adegan.footageId ||
+      (lain.terlarang ?? []).length === 0
+    ) {
+      continue;
+    }
+    const berikut: Array<{ mulai: number; selesai: number }> = [];
+    for (const r of rentang) {
+      if (lain.selesai <= r.mulai || lain.mulai >= r.selesai) {
+        berikut.push(r);
+        continue;
+      }
+      if (lain.mulai > r.mulai) berikut.push({ mulai: r.mulai, selesai: lain.mulai });
+      if (lain.selesai < r.selesai) berikut.push({ mulai: lain.selesai, selesai: r.selesai });
+    }
+    rentang = berikut;
+  }
+  return rentang.filter((r) => r.selesai - r.mulai > 0.01);
+}
+
+/**
+ * Jendela final sepanjang `panjang` sedekat mungkin ke
+ * `mulaiDiinginkan`, utuh di dalam satu rentang bersih. Bila tidak
+ * ada rentang bersih yang muat, jendela dipersingkat ke rentang
+ * bersih terpanjang (slow-mo/boomerang render yang mengisi durasi,
+ * bukan perpanjangan masuk kosong/ekor).
+ */
+export function hitungJendelaBersih(params: {
+  adegan: AdeganInventaris;
+  inventaris: AdeganInventaris[];
+  panjang: number;
+  mulaiDiinginkan: number;
+}): { mulai: number; selesai: number; dipersingkat: boolean } {
+  const { adegan, inventaris } = params;
+  const panjang = Math.max(0.01, params.panjang);
+  const bersih = rentangBersihAdegan(adegan, inventaris);
+  if (bersih.length === 0) {
+    const mulai = Math.min(
+      Math.max(params.mulaiDiinginkan, adegan.mulai),
+      Math.max(adegan.mulai, adegan.selesai - panjang)
+    );
+    return { mulai, selesai: mulai + panjang, dipersingkat: false };
+  }
+  const muat = bersih.filter((r) => r.selesai - r.mulai >= panjang - 0.001);
+  if (muat.length > 0) {
+    let terbaik: { mulai: number; geser: number } | null = null;
+    for (const r of muat) {
+      const mulai = Math.min(
+        Math.max(params.mulaiDiinginkan, r.mulai),
+        r.selesai - panjang
+      );
+      const geser = Math.abs(mulai - params.mulaiDiinginkan);
+      if (!terbaik || geser < terbaik.geser) terbaik = { mulai, geser };
+    }
+    return {
+      mulai: terbaik!.mulai,
+      selesai: terbaik!.mulai + panjang,
+      dipersingkat: false,
+    };
+  }
+  const terpanjang = [...bersih].sort(
+    (a, b) => b.selesai - b.mulai - (a.selesai - a.mulai) || a.mulai - b.mulai
+  )[0];
+  return {
+    mulai: terpanjang.mulai,
+    selesai: terpanjang.selesai,
+    dipersingkat: true,
+  };
+}
+
+/** Tuntutan bahan/detail yang dibuktikan uji kucek. */
+const TUNTUTAN_BAHAN = [
+  'detail_bahan',
+  'anti_kusut',
+  'nama_bahan',
+  'kain_tebal',
+  'detail_tekstur',
+  'kain_halus',
+  'kain_melar',
+];
+
+interface KonteksReservasi {
+  adaTuntutanWarna: boolean;
+  adaTuntutanBahan: boolean;
+}
+
+function layakUntukSlot(
+  slot: SlotKerja,
+  adegan: AdeganInventaris,
+  reservasi: KonteksReservasi = { adaTuntutanWarna: false, adaTuntutanBahan: false }
+): boolean {
   if ((adegan.terlarang ?? []).length > 0) return false;
   // Kemasan reveal tidak dibocorkan di hook dan tidak dipakai ulang
   // di luar slot merek.
   if (
     adegan.labelBukti.includes(LABEL_KEMASAN_UTUH) &&
     slot.peran !== 'reveal_merek'
+  ) {
+    return false;
+  }
+  // Gelombang 16A: pembukti langka momen kunci dicadangkan untuk
+  // slot yang mengucapkannya. Adegan pilihan warna tidak dicuri
+  // hook/slot lunak sebelum CTA variasi warna; adegan uji kucek
+  // tidak dicuri slot lain sebelum slot bahan/detail. Reservasi
+  // hanya berlaku bila tuntutannya memang ada di skrip ini, jadi
+  // footage tetap bisa dipakai pendukung bila tidak diucapkan.
+  const idTuntutan = slot.tuntutan.map((t) => t.id);
+  if (
+    reservasi.adaTuntutanWarna &&
+    adegan.labelBukti.includes('pilihan_warna') &&
+    !idTuntutan.some((id) =>
+      ['pilihan_warna', 'warna_disebut', 'gestur_keranjang'].includes(id)
+    )
+  ) {
+    return false;
+  }
+  if (
+    reservasi.adaTuntutanBahan &&
+    adegan.labelBukti.includes('uji_kucek') &&
+    !idTuntutan.some((id) => TUNTUTAN_BAHAN.includes(id))
   ) {
     return false;
   }
@@ -983,7 +1138,16 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const inventaris = [...(input.inventaris ?? [])].sort(
     (a, b) => a.footageId.localeCompare(b.footageId) || a.mulai - b.mulai || a.id.localeCompare(b.id)
   );
-  const layak = inventaris.filter((a) => (a.terlarang ?? []).length === 0);
+  // Layak = bukan terlarang dan masih punya rentang bersih yang
+  // bisa dirender (unit induk yang seluruhnya tertutup segmen
+  // kosong anaknya tidak layak walau labelnya positif).
+  const layak = inventaris.filter(
+    (a) =>
+      (a.terlarang ?? []).length === 0 &&
+      rentangBersihAdegan(a, inventaris).some(
+        (r) => r.selesai - r.mulai >= Math.min(0.3, a.selesai - a.mulai)
+      )
+  );
 
   const klausaList = input.klausa ?? [];
   const tuntutanPerKlausa = klausaList.map((klausa) =>
@@ -1033,6 +1197,15 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   // Di dalam fase: urutan klausa. Pembukti langka dicadangkan untuk
   // slot yang membutuhkannya sebelum slot lain sempat mencurinya.
   const terpakai = new Set<string>();
+  const rentangTerpakai: AdeganInventaris[] = [];
+  const reservasi: KonteksReservasi = {
+    adaTuntutanWarna: slotKerja.some((s) =>
+      s.tuntutan.some((t) => t.id === 'pilihan_warna')
+    ),
+    adaTuntutanBahan: slotKerja.some((s) =>
+      s.tuntutan.some((t) => TUNTUTAN_BAHAN.includes(t.id))
+    ),
+  };
   // Di dalam satu fase, slot berpembukti paling langka dialokasikan
   // dulu: pengait pinggang (satu pembukti) tidak boleh dicuri slot
   // jahitan generik yang pembuktinya banyak, walau jahitan diucapkan
@@ -1042,7 +1215,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     if (!keras.length) return Number.POSITIVE_INFINITY;
     return layak.filter(
       (a) =>
-        layakUntukSlot(slot, a) &&
+        layakUntukSlot(slot, a, reservasi) &&
         keras.some(
           (t) =>
             nilaiTuntutan(t, a, kategori, slot.klausa.segmen ?? null) ===
@@ -1068,8 +1241,21 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       a.mulai - b.mulai
   );
   for (const slot of urutAlokasi) {
+    // Anti-ulang nyata: bukan hanya id yang sama — adegan yang
+    // rentangnya menimpa adegan terpakai di footage sama (induk vs
+    // anak carve) juga tidak boleh terpilih, karena jendelanya bisa
+    // menampilkan adegan yang sama dua kali.
     let pool = layak.filter(
-      (a) => !terpakai.has(a.id) && layakUntukSlot(slot, a)
+      (a) =>
+        !terpakai.has(a.id) &&
+        layakUntukSlot(slot, a, reservasi) &&
+        !rentangTerpakai.some(
+          (lain) =>
+            lain.footageId === a.footageId &&
+            Math.min(lain.selesai, a.selesai) -
+              Math.max(lain.mulai, a.mulai) >
+              0.12
+        )
     );
     if (slot.peran === 'reveal_lanjutan') {
       // Gerbang urutan unboxing: selama adegan membuka/produk utuh
@@ -1090,7 +1276,10 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       );
     const terpilih = kandidat[0]?.adegan ?? null;
     slot.adegan = terpilih;
-    if (terpilih) terpakai.add(terpilih.id);
+    if (terpilih) {
+      terpakai.add(terpilih.id);
+      rentangTerpakai.push(terpilih);
+    }
   }
 
   // Susun keluaran urut timeline + status bukti + flag jujur.
@@ -1120,12 +1309,26 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           jangkarUtama !== null
             ? Math.min(Math.max(jangkarUtama - s.mulai, 0), durasiSlot)
             : durasiSlot / 2;
-        jendelaMulai = Math.min(
+        const mulaiDiinginkan = Math.min(
           Math.max(s.adegan.puncak - offsetPuncak, s.adegan.mulai),
           s.adegan.selesai - panjang
         );
-        jendelaSelesai = jendelaMulai + panjang;
+        // Jendela final tidak diperpanjang masuk segmen
+        // kosong/ekor/buram di dalam rentang adegan induk.
+        const jendela = hitungJendelaBersih({
+          adegan: adeganTerpilih,
+          inventaris,
+          panjang,
+          mulaiDiinginkan,
+        });
+        jendelaMulai = jendela.mulai;
+        jendelaSelesai = jendela.selesai;
         puncakDiTimeline = s.mulai + (s.adegan.puncak - jendelaMulai);
+        if (jendela.dipersingkat) {
+          flag.push(
+            `Jendela adegan ${s.adegan.id} dipersingkat menghindari segmen kosong/ekor (${(jendelaSelesai - jendelaMulai).toFixed(1)} dtk)`
+          );
+        }
         if (durasiAdegan < durasiSlot - 0.05) {
           flag.push(
             `Adegan ${s.adegan.id} lebih pendek dari slot (${durasiAdegan.toFixed(1)} dtk < ${durasiSlot.toFixed(1)} dtk)`
@@ -1207,6 +1410,27 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       pelanggaran.push(
         `Adegan terlarang terpilih: ${adegan.id} (${(adegan.terlarang ?? []).join(', ')})`
       );
+    }
+    // Jendela final tidak boleh masuk rentang terlarang mana pun di
+    // footage yang sama, termasuk segmen kosong anak di dalam induk.
+    if (s.footageId && s.jendelaMulai !== null && s.jendelaSelesai !== null) {
+      for (const lain of inventaris) {
+        if (
+          lain.footageId !== s.footageId ||
+          (lain.terlarang ?? []).length === 0 ||
+          lain.id === s.adeganId
+        ) {
+          continue;
+        }
+        const tumpang =
+          Math.min(lain.selesai, s.jendelaSelesai) -
+          Math.max(lain.mulai, s.jendelaMulai);
+        if (tumpang > 0.12) {
+          pelanggaran.push(
+            `Jendela masuk segmen terlarang: ${s.adeganId} menimpa ${lain.id} (${(lain.terlarang ?? []).join(', ')})`
+          );
+        }
+      }
     }
   }
 

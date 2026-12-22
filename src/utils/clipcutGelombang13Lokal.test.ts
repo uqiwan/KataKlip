@@ -318,11 +318,23 @@ function bangunDuaFootage(): any {
 }
 
 function slotDengan(rencana: any, pola: RegExp): any {
-  return rencana.slot.find((s: any) => pola.test(String(s.teks_asli || '')));
+  // Teks slot perencana baru teriris di jangkar kata kunci (kata
+  // pertama bisa masuk slot sebelumnya); cocokkan juga id kata kunci.
+  const idDariPola: Record<string, string> = {
+    Bahannya: 'detail_bahan',
+    Jahitannya: 'detail_jahitan',
+    Riliza: 'kemasan_utuh_bermerek',
+    'kaki jenjang': 'model_kaki_jenjang',
+  };
+  const id = idDariPola[pola.source.replace(/\\/g, '')];
+  return (
+    rencana.slot.find((s: any) => pola.test(String(s.teks_asli || ''))) ||
+    (id ? rencana.slot.find((s: any) => s.kata_kunci_utama?.id === id) : undefined)
+  );
 }
 
-test('G13/G14 versi: planner 14, vision field 3, vision bersama 9, hash g14', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 14);
+test('G16 versi: planner 16, vision field 3, vision bersama 9, hash g16', () => {
+  assert.equal(LOCAL_PLANNER_VERSION, 16);
   assert.equal(LOCAL_VISION_FIELD_VERSION, 3);
   assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 9);
   const hash = hashInputRencanaLokal({
@@ -332,7 +344,7 @@ test('G13/G14 versi: planner 14, vision field 3, vision bersama 9, hash g14', ()
     namaProduk: 'Celana Riliza',
     versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
   });
-  assert.match(hash, /^g14-/);
+  assert.match(hash, /^g16-/);
 });
 
 test('G13 label_bukti_visual: normalisasi + petakan vision, kosong dibuang', () => {
@@ -593,7 +605,7 @@ test('G13 flag jujur bila pembukti absen + banner satu baris tanpa ganda', () =>
   assert.ok(banner, 'banner ada');
   if (bahan.kata_kunci_status === 'belum_ada') {
     assert.match(banner.teks, /Kata kunci belum ada visualnya/);
-    assert.match(banner.teks, /Bahannya/);
+    assert.match(banner.teks, /Detail bahan/);
   }
   // Merek reveal tidak diulang sebagai kata kunci belum ada.
   assert.doesNotMatch(banner.teks, /Kata kunci belum ada visualnya:[^·]*Riliza/);

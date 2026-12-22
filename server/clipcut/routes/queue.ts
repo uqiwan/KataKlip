@@ -18,6 +18,8 @@ import type { QueueMode } from "../types.ts";
 import { asyncHandler, kirimJson, parseWithSchema } from "../utils/http.ts";
 
 const qualityOverrideSchema = z.enum(["cepat_720p", "standar_1080p", "tinggi_1080p"]).optional();
+// Diterima demi klien lama; nilai apa pun dinormalisasi ke "baru"
+// di queue_worker (perencana baru satu-satunya, Gelombang 16).
 const mesinPerencanaSchema = z.enum(["lama", "baru"]).optional();
 
 const enqueueSchema = z.object({

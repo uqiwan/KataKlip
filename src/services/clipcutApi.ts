@@ -4,7 +4,8 @@
  */
 
 import { apiUrl, fetchApiWithFallback, isMobileApp } from '../utils/api';
-import { bacaMesinPerencana, type MesinPerencana } from '../utils/clipcutMesinPerencana';
+// Gelombang 16: perencana baru satu-satunya; tidak ada saklar mesin.
+type MesinPerencana = 'baru';
 import { androidBackground } from '../utils/androidBackground';
 import { buildSafeApiKeyHeader } from '../utils/apiKeys';
 import {
@@ -1473,7 +1474,7 @@ export const clipcutApi = {
   runAnalisis: async (
     proyekKey: string,
     eksporOtomatis: boolean,
-    mesinPerencana: MesinPerencana = 'lama'
+    mesinPerencana: MesinPerencana = 'baru'
   ) =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).runAnalisis(proyekKey, eksporOtomatis, mesinPerencana)
@@ -1861,9 +1862,8 @@ export const clipcutApi = {
     allowPreflightOverride = false,
     mesinPerencana?: MesinPerencana
   ) => {
-    // Tanpa argumen eksplisit, baca saklar tersimpan proyek ini agar
-    // jalur generate mana pun tidak diam-diam memakai mesin lama.
-    const mesin = mesinPerencana || bacaMesinPerencana(campaignId);
+    void mesinPerencana;
+    const mesin: MesinPerencana = 'baru';
     return isLocalClipcutMode()
       ? (await getLocalEngine()).enqueueCampaign(
           campaignId,
@@ -1903,8 +1903,7 @@ export const clipcutApi = {
       mesin_perencana: MesinPerencana;
     }>
   ) => {
-    const mesin =
-      meta?.mesin_perencana || bacaMesinPerencana(meta?.campaign_id);
+    const mesin: MesinPerencana = 'baru';
     const metaMesin = { ...meta, mesin_perencana: mesin };
     return isLocalClipcutMode()
       ? (await getLocalEngine()).enqueueSingle(proyekKey, mode, metaMesin)

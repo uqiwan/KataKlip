@@ -718,6 +718,13 @@ export interface SlotRencana {
   sub_indeks?: number | null;
   pengenalan_peran?: 'pengenalan_utama' | 'pengenalan_lanjutan' | 'bukan_pengenalan';
   pengenalan_tingkat?: 'penuh' | 'pengenalan' | 'fallback_qc' | 'gagal' | 'tidak_berlaku';
+  /** Keadaan/merek adegan terpilih perencana baru (Gelombang 16). */
+  keadaan_produk?: string;
+  merek_terbaca?: string;
+  slot_pengenalan_produk?: boolean;
+  merek_disebut?: string;
+  merek_status?: string;
+  pengenalan_lolos?: boolean;
   reveal_qc_flag?: string | null;
   rangkaian_lengkap?: boolean;
   adegan_berulang_dengan?: number[];

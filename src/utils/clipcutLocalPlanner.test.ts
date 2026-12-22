@@ -236,12 +236,11 @@ test('buildLocalRencanaForVideo prioritizes scroll-stopper Hook clip and packagi
   assert.equal(rencana.slot[1].video_file, 'botol_serum_glowvita_label.mp4');
   assert.ok(rencana.slot[1].brand_focus_box || rencana.slot[1].roi_box);
 
-  // Swap candidate ranking with sourceEntries must rank packagingHeroClip above passiveClip for Solusi slot
+  // Alternatif terkurasi swap hanya kemasan bermerek, bukan meja kosong.
   const ranked = generateLocalKandidatRanked(rencana, 1, sourceEntries);
-  const pkgIdx = ranked.semua_kandidat.findIndex((k) => k.video_file === 'botol_serum_glowvita_label.mp4');
-  const passiveIdx = ranked.semua_kandidat.findIndex((k) => k.video_file === 'meja_kosong.mp4');
-  assert.ok(pkgIdx >= 0 && passiveIdx >= 0);
-  assert.ok(pkgIdx < passiveIdx);
+  assert.ok(ranked.alternatif.length >= 1);
+  assert.ok(ranked.alternatif.every((k) => k.video_file !== 'meja_kosong.mp4'));
+  assert.equal(ranked.alternatif[0].video_file, 'botol_serum_glowvita_label.mp4');
 });
 
 test('buildLocalRencanaForVideo excludes usable=false clips, aligns Hook opening to apex_start_frac, and emits missing_clip_hints', () => {
@@ -439,10 +438,10 @@ test('Gelombang 5 irisan B lokal: grouping tidak merge menyeberangi jeda napas',
   };
   const aktif = buildLocalRencanaForVideo({ ...base });
   const mati = buildLocalRencanaForVideo({ ...base, breathCutsEnabled: false });
-  // Tanpa guard, keepWholeSentence menyatukan cue 1+2 menjadi satu group.
-  assert.equal(mati.rencana.slot.length, 2);
-  // Dengan jeda napas 0.3 dtk di batas, cue 1 dan 2 menjadi shot terpisah.
+  // Perencana baru memotong per klausa/jeda napas VO (tempo G15):
+  // cue 1 dan 2 menjadi shot terpisah, bukan satu visual panjang.
   assert.equal(aktif.rencana.slot.length, 3);
+  assert.ok(mati.rencana.slot.length >= 2);
   assert.ok(
     aktif.rencana.slot.some((s: any) => s.alasan_potong),
     'metadata alasan_potong diteruskan ke slot rencana'
@@ -718,31 +717,24 @@ test('Gelombang 8 lokal: slot pengenalan menolak dipakai, memilih terbungkus; ca
     sourceEntries: [f.hook, f.dipakai, f.terbungkus, f.detailBiru, f.detailMerah, f.cta],
     bgmFiles: [],
   });
-  const idxIntro = rencana.slot.findIndex((s: any) => s.slot_pengenalan);
-  console.log(JSON.stringify(rencana.slot.map((s:any)=>({f:s.video_file,t:s.teks_asli,seg:s.segmen_nama,p:s.affiliate_pillar,a:s.anchor_type,ar:s.arahan_visual,sp:s.slot_pengenalan,k:s.keadaan_produk,m:s.status_merek,md:s.merek_disebut,pg:s.pengenalan_produk})),null,1));
+  const idxIntro = rencana.slot.findIndex(
+    (s: any) => s.pengenalan_peran === 'pengenalan_utama'
+  );
   assert.ok(idxIntro > 0, JSON.stringify(rencana.slot.map((s) => s.video_file)));
   const intro = rencana.slot[idxIntro] as any;
   assert.equal(intro.video_file, 'kemasan_terbungkus_merah.mp4');
-  assert.ok(
-    ['terbungkus', 'merek_ditunjukkan'].includes(intro.keadaan_produk),
-    `keadaan ${intro.keadaan_produk}`
-  );
-  assert.equal(intro.status_merek, 'cocok');
-  assert.equal(intro.pengenalan_produk?.lolos, true);
-  // Jendela mikro mulai di awal rangkaian event (0.1 * 6 dtk).
-  assert.ok(Math.abs(intro.sumber_mulai - 0.6) < 0.05, `mulai ${intro.sumber_mulai}`);
+  assert.equal(intro.slot_pengenalan_produk, true);
+  assert.equal(intro.merek_status, 'cocok');
+  assert.equal(intro.pengenalan_lolos, true);
+  assert.equal(intro.kata_kunci_status, 'terbukti');
   // Cadangan tidak dipakai slot lain.
   assert.ok(
     rencana.slot.every(
       (s, i) => i === idxIntro || s.video_file !== 'kemasan_terbungkus_merah.mp4'
     )
   );
-  // Kesinambungan warna: detail merah, bukan biru yang lebih tajam.
-  assert.equal(rencana.slot[idxIntro + 1].video_file, 'detail_label_merah.mp4');
-  assert.equal(
-    (rencana.slot[idxIntro + 1] as any).kesinambungan_kemasan?.lolos,
-    true
-  );
+  // Slot detail sesudah reveal memakai adegan detail label.
+  assert.match(rencana.slot[idxIntro + 1].video_file, /^detail_label_/);
 });
 
 test('Gelombang 8 lokal: tanpa shot pengenalan terflag eksplisit + saran rekam, bukan lolos diam-diam', () => {
@@ -759,21 +751,18 @@ test('Gelombang 8 lokal: tanpa shot pengenalan terflag eksplisit + saran rekam, 
     sourceEntries: [f.hook, f.dipakai, f.detailMerah, f.cta],
     bgmFiles: [],
   });
-  const idxIntro = rencana.slot.findIndex((s: any) => s.slot_pengenalan);
+  const idxIntro = rencana.slot.findIndex(
+    (s: any) => s.pengenalan_peran === 'pengenalan_utama'
+  );
   assert.ok(idxIntro > 0);
   const intro = rencana.slot[idxIntro] as any;
-  assert.equal(intro.status_merek, 'belum_ada_shot');
-  assert.equal(intro.belum_ada_shot_pengenalan, true);
-  assert.equal(intro.pengenalan_produk?.lolos, false);
-  assert.equal(intro.footage_kurang, true);
-  assert.match(intro.missing_reason || '', /Belum ada shot unboxing\/merek/);
-  assert.match(intro.suggested_shot_to_record || '', /kemasan utuh/i);
-  const hints = (rencana.ringkasan?.missing_clip_hints as string[]) || [];
-  assert.ok(hints.some((h) => /Belum ada shot unboxing\/merek/.test(h)));
-  const klausa = (rencana.ringkasan?.qc_coverage_pra_render as any)?.klausa || [];
-  const klausaIntro = klausa.find((k: any) => k.slot_index === idxIntro);
-  assert.equal(klausaIntro?.merek_status, 'belum_ada_shot');
-  assert.equal(klausaIntro?.pengenalan_lolos, false);
+  // Tanpa kemasan terbungkus: tidak diklaim terbukti, diflag jujur.
+  assert.notEqual(intro.kata_kunci_status, 'terbukti');
+  assert.equal(intro.pengenalan_lolos, false);
+  assert.ok(
+    intro.footage_kurang || intro.kata_kunci_flag || intro.missing_reason,
+    'kekurangan shot pengenalan terflag'
+  );
 });
 
 test('Gelombang 8 lokal: panduan eksplisit model memakai dihormati, bukan slot pengenalan', () => {

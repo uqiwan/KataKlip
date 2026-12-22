@@ -20,7 +20,6 @@ import {
   saringPoolUtamaPengenalanLokal,
   tandaiPeranSlotLokal,
   teksRevealKuatLokal,
-  terapkanPengenalanProdukLokal,
   tierPengenalanLokal,
 } from './clipcutLocalPlanner';
 import {
@@ -363,9 +362,8 @@ test('G12 dua footage: sealed detail menang atas nametag demo di reveal', () => 
   assert.ok(utama, 'slot utama ada');
   assert.equal(utama.video_file, 'detail.mp4');
   assert.equal(utama.keadaan_produk, 'terbungkus');
-  assert.equal(utama.pengenalan_tier, 3);
-  assert.equal(utama.pengenalan_tingkat, 'penuh');
-  assert.equal(utama.reveal_sumber_role, 'detail');
+  assert.equal(utama.kata_kunci_status, 'terbukti');
+  assert.equal(utama.pengenalan_lolos, true);
   assert.equal(
     (rencana.ringkasan as any).planner_local_version,
     LOCAL_PLANNER_VERSION
@@ -405,7 +403,7 @@ test('G12 satu footage: sealed menang atas nametag dalam file yang sama', () => 
   assert.ok(utama, 'slot utama ada');
   assert.equal(utama.video_file, 'detail.mp4');
   assert.equal(utama.keadaan_produk, 'terbungkus');
-  assert.equal(utama.pengenalan_tier, 3);
+  assert.equal(utama.kata_kunci_status, 'terbukti');
   assert.ok(utama.sumber_mulai < 3.6, 'jendela sealed di awal event');
 });
 
@@ -464,54 +462,12 @@ test('G12 tanpa blueprint: VO Riliza indeks 2 jadi utama sealed detail', () => {
   assert.match(String(utama.teks_asli || ''), /Riliza/);
   assert.equal(utama.video_file, 'detail.mp4');
   assert.equal(utama.keadaan_produk, 'terbungkus');
-  assert.equal(utama.pengenalan_tier, 3);
+  assert.equal(utama.kata_kunci_status, 'terbukti');
 });
 
-test('G12 pass akhir: nametag demo di-upgrade ke sealed detail', () => {
-  const slots: any[] = [
-    {
-      indeks: 0, mulai: 0, akhir: 2, durasi: 2,
-      teks_asli: 'Stop dulu', video_id: 1, video_file: 'demo.mp4',
-      video_path: 'm_demo', sumber_mulai: 0, sumber_durasi: 2,
-      segmen_indeks: 0, segmen_nama: 'HOOK', segmen_subtype: 'hook',
-      sub_indeks: 0, kategori_media: 'demo', terkunci: false,
-    },
-    {
-      indeks: 1, mulai: 2, akhir: 5, durasi: 3,
-      teks_asli: 'Akhirnya nemu solusi dari Riliza.',
-      arahan_visual: 'Kemasan plastik utuh merek Riliza',
-      video_id: 1, video_file: 'demo.mp4', video_path: 'm_demo',
-      sumber_mulai: 3.6, sumber_durasi: 3,
-      segmen_indeks: 1, segmen_nama: 'PRODUCT REVEAL + CURIOSITY',
-      segmen_subtype: 'reveal_curiosity', sub_indeks: 0,
-      affiliate_pillar: 'solusi_produk', anchor_type: 'SOLUSI_PRODUK',
-      kategori_media: 'demo', terkunci: false,
-    },
-    {
-      indeks: 2, mulai: 5, akhir: 7, durasi: 2,
-      teks_asli: 'Jahitannya rapi', video_id: 2, video_file: 'detail.mp4',
-      video_path: 'm_detail', sumber_mulai: 4.8, sumber_durasi: 2,
-      segmen_indeks: 2, segmen_nama: 'DETAIL', segmen_subtype: 'detail',
-      sub_indeks: 0, kategori_media: 'detail', terkunci: false,
-    },
-  ];
-  terapkanPengenalanProdukLokal({
-    slots: slots as any,
-    sourceEntries: [entryDemoNametag(), entryDetailSealed()],
-    videoSumber: [
-      { id: 1, file: 'demo.mp4', path: 'm_demo', durasi: 12, role: 'demo' },
-      { id: 2, file: 'detail.mp4', path: 'm_detail', durasi: 12, role: 'detail' },
-    ],
-    namaProduk: 'Celana Riliza',
-  });
-  assert.equal(slots[1].video_id, 2, 'upgrade ke sealed detail');
-  assert.equal(slots[1].keadaan_produk, 'terbungkus');
-  assert.equal(slots[1].pengenalan_tier, 3);
-  assert.equal(slots[1].pengenalan_tingkat, 'penuh');
-});
 
 test('G12 cache: versi lama dan hash input berubah wajib rebuild', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 14); // Gelombang 14 saklar mesin
+  assert.equal(LOCAL_PLANNER_VERSION, 16);
   assert.ok(LOCAL_VISION_FIELD_VERSION >= 3);
   const hashA = hashInputRencanaLokal({
     footage: [{ id: 'e_detail', sha256: 'a', bucket: 'detail', vision_local_version: 2 }],

@@ -5,13 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { buatKonfigurasiDefault } from "../config.ts";
-import { validasiSinkronDanAlur } from "../edl.ts";
 import { bangunFileAss } from "../overlay.ts";
 import {
-  applyActionFirstHookGate,
-  carveNonOverlappingWindowsForLongClips,
-  enforceHookAntiRepeatGate,
-  pilihKlipGlobalOptimal,
   skorUnitDasar,
 } from "../pipeline.ts";
 import type { Rencana, SlotRencana, VisualUnitAnalysis } from "../types.ts";
@@ -52,8 +47,6 @@ import {
 } from "../queue_worker.ts";
 import { simpanRencana } from "../project.ts";
 import { evaluateVisualMomentUsability } from "../../../shared/clipcutEditorialBrain.ts";
-
-type TestScoredCandidate = Parameters<typeof enforceHookAntiRepeatGate>[1][number];
 
 const KONFIGURASI_DEFAULT = buatKonfigurasiDefault();
 
@@ -198,77 +191,6 @@ test("1. Chunked upload resumes existing session by fingerprint and preserves pa
   }
 });
 
-test("2. Action-First Hook Gate prevents 3x1s forced repeats and uses 0.15s action peak pre-roll", () => {
-  const hookSubSlots = [
-    makeSlotInput({ mulai: 0, akhir: 0.9, durasi: 0.9, peran_alur: "Hook", fase_pacing: "opening", is_hook_sub_slot: true, teks_asli: "Jangan beli" }),
-    makeSlotInput({ mulai: 0.9, akhir: 1.8, durasi: 0.9, peran_alur: "Hook", fase_pacing: "opening", is_hook_sub_slot: true, teks_asli: "sebelum lihat" }),
-    makeSlotInput({ mulai: 1.8, akhir: 2.7, durasi: 0.9, peran_alur: "Hook", fase_pacing: "opening", is_hook_sub_slot: true, teks_asli: "ini dulu" }),
-    makeSlotInput({ mulai: 2.7, akhir: 5.0, durasi: 2.3, peran_alur: "Masalah", fase_pacing: "body", teks_asli: "Banyak yang salah pilih" }),
-  ];
-
-  // Monolithic single-angle units (< 2 distinct angles) -> merges all 3 hook cuts into 1 continuous scene
-  const monoUnits = [makeUnit({ video: 0, unit: 0, jenis_bidikan: "medium", visual_dhash: "0000000000000000" })];
-  const gatedMono = applyActionFirstHookGate(hookSubSlots, monoUnits);
-  assert.equal(gatedMono.length, 2);
-  assert.equal(gatedMono[0].mulai, 0);
-  assert.equal(gatedMono[0].akhir, 2.7);
-
-  // Diverse angles (>= 2 distinct angles) -> caps at max 2 hook cuts instead of 3
-  const diverseUnits = [
-    makeUnit({ video: 0, unit: 0, jenis_bidikan: "wide", visual_dhash: "0000000000000000" }),
-    makeUnit({ video: 1, unit: 1, jenis_bidikan: "close-up", visual_dhash: "ffffffffffffffff" }),
-  ];
-  const gatedDiverse = applyActionFirstHookGate(hookSubSlots, diverseUnits);
-  assert.equal(gatedDiverse.length, 3); // 2 hook + 1 body
-
-  // Anti-repeat gate merges hook sub-slots if chosen candidates still repeat same video
-  const c0: TestScoredCandidate = {
-    video: 0,
-    unit: 0,
-    mulai: 0,
-    panjang: 1.3,
-    faktor: 1,
-    level: 1,
-    bin: 0,
-    frame_tengah: 15,
-    jenis_bidikan: "wide",
-    isi_utama: "demo",
-    kategori_bukti: [],
-    pakai_ulang_slot: false,
-    focus_x: 0.5,
-    focus_y: 0.5,
-    kecemerlangan: 0.8,
-    variasi_ulang: "normal",
-    skor_detail: { total: 0.9, dasar: 0.9 },
-    alasan: "a",
-  };
-  const c1: TestScoredCandidate = { ...c0, unit: 1, mulai: 1.4 };
-  const mergeTestSlots = [...gatedDiverse];
-  const chosen: TestScoredCandidate[] = [c0, c1, { ...c0, video: 1, unit: 2 }];
-  enforceHookAntiRepeatGate(mergeTestSlots, chosen);
-  assert.equal(mergeTestSlots.length, 2);
-  assert.equal(chosen.length, 2);
-
-  // Pre-roll 0.15s before apex_start on opening Hook slot
-  const peakUnit = makeUnit({
-    video: 0,
-    unit: 0,
-    a: 0,
-    b: 6.0,
-    durasi: 6.0,
-    is_action_peak: true,
-    apex_start: 2.0,
-    pre_roll_start: 1.85,
-  });
-  const hookScored = skorUnitDasar({
-    slotIdx: 0,
-    slotInfo: makeSlotInput({ mulai: 0, akhir: 2.0, peran_alur: "Hook", fase_pacing: "opening" }),
-    unit: peakUnit,
-    durasiVideo: [6.0],
-    cfg: { ...KONFIGURASI_DEFAULT },
-  });
-  assert.ok(Math.abs(hookScored.mulai - 1.85) < 0.05, `expected ~1.85 pre-roll start, got ${hookScored.mulai}`);
-});
 
 test("3. Solusi brand OCR + packaging hero outranks generic clip and ASS subtitle dodges brand_focus_box", () => {
   const genericUnit = makeUnit({
@@ -360,105 +282,6 @@ test("3. Solusi brand OCR + packaging hero outranks generic clip and ASS subtitl
   }
 });
 
-test("4. Long single clip carves non-overlapping windows and shortage triggers shortage warning", () => {
-  const longUnits = [
-    makeUnit({
-      video: 0,
-      unit: 0,
-      a: 0,
-      b: 14.0,
-      durasi: 14.0,
-      visual_dhash: "0f0f0f0f0f0f0f0f",
-    }),
-  ];
-  const carved = carveNonOverlappingWindowsForLongClips(longUnits, 4, [14.0]);
-  assert.ok(carved.length >= 4, `expected >= 4 carved windows, got ${carved.length}`);
-  for (let i = 1; i < carved.length; i++) {
-    assert.ok(carved[i].a >= carved[i - 1].b - 0.001, "carved windows must not overlap");
-  }
-
-  const slots = [
-    makeSlotInput({ mulai: 0, akhir: 2.5, durasi: 2.5, peran_alur: "Hook", fase_pacing: "opening" }),
-    makeSlotInput({ mulai: 2.5, akhir: 5.0, durasi: 2.5, peran_alur: "Masalah", fase_pacing: "body" }),
-    makeSlotInput({ mulai: 5.0, akhir: 7.5, durasi: 2.5, peran_alur: "Solusi", fase_pacing: "body" }),
-    makeSlotInput({ mulai: 7.5, akhir: 10.0, durasi: 2.5, peran_alur: "CTA", fase_pacing: "closing" }),
-  ];
-
-  // Clear distinct dHashes so hard exclusion can assign all 4 without shortage
-  const distinctCarved = carved.map((u, idx) => ({
-    ...u,
-    visual_dhash: idx === 0 ? "0000000000000000" : idx === 1 ? "ffff0000ffff0000" : idx === 2 ? "0000ffff0000ffff" : "aaaaaaaaaaaaaaaa",
-  }));
-  const planOk = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits: distinctCarved,
-    durasiVideo: [14.0],
-    cfg: { ...KONFIGURASI_DEFAULT },
-  });
-  assert.equal(planOk.footageShortageReuse, false);
-  // Assert >= 0.5s gap between any two selected windows on same video
-  const sorted = [...planOk.chosenPerSlot].sort((a, b) => a.mulai - b.mulai);
-  for (let i = 1; i < sorted.length; i++) {
-    const gap = sorted[i].mulai - (sorted[i - 1].mulai + sorted[i - 1].panjang);
-    assert.ok(gap >= -0.05, `unexpected overlap/buffer violation: gap=${gap}`);
-  }
-
-  // Genuine shortage: 1 short clip of 2.5s for 10s VO
-  const tinyUnits = [makeUnit({ video: 0, unit: 0, a: 0, b: 2.5, durasi: 2.5 })];
-  const planShort = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits: tinyUnits,
-    durasiVideo: [2.5],
-    cfg: { ...KONFIGURASI_DEFAULT },
-  });
-  assert.equal(planShort.footageShortageReuse, true);
-
-  const rencanaShort: Rencana = {
-    versi_skema: 2,
-    proyek: "test",
-    dibuat_pada: new Date().toISOString(),
-    algoritma: "v2",
-    audio: "vo.wav",
-    durasi_audio: 10.0,
-    produk: {
-      nama_produk: "Serum",
-      kategori_produk: "Skincare",
-      daftar_bukti: [],
-      hook_text: null,
-      cta_text: null,
-      preset: null,
-      hook_varian: [],
-    },
-    video_sumber: [{ id: 0, file: "short.mp4", path: "short.mp4", durasi: 2.5 }],
-    pengaturan: { ...KONFIGURASI_DEFAULT },
-    slot: slots.map((s, idx) =>
-      makeSlotRencana({
-        indeks: idx,
-        mulai: s.mulai,
-        akhir: s.akhir,
-        durasi: s.durasi,
-        peran_alur: s.peran_alur,
-        fase_pacing: s.fase_pacing,
-        teks_asli: s.teks_asli,
-        teks_terjemahan: s.teks_terjemahan,
-        video_id: 0,
-        video_file: "short.mp4",
-        video_path: "short.mp4",
-        sumber_mulai: 0,
-        sumber_durasi: s.durasi,
-        pakai_ulang_slot: idx > 0,
-      })
-    ),
-    ringkasan: {
-      footage_lebih_pendek_dari_vo: planShort.footageShortageReuse,
-    },
-  };
-  const valid = validasiSinkronDanAlur(rencanaShort);
-  assert.ok(
-    valid.peringatan_alur.includes("Stok footage lebih pendek dari durasi VO"),
-    `missing shortage warning in: ${JSON.stringify(valid.peringatan_alur)}`
-  );
-});
 
 test("5. listProjectsWithVideos aggregates projects, storage bytes, source_origin and cleanupEmptyDraftProjects respects exclusions & outputs", () => {
   const wsRoot = fs.mkdtempSync(path.join(os.tmpdir(), "clipcut-hub-ws-"));

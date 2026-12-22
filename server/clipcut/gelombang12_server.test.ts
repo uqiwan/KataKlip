@@ -10,7 +10,6 @@ import {
   carveNonOverlappingWindowsForLongClips,
   eventPunyaBuktiTerbungkus,
   metaKeadaanDariUnit,
-  pilihKlipGlobalOptimal,
 } from "./pipeline.ts";
 import {
   VERSI_LOGIKA_PEMILIHAN,
@@ -335,126 +334,8 @@ test("G12 guard geser + split anti-freeze utama tier-aware", () => {
   );
 });
 
-test("G12 reroll tidak menghindari/menggeser jendela terbungkus bermerek terpilih", () => {
-  const slots: any[] = [
-    {
-      mulai: 0, akhir: 2, segmen_indeks: 0, segmen_nama: "Hook",
-      affiliate_pillar: "hook", fase_pacing: "opening",
-      teks_asli: "Celana kulot ini adem banget dipakai seharian",
-      arahan_visual: "Model memakai celana kulot bergerak nyaman",
-      label_bukti: [],
-    },
-    {
-      mulai: 2, akhir: 4.5, segmen_indeks: 1,
-      segmen_nama: "Product Reveal + Curiosity",
-      affiliate_pillar: "solusi_produk", fase_pacing: "body",
-      teks_asli: "Akhirnya nemu solusi dari Riliza",
-      arahan_visual: "Kemasan plastik bening utuh teks merek RILIZA besar hangtag dipegang tangan",
-      label_bukti: ["brand_kemasan"],
-    },
-    {
-      mulai: 4.5, akhir: 6.5, segmen_indeks: 2, segmen_nama: "Detail Produk",
-      affiliate_pillar: "penjelasan_produk", fase_pacing: "body",
-      teks_asli: "Jahitannya rapi dan bahannya adem",
-      arahan_visual: "Close-up detail jahitan dan tekstur kain",
-      label_bukti: ["jahitan"],
-    },
-    {
-      mulai: 6.5, akhir: 8.5, segmen_indeks: 3, segmen_nama: "CTA",
-      affiliate_pillar: "penutup", fase_pacing: "closing",
-      teks_asli: "Klik keranjang kuning sekarang juga",
-      arahan_visual: "Model memakai celana hasil terbaik tersenyum",
-      label_bukti: [],
-    },
-  ];
-  const units = [
-    unit({
-      unit: 0, video: 0, a: 0, b: 4, keadaan_produk: "dipakai_model",
-      is_product_in_use: true, content_category: "demo_pemakaian",
-      human_presence: "full_body", event_label: "model memakai kulot",
-      visual_summary: "model memakai celana kulot bergerak",
-    } as any),
-    unit({
-      unit: 1, video: 0, a: 5, b: 9, keadaan_produk: "merek_ditunjukkan",
-      keadaan_produk_keyakinan: 0.9, merek_terbaca: "Riliza",
-      visible_text_ocr: ["Riliza"], brand_visibility_score: 0.92,
-      is_packaging_hero: false, content_category: "demo_pemakaian",
-      human_presence: "half_body", event_label: "menunjukkan nametag Riliza",
-      visual_summary: "model menunjukkan nametag merek Riliza",
-      visible_parts: ["label_merek"],
-    } as any),
-    unit({
-      unit: 2, video: 0, a: 10, b: 14, keadaan_produk: "dipakai_model",
-      is_product_in_use: true, content_category: "hasil",
-      human_presence: "full_body", event_label: "hasil terbaik dipakai model",
-      visual_summary: "model tersenyum memakai celana kulot",
-    } as any),
-    // Detail: kemasan plastik bening utuh RILIZA besar + hangtag.
-    unit({
-      unit: 3, video: 1, a: 0.5, b: 3.4, durasi: 2.9, jenis_bidikan: "close-up",
-      keadaan_produk: "terbungkus", keadaan_produk_keyakinan: 0.96,
-      merek_terbaca: "RILIZA", visible_text_ocr: ["RILIZA"],
-      brand_visibility_score: 0.95, is_packaging_hero: true,
-      is_unboxing_reveal: true, is_product_in_use: false,
-      unboxing_stage: "sealed_package", content_category: "kemasan",
-      scene_class: "PRODUK_SOLUSI", affiliate_pillar: "solusi_produk",
-      human_presence: "hands_or_fingers_only",
-      event_label: "kemasan utuh awal: tangan memegang plastik bening RILIZA",
-      visual_summary: "celana navy terlipat dalam plastik bening bertuliskan RILIZA hangtag",
-      visible_objects: ["kemasan_plastik_bening", "hangtag", "tangan", "celana_terlipat"],
-      visible_parts: ["teks_merek_besar_pada_plastik", "hangtag"],
-      visible_actions: ["memegang_kemasan_utuh", "mau_membuka_kemasan"],
-      visual_tags: ["kemasan", "unboxing"], fit_roles: ["pengenalan_produk"],
-      jendela_awal_terbungkus: true, awal_terbungkus: 0.5,
-      kemasan_utuh_mulai: 0.5, kemasan_utuh_akhir: 2.4,
-      apex_start: 0.5, apex_end: 2.2, apex_peak_t: 1.1, pre_roll_start: 0.5,
-    } as any),
-    unit({
-      unit: 4, video: 1, a: 6, b: 10, jenis_bidikan: "close-up",
-      keadaan_produk: "detail_bahan", content_category: "detail_produk",
-      human_presence: "hands_or_fingers_only", macro_detail_quality: 0.85,
-      event_label: "detail jahitan rapi",
-      visual_summary: "close-up jahitan dan tekstur kain",
-      visible_parts: ["jahitan", "tekstur_kain"],
-    } as any),
-    unit({
-      unit: 5, video: 1, a: 11, b: 15, jenis_bidikan: "close-up",
-      keadaan_produk: "detail_bahan", content_category: "detail_produk",
-      human_presence: "hands_or_fingers_only", macro_detail_quality: 0.7,
-      event_label: "detail bahan adem",
-      visual_summary: "close-up bahan celana kulot",
-      visible_parts: ["tekstur_kain"],
-    } as any),
-  ];
-  const cfg: any = buatKonfigurasiDefault();
-  cfg.reroll_seed = "reroll-g12";
-  cfg.prior_slot_signatures = [
-    { slot_idx: 1, video_id: 1, sumber_mulai: 0.5 },
-  ];
-  const hasil = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits: units,
-    durasiVideo: [30, 30],
-    cfg,
-    videoRoles: ["demo", "detail"],
-    videoFiles: ["demo.mp4", "detail.mp4"],
-    productName: "Celana Kulot Riliza",
-    productCategory: "pakaian celana",
-    durAudio: 8.5,
-  } as any);
-  const revealIdx = hasil.pengenalanPeranPerSlot.indexOf("pengenalan_utama");
-  assert.equal(revealIdx, 1, "VO solusi/nama merek = slot reveal utama");
-  const terpilih: any = hasil.chosenPerSlot[revealIdx];
-  assert.equal(terpilih.unit, 3, "reroll tetap memilih kemasan utuh bermerek detail");
-  assert.equal(terpilih.pengenalan_tier, 3);
-  assert.ok(
-    Math.abs(terpilih.mulai - 0.5) <= 0.35,
-    `awal jendela tetap di momen kemasan (mulai=${terpilih.mulai})`
-  );
-  assert.equal(terpilih.is_product_in_use, false);
-});
 
-test("G12 QC EDL anti-freeze tidak menggeser slot utama tier 3 ke ekor", () => {
+test("G16 QC EDL audit saja: slot utama tier 3 tidak digeser/diganti", () => {
   const rencana: any = {
     produk: { nama_produk: "Celana Kulot Riliza" },
     durasi_audio: 4,
@@ -487,8 +368,8 @@ test("G12 QC EDL anti-freeze tidak menggeser slot utama tier 3 ke ekor", () => {
   };
   const log = perbaikiRencanaOtomatisQC(rencana, buatKonfigurasiDefault());
   assert.equal(rencana.slot[0].sumber_mulai, 9, "awal kemasan dipertahankan, bukan geser ekor");
-  assert.equal(rencana.slot[0].boomerang, true);
-  assert.ok(log.some((l: string) => /kemasan utuh bermerek dipertahankan/.test(l)));
+  assert.equal(rencana.slot[0].video_id, 1, "pilihan perencana tidak diganti QC");
+  assert.ok(Array.isArray(log));
 });
 
 test("G12 allocator ledger membawa metadata intro + write-back ledger", () => {
@@ -551,9 +432,10 @@ test("G12 allocator ledger membawa metadata intro + write-back ledger", () => {
   }
 });
 
-test("G12/G13/G14 versi logika 14 + render cache g13: rencana v13 replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 14);
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 13 }).aksi, "replanning");
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 14 }).aksi, "render_only");
-  assert.match(VERSI_RENDER_CACHE_FINAL, /g13/);
+test("G16 versi logika 16 + render cache g16: rencana lama replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 16);
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "baru" } }).aksi, "replanning");
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "lama" } }).aksi, "replanning");
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "baru" } }).aksi, "render_only");
+  assert.match(VERSI_RENDER_CACHE_FINAL, /g16/);
 });

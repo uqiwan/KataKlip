@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buatKonfigurasiDefault, inferRecommendedFootageMode } from "./config.ts";
-import { pilihKlipGlobalOptimal, skorUnitDasar } from "./pipeline.ts";
+import { skorUnitDasar } from "./pipeline.ts";
 import {
   autoPairVideos,
   campaignDir,
@@ -458,88 +458,6 @@ test("moveBankBahanAssetBucket switches clip role between demo, detail, and hybr
   }
 });
 
-test("skorUnitDasar slice rotation favors matching timestamp slice and pilihKlipGlobalOptimal assigns punch_in_detail", () => {
-  const cfg = buatKonfigurasiDefault();
-  const slotInfo = {
-    mulai: 3,
-    akhir: 5.5,
-    fase_pacing: "body",
-    arahan_visual: "Close-up detail jahitan dan tekstur kain",
-    label_bukti: ["jahitan"],
-  };
-
-  const earlyUnit: VisualUnitAnalysis = {
-    unit: 0,
-    video: 0,
-    a: 2,
-    b: 10,
-    durasi: 8,
-    gerak: 0.6,
-    gerak_awal: 0.6,
-    kontras_ketajaman: 0.72,
-    kecemerlangan: 0.6,
-    focus_x: 0.5,
-    focus_y: 0.5,
-    jenis_bidikan: "medium",
-  };
-  const lateUnit: VisualUnitAnalysis = {
-    unit: 1,
-    video: 0,
-    a: 42,
-    b: 50,
-    durasi: 8,
-    gerak: 0.6,
-    gerak_awal: 0.6,
-    kontras_ketajaman: 0.72,
-    kecemerlangan: 0.6,
-    focus_x: 0.5,
-    focus_y: 0.5,
-    jenis_bidikan: "medium",
-  };
-
-  const scoreEarlyForSlice2 = skorUnitDasar({
-    slotIdx: 1,
-    slotInfo,
-    unit: earlyUnit,
-    durasiVideo: [60],
-    cfg,
-    videoRole: "hybrid",
-    sliceIndex: 2,
-    sliceTotal: 3,
-  });
-  const scoreLateForSlice2 = skorUnitDasar({
-    slotIdx: 1,
-    slotInfo,
-    unit: lateUnit,
-    durasiVideo: [60],
-    cfg,
-    videoRole: "hybrid",
-    sliceIndex: 2,
-    sliceTotal: 3,
-  });
-
-  assert.ok(
-    scoreLateForSlice2.skor_detail.total > scoreEarlyForSlice2.skor_detail.total,
-    "Late segment should score significantly higher when script uses slice 2/3"
-  );
-
-  const { chosenPerSlot } = pilihKlipGlobalOptimal({
-    slots: [
-      { mulai: 0, akhir: 2.5, fase_pacing: "opening", arahan_visual: "Model pakai produk", label_bukti: [] },
-      slotInfo,
-    ],
-    analyzedUnits: [earlyUnit, lateUnit],
-    durasiVideo: [60],
-    cfg,
-    videoRoles: ["hybrid"],
-    sliceIndex: 2,
-    sliceTotal: 3,
-    virtualPunchInEnabled: true,
-  });
-
-  assert.equal(chosenPerSlot[0].variasi_ulang, "normal");
-  assert.equal(chosenPerSlot[1].variasi_ulang, "zoom_ketat");
-});
 
 test("previewAutoPair blocks rendering until uploaded footage matches script quota in single_per_video and multi_demo_detail modes", () => {
   const { ws, cleanup } = makeTempWorkspace();

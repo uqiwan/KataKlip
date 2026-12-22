@@ -247,8 +247,8 @@ export function enqueueQueueJobs(
       if (item.quality_override && alreadyActive.status === "queued") {
         alreadyActive.quality_override = item.quality_override;
       }
-      if (item.mesin_perencana && alreadyActive.status === "queued") {
-        alreadyActive.mesin_perencana = item.mesin_perencana;
+      if (alreadyActive.status === "queued") {
+        alreadyActive.mesin_perencana = "baru";
       }
       skippedDuplicates.push(key);
       continue;
@@ -308,7 +308,7 @@ export function enqueueQueueJobs(
       finished_at: null,
       duration_sec: null,
       ...(item.quality_override ? { quality_override: item.quality_override } : {}),
-      ...(item.mesin_perencana ? { mesin_perencana: item.mesin_perencana } : {}),
+      mesin_perencana: "baru",
       ...campProjectMeta,
       ...(scriptCodeMatch?.[1] ? { script_code: scriptCodeMatch[1].toUpperCase() } : {}),
     };
@@ -461,7 +461,7 @@ export function enqueueCampaignVideos(
       video_title: v.title,
       mode,
       quality_override: qualityOverride ?? null,
-      mesin_perencana: mesinPerencana ?? null,
+      mesin_perencana: "baru",
     })),
     autoStart,
     prioritize
@@ -696,9 +696,7 @@ async function processQueueJob(
     );
     const outTarget = resolveVideoOutputPath(nextJob.proyek_key, wsRootGlobal, outDirGlobal);
     const cliOv: Record<string, any> = {
-      ...(nextJob.mesin_perencana
-        ? { mesin_perencana: nextJob.mesin_perencana }
-        : {}),
+      mesin_perencana: "baru",
       workspace_proyek: wsRootGlobal,
       folder_output: outDirGlobal,
       render_quality_preset: effectiveQuality,
@@ -798,7 +796,7 @@ async function processQueueJob(
             candidate.slot.every((sl) => Boolean(sl.video_path && fs.existsSync(sl.video_path)));
           const keputusan = keputusanRenderOnly(
             candidate,
-            nextJob.mesin_perencana ?? null
+            "baru"
           );
           if (audioExists && allClipsExist && keputusan.aksi === "render_only") {
             loadedRencana = candidate;

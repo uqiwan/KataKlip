@@ -18,7 +18,6 @@ import {
   metaKeadaanLokal,
   nilaiPengenalanLokal,
   saringPoolUtamaPengenalanLokal,
-  terapkanPengenalanProdukLokal,
   tierPengenalanLokal,
 } from './clipcutLocalPlanner';
 import {
@@ -306,9 +305,8 @@ test('G11 SRT: pasangan demo lolos lemah vs detail full -> utama detail full', (
   const utama = utamaDari(rencana);
   assert.ok(utama, 'slot utama ada');
   assert.equal(utama.video_file, 'detail.mp4');
-  assert.equal(utama.rangkaian_lengkap, true);
-  assert.equal(utama.pengenalan_tingkat, 'penuh');
-  assert.equal((utama as any).reveal_sumber_role, 'detail');
+  assert.equal(utama.kata_kunci_status, 'terbukti');
+  assert.equal(utama.pengenalan_lolos, true);
   assert.equal(
     (rencana.ringkasan as any).planner_local_version,
     LOCAL_PLANNER_VERSION
@@ -330,55 +328,10 @@ test('G11 fallback tanpa SRT: demo lolos lemah vs detail full -> utama detail fu
   const utama = utamaDari(rencana);
   assert.ok(utama, 'slot utama ada di fallback');
   assert.equal(utama.video_file, 'detail.mp4');
-  assert.equal(utama.rangkaian_lengkap, true);
-  assert.equal(utama.pengenalan_tingkat, 'penuh');
+  assert.equal(utama.kata_kunci_status, 'terbukti');
+  assert.equal(utama.pengenalan_lolos, true);
 });
 
-test('G11 pass akhir: lolos lemah di-upgrade ke full detail', () => {
-  const slots: any[] = [
-    {
-      indeks: 0, mulai: 0, akhir: 2, durasi: 2,
-      teks_asli: 'Stop dulu', video_id: 1, video_file: 'demo.mp4',
-      video_path: 'm_demo', sumber_mulai: 0, sumber_durasi: 2,
-      segmen_indeks: 0, segmen_nama: 'HOOK', segmen_subtype: 'hook',
-      sub_indeks: 0, kategori_media: 'demo', terkunci: false,
-    },
-    {
-      indeks: 1, mulai: 2, akhir: 5, durasi: 3,
-      teks_asli: 'Kenalin celana Riliza',
-      arahan_visual: 'Unboxing kemasan utuh merek Riliza',
-      video_id: 1, video_file: 'demo.mp4', video_path: 'm_demo',
-      sumber_mulai: 3.6, sumber_durasi: 3,
-      segmen_indeks: 1, segmen_nama: 'PRODUCT REVEAL + CURIOSITY',
-      segmen_subtype: 'reveal_curiosity', sub_indeks: 0,
-      affiliate_pillar: 'solusi_produk', anchor_type: 'SOLUSI_PRODUK',
-      kategori_media: 'demo', terkunci: false,
-      footage_kurang: true,
-      missing_reason: 'Shot pengenalan produk belum memenuhi syarat',
-    },
-    {
-      indeks: 2, mulai: 5, akhir: 7, durasi: 2,
-      teks_asli: 'Jahitannya rapi', video_id: 2, video_file: 'detail.mp4',
-      video_path: 'm_detail', sumber_mulai: 4.8, sumber_durasi: 2,
-      segmen_indeks: 2, segmen_nama: 'DETAIL', segmen_subtype: 'detail',
-      sub_indeks: 0, kategori_media: 'detail', terkunci: false,
-    },
-  ];
-  terapkanPengenalanProdukLokal({
-    slots: slots as any,
-    sourceEntries: [entryDemoLemah(), entryDetailFull()],
-    videoSumber: [
-      { id: 1, file: 'demo.mp4', path: 'm_demo', durasi: 12, role: 'demo' },
-      { id: 2, file: 'detail.mp4', path: 'm_detail', durasi: 12, role: 'detail' },
-    ],
-    namaProduk: 'Celana Riliza',
-  });
-  assert.equal(slots[1].video_id, 2, 'upgrade ke detail full');
-  assert.equal(slots[1].rangkaian_lengkap, true);
-  assert.equal(slots[1].pengenalan_tingkat, 'penuh');
-  assert.equal(slots[1].reveal_sumber_role, 'detail');
-  assert.equal(slots[1].footage_kurang, undefined, 'flag lama dibersihkan');
-});
 
 test('G11 meta inheritance: hero/OCR entry tidak menciptakan merek_ditunjukkan untuk event dipakai', () => {
   const e = entry({

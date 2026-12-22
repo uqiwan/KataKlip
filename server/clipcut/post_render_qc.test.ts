@@ -3,7 +3,6 @@ import test from "node:test";
 import {
   findImpactedSlotIndices,
   parseFfmpegFreezeBlackOutput,
-  repairImpactedSlotsForPostQc,
 } from "./post_render_qc.ts";
 import type { Rencana } from "./types.ts";
 
@@ -46,67 +45,3 @@ test("findImpactedSlotIndices identifies non-locked slots overlapped by severe f
   assert.deepEqual(impacted, [1]);
 });
 
-test("repairImpactedSlotsForPostQc swaps defective slot with candidate alternative and clears visual hold", () => {
-  const rencana = {
-    produk: { nama_produk: "Serum Glow" },
-    durasi_audio: 6,
-    durasi_video_total: 6,
-    video_sumber: [
-      { id: 1, file: "demo.mp4", path: "/tmp/demo.mp4", durasi: 10, role: "demo" },
-      { id: 2, file: "detail.mp4", path: "/tmp/detail.mp4", durasi: 8, role: "detail" },
-    ],
-    slot: [
-      {
-        indeks: 0,
-        mulai: 0,
-        akhir: 3,
-        durasi: 3,
-        teks_asli: "Slot pertama bermasalah",
-        video_id: 1,
-        video_file: "demo.mp4",
-        video_path: "/tmp/demo.mp4",
-        sumber_mulai: 0,
-        sumber_durasi: 3,
-        terkunci: false,
-        kata: [],
-        kandidat_alternatif: [
-          {
-            video_id: 2,
-            video_file: "detail.mp4",
-            video_path: "/tmp/detail.mp4",
-            sumber_mulai: 1.2,
-            sumber_durasi: 3,
-            skor: { kecocokan: 0.9 },
-            alasan: "Detail tajam",
-            kategori_media: "detail",
-          },
-        ],
-      },
-      {
-        indeks: 1,
-        mulai: 3,
-        akhir: 6,
-        durasi: 3,
-        teks_asli: "Lanjutan visual",
-        video_id: 1,
-        video_file: "demo.mp4",
-        video_path: "/tmp/demo.mp4",
-        sumber_mulai: 3,
-        sumber_durasi: 3,
-        hold_with_prev: true,
-        visual_hold_group_id: "hold_0",
-        terkunci: false,
-        kata: [],
-      },
-    ],
-  } as unknown as Rencana;
-
-  const repaired = repairImpactedSlotsForPostQc(rencana, [0]);
-  assert.deepEqual(repaired, [0]);
-  assert.equal(rencana.slot[0].video_id, 2);
-  assert.equal(rencana.slot[0].video_file, "detail.mp4");
-  assert.equal(rencana.slot[0].sumber_mulai, 1.2);
-  // Following slot's hold_with_prev must be detached since slot 0 video changed
-  assert.equal(rencana.slot[1].hold_with_prev, false);
-  assert.equal(rencana.slot[1].visual_hold_group_id, null);
-});

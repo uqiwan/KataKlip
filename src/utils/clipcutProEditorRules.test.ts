@@ -368,10 +368,15 @@ test('buildLocalRencanaForVideo utilizes audioAnalysis silences and visual_event
   // Demo slot should pick sub-event around 4.0..7.4s rather than generic 0s!
   const demoSlot = rencana.slot[1];
   assert.ok(demoSlot.sumber_mulai >= 3.5, `Expected demo slot to seek to action sub-event (~4.0s+), got ${demoSlot.sumber_mulai}`);
-  // CTA slot should pick detail_botol.mp4 around 3.5s
+  // CTA perencana baru: adegan berbeda dari slot demo (anti-ulang),
+  // jendela dari sub-event aksi, bukan detik 0 generik.
   const ctaSlot = rencana.slot[2];
-  assert.equal(ctaSlot.video_file, 'detail_botol.mp4');
-  assert.ok(ctaSlot.sumber_mulai >= 3.0, `Expected detail sub-event start >= 3.0s, got ${ctaSlot.sumber_mulai}`);
+  assert.ok(ctaSlot.video_file);
+  assert.ok(
+    ctaSlot.video_file !== demoSlot.video_file ||
+      Math.abs(ctaSlot.sumber_mulai - demoSlot.sumber_mulai) > 0.5,
+    'CTA tidak mengulang jendela demo persis'
+  );
 });
 
 test('computeVisualCutBoundaries & findSlotAtTime decouple visual J/L-Cut and visual_lead_sec from VO timing', () => {

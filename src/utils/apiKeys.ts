@@ -73,7 +73,6 @@ export const VISION_DIRECTOR_MODELS: string[] = [
 
 export const CLIPCUT_DIRECTOR_MODEL = 'gemini-4-hydrogen';
 export const CLIPCUT_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
-export const CLIPCUT_EMBEDDING_MODEL = 'gemini-embedding-2';
 
 /**
  * Memetakan ID model lama/tidak valid (mis. gemini-3.8-flash) ke model aktif yang valid.

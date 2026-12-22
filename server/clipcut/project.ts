@@ -787,10 +787,11 @@ export function muatRencana(rencanaPath: string): Rencana {
  * G13: kata kunci visual-audio keras (bahan/jahitan/merek/kaki
  * jenjang) hanya dijawab adegan pembukti selama tersedia, pool
  * kedua sisi pasangan, guard mutasi bukti kata kunci, QC jujur.
- * G14: saklar mesin perencana lama/baru; mesin tercatat di
- * pengaturan+ringkasan rencana dan ganti saklar wajib replanning.
+ * G14: saklar mesin perencana lama/baru (dihapuskan di G16).
+ * G16: perencana baru satu-satunya; rencana mesin lama / versi <16
+ * wajib replanning, permintaan "lama" dari klien lama diabaikan.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 14;
+export const VERSI_LOGIKA_PEMILIHAN = 16;
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";
@@ -817,22 +818,24 @@ export function keputusanRenderOnly(
     | undefined,
   mesinDiminta?: "lama" | "baru" | null
 ): KeputusanRenderOnly {
-  // Gelombang 14: ganti saklar mesin = replanning, walau versi sama.
-  // Rencana lama tanpa catatan mesin dianggap mesin lama.
-  if (mesinDiminta) {
+  // Gelombang 16: mesin baru satu-satunya. Rencana yang bukan hasil
+  // mesin baru wajib replanning walau versinya tampak kini; nilai
+  // mesinDiminta ("lama" dari klien lama) tidak lagi memilih apa pun.
+  void mesinDiminta;
+  {
     const mesinRencana =
       rencana?.pengaturan?.mesin_perencana === "baru" ||
       rencana?.ringkasan?.mesin_perencana === "baru"
         ? "baru"
         : "lama";
-    if (mesinRencana !== mesinDiminta) {
+    if (mesinRencana !== "baru") {
       const mentahMesin = Number(rencana?.versi_logika_pemilihan);
       return {
         aksi: "replanning",
         versiRencana:
           Number.isFinite(mentahMesin) && mentahMesin > 0 ? mentahMesin : null,
         versiKini: VERSI_LOGIKA_PEMILIHAN,
-        alasan: `saklar mesin perencana diganti dari ${mesinRencana} ke ${mesinDiminta}; susunan disusun ulang dengan mesin ${mesinDiminta}, slot terkunci dipertahankan.`,
+        alasan: `rencana dibuat mesin ${mesinRencana}; susunan disusun ulang dengan perencana baru, slot terkunci dipertahankan.`,
       };
     }
   }

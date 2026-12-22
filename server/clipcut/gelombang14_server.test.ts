@@ -128,13 +128,14 @@ function adaptasiPasangan() {
   });
 }
 
-test("G14 saklar: default lama, override baru tegas, nilai lain lama", () => {
-  assert.equal(buatKonfigurasiDefault().mesin_perencana, "lama");
+test("G16 tanpa saklar: default baru, permintaan lama/aneh tetap baru", () => {
+  assert.equal(buatKonfigurasiDefault().mesin_perencana, "baru");
+  assert.equal(buatKonfigurasiDefault({ mesin_perencana: "lama" } as any).mesin_perencana, "baru");
   const cfg: any = buatKonfigurasiDefault();
-  terapkanOverride(cfg, { mesin_perencana: "baru" });
+  terapkanOverride(cfg, { mesin_perencana: "lama" });
   assert.equal(cfg.mesin_perencana, "baru");
   terapkanOverride(cfg, { mesin_perencana: "aneh" });
-  assert.equal(cfg.mesin_perencana, "lama");
+  assert.equal(cfg.mesin_perencana, "baru");
 });
 
 test("G14 label lemah disaring, skor menarik skala 0-1 dinormalisasi", () => {
@@ -291,40 +292,41 @@ test("G14 susunRencana: jendela mesin baru tidak diperpanjang", () => {
   assert.equal(rencana.slot[revealIdx].jendela_terkunci, true);
   assert.equal(rencana.pengaturan.mesin_perencana, "baru");
   assert.equal(rencana.ringkasan.mesin_perencana, "baru");
-  assert.equal(rencana.versi_logika_pemilihan, 14);
+  assert.equal(rencana.versi_logika_pemilihan, 16);
 });
 
-test("G14 cache/render-only: versi 14 dan ganti saklar wajib replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 14);
+test("G16 cache/render-only: versi 16, rencana mesin lama wajib replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 16);
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 13 }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "replanning"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 14 }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "render_only"
   );
   assert.equal(
     keputusanRenderOnly(
-      { versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "lama" } },
-      "baru"
+      { versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "lama" } },
+      "lama"
     ).aksi,
-    "replanning"
+    "replanning",
+    "permintaan lama dari klien lama tidak menghidupkan mesin lama"
   );
   assert.equal(
     keputusanRenderOnly(
-      { versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "baru" } },
-      "baru"
+      { versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "baru" } },
+      "lama"
     ).aksi,
     "render_only"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 14 }, "baru").aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 16 }).aksi,
     "replanning"
   );
 });
 
-test("G14 QC mesin baru audit saja: jendela bentrok terflag, tidak diganti", () => {
+test("G16 QC audit saja: jendela bentrok terflag, tidak diganti", () => {
   const rencana: any = {
     pengaturan: { mesin_perencana: "baru" },
     ringkasan: { mesin_perencana: "baru" },
@@ -347,5 +349,5 @@ test("G14 QC mesin baru audit saja: jendela bentrok terflag, tidak diganti", () 
   const log = perbaikiRencanaOtomatisQC(rencana, buatKonfigurasiDefault({ mesin_perencana: "baru" } as any));
   assert.equal(rencana.slot[1].sumber_mulai, 1);
   assert.equal(rencana.slot[1].pakai_ulang_slot, true);
-  assert.ok(log.some((l) => l.includes("Audit mesin baru")));
+  assert.ok(log.some((l) => l.includes("Audit perencana")));
 });

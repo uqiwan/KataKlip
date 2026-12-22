@@ -524,19 +524,16 @@ function bangun(mesinPerencana?: 'lama' | 'baru'): any {
   }).rencana;
 }
 
-test('G14 lokal saklar: default lama, baru tercatat pengaturan+ringkasan', () => {
-  const lama = bangun();
-  assert.equal(lama.pengaturan.mesin_perencana, 'lama');
-  assert.equal(lama.ringkasan.mesin_perencana, 'lama');
-  assert.equal(lama.ringkasan.perencana_baru, undefined);
-
-  const baru = bangun('baru');
-  assert.equal(baru.pengaturan.mesin_perencana, 'baru');
-  assert.equal(baru.ringkasan.mesin_perencana, 'baru');
-  assert.ok(baru.ringkasan.perencana_baru);
-  assert.ok(baru.slot.every((s: any) => s.jendela_terkunci === true));
-  const reveal = baru.slot.find((s: any) => s.perencana_baru?.peran === 'reveal_merek');
-  assert.ok(reveal, 'slot reveal mesin baru ada');
+test('G16 lokal tanpa saklar: tanpa pilihan dan permintaan lama sama-sama perencana baru', () => {
+  const tanpaPilihan = bangun();
+  for (const rencana of [tanpaPilihan, bangun('lama')]) {
+    assert.equal(rencana.pengaturan.mesin_perencana, 'baru');
+    assert.equal(rencana.ringkasan.mesin_perencana, 'baru');
+    assert.ok(rencana.ringkasan.perencana_baru);
+    assert.ok(rencana.slot.every((s: any) => s.jendela_terkunci === true));
+  }
+  const reveal = tanpaPilihan.slot.find((s: any) => s.perencana_baru?.peran === 'reveal_merek');
+  assert.ok(reveal, 'slot reveal perencana baru ada');
   assert.equal(reveal.kata_kunci_status, 'terbukti');
   assert.ok(
     reveal.sumber_mulai + reveal.sumber_durasi <= 2.01,
@@ -544,8 +541,8 @@ test('G14 lokal saklar: default lama, baru tercatat pengaturan+ringkasan', () =>
   );
 });
 
-test('G14 lokal cache: versi 14, ganti saklar hash beda wajib susun ulang', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 14);
+test('G16 lokal cache: versi 16, rencana mesin lama wajib susun ulang', () => {
+  assert.equal(LOCAL_PLANNER_VERSION, 16);
   const dasar = {
     footage: [{ id: 'e_detail', sha256: 'a', bucket: 'detail' }],
     scriptText: 'Aku baru nemu solusi dari Riliza.',
@@ -553,19 +550,27 @@ test('G14 lokal cache: versi 14, ganti saklar hash beda wajib susun ulang', () =
     namaProduk: 'Celana Riliza',
     versiVisionBersama: 9,
   };
-  const hashLama = hashInputRencanaLokal({ ...dasar, mesinPerencana: 'lama' });
-  const hashBaru = hashInputRencanaLokal({ ...dasar, mesinPerencana: 'baru' });
-  assert.match(hashLama, /^g14-/);
-  assert.notEqual(hashLama, hashBaru);
-  const rencanaLama = {
+  const hashKini = hashInputRencanaLokal({ ...dasar, mesinPerencana: 'lama' });
+  assert.match(hashKini, /^g16-/);
+  assert.equal(hashKini, hashInputRencanaLokal(dasar));
+  const rencanaMesinLama = {
     ringkasan: {
       planner_local_version: 14,
       vision_local_version: LOCAL_VISION_FIELD_VERSION,
       vision_schema_version: 9,
-      planner_input_hash: hashLama,
+      planner_input_hash: 'g14-00000000-1',
       mesin_perencana: 'lama',
     },
   };
-  assert.equal(rencanaLokalPerluDibangunUlang(rencanaLama, 9, hashLama), false);
-  assert.equal(rencanaLokalPerluDibangunUlang(rencanaLama, 9, hashBaru), true);
+  assert.equal(rencanaLokalPerluDibangunUlang(rencanaMesinLama, 9, hashKini), true);
+  const rencanaKini = {
+    ringkasan: {
+      planner_local_version: 16,
+      vision_local_version: LOCAL_VISION_FIELD_VERSION,
+      vision_schema_version: 9,
+      planner_input_hash: hashKini,
+      mesin_perencana: 'baru',
+    },
+  };
+  assert.equal(rencanaLokalPerluDibangunUlang(rencanaKini, 9, hashKini), false);
 });

@@ -1,12 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { jalankanPerintah, verifikasiTigaTitikKlip } from "./ffmpeg.ts";
-import { penggantiMenurunkanKontrakUtama } from "./project.ts";
 import type { Rencana, SlotRencana, ValidasiResult } from "./types.ts";
 import {
-  antiUlangAktif,
-  bentrokDenganTerpakai,
-  type JendelaSumber,
 } from "../../shared/clipcutAntiUlangAdegan.ts";
 
 export interface PostQcSegment {
@@ -175,115 +171,6 @@ export function findAffiliateNoProductSlotIndices(slots: SlotRencana[]): {
  * Attempts a single bounded repair on slots hit by post-render freeze/black/no-product defects.
  * Only replaces with verified product-visible alternatives (never blindly shifts into unverified frames).
  */
-export function repairImpactedSlotsForPostQc(
-  rencana: Rencana,
-  impactedIndices: number[]
-): number[] {
-  const slots = rencana.slot || [];
-  if (!slots.length || !impactedIndices.length) return [];
-  const repaired: number[] = [];
-
-  for (const idx of impactedIndices) {
-    const s = slots[idx];
-    if (!s || s.terkunci) continue;
-
-    const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-    const allowAbsent = /\b(masalah|problem|pain)\b/i.test(String(s.peran_alur || ""));
-    const isDifferentAlt = (c: (typeof alts)[number]) =>
-      Number(c.video_id) !== Number(s.video_id) ||
-      Math.abs(Number(c.sumber_mulai || 0) - Number(s.sumber_mulai || 0)) >= 0.8;
-
-    // Guard anti-ulang: alternatif repair tidak boleh menimpa adegan
-    // slot lain mana pun (bukan hanya tetangga/unit sama).
-    const bebasAntiUlang = (c: (typeof alts)[number]) => {
-      if (!antiUlangAktif()) return true;
-      const terpakai = slots
-        .map((lain, j): JendelaSumber | null =>
-          j === idx
-            ? null
-            : {
-                videoId: lain.video_id,
-                kunciSumber: lain.source_sha256 || null,
-                mulai: Number(lain.sumber_mulai || 0),
-                durasi: Math.max(0.3, Number(lain.sumber_durasi || lain.durasi || 0.8)),
-                sceneKey: (lain as any).sceneKey || (typeof lain.scene_id === 'string' && lain.scene_id.startsWith('unboxing:') ? lain.scene_id : null) || ((lain as any).rangkaian_lengkap ? `unboxing:${lain.video_id}:${(lain as any).unit ?? 'full'}` : null),
-                slotIndeks: j,
-                terkunci: Boolean(lain.terkunci),
-                holdGroupId: lain.visual_hold_group_id || null,
-              }
-        )
-        .filter(Boolean) as JendelaSumber[];
-      return !bentrokDenganTerpakai(
-        {
-          videoId: c.video_id,
-          mulai: Number(c.sumber_mulai || 0),
-          durasi: Math.max(0.3, Number(c.sumber_durasi || s.durasi || 1)),
-          sceneKey: (c as any).sceneKey || (typeof (c as any).scene_id === 'string' && (c as any).scene_id.startsWith('unboxing:') ? (c as any).scene_id : null) || ((c as any).rangkaian_lengkap ? `unboxing:${c.video_id}:${(c as any).unit ?? 'full'}` : null),
-          slotIndeks: idx,
-        },
-        terpakai
-      );
-    };
-    const alt =
-      alts.find(
-        (c) =>
-          isDifferentAlt(c) &&
-          bebasAntiUlang(c) &&
-          !penggantiMenurunkanKontrakUtama(s, c) &&
-          (allowAbsent || c.has_product_visible !== false) &&
-          c.status_bukti !== "perlu_cek"
-      ) ||
-      alts.find(
-        (c) =>
-          isDifferentAlt(c) &&
-          bebasAntiUlang(c) &&
-          !penggantiMenurunkanKontrakUtama(s, c) &&
-          (allowAbsent || c.has_product_visible !== false)
-      );
-
-    if (!alt) continue;
-
-    s.video_id = Number(alt.video_id);
-    s.video_file = alt.video_file;
-    if (alt.video_path) s.video_path = alt.video_path;
-    s.sumber_mulai = Number(alt.sumber_mulai || 0);
-    s.sumber_durasi = Number(alt.sumber_durasi || s.durasi || 1);
-    if (alt.kategori_media) s.kategori_media = alt.kategori_media;
-    if (alt.jenis_bidikan) s.jenis_bidikan = alt.jenis_bidikan;
-    if (typeof alt.has_product_visible === "boolean") {
-      s.has_product_visible = alt.has_product_visible;
-    }
-    if (typeof alt.is_packaging_hero === "boolean") s.is_packaging_hero = alt.is_packaging_hero;
-    if (typeof alt.keadaan_produk === "string") s.keadaan_produk = alt.keadaan_produk;
-    if (typeof alt.merek_terbaca === "string") s.merek_terbaca = alt.merek_terbaca;
-    if (typeof alt.pengenalan_lolos === "boolean") s.pengenalan_lolos = alt.pengenalan_lolos;
-    if (typeof alt.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = alt.rangkaian_lengkap;
-    if (typeof alt.merek_status === "string") s.merek_status = alt.merek_status;
-    if (typeof alt.merek_disebut === "string") s.merek_disebut = alt.merek_disebut;
-    // Gelombang 13: status bukti kata kunci ikut alternatif repair.
-    if (alt.label_bukti_visual?.length) s.label_bukti_visual = alt.label_bukti_visual;
-    if (alt.kata_kunci_id) s.kata_kunci_id = alt.kata_kunci_id;
-    if (alt.kata_kunci_kekuatan) s.kata_kunci_kekuatan = alt.kata_kunci_kekuatan;
-    if (alt.kata_kunci_status) s.kata_kunci_status = alt.kata_kunci_status;
-    if (typeof alt.kata_kunci_tingkat === "number") s.kata_kunci_tingkat = alt.kata_kunci_tingkat;
-    if (typeof alt.kata_kunci_skor === "number") s.kata_kunci_skor = alt.kata_kunci_skor;
-    if (alt.kata_kunci_alasan) s.kata_kunci_alasan = alt.kata_kunci_alasan;
-    if (alt.kata_kunci_saran) s.kata_kunci_saran = alt.kata_kunci_saran;
-    s.unusable_fallback = false;
-    s.hold_with_prev = false;
-    s.visual_hold_group_id = null;
-    s.alasan = `Post-QC Auto-Fix: ganti ke ${alt.video_file}`;
-
-    if (idx + 1 < slots.length && slots[idx + 1].hold_with_prev) {
-      slots[idx + 1].hold_with_prev = false;
-      slots[idx + 1].visual_hold_group_id = null;
-    }
-    repaired.push(idx);
-  }
-
-  return repaired;
-}
-
 export async function inspectRenderedVideoQuality(params: {
   outputPath: string;
   rencana: Rencana;

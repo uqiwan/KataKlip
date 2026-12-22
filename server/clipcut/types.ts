@@ -83,26 +83,6 @@ export interface BgmStructureSummary {
   }>;
 }
 
-export interface DirectorCritiqueItem {
-  slot_idx: number;
-  issue: string;
-  severity: "minor" | "major";
-  verdict?: "COCOK" | "RAGU" | "SALAH";
-  match_score?: number;
-  reason?: string;
-  suggested_alt_video_id?: number;
-  suggested_alt_start?: number;
-  suggested_transition?: TransitionHint;
-}
-
-export interface DirectorCritiqueResult {
-  narrative_coherence_score: number;
-  emotional_arc_score: number;
-  audio_visual_sync_score: number;
-  summary: string;
-  adjustments: DirectorCritiqueItem[];
-}
-
 export interface GagaswaraBlueprintSegment {
   segment_index: number;
   segment_name: string;
@@ -383,8 +363,8 @@ export interface KonfigurasiData {
   director_critique_aktif?: boolean;
   temporal_video_ai?: boolean;
   bisukan_audio_footage?: boolean;
-  /** Gelombang 14: saklar perencana. Default 'lama'; 'baru' = prototipe
-   * perencana generasi baru (uji), perilaku mesin lama tidak berubah. */
+  /** Gelombang 16: perencana baru satu-satunya; selalu 'baru',
+   * nilai 'lama' dari klien/proyek lama dinormalisasi. */
   mesin_perencana?: "lama" | "baru";
 }
 

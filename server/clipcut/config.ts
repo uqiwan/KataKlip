@@ -434,7 +434,9 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     bgm_dynamic_envelope: true,
     director_critique_aktif: true,
     temporal_video_ai: true,
-    mesin_perencana: "lama",
+    // Gelombang 16: perencana baru satu-satunya; field dipertahankan
+    // sebagai catatan rencana, selalu "baru".
+    mesin_perencana: "baru",
   };
 
   if (overrides) {
@@ -539,7 +541,8 @@ export function terapkanOverride(
           cfg.motion_preset = mv;
         }
       } else if (kn === "mesin_perencana") {
-        cfg.mesin_perencana = v === "baru" ? "baru" : "lama";
+        // Klien/proyek lama yang meminta "lama" dinormalisasi ke baru.
+        cfg.mesin_perencana = "baru";
       } else if (kn === "retention_micro_cuts") {
         cfg.retention_micro_cuts = false;
       } else {

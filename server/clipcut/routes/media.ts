@@ -114,6 +114,7 @@ const skripSchema = z.object({
 const analisisSchema = z.object({
   proyek: z.string().min(1),
   ekspor_otomatis: z.boolean().optional(),
+  // Diterima demi klien lama, selalu dinormalisasi ke perencana baru.
   mesin_perencana: z.enum(["lama", "baru"]).optional(),
 });
 
@@ -930,9 +931,7 @@ export function createEditorMediaRouter(): Router {
           body.ekspor_otomatis !== undefined ? body.ekspor_otomatis : true;
         const studioCfg = getStudioSettings(appState.folderUtama);
         const cliOv: Record<string, any> = {
-          ...(body.mesin_perencana
-            ? { mesin_perencana: body.mesin_perencana }
-            : {}),
+          mesin_perencana: "baru",
           workspace_proyek: appState.folderUtama,
           render_quality_preset: studioCfg.render_quality_preset,
           jumlah_worker_render: studioCfg.jumlah_worker_render,

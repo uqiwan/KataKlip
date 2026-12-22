@@ -10,6 +10,7 @@
  */
 
 import {
+  hitungJendelaBersih,
   rencanakanBaru,
   type AdeganInventaris,
   type HasilPerencanaBaru,
@@ -224,8 +225,27 @@ export function bangunSlotMesinBaruLokal(params: {
       return tengah >= slot.mulai - 0.01 && tengah < slot.selesai + 0.01;
     });
     const adegan = slot.adeganId ? adeganById.get(slot.adeganId) : null;
-    const asal = adegan ? asalUnit.get(adegan.id) : undefined;
-    const fallbackEksplisit = !adegan || !asal;
+    // Gelombang 16A: fallback tidak pernah gambar kosong/ekor/buram
+    // (dan tidak lagi mulai dari detik 0 footage yang bisa kosong).
+    // Pendukung sah terdekat = adegan inventaris layak berkualitas
+    // tertinggi, boleh pakai ulang dan terflag, jendela bersih.
+    const adeganFallback =
+      !adegan || !asalUnit.get(adegan.id)
+        ? inventaris
+            .filter((a) => !(a.terlarang || []).length && asalUnit.has(a.id))
+            .sort(
+              (a, b) =>
+                (b.skorKualitas ?? 5) - (a.skorKualitas ?? 5) ||
+                a.mulai - b.mulai ||
+                a.id.localeCompare(b.id)
+            )[0] || null
+        : null;
+    const asal = adegan
+      ? asalUnit.get(adegan.id)
+      : adeganFallback
+        ? asalUnit.get(adeganFallback.id)
+        : undefined;
+    const fallbackEksplisit = !adegan || !asalUnit.get(adegan.id);
     const srcFallback = videoSumber[0];
     const src = asal
       ? videoSumber.find((v) => v.id === asal.videoId) || srcFallback
@@ -233,11 +253,27 @@ export function bangunSlotMesinBaruLokal(params: {
     const entry = asal?.entry || entryByVideoId.get(src?.id) || sourceEntries[0];
     const ev = asal?.ev || null;
     const durasiSlot = Math.max(0.25, slot.selesai - slot.mulai);
+    const jendelaFallback = adeganFallback
+      ? hitungJendelaBersih({
+          adegan: adeganFallback,
+          inventaris,
+          panjang: Math.min(
+            durasiSlot,
+            adeganFallback.selesai - adeganFallback.mulai
+          ),
+          mulaiDiinginkan: adeganFallback.mulai,
+        })
+      : null;
     const sumberMulai = fallbackEksplisit
-      ? 0
+      ? Number((jendelaFallback?.mulai ?? 0).toFixed(6))
       : Number((slot.jendelaMulai ?? adegan!.mulai).toFixed(6));
     const sumberDurasi = fallbackEksplisit
-      ? Math.min(durasiSlot, Math.max(0.25, Number(src?.durasi || durasiSlot)))
+      ? jendelaFallback
+        ? Math.max(
+            0.25,
+            Number((jendelaFallback.selesai - jendelaFallback.mulai).toFixed(6))
+          )
+        : Math.min(durasiSlot, Math.max(0.25, Number(src?.durasi || durasiSlot)))
       : Math.max(
           0.25,
           Number(((slot.jendelaSelesai ?? sumberMulai + durasiSlot) - sumberMulai).toFixed(6))
@@ -271,13 +307,29 @@ export function bangunSlotMesinBaruLokal(params: {
       kategori_media: src?.role || induk?.kategori_media,
       jenis_bidikan: ev?.shot_type || entry?.shot_type || induk?.jenis_bidikan || null,
       event_label: ev?.event_label || entry?.visual_summary || undefined,
-      unit: adegan?.id ?? null,
-      event_mulai: adegan ? adegan.mulai : null,
-      event_akhir: adegan ? adegan.selesai : null,
+      unit: (adegan || adeganFallback)?.id ?? null,
+      event_mulai: (adegan || adeganFallback)?.mulai ?? null,
+      event_akhir: (adegan || adeganFallback)?.selesai ?? null,
       visual_hold_group_id: null,
       hold_with_prev: false,
-      alasan: `Mesin baru (${slot.peran}): ${adegan?.deskripsi || ev?.event_label || entry?.filename || 'klip cadangan terflag'}`,
-      label_bukti_visual: adegan ? [...adegan.labelBukti] : [],
+      alasan: `Mesin baru (${slot.peran}): ${(adegan || adeganFallback)?.deskripsi || ev?.event_label || entry?.filename || 'klip cadangan terflag'}`,
+      label_bukti_visual: adegan
+        ? [...adegan.labelBukti]
+        : adeganFallback
+          ? [...adeganFallback.labelBukti]
+          : [],
+      // Metadata adegan terpilih (bukan warisan slot templat) agar
+      // QC/banner membaca keadaan yang benar-benar tampil.
+      keadaan_produk:
+        (adegan || adeganFallback)?.keadaanProduk ||
+        ev?.keadaan_produk ||
+        entry?.keadaan_produk ||
+        undefined,
+      merek_terbaca:
+        (adegan || adeganFallback)?.merekTerbaca ||
+        ev?.merek_terbaca ||
+        entry?.merek_terbaca ||
+        undefined,
       kata_kunci: slot.kataKunci.map((k) => ({
         id: k.id,
         label: k.label,
@@ -324,6 +376,16 @@ export function bangunSlotMesinBaruLokal(params: {
           : slot.peran === 'reveal_lanjutan'
             ? 'pengenalan_lanjutan'
             : 'bukan_pengenalan',
+      // Metadata pengenalan reveal (selaras adapter server) agar QC
+      // dan ranking kandidat swap membaca status yang sama.
+      ...(slot.peran === 'reveal_merek'
+        ? {
+            slot_pengenalan_produk: true,
+            merek_disebut: merek || undefined,
+            merek_status: utama?.status === 'terbukti' ? 'cocok' : 'tidak_terbaca',
+            pengenalan_lolos: utama?.status === 'terbukti',
+          }
+        : { slot_pengenalan_produk: false }),
       jendela_terkunci: true,
       mesin_perencana: 'baru',
       perencana_baru: {

@@ -17,7 +17,6 @@ import {
 } from "./narration.ts";
 import { buatCtaText } from "./overlay.ts";
 import {
-  pilihKlipGlobalOptimal,
   scoreEmotionMoodMatch,
   skorUnitDasar,
 } from "./pipeline.ts";
@@ -230,110 +229,6 @@ test("skorUnitDasar aligns visual apex_peak_t to vocal_stress_time and scores em
   assert.ok(scored.apex_sync_offset_ms != null && Math.abs(scored.apex_sync_offset_ms) <= 120, `Expected tight apex sync offset <= 120ms, got ${scored.apex_sync_offset_ms}`);
 });
 
-test("pilihKlipGlobalOptimal penalizes jarring exposure jumps and opposing camera motion directions", () => {
-  const cfg = buatKonfigurasiDefault();
-  const slots = [
-    {
-      mulai: 0,
-      akhir: 1.8,
-      teks_asli: "Pagi yang cerah mulai bergerak.",
-      peran_alur: "Hook",
-      fase_pacing: "opening",
-      arahan_visual: "Kamera bergerak halus",
-      label_bukti: [],
-      emotion_tone: "hangat",
-    },
-    {
-      mulai: 1.8,
-      akhir: 3.8,
-      teks_asli: "Suasana tetap menyambung tenang.",
-      peran_alur: "Solusi",
-      fase_pacing: "body",
-      arahan_visual: "Lanjutkan alur gerakan yang sama",
-      label_bukti: [],
-      emotion_tone: "hangat",
-    },
-  ];
-
-  // Unit 0: bright warm pan_right
-  // Unit 1: dark cold pan_left (slightly higher raw vision_score, but jarring jump in luma + warmth + opposing pan!)
-  // Unit 2: bright warm pan_right (coherent continuation!)
-  const units: VisualUnitAnalysis[] = [
-    {
-      unit: 0,
-      video: 0,
-      a: 0,
-      b: 3.0,
-      durasi: 3.0,
-      gerak: 0.65,
-      gerak_awal: 0.66,
-      kecemerlangan: 0.72,
-      kontras_ketajaman: 0.7,
-      focus_x: 0.5,
-      focus_y: 0.5,
-      jenis_bidikan: "action",
-      luma_avg: 0.74,
-      warmth_score: 0.08,
-      motion_direction: "right",
-      emotion_mood: "hangat",
-      vision_score: 90,
-      visual_summary: "pagi cerah bergerak",
-      visual_tags: ["pagi", "cerah", "bergerak"],
-    },
-    {
-      unit: 1,
-      video: 1,
-      a: 0,
-      b: 3.0,
-      durasi: 3.0,
-      gerak: 0.62,
-      gerak_awal: 0.6,
-      kecemerlangan: 0.25,
-      kontras_ketajaman: 0.72,
-      focus_x: 0.5,
-      focus_y: 0.5,
-      jenis_bidikan: "medium",
-      luma_avg: 0.22,
-      warmth_score: -0.09,
-      motion_direction: "left",
-      emotion_mood: "hangat",
-      vision_score: 84,
-      visual_summary: "suasana menyambung tenang",
-      visual_tags: ["suasana", "menyambung", "tenang"],
-    },
-    {
-      unit: 2,
-      video: 2,
-      a: 0,
-      b: 3.0,
-      durasi: 3.0,
-      gerak: 0.6,
-      gerak_awal: 0.6,
-      kecemerlangan: 0.7,
-      kontras_ketajaman: 0.7,
-      focus_x: 0.5,
-      focus_y: 0.5,
-      jenis_bidikan: "medium",
-      luma_avg: 0.71,
-      warmth_score: 0.07,
-      motion_direction: "right",
-      emotion_mood: "hangat",
-      vision_score: 82,
-      visual_summary: "suasana menyambung tenang",
-      visual_tags: ["suasana", "menyambung", "tenang"],
-    },
-  ];
-
-  const { chosenPerSlot } = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits: units,
-    durasiVideo: [4, 4, 4],
-    cfg,
-  });
-
-  assert.equal(chosenPerSlot[0].video, 0);
-  assert.equal(chosenPerSlot[1].video, 2, "Beam search must avoid jarring exposure/warmth/direction jump on video 1");
-});
 
 test("bangunKurvaEnvelopeBgm, bangunJadwalAudioJL, and validasiSinkronDanAlur build dynamic audio choreography and storytelling_audit", () => {
   const cfg = buatKonfigurasiDefault();
@@ -513,59 +408,4 @@ test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing and backfill exte
   assert.equal(rencana.slot[0].boomerang, true);
 });
 
-test("Gelombang 4: slot Detail hanya dari footage dekat, slot lain hanya dari jauh", () => {
-  const cfg = buatKonfigurasiDefault();
-  const slots = Array.from({ length: 6 }, (_, i) => ({
-    mulai: i * 2,
-    akhir: (i + 1) * 2,
-    teks_asli:
-      i === 2 || i === 3
-        ? "Lihat detail jahitan dan tekstur bahannya dari dekat"
-        : `Narasi produk bagian ${i + 1}`,
-    peran_alur: i === 0 ? "Hook" : i === 5 ? "CTA" : i === 2 || i === 3 ? "Detail" : "Solusi",
-    affiliate_pillar: i === 2 || i === 3 ? "penjelasan_produk" : undefined,
-    fase_pacing: (i === 0 ? "opening" : i === 5 ? "closing" : "body") as "opening" | "body" | "closing",
-    label_bukti: [],
-  }));
-
-  const units: VisualUnitAnalysis[] = [
-    { video: 0, a: 0.8, b: 3.2, jenis_bidikan: "wide", vision_score: 79, visual_summary: "orang memakai produk di tangan", content_category: "demo_pemakaian" },
-    { video: 0, a: 4.0, b: 6.5, jenis_bidikan: "medium", vision_score: 80, visual_summary: "demonstrasi cara pakai produk", content_category: "demo_pemakaian" },
-    { video: 0, a: 7.5, b: 9.9, jenis_bidikan: "action", vision_score: 78, visual_summary: "uji coba hasil pemakaian", content_category: "demo_pemakaian" },
-    { video: 1, a: 0.5, b: 2.9, jenis_bidikan: "close-up", vision_score: 88, visual_summary: "close up kemasan botol produk", content_category: "detail_produk" },
-    { video: 1, a: 3.5, b: 6.0, jenis_bidikan: "close-up", vision_score: 87, visual_summary: "detail tekstur serum", content_category: "detail_produk" },
-    { video: 1, a: 6.5, b: 8.9, jenis_bidikan: "close-up", vision_score: 86, visual_summary: "detail label komposisi", content_category: "detail_produk" },
-  ].map((u, idx) => ({
-    unit: idx,
-    video: u.video,
-    a: u.a,
-    b: u.b,
-    durasi: Number((u.b - u.a).toFixed(2)),
-    gerak: 0.65,
-    gerak_awal: 0.65,
-    kecemerlangan: 0.72,
-    kontras_ketajaman: 0.78,
-    focus_x: 0.5,
-    focus_y: 0.5,
-    jenis_bidikan: u.jenis_bidikan,
-    visual_summary: u.visual_summary,
-    visual_tags: [u.content_category, "produk"],
-    vision_score: u.vision_score,
-  }));
-
-  const { chosenPerSlot } = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits: units,
-    durasiVideo: [12, 12],
-    cfg,
-    videoRoles: ["demo", "detail"],
-  });
-  // Slot Detail (indeks 2,3) wajib dari footage dekat (video 1);
-  // slot lain wajib dari footage jauh/model (video 0). Tidak ada kuota campur.
-  assert.equal(chosenPerSlot[2].video, 1, "slot Detail harus dari footage dekat");
-  assert.equal(chosenPerSlot[3].video, 1, "slot Detail harus dari footage dekat");
-  for (const i of [0, 1, 4, 5]) {
-    assert.equal(chosenPerSlot[i].video, 0, `slot ${i} harus dari footage jauh`);
-  }
-});
 

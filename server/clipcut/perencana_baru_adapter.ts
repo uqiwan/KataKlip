@@ -13,6 +13,7 @@
  */
 
 import {
+  hitungJendelaBersih,
   rencanakanBaru,
   type AdeganInventaris,
   type HasilPerencanaBaru,
@@ -334,14 +335,33 @@ export function rencanakanBaruServer(params: {
       ? unitById.get(Number(String(adegan.id).replace(/^u/, "")))
       : undefined;
     const fallbackEksplisit = !adegan || !unit;
+    // Gelombang 16A: fallback tidak pernah gambar kosong/ekor/buram.
+    // Pendukung sah terdekat = adegan inventaris layak berkualitas
+    // tertinggi (boleh pakai ulang, terflag), jendelanya bersih dari
+    // segmen terlarang. Hanya bila seluruh footage terlarang barulah
+    // unit mentah terbaik dipakai, tetap terflag jujur.
+    let adeganFallback: AdeganInventaris | null = null;
     if (fallbackEksplisit) {
       unusableFallbackSlots.push(i);
       footageShortageReuse = true;
-      unit =
-        [...analyzedUnits]
-          .filter((u) => !u.is_unusable)
-          .sort((a, b) => (b.vision_score ?? 0) - (a.vision_score ?? 0))[0] ||
-        analyzedUnits[0];
+      adeganFallback =
+        inventaris
+          .filter((a) => !(a.terlarang || []).length)
+          .sort(
+            (a, b) =>
+              (b.skorKualitas ?? 5) - (a.skorKualitas ?? 5) ||
+              a.mulai - b.mulai ||
+              a.id.localeCompare(b.id)
+          )
+          .find((a) =>
+            unitById.has(Number(String(a.id).replace(/^u/, "")))
+          ) || null;
+      unit = adeganFallback
+        ? unitById.get(Number(String(adeganFallback.id).replace(/^u/, "")))
+        : [...analyzedUnits]
+            .filter((u) => !u.is_unusable)
+            .sort((a, b) => (b.vision_score ?? 0) - (a.vision_score ?? 0))[0] ||
+          analyzedUnits[0];
     }
     if (!unit) {
       throw new Error("Mesin baru: tidak ada unit footage untuk dirender.");
@@ -364,11 +384,26 @@ export function rencanakanBaruServer(params: {
     });
 
     const durasiSlot = Math.max(0.25, slot.selesai - slot.mulai);
+    const jendelaFallback = adeganFallback
+      ? hitungJendelaBersih({
+          adegan: adeganFallback,
+          inventaris,
+          panjang: Math.min(
+            durasiSlot,
+            adeganFallback.selesai - adeganFallback.mulai
+          ),
+          mulaiDiinginkan: adeganFallback.mulai,
+        })
+      : null;
     const mulaiJendela = fallbackEksplisit
-      ? Number(dasar.mulai || unit.a)
+      ? jendelaFallback
+        ? jendelaFallback.mulai
+        : Number(dasar.mulai || unit.a)
       : Number(slot.jendelaMulai ?? adegan!.mulai);
     const panjangJendela = fallbackEksplisit
-      ? Math.max(0.25, Number(dasar.panjang || durasiSlot))
+      ? jendelaFallback
+        ? Math.max(0.25, jendelaFallback.selesai - jendelaFallback.mulai)
+        : Math.max(0.25, Number(dasar.panjang || durasiSlot))
       : Math.max(0.25, Number((slot.jendelaSelesai ?? mulaiJendela + durasiSlot) - mulaiJendela));
     const faktor = Number(
       Math.min(slowmoCap, Math.max(1.0, durasiSlot / panjangJendela)).toFixed(6)
@@ -392,8 +427,12 @@ export function rencanakanBaruServer(params: {
       jendela_terkunci: true,
       mesin_perencana: "baru",
       boomerang: pendek || undefined,
-      alasan: `Mesin baru (${slot.peran}): ${adegan?.deskripsi || unit.event_label || unit.visual_summary || `unit ${unit.unit}`}`,
-      label_bukti_visual: adegan ? [...adegan.labelBukti] : dasar.label_bukti_visual,
+      alasan: `Mesin baru (${slot.peran}): ${(adegan || adeganFallback)?.deskripsi || unit.event_label || unit.visual_summary || `unit ${unit.unit}`}`,
+      label_bukti_visual: adegan
+        ? [...adegan.labelBukti]
+        : adeganFallback
+          ? [...adeganFallback.labelBukti]
+          : dasar.label_bukti_visual,
       kata_kunci_id: utamaProto?.id ?? null,
       kata_kunci_kekuatan: utamaProto?.kekuatan ?? null,
       kata_kunci_status: utamaProto?.status ?? null,

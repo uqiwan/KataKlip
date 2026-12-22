@@ -32,14 +32,8 @@ import {
 } from "../../shared/clipcutEditorialBrain.ts";
 import { planShotReframe } from "../../shared/clipcutCaptionReframe.ts";
 import {
-  antiUlangAktif,
   auditJendelaFinal,
-  bentrokDenganTerpakai,
-  cariJendelaBebas,
   hitungFlagPakaiUlang,
-  pesanKekuranganAdeganUnik,
-  tegakkanAntiUlang,
-  type JendelaSumber,
 } from "../../shared/clipcutAntiUlangAdegan.ts";
 import {
   assignCameraMotionToSlots,
@@ -82,15 +76,12 @@ import {
   hitungRencanaOverlay,
 } from "./overlay.ts";
 import {
-  geserJendelaMenurunkanRevealUtama,
   muatRencana,
   pathOutputProyek,
-  penggantiMenurunkanKontrakUtama,
   simpanRencana,
 } from "./project.ts";
 import {
   inspectRenderedVideoQuality,
-  repairImpactedSlotsForPostQc,
 } from "./post_render_qc.ts";
 import type {
   CameraMotionType,
@@ -122,7 +113,6 @@ import type {
   SubjectBox,
   TransisiGaya,
   ValidasiResult,
-  VideoSumber,
 } from "./types.ts";
 
 function normalizeTransisiGaya(raw?: string | null): TransisiGaya {
@@ -343,11 +333,8 @@ function hitungOverlapInterval(a1: number, d1: number, a2: number, d2: number): 
 }
 
 /**
- * Pass Auto-Repair pra-simpan (aman untuk slot terkunci):
- * 1) Menormalkan rentang sumber [sumber_mulai, sumber_durasi] agar tidak melampaui durasi video asli.
- * 2) Memutus overlap segmen video yang sama (>0,12s) dengan alternatif terkurasi bebas; tanpa geser buta.
- * 3) Mencegah transisi beruntun dengan video_id & jenis_bidikan identik.
- * 4) Meningkatkan slot dengan bukti visual lemah ("perlu_cek") bila kandidat alternatif jauh lebih relevan.
+ * Audit QC pra-simpan: flag pakai-ulang/kekurangan adegan unik tanpa
+ * mengganti atau menggeser pilihan perencana (Gelombang 16).
  */
 export function perbaikiRencanaOtomatisQC(
   rencana: Rencana,
@@ -355,13 +342,10 @@ export function perbaikiRencanaOtomatisQC(
 ): string[] {
   const slots = rencana.slot || [];
   if (!slots.length) return [];
-  // Gelombang 14: rencana mesin baru hanya diaudit, tidak dimutasi.
-  // Keputusan prototipe adalah satu-satunya keputusan; bentrok
-  // anti-ulang menjadi flag jujur, bukan penggantian/geser diam-diam.
-  if (
-    rencana.pengaturan?.mesin_perencana === "baru" ||
-    (rencana.ringkasan as any)?.mesin_perencana === "baru"
-  ) {
+  // Gelombang 16: rencana hanya diaudit, tidak dimutasi. Keputusan
+  // perencana adalah satu-satunya keputusan; bentrok anti-ulang
+  // menjadi flag jujur, bukan penggantian/geser diam-diam.
+  void cfgOverride;
     const jendela = slots.map((sl, idx) => ({
       videoId: sl.video_id,
       kunciSumber: (sl as any)?.source_sha256 || null,
@@ -385,9 +369,9 @@ export function perbaikiRencanaOtomatisQC(
         sl.footage_kurang = true;
         sl.missing_reason =
           sl.missing_reason ||
-          "Mesin baru: adegan yang sama masih dipakai di bagian lain (audit, tidak diganti otomatis).";
+          "Adegan yang sama masih dipakai di bagian lain (audit, tidak diganti otomatis).";
         logAudit.push(
-          `Audit mesin baru: adegan #${flag.slotIndeks + 1} berulang dengan slot ${flag.berulangDengan.map((x) => x + 1).join(", ")}; tidak diganti otomatis.`
+          `Audit perencana: adegan #${flag.slotIndeks + 1} berulang dengan slot ${flag.berulangDengan.map((x) => x + 1).join(", ")}; tidak diganti otomatis.`
         );
       }
     }
@@ -409,430 +393,6 @@ export function perbaikiRencanaOtomatisQC(
     };
     return logAudit;
   }
-  const cfgAktif = cfgDariRencana(rencana, cfgOverride);
-  const videoList = rencana.video_sumber || [];
-  const videoMap = new Map<number, VideoSumber>(
-    videoList.map((v) => [Number(v.id), v] as const)
-  );
-  const logPerbaikan: string[] = [];
-  let perluRehitung = false;
-
-  const jendelaSlot = (idx: number, vidId?: number, mulai?: number, dur?: number): JendelaSumber => {
-    const sl = slots[idx];
-    return {
-      videoId: vidId ?? sl?.video_id,
-      kunciSumber: (sl as any)?.source_sha256 || null,
-      mulai: mulai ?? Number(sl?.sumber_mulai || 0),
-      durasi: dur ?? Math.max(0.3, Number(sl?.sumber_durasi || sl?.durasi || 0.8)),
-      unitId: sl?.unit ?? null,
-      sceneKey: (sl as any)?.sceneKey || (typeof sl?.scene_id === 'string' && sl.scene_id.startsWith('unboxing:') ? sl.scene_id : null) || ((sl as any)?.rangkaian_lengkap ? `unboxing:${sl.video_id}:${sl.unit ?? 'full'}` : null),
-      slotIndeks: idx,
-      terkunci: Boolean(sl?.terkunci),
-      holdGroupId: sl?.visual_hold_group_id || null,
-    };
-  };
-  const cekBentrokTimeline = (
-    skipIdx: number,
-    vidId: number,
-    srcMulai: number,
-    srcDur: number
-  ): boolean => {
-    if (!antiUlangAktif()) {
-      const buf = 0.5;
-      for (let k = 0; k < slots.length; k++) {
-        if (k === skipIdx || Number(slots[k].video_id) !== Number(vidId)) continue;
-        const ov = hitungOverlapInterval(srcMulai - buf, Math.max(0.3, srcDur) + buf * 2,
-          Number(slots[k].sumber_mulai || 0),
-          Math.max(0.3, Number(slots[k].sumber_durasi || slots[k].durasi || 0.8)));
-        if (ov > 0.01) return true;
-      }
-      return false;
-    }
-    const terpakai = slots.map((_, k) => (k === skipIdx ? null : jendelaSlot(k))).filter(Boolean) as JendelaSumber[];
-    return Boolean(bentrokDenganTerpakai(jendelaSlot(skipIdx, vidId, srcMulai, srcDur), terpakai));
-  };
-
-  const terapkanKandidat = (
-    targetIdx: number,
-    cand: KandidatAlternatif,
-    alasanPrefix: string
-  ) => {
-    const s = slots[targetIdx];
-    const vidInfo = videoMap.get(Number(cand.video_id));
-    const durVid = Number(vidInfo?.durasi || 999);
-    const mulaiAman = Math.max(
-      0,
-      Math.min(Number(cand.sumber_mulai || 0), Math.max(0, durVid - 0.35))
-    );
-    const durAman = Math.max(
-      0.3,
-      Math.min(
-        Number(cand.sumber_durasi || s.durasi || 1.0),
-        Math.max(0.3, durVid - mulaiAman)
-      )
-    );
-    s.video_id = Number(cand.video_id);
-    s.video_file = cand.video_file;
-    s.video_path = cand.video_path;
-    if (cand.kategori_media) s.kategori_media = cand.kategori_media;
-    s.sumber_mulai = Number(mulaiAman.toFixed(6));
-    s.sumber_durasi = Number(durAman.toFixed(6));
-    s.faktor_slowmo = Number(
-      Math.min(cfgAktif.slowmo_maks, Math.max(1.0, Number(s.durasi) / Math.max(0.1, durAman))).toFixed(6)
-    );
-    if (cand.jenis_bidikan) s.jenis_bidikan = cand.jenis_bidikan;
-    if (cand.focus_x != null) s.focus_x = cand.focus_x;
-    if (cand.focus_y != null) s.focus_y = cand.focus_y;
-    if (cand.kecemerlangan != null) s.kecemerlangan = cand.kecemerlangan;
-    if (typeof cand.skor_bukti_klaim === "number") s.skor_bukti_klaim = cand.skor_bukti_klaim;
-    if (cand.status_bukti) s.status_bukti = cand.status_bukti;
-    if (cand.event_label) s.event_label = cand.event_label;
-    if (Array.isArray(cand.visible_text_ocr)) s.visible_text_ocr = cand.visible_text_ocr;
-    if (typeof cand.brand_visibility_score === "number") {
-      s.brand_visibility_score = cand.brand_visibility_score;
-    }
-    if (typeof cand.is_packaging_hero === "boolean") s.is_packaging_hero = cand.is_packaging_hero;
-    // Status pengenalan ikut kandidat pengganti (Gelombang 11).
-    if (typeof cand.keadaan_produk === "string") s.keadaan_produk = cand.keadaan_produk;
-    if (typeof cand.merek_terbaca === "string") s.merek_terbaca = cand.merek_terbaca;
-    if (typeof cand.pengenalan_lolos === "boolean") s.pengenalan_lolos = cand.pengenalan_lolos;
-    if (typeof cand.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = cand.rangkaian_lengkap;
-    if (typeof cand.merek_status === "string") s.merek_status = cand.merek_status;
-    if (typeof cand.merek_disebut === "string") s.merek_disebut = cand.merek_disebut;
-    // Gelombang 12: bukti/tier kandidat pengganti ikut slot, termasuk
-    // false eksplisit, agar guard berikutnya menilai tier yang benar.
-    if (typeof cand.pengenalan_tier === "number") s.pengenalan_tier = cand.pengenalan_tier;
-    if (cand.unboxing_stage) s.unboxing_stage = cand.unboxing_stage;
-    if (typeof cand.is_unboxing_reveal === "boolean") s.is_unboxing_reveal = cand.is_unboxing_reveal;
-    if (typeof cand.is_product_in_use === "boolean") s.is_product_in_use = cand.is_product_in_use;
-    if (cand.visible_objects?.length) s.visible_objects = cand.visible_objects;
-    if (cand.visible_parts?.length) s.visible_parts = cand.visible_parts;
-    if (cand.visible_actions?.length) s.visible_actions = cand.visible_actions;
-    if (cand.visual_tags?.length) s.visual_tags = cand.visual_tags;
-    if (cand.fit_roles?.length) s.fit_roles = cand.fit_roles;
-    if (cand.kategori_produk) s.kategori_produk = cand.kategori_produk;
-    if (typeof cand.jendela_awal_terbungkus === "boolean") {
-      s.jendela_awal_terbungkus = cand.jendela_awal_terbungkus;
-    }
-    if (typeof cand.awal_terbungkus === "number") s.awal_terbungkus = cand.awal_terbungkus;
-    // Gelombang 13: status bukti kata kunci ikut kandidat pengganti.
-    if (cand.label_bukti_visual?.length) s.label_bukti_visual = cand.label_bukti_visual;
-    if (cand.kata_kunci_id) s.kata_kunci_id = cand.kata_kunci_id;
-    if (cand.kata_kunci_kekuatan) s.kata_kunci_kekuatan = cand.kata_kunci_kekuatan;
-    if (cand.kata_kunci_status) s.kata_kunci_status = cand.kata_kunci_status;
-    if (typeof cand.kata_kunci_tingkat === "number") s.kata_kunci_tingkat = cand.kata_kunci_tingkat;
-    if (typeof cand.kata_kunci_skor === "number") s.kata_kunci_skor = cand.kata_kunci_skor;
-    if (cand.kata_kunci_alasan) s.kata_kunci_alasan = cand.kata_kunci_alasan;
-    if (cand.kata_kunci_saran) s.kata_kunci_saran = cand.kata_kunci_saran;
-    if (cand.scene_class) s.scene_class = cand.scene_class;
-    if (cand.brand_focus_box !== undefined) {
-      s.brand_focus_box = cand.brand_focus_box;
-      if (cand.brand_focus_box) s.roi_box = cand.brand_focus_box;
-    }
-    s.frame_tengah = Math.round(
-      (mulaiAman + durAman * 0.5) / Math.max(0.1, cfgAktif.step_sampel)
-    );
-    s.alasan = `${alasanPrefix}: ${cand.alasan || cand.video_file}`;
-    perluRehitung = true;
-  };
-
-  // 1. Normalisasi rentang video sumber & anti-freeze ("Never Starve a Slot" maks 1.35x slowmo)
-  const slowmoMaksQC = Math.min(1.35, Math.max(1.0, Number(cfgAktif.slowmo_maks || 1.35)));
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (s.terkunci) continue;
-    const vidInfo = videoMap.get(Number(s.video_id));
-    if (!vidInfo) continue;
-    const durVid = Math.max(0.35, Number(vidInfo.durasi || 0));
-    const curStart = Number(s.sumber_mulai || 0);
-    const curDur = Number(s.sumber_durasi || s.durasi || 0.8);
-    if (curStart < 0 || curStart > durVid - 0.3 || curStart + curDur > durVid + 0.05) {
-      const startOk = Math.max(0, Math.min(curStart, Math.max(0, durVid - 0.35)));
-      const durOk = Math.max(0.3, Math.min(curDur, Math.max(0.3, durVid - startOk)));
-      s.sumber_mulai = Number(startOk.toFixed(6));
-      s.sumber_durasi = Number(durOk.toFixed(6));
-      s.faktor_slowmo = Number(
-        Math.min(slowmoMaksQC, Math.max(1.0, Number(s.durasi) / Math.max(0.1, durOk))).toFixed(6)
-      );
-      s.frame_tengah = Math.round(
-        (startOk + durOk * 0.5) / Math.max(0.1, cfgAktif.step_sampel)
-      );
-      logPerbaikan.push(`Adegan #${i + 1} dirapikan ke dalam batas durasi video ${s.video_file}.`);
-      perluRehitung = true;
-    }
-
-    const slotDur = Math.max(0.3, Number(s.durasi || 1.0));
-    const minSrcNeeded = slotDur / slowmoMaksQC;
-    const activeStart = Math.max(0, Number(s.sumber_mulai || 0));
-    const activeSpan = Math.max(0.3, Number(s.sumber_durasi || slotDur));
-    if (!s.boomerang && !s.hold_with_prev && activeSpan < minSrcNeeded - 0.04 && durVid < 990) {
-      if (durVid - activeStart >= minSrcNeeded) {
-        const expanded = Math.min(slotDur, durVid - activeStart);
-        if (cekBentrokTimeline(i, s.video_id, activeStart, expanded)) {
-          // Perpanjang anti-freeze tidak boleh menimpa slot lain.
-        } else {
-        s.sumber_durasi = Number(expanded.toFixed(6));
-        s.faktor_slowmo = Number(Math.min(slowmoMaksQC, Math.max(1.0, slotDur / expanded)).toFixed(6));
-        logPerbaikan.push(`Adegan #${i + 1} diperpanjang rentang sumbernya agar bebas freeze.`);
-        perluRehitung = true;
-        }
-      } else if (durVid >= minSrcNeeded) {
-        const expanded0 = Math.min(slotDur, minSrcNeeded);
-        const bebas = antiUlangAktif()
-          ? cariJendelaBebas({
-              videoId: s.video_id,
-              rentangEvent: { mulai: 0, akhir: durVid },
-              durasi: expanded0,
-              terpakai: slots.map((_, k) => (k === i ? null : jendelaSlot(k))).filter(Boolean) as JendelaSumber[],
-              mulaiDiinginkan: Math.max(0, durVid - minSrcNeeded),
-              slotIndeks: i,
-            })
-          : { mulai: Math.max(0, durVid - minSrcNeeded), durasi: expanded0 };
-        const shiftedStart = bebas ? bebas.mulai : activeStart;
-        // Gelombang 12: anti-freeze tidak menggeser slot utama tier 3
-        // (kemasan utuh bermerek) ke ekor; pertahankan awal kemasan
-        // dan boomerang.
-        if (geserJendelaMenurunkanRevealUtama(s, shiftedStart)) {
-          s.boomerang = true;
-          logPerbaikan.push(
-            `Adegan #${i + 1} kemasan utuh bermerek dipertahankan di awal kemasan; anti-freeze memakai boomerang, bukan geser ke ekor.`
-          );
-          perluRehitung = true;
-        } else {
-        const expanded = Math.min(slotDur, durVid - shiftedStart);
-        if (!bebas) {
-          s.boomerang = true;
-          logPerbaikan.push(`Adegan #${i + 1} tidak punya offset bebas anti-freeze; ditandai kekurangan adegan unik.`);
-        }
-        s.sumber_mulai = Number(shiftedStart.toFixed(6));
-        s.sumber_durasi = Number(expanded.toFixed(6));
-        s.faktor_slowmo = Number(Math.min(slowmoMaksQC, Math.max(1.0, slotDur / expanded)).toFixed(6));
-        logPerbaikan.push(`Adegan #${i + 1} digeser awal sumbernya agar klip tidak berhenti di ujung.`);
-        perluRehitung = true;
-        }
-      } else {
-        // Bukan sumber_mulai=0 buta: cari offset bebas, atau tetap +
-        // boomerang + flag kekurangan.
-        const bebas = antiUlangAktif()
-          ? cariJendelaBebas({
-              videoId: s.video_id,
-              rentangEvent: { mulai: 0, akhir: durVid },
-              durasi: Math.max(0.3, Math.min(durVid, slotDur)),
-              terpakai: slots.map((_, k) => (k === i ? null : jendelaSlot(k))).filter(Boolean) as JendelaSumber[],
-              mulaiDiinginkan: activeStart,
-              slotIndeks: i,
-            })
-          : null;
-        if (bebas && !geserJendelaMenurunkanRevealUtama(s, bebas.mulai)) {
-          s.sumber_mulai = Number(bebas.mulai.toFixed(6));
-        }
-        s.sumber_durasi = Number(Math.max(0.3, Math.min(durVid, durVid - Number(s.sumber_mulai || 0))).toFixed(6));
-        s.boomerang = true;
-        logPerbaikan.push(`Adegan #${i + 1} memakai boomerang mulus karena klip mentah (${durVid.toFixed(1)}s) lebih pendek dari durasi adegan.`);
-        perluRehitung = true;
-      }
-    }
-  }
-
-  // 2. Gerbang anti-ulang: ganti slot bentrok dengan kandidat
-  // alternatif bebas terbaik semantik; geser hanya rentang event
-  // layak (tidak diketahui di sini -> tidak ada geser buta).
-  if (antiUlangAktif()) {
-    const hasil = tegakkanAntiUlang(
-      slots.map((sl, idx) => ({
-        indeks: idx,
-        jendela: jendelaSlot(idx),
-        terkunci: Boolean(sl.terkunci),
-        krusial:
-          idx === 0 ||
-          (sl as any).pengenalan_peran === "pengenalan_utama" ||
-          sl.anchor_type === "DETAIL_PRODUK" ||
-          sl.anchor_type === "CTA",
-        alternatif: (Array.isArray(sl.kandidat_alternatif) ? sl.kandidat_alternatif : [])
-          // Full-bermerek slot utama tidak turun ke lolos lemah.
-          .filter((cand) => !penggantiMenurunkanKontrakUtama(sl, cand))
-          .map(
-          (cand) => ({
-            jendela: {
-              videoId: cand.video_id,
-              mulai: Number(cand.sumber_mulai || 0),
-              durasi: Math.max(0.3, Number(cand.sumber_durasi || sl.durasi || 0.8)),
-              slotIndeks: idx,
-              sceneKey: (cand as any).sceneKey || (typeof (cand as any).scene_id === 'string' && (cand as any).scene_id.startsWith('unboxing:') ? (cand as any).scene_id : null) || (((cand as any).rangkaian_lengkap || (cand as any).jendela_awal_terbungkus) ? `unboxing:${cand.video_id}:${(cand as any).unit ?? 'full'}` : null),
-            } as JendelaSumber,
-            skor: Number(cand.skor_bukti_klaim ?? 50),
-            data: cand,
-          })
-        ),
-        rentangEvent: null,
-      })),
-      { aktif: true }
-    );
-    for (const [idx, pengganti] of hasil.diganti) {
-      terapkanKandidat(idx, pengganti.data as KandidatAlternatif, "Auto-QC Anti-Ulang");
-      logPerbaikan.push(
-        `Anti-duplikat: adegan #${idx + 1} dipindah ke ${(pengganti.data as KandidatAlternatif).video_file} agar tidak memakai adegan yang sama.`
-      );
-    }
-    for (const flag of hasil.flagPakaiUlang) {
-      const sl = slots[flag.slotIndeks];
-      if (!sl) continue;
-      sl.pakai_ulang_slot = flag.pakaiUlang;
-      if (flag.berulangDengan.length) sl.adegan_berulang_dengan = flag.berulangDengan;
-      if (flag.pakaiUlang) {
-        sl.footage_kurang = true;
-        sl.missing_reason =
-          sl.missing_reason || pesanKekuranganAdeganUnik(hasil.kekurangan) || undefined;
-        sl.suggested_shot_to_record =
-          sl.suggested_shot_to_record || hasil.kekurangan.saran || undefined;
-      }
-    }
-    rencana.ringkasan = rencana.ringkasan || {};
-    (rencana.ringkasan as any).kekurangan_adegan_unik = hasil.kekurangan;
-    if (hasil.kekurangan.ada) {
-      logPerbaikan.push(
-        pesanKekuranganAdeganUnik(hasil.kekurangan) ||
-          "Kekurangan adegan unik: tambah footage adegan lain."
-      );
-    }
-  }
-
-  // 3. Hindari transisi beruntun dengan video_id + jenis_bidikan identik (kecuali continuous visual hold)
-  for (let i = 1; i < slots.length; i++) {
-    const prev = slots[i - 1];
-    const cur = slots[i];
-    if (cur.hold_with_prev) continue;
-    if (
-      Number(prev.video_id) === Number(cur.video_id) &&
-      (prev.jenis_bidikan || "medium") === (cur.jenis_bidikan || "medium")
-    ) {
-      const targetIdx = !cur.terkunci ? i : !prev.terkunci ? i - 1 : -1;
-      if (targetIdx < 0) continue;
-      const target = slots[targetIdx];
-      const other = targetIdx === i ? prev : cur;
-      const curSkor = typeof target.skor_bukti_klaim === "number" ? target.skor_bukti_klaim : 62;
-      const alts = Array.isArray(target.kandidat_alternatif) ? target.kandidat_alternatif : [];
-      const diffAlt = alts.find((cand) => {
-        if (penggantiMenurunkanKontrakUtama(target, cand)) return false;
-        if (cekBentrokTimeline(targetIdx, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
-          return false;
-        }
-        const diffVidOrShot =
-          Number(cand.video_id) !== Number(other.video_id) ||
-          cand.jenis_bidikan !== other.jenis_bidikan;
-        const qualityOk = (cand.skor_bukti_klaim ?? 62) >= curSkor - 10;
-        return diffVidOrShot && qualityOk;
-      });
-      if (diffAlt) {
-        terapkanKandidat(targetIdx, diffAlt, "Auto-QC Kontras Transisi");
-        logPerbaikan.push(
-          `Kontras transisi adegan #${targetIdx + 1} ditingkatkan ke ${diffAlt.video_file} (${diffAlt.jenis_bidikan}).`
-        );
-      } else if (!target.variasi_ulang || target.variasi_ulang === "normal") {
-        target.variasi_ulang = "subklip_geser";
-        target.kekuatan_zoom = Number(Math.max(0.045, Number(target.kekuatan_zoom || 0.03)).toFixed(4));
-        logPerbaikan.push(
-          `Adegan #${targetIdx + 1} diberi variasi sub-klip agar tidak identik dengan adegan sebelah.`
-        );
-      }
-    }
-  }
-
-  // 4. Tingkatkan slot berstatus bukti visual "perlu_cek" bila ada kandidat alternatif yang jauh lebih relevan
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (s.terkunci) continue;
-    const curSkor = typeof s.skor_bukti_klaim === "number" ? s.skor_bukti_klaim : null;
-    if (s.status_bukti !== "perlu_cek" && (curSkor == null || curSkor >= 54)) continue;
-
-    const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-    const baseSkor = curSkor ?? 50;
-    const bestAlt = alts
-      .filter((cand) => {
-        if (penggantiMenurunkanKontrakUtama(s, cand)) return false;
-        if (typeof cand.skor_bukti_klaim !== "number") return false;
-        if (cand.skor_bukti_klaim < Math.max(70, baseSkor + 14)) return false;
-        if (cekBentrokTimeline(i, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
-          return false;
-        }
-        const prev = i > 0 ? slots[i - 1] : null;
-        if (
-          prev &&
-          Number(prev.video_id) === Number(cand.video_id) &&
-          prev.jenis_bidikan === cand.jenis_bidikan
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .sort((a, b) => Number(b.skor_bukti_klaim || 0) - Number(a.skor_bukti_klaim || 0))[0];
-
-    if (bestAlt) {
-      terapkanKandidat(i, bestAlt, "Auto-QC Upgrade Visual");
-      logPerbaikan.push(
-        `Bukti visual adegan #${i + 1} ditingkatkan otomatis (skor ${baseSkor} -> ${bestAlt.skor_bukti_klaim}).`
-      );
-    }
-  }
-
-  // 5. Pastikan kedua kategori (Demo & Detail) benar-benar terpakai saat kedua sumber tersedia
-  const demoSources = videoList.filter((v) => v.role === "demo");
-  const detailSources = videoList.filter((v) => v.role === "detail");
-  if (demoSources.length > 0 && detailSources.length > 0 && slots.length >= 2) {
-    const resolveRole = (s: SlotRencana) =>
-      s.kategori_media || videoMap.get(Number(s.video_id))?.role || "umum";
-    const ensureRolePresent = (missingRole: "demo" | "detail") => {
-      if (slots.some((s) => resolveRole(s) === missingRole)) return;
-      const roleSources = missingRole === "demo" ? demoSources : detailSources;
-      // Pick best non-locked slot (skip slot 0 unless <=2 slots), prefer matching pillar
-      const candidateSlots = slots
-        .map((s, idx) => ({ s, idx }))
-        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || slots.length <= 2))
-        .sort((a, b) => {
-          const prefA =
-            (missingRole === "detail" && a.s.affiliate_pillar === "penjelasan_produk") ||
-            (missingRole === "demo" && (a.s.affiliate_pillar === "solusi_produk" || a.s.affiliate_pillar === "penutup"))
-              ? 1
-              : 0;
-          const prefB =
-            (missingRole === "detail" && b.s.affiliate_pillar === "penjelasan_produk") ||
-            (missingRole === "demo" && (b.s.affiliate_pillar === "solusi_produk" || b.s.affiliate_pillar === "penutup"))
-              ? 1
-              : 0;
-          return prefB - prefA;
-        });
-
-      for (const { s, idx } of candidateSlots) {
-        const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-        const altMatch = alts.find(
-          (c) =>
-            !penggantiMenurunkanKontrakUtama(s, c) &&
-            (c.kategori_media === missingRole || videoMap.get(Number(c.video_id))?.role === missingRole) &&
-            !cekBentrokTimeline(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
-        );
-        if (altMatch) {
-          terapkanKandidat(idx, altMatch, `Auto-QC Wajib ${missingRole === "detail" ? "Detail" : "Demo"}`);
-          if (s.variasi_ulang === "punch_in_detail") s.variasi_ulang = "normal";
-          logPerbaikan.push(
-            `Adegan #${idx + 1} diarahkan ke klip ${missingRole} (${altMatch.video_file}) agar kedua kategori terpakai.`
-          );
-          return;
-        }
-      }
-    };
-    ensureRolePresent("demo");
-    ensureRolePresent("detail");
-  }
-
-  rencana.ringkasan = rencana.ringkasan || {};
-  rencana.ringkasan.qc_perbaikan_otomatis = logPerbaikan;
-
-  if (perluRehitung && slots.length) {
-    rehitungTimelineSlot(rencana, cfgAktif);
-  }
-
-  return logPerbaikan;
-}
 
 export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
   const slots = rencana.slot || [];
@@ -4569,7 +4129,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-export const VERSI_RENDER_CACHE_FINAL = "g13-kata-kunci-1";
+export const VERSI_RENDER_CACHE_FINAL = "g16-mesin-baru-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
@@ -6446,33 +6006,8 @@ export async function eksporFinal(
     skipFullFrameScan: Boolean(isFast720p || options?.skipFullFrameScan),
   });
 
-  // Gelombang 14: post-render repair tidak memutasi rencana mesin baru.
-  const mesinBaruRender =
-    rencana.pengaturan?.mesin_perencana === "baru" ||
-    (rencana.ringkasan as any)?.mesin_perencana === "baru";
-  const maxRepairAttempts =
-    isFast720p || options?.skipAutoQcRepair || mesinBaruRender ? 0 : 1;
-  if (attempt < maxRepairAttempts && postQc.criticalSlotIndices.length > 0) {
-    const repaired = repairImpactedSlotsForPostQc(rencana, postQc.criticalSlotIndices);
-    if (repaired.length > 0) {
-      const mergedRepaired = Array.from(
-        new Set([...(options?._repairedSlots || []), ...repaired])
-      ).sort((a, b) => a - b);
-      rehitungTimelineSlot(rencana, cfgFinal);
-      if (rencanaPath) {
-        simpanRencana(rencana, rencanaPath);
-      }
-      onProgress?.(
-        97,
-        `Auto-QC memperbaiki ${repaired.length} slot (percobaan ${attempt + 1}/${maxRepairAttempts})...`
-      );
-      return eksporFinal(rencana, folderProyek, rencanaPath, output, onProgress, {
-        ...options,
-        _postQcAttempt: attempt + 1,
-        _repairedSlots: mergedRepaired,
-      });
-    }
-  }
+  // Gelombang 16: post-render repair tidak memutasi rencana;
+  // kekurangan diflag untuk keputusan pengguna/replanning.
 
   rencana.ringkasan = rencana.ringkasan || {};
   (rencana.ringkasan as Record<string, unknown>).render_jalur = res.jalurRender;

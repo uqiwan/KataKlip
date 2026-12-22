@@ -18,13 +18,17 @@ import type {
 } from './clipcutPerencanaBaru';
 import type { LabelBuktiAdegan } from './clipcutKataKunci';
 
-export type MesinPerencana = 'lama' | 'baru';
+export type MesinPerencana = 'baru';
 
-/** Saklar mesin: hanya 'baru' eksplisit yang mengaktifkan mesin baru. */
+/**
+ * Gelombang 16: perencana baru satu-satunya. Nilai apa pun dari
+ * klien/proyek lama ('lama', kosong, aneh) dinormalisasi ke 'baru'
+ * agar tidak ada jalur yang bisa memilih mesin lama lagi.
+ */
 export function normalisasiMesinPerencana(
-  nilai: unknown
+  _nilai?: unknown
 ): MesinPerencana {
-  return nilai === 'baru' ? 'baru' : 'lama';
+  return 'baru';
 }
 
 /**
@@ -403,6 +407,128 @@ export interface UnitMentahInventaris {
   teksBukti?: string;
 }
 
+/* ------------------------------------------------------------------ */
+/* Sintesis label + penanda terlarang dari teks bukti (Gelombang 16A)  */
+/*                                                                     */
+/* Uji nyata arufi: footage detail penuh adegan kucek/remas tetapi    */
+/* slot bahan tidak menampilkannya, gambar kosong masih lolos, dan    */
+/* CTA kosong bukan pilihan warna. Akarnya di metadata vision yang    */
+/* tidak sempurna: heuristik kamus hanya mengenali "diremas ...       */
+/* mulus" dan "multiple colors", sedangkan deskripsi nyata berbunyi  */
+/* "hand crumpling and squeezing the fabric, wrinkle test", "tangan   */
+/* mengucek kain", "black, grey and navy pants shown one after        */
+/* another", dan meja kosong berlabel netral/positif ("empty white    */
+/* table, only RILIZA plastic packaging") bahkan berlabel kemasan     */
+/* utuh bermerek dari heuristik. Sintesis di adapter bersama ini      */
+/* berlaku persis sama untuk server dan lokal.                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Aksi uji kucek/remas kain. Kata kerja aksi saja; keadaan kusut
+ * ("wrinkled pants", "celana berkerut") adalah masalah, bukan bukti
+ * anti kusut, jadi tidak ikut. Negasi eksplisit membatalkan.
+ */
+const POLA_UJI_KUCEK =
+  /\b(?:kucek|mengucek|dikucek|remas|meremas|diremas|pelintir|memelintir|dipelin\w*|crumpl\w*|scrunch\w*|squeez\w*|bunch\w*\s+up)\b|wrinkle[-\s]?test|(?:tes|uji)\s+(?:anti\s+)?kusut|uji\s+kucek/;
+const POLA_NEGASI_KUCEK =
+  /\b(?:tidak|nggak|ngga|gak|no|not|without|tanpa)\b[^.]{0,24}\b(?:kucek|mengucek|dikucek|remas|meremas|diremas|crumpl\w*|squeez\w*)\b/;
+
+const KELOMPOK_WARNA: Array<[string, RegExp]> = [
+  ['hitam', /\b(?:hitam|black)\b/],
+  ['putih', /\b(?:putih|white)\b/],
+  ['abu', /\b(?:abu|grey|gray)\b/],
+  ['navy', /\bnavy\b/],
+  ['coklat', /\b(?:coklat|brown)\b/],
+  ['krem', /\b(?:krem|cream|beige)\b/],
+  ['hijau', /\b(?:hijau|green|olive)\b/],
+  ['biru', /\b(?:biru|blue)\b/],
+  ['merah', /\b(?:merah|red|marun|maroon)\b/],
+  ['pink', /\bpink\b/],
+  ['kuning', /\b(?:kuning|yellow)\b/],
+  ['ungu', /\b(?:ungu|purple)\b/],
+  ['oranye', /\b(?:oranye|orange)\b/],
+  ['khaki', /\bkhaki\b/],
+];
+
+const POLA_PILIHAN_WARNA =
+  /pilihan warna|varian(?:t)? warna|variasi warna|beberapa warna|warna\s+(?:bergantian|berjejer|dije\w+|lainnya|berurutan)|colou?r\s+(?:variants?|options?|choices?|variations?)|(?:multiple|several|different|various|three|two|3|2)\s+colou?rs?\b|colou?rs?\s+(?:shown|displayed|in a row|side by side)/;
+const POLA_WARNA_BERGANTIAN =
+  /bergantian|berjejer|berurutan|one after another|in turn|side by side|shown in sequence|berganti/;
+
+const POLA_GESTUR_KERANJANG =
+  /(?:menunjuk|pointing|gestur|tangan)[^.]{0,32}(?:kiri bawah|keranjang|bottom[-\s]?left|lower[-\s]?left|cart|basket)|pointing\s+(?:down|below)|menunjuk\s+ke\s+bawah/;
+
+/** Label bukti yang disintesis dari blob teks bukti unit. */
+export function sintesisLabelDariTeks(
+  blob: string,
+  labelAwal: Set<string>
+): void {
+  if (POLA_UJI_KUCEK.test(blob) && !POLA_NEGASI_KUCEK.test(blob)) {
+    // Kucek adalah bukti persis bahan + anti kusut sekaligus; label
+    // uji_kucek menandai kekhasannya agar slot bahan/detail
+    // mengutamakannya di atas elusan/tekstur biasa dan agar unit
+    // anaknya tidak ditelan unit induk saat deduplikasi.
+    labelAwal.add('uji_kucek');
+    labelAwal.add('anti_kusut');
+    labelAwal.add('detail_bahan');
+  }
+  const warnaLabel = [...labelAwal].filter(
+    (l) => l.startsWith('warna_') && l !== 'warna_disebut'
+  );
+  const warnaTeks = KELOMPOK_WARNA.filter(([, pola]) => pola.test(blob));
+  if (
+    POLA_PILIHAN_WARNA.test(blob) ||
+    warnaLabel.length >= 2 ||
+    warnaTeks.length >= 3 ||
+    (warnaTeks.length >= 2 && POLA_WARNA_BERGANTIAN.test(blob))
+  ) {
+    labelAwal.add('pilihan_warna');
+  }
+  if (POLA_GESTUR_KERANJANG.test(blob)) {
+    labelAwal.add('gestur_keranjang');
+  }
+}
+
+const POLA_KOSONG =
+  /meja kosong|empty (?:\w+ ){0,2}(?:table|room|frame|background|surface)\b|table (?:is )?empty|ruangan kosong|frame kosong|layar kosong|blank (?:table|background|frame)|(?:meja|ruangan|frame|layar|background|table|room)[^.]{0,16}\bkosong\b|\bkosong\b[^.]{0,16}(?:meja|ruangan|frame)|tidak ada (?:produk|model|aktivitas|orang|apa-apa)|no (?:product|person|model|activity)(?: visible)?\b|produk (?:tidak terlihat|keluar frame|dikeluarkan dari frame)|product (?:not visible|moved out of frame|removed from frame|out of frame)|mostly empty|hanya\b[^.]{0,24}\b(?:plastik|kemasan)\b|only\b[^.]{0,24}\b(?:plastic|packaging)\b|background only|nothing (?:visible|in frame)|kosong melompong/;
+const POLA_EKOR =
+  /model keluar frame|keluar dari frame|walks? out of frame|leav(?:es|ing) the frame|exit(?:s|ing)? (?:the )?frame|meninggalkan frame|wind[-\s]?down/;
+/**
+ * Aksi produk nyata di unit yang sama: unit campuran (produk lalu
+ * ekor kosong dalam satu ringkasan panjang) tidak dimatikan utuh;
+ * segmen kosongnya dijaga unit anak terlarang + jendela bersih
+ * perencana. Unit kosong dominan tidak punya aksi ini.
+ */
+const POLA_AKSI_PRODUK =
+  /\b(?:memegang|membentang\w*|mengucek|meremas|mengelus|stroking|crumpling|squeezing|holding|showing|presenting|dipakai|jongkok|membuka|unboxing|menunjukkan|displaying|wearing|squatting|dijembreng|dibentangkan|dikucek|diremas|memakai|berjalan|walking)\b/;
+
+/**
+ * Penanda terlarang dari teks bukti. Field terstruktur vision sering
+ * netral pada adegan kosong ("clean bright shot" meja kosong), jadi
+ * teksnya sendiri yang menjadi gerbang keras inventaris. Buram
+ * berlaku tanpa syarat (selain blur latar/bokeh); kosong/ekor hanya
+ * bila dominan, bukan ekor ringkasan unit campuran.
+ */
+export function penandaTerlarangDariTeks(blob: string): PenandaTerlarang[] {
+  const terlarang = new Set<PenandaTerlarang>();
+  const tanpaBlurLatar = blob.replace(
+    /background blur|blurred background|bokeh/g,
+    ''
+  );
+  if (
+    /\b(?:blurry|blurred|out of focus|buram|tidak fokus)\b|gambar goyang|shaky camera/.test(
+      tanpaBlurLatar
+    )
+  ) {
+    terlarang.add('buram');
+  }
+  if (!POLA_AKSI_PRODUK.test(blob)) {
+    if (POLA_KOSONG.test(blob)) terlarang.add('kosong');
+    if (POLA_EKOR.test(blob)) terlarang.add('ekor');
+  }
+  return [...terlarang];
+}
+
 function normalisasiKeadaan(
   unit: UnitMentahInventaris,
   label: Set<string>
@@ -444,13 +570,19 @@ function normalisasiKeadaan(
 /**
  * Unit mentah -> inventaris prototipe: saring label lemah, sintesis
  * label unboxing/keadaan dari field terstruktur vision, lalu
- * deduplikasi unit tumpang tindih (induk + anak carve) agar
- * anti-ulang prototipe nyata — dua unit yang rentangnya menimpa
- * >0,12 detik di footage sama tidak boleh sama-sama masuk, karena
- * jendela pilihannya bisa saling menimpa walau id-nya berbeda.
- * Yang dipertahankan: unit layak (bukan terlarang) berlabel bukti
- * terkaya, lalu kualitas tertinggi, lalu rentang terpendek (anak
- * carve lebih spesifik dari induknya).
+ * deduplikasi unit tumpang tindih (induk + anak carve).
+ *
+ * Gelombang 16A: deduplikasi lama membuang unit anak yang rentangnya
+ * menimpa induk >0,12 detik, sehingga anak kucek di dalam induk
+ * panjang berlabel generik kaya hilang sebelum perencana melihatnya,
+ * dan segmen kosong/ekor anak ikut hilang sehingga jendela induk
+ * bisa masuk kosong. Sekarang yang dibuang hanya unit yang tidak
+ * menambah apa-apa: unit terlarang selalu dipertahankan (penanda
+ * rentang kosong/ekor/buram untuk jendela bersih), dan unit layak
+ * dipertahankan bila ia membawa label bukti khas yang tidak dimiliki
+ * unit tumpang tindih yang sudah diterima. Anti-ulang jendela
+ * tumpang tindih ditegakkan perencana saat alokasi, bukan dengan
+ * menelan unit anak di sini.
  */
 export function bangunInventarisBaru(
   units: UnitMentahInventaris[]
@@ -496,6 +628,16 @@ export function bangunInventarisBaru(
     if (/\bpengait\b|waistband hook|hook.{0,20}waist/.test(blob)) {
       label.add('pengait_pinggang');
     }
+    // Gelombang 16A: kucek/pilihan warna/gestur dari teks bukti, dan
+    // gerbang keras kosong/ekor/buram dari teks yang sama — label
+    // positif heuristik pada meja kosong tidak boleh meloloskannya.
+    sintesisLabelDariTeks(blob, label);
+    const terlarang = [
+      ...new Set([
+        ...(unit.terlarang || []),
+        ...penandaTerlarangDariTeks(blob),
+      ]),
+    ];
     const keadaanProduk = normalisasiKeadaan(unit, label);
     const puncakMentah =
       unit.puncak != null && Number.isFinite(Number(unit.puncak))
@@ -511,34 +653,108 @@ export function bangunInventarisBaru(
       labelBukti: [...label],
       ...(keadaanProduk ? { keadaanProduk } : {}),
       merekTerbaca: unit.merekTerbaca || null,
-      ...((unit.terlarang || []).length
-        ? { terlarang: [...new Set(unit.terlarang)] }
-        : {}),
+      ...(terlarang.length ? { terlarang } : {}),
       skorMenarik: unit.skorMenarik ?? 4,
       skorKualitas: unit.skorKualitas ?? 5,
       ...(unit.deskripsi ? { deskripsi: unit.deskripsi } : {}),
     });
   }
 
+  // Label khas langka: pembukti persis momen kunci. Unit pembawanya
+  // diproses lebih dulu dan tidak ditelan induk generik.
+  const LABEL_KHAS = [
+    'uji_kucek',
+    'pilihan_warna',
+    'kemasan_utuh_bermerek',
+    'pengait_pinggang',
+    'jongkok_dipakai',
+    'gestur_keranjang',
+  ];
   const prioritas = (a: AdeganInventaris): number =>
     ((a.terlarang || []).length ? 0 : 1000) +
+    a.labelBukti.filter((l) => LABEL_KHAS.includes(l)).length * 50 +
     a.labelBukti.length * 10 +
     (a.keadaanProduk ? 5 : 0) +
-    (a.skorKualitas ?? 5) -
-    (a.selesai - a.mulai) * 0.1;
+    (a.skorKualitas ?? 5) +
+    // Jangkauan induk dipertahankan lebih dulu; anak khas tetap
+    // menang lewat bonus label khas dan label barunya.
+    Math.min(a.selesai - a.mulai, 20) * 0.1;
   const urut = [...adegan].sort(
     (x, y) => prioritas(y) - prioritas(x) || x.mulai - y.mulai || x.id.localeCompare(y.id)
   );
+  const tumpangTindih = (a: AdeganInventaris, b: AdeganInventaris): boolean =>
+    a.footageId === b.footageId &&
+    Math.min(a.selesai, b.selesai) - Math.max(a.mulai, b.mulai) > 0.12;
   const diterima: AdeganInventaris[] = [];
   for (const calon of urut) {
-    const bentrok = diterima.some(
+    const bentrok = diterima.filter((lain) => tumpangTindih(lain, calon));
+    if (bentrok.length === 0) {
+      diterima.push(calon);
+      continue;
+    }
+    // Segmen terlarang adalah penanda rentang kosong/ekor/buram:
+    // selalu masuk (kecuali duplikat rentang persis) agar jendela
+    // unit induk tidak diperpanjang masuk ke dalamnya.
+    if ((calon.terlarang || []).length > 0) {
+      const duplikatPersis = bentrok.some(
+        (lain) =>
+          (lain.terlarang || []).length > 0 &&
+          Math.abs(lain.mulai - calon.mulai) <= 0.12 &&
+          Math.abs(lain.selesai - calon.selesai) <= 0.12
+      );
+      if (!duplikatPersis) diterima.push(calon);
+      continue;
+    }
+    // Unit layak tumpang tindih hanya masuk bila membawa label bukti
+    // yang belum dimiliki unit bentroknya (anak kucek di dalam induk
+    // elus, anak pilihan warna di dalam induk terlipat, induk
+    // berlabel jahitan di sekitar anak kucek, dst), atau jangkauan
+    // rentangnya belum tertutup unit bentroknya. Unit yang rentang
+    // DAN labelnya tertutup penuh gabungan unit tumpang tindih lain
+    // (induk unboxing 0-12 di atas anak kemasan+membuka+terlipat)
+    // tetap dibuang. Anti-ulang tumpang tindih ditegakkan perencana
+    // saat alokasi.
+    const layakBentrokSemua = adegan.filter(
       (lain) =>
-        lain.footageId === calon.footageId &&
-        Math.min(lain.selesai, calon.selesai) -
-          Math.max(lain.mulai, calon.mulai) >
-          0.12
+        lain.id !== calon.id &&
+        !(lain.terlarang || []).length &&
+        tumpangTindih(lain, calon)
     );
-    if (!bentrok) diterima.push(calon);
+    const labelSemuaBentrok = new Set(
+      layakBentrokSemua.flatMap((lain) => lain.labelBukti)
+    );
+    // Label warna tunggal insidental bukan bukti khas pembeda;
+    // pilihan warna sudah disintesis jadi labelnya sendiri.
+    const labelPembeda = calon.labelBukti.filter(
+      (l) => !(l.startsWith('warna_') && l !== 'warna_disebut')
+    );
+    const labelTertutup = labelPembeda.every((l) =>
+      labelSemuaBentrok.has(l)
+    );
+    const rentangTertutup = ((): boolean => {
+      const potongan = layakBentrokSemua
+        .map((lain) => ({
+          mulai: Math.max(lain.mulai, calon.mulai),
+          selesai: Math.min(lain.selesai, calon.selesai),
+        }))
+        .filter((r) => r.selesai > r.mulai)
+        .sort((a, b) => a.mulai - b.mulai);
+      let tertutupSampai = calon.mulai;
+      for (const r of potongan) {
+        if (r.mulai > tertutupSampai + 0.12) return false;
+        tertutupSampai = Math.max(tertutupSampai, r.selesai);
+      }
+      return tertutupSampai >= calon.selesai - 0.12;
+    })();
+    if (labelTertutup && rentangTertutup) continue;
+    // Label segmen terlarang bukan pengganti bukti unit layak.
+    const labelBentrok = new Set(
+      bentrok
+        .filter((lain) => !(lain.terlarang || []).length)
+        .flatMap((lain) => lain.labelBukti)
+    );
+    const punyaLabelBaru = labelPembeda.some((l) => !labelBentrok.has(l));
+    if (punyaLabelBaru || !rentangTertutup) diterima.push(calon);
   }
   return diterima.sort(
     (x, y) =>

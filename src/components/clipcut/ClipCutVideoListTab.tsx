@@ -38,11 +38,6 @@ import {
   XCircle,
 } from 'lucide-react';
 import { clipcutApi } from '../../services/clipcutApi';
-import {
-  bacaMesinPerencana,
-  simpanMesinPerencana,
-  type MesinPerencana,
-} from '../../utils/clipcutMesinPerencana';
 import type {
   CampaignDetailResponse,
   CtaWarnaTema,
@@ -124,18 +119,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     : 'bg-blue-600 hover:bg-blue-700 text-white';
 
   const [busyMode, setBusyMode] = useState<string | null>(null);
-  // Saklar mesin perencana (Gelombang 14): satu kontrol tahap 5,
-  // default lama, tersimpan per proyek/campaign.
-  const [mesinPerencana, setMesinPerencana] = useState<MesinPerencana>(() =>
-    bacaMesinPerencana(campaign.id)
-  );
-  useEffect(() => {
-    setMesinPerencana(bacaMesinPerencana(campaign.id));
-  }, [campaign.id]);
-  const pilihMesinPerencana = (mesin: MesinPerencana) => {
-    setMesinPerencana(mesin);
-    simpanMesinPerencana(campaign.id, mesin);
-  };
   const [queueBusy, setQueueBusy] = useState(false);
   const [infoUploadVideo, setInfoUploadVideo] = useState<VideoUnitSummary | null>(null);
   const [switchingVersionId, setSwitchingVersionId] = useState<string | null>(null);
@@ -551,7 +534,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         prioritize,
         qualityOverride,
         false,
-        mesinPerencana
+        'baru'
       );
       if (res.added.length === 0) {
         notify(
@@ -1127,34 +1110,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         title={`Hasil (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
-            <div
-              className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 p-0.5"
-              role="group"
-              aria-label="Mesin perencana"
-              title="Mesin lama adalah bawaan. Mesin baru (uji) memilih adegan dengan perencana generasi baru; ganti saklar lalu render ulang untuk membandingkan."
-            >
-              {(
-                [
-                  ['lama', 'Mesin lama'],
-                  ['baru', 'Mesin baru (uji)'],
-                ] as Array<[MesinPerencana, string]>
-              ).map(([mesin, label]) => (
-                <button
-                  key={mesin}
-                  type="button"
-                  data-testid={`clipcut-mesin-${mesin}-btn`}
-                  aria-pressed={mesinPerencana === mesin}
-                  onClick={() => pilihMesinPerencana(mesin)}
-                  className={`min-h-[32px] px-2.5 rounded-lg text-xs font-bold whitespace-nowrap cursor-pointer transition-colors ${
-                    mesinPerencana === mesin
-                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
             {approvedUnrenderedIds.length > 0 && (
               <button
                 type="button"
