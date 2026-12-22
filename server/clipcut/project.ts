@@ -777,6 +777,160 @@ export function muatRencana(rencanaPath: string): Rencana {
   return data;
 }
 
+/**
+ * Gelombang 11: versi logika pemilihan klip yang menghasilkan rencana.
+ * Naikkan setiap kali aturan pemilihan berubah material (pool reveal,
+ * kontrak pengenalan, anti-ulang) agar render_only tidak diam-diam
+ * merender ulang susunan lama yang dibuat logika usang.
+ */
+export const VERSI_LOGIKA_PEMILIHAN = 11;
+
+export interface KeputusanRenderOnly {
+  aksi: "render_only" | "replanning";
+  versiRencana: number | null;
+  versiKini: number;
+  alasan: string;
+}
+
+/**
+ * Keputusan render_only vs replanning dari versi logika rencana.
+ * Rencana tanpa versi (dibuat sebelum Gelombang 11) atau versi lebih
+ * tua wajib replanning full pipeline; slot terkunci tetap dipertahankan
+ * pipeline. Versi lebih baru (rollback aplikasi) tetap render_only agar
+ * tidak memaksa downgrade susunan.
+ */
+export function keputusanRenderOnly(
+  rencana: { versi_logika_pemilihan?: unknown } | null | undefined
+): KeputusanRenderOnly {
+  const mentah = Number(rencana?.versi_logika_pemilihan);
+  const versiRencana = Number.isFinite(mentah) && mentah > 0 ? mentah : null;
+  if (versiRencana == null) {
+    return {
+      aksi: "replanning",
+      versiRencana: null,
+      versiKini: VERSI_LOGIKA_PEMILIHAN,
+      alasan:
+        "rencana.json belum membawa versi logika pemilihan (dibuat sebelum Gelombang 11); susunan disusun ulang dengan logika kini, slot terkunci dipertahankan.",
+    };
+  }
+  if (versiRencana < VERSI_LOGIKA_PEMILIHAN) {
+    return {
+      aksi: "replanning",
+      versiRencana,
+      versiKini: VERSI_LOGIKA_PEMILIHAN,
+      alasan: `rencana.json dibuat logika pemilihan v${versiRencana}, kini v${VERSI_LOGIKA_PEMILIHAN}; susunan disusun ulang, slot terkunci dipertahankan.`,
+    };
+  }
+  return {
+    aksi: "render_only",
+    versiRencana,
+    versiKini: VERSI_LOGIKA_PEMILIHAN,
+    alasan: `rencana.json sudah memakai logika pemilihan v${versiRencana}.`,
+  };
+}
+
+/**
+ * Tingkat kontrak pengenalan satu kandidat/slot/alternatif (server):
+ * 3 = rangkaian unboxing lengkap + merek cocok/tidak disebut (penuh),
+ * 2 = rangkaian lengkap tetapi merek belum cocok/terbaca,
+ * 1 = lolos pengenalan lemah (mis. merek ditunjukkan tanpa rangkaian),
+ * 0 = tidak lolos / tidak diketahui.
+ */
+export function tingkatKontrakPengenalanKandidat(c: any): number {
+  if (!c || c.pengenalan_lolos !== true) return 0;
+  if (!c.rangkaian_lengkap) return 1;
+  const merekCocok = c.merek_status === "cocok" || !c.merek_disebut;
+  return merekCocok ? 3 : 2;
+}
+
+/**
+ * Guard mutasi pasca-beam: pengganti slot pengenalan_utama tidak boleh
+ * menurunkan tingkat kontrak yang sudah dicapai pilihan kini (mis.
+ * full-bermerek diganti lolos lemah oleh swap/rescue/re-pick/QC).
+ * Slot bukan utama tidak dibatasi guard ini.
+ */
+export function penggantiMenurunkanKontrakUtama(
+  kini: any,
+  pengganti: any,
+  peranSlot?: string | null
+): boolean {
+  const peran =
+    peranSlot || kini?.pengenalan_peran || pengganti?.pengenalan_peran || null;
+  const slotUtama =
+    peran === "pengenalan_utama" || Boolean(kini?.slot_pengenalan_produk);
+  if (!slotUtama) return false;
+  return (
+    tingkatKontrakPengenalanKandidat(pengganti) <
+    tingkatKontrakPengenalanKandidat(kini)
+  );
+}
+
+const KATA_UMUM_NAMA_PRODUK = new Set([
+  // kategori/jenis produk
+  "celana", "kulot", "baju", "kaos", "kemeja", "gamis", "dress", "rok",
+  "legging", "hijab", "jilbab", "kerudung", "mukena", "atasan", "bawahan",
+  "tunik", "outer", "jaket", "sweater", "hoodie", "blus", "blouse",
+  "sepatu", "sandal", "tas", "dompet", "jam", "kacamata", "topi",
+  "serum", "sunscreen", "toner", "krim", "cream", "lotion", "sabun",
+  "shampoo", "sampo", "parfum", "lipstik", "lipstick", "bedak",
+  "foundation", "masker", "moisturizer", "cleanser", "essence", "body",
+  "handphone", "hp", "ponsel", "laptop", "tablet", "earphone", "headset",
+  "charger", "kabel", "speaker", "kamera", "smartwatch", "powerbank",
+  "blender", "rice", "cooker", "air", "fryer", "kompor", "panci", "wajan",
+  "botol", "tumbler", "gelas", "piring", "sendok", "garpu",
+  "produk", "barang", "item", "paket", "set", "bundle", "original", "ori",
+  // sifat/pemasaran
+  "premium", "murah", "promo", "terbaru", "best", "seller", "viral",
+  "adem", "nyaman", "lembut", "halus", "tebal", "tipis", "panjang",
+  "pendek", "besar", "kecil", "wanita", "pria", "anak", "dewasa",
+  "muslim", "muslimah", "syari", "casual", "formal", "polos", "motif",
+  "kekinian", "elegan", "cantik", "bagus", "berkualitas", "awet", "kuat",
+  "ringan", "elastis", "melar", "stretch", "anti", "waterproof", "tahan",
+  "untuk", "dan", "dengan", "plus", "free", "gratis", "bonus",
+  // bahan
+  "katun", "rayon", "linen", "denim", "jeans", "kulit", "canvas", "kanvas",
+  "sifon", "ceruty", "crinkle", "jersey", "spandek", "polyester", "satin",
+  "brukat", "rajut", "flanel", "corduroy", "twill", "voal", "diamond",
+  // warna
+  "hitam", "putih", "merah", "biru", "hijau", "kuning", "pink", "ungu",
+  "coklat", "cokelat", "abu", "navy", "maroon", "cream", "krem", "beige",
+  "mocca", "moka", "olive", "sage", "lilac", "dusty", "muda", "tua",
+  // ukuran/satuan
+  "ukuran", "size", "allsize", "jumbo", "standar", "standart", "ml", "gr",
+  "gram", "kg", "cm", "mm", "inch", "inci", "liter", "pcs", "pack",
+]);
+
+/**
+ * Ekstrak merek dari nama produk polos, mis. "Riliza" -> "Riliza",
+ * "Celana Kulot Riliza" -> "Riliza", "Riliza Celana Kulot" -> "Riliza".
+ * Kata kategori/sifat/warna/bahan dibuang; sisa 1-2 token dianggap merek.
+ * Nama deskripsi panjang (>6 token) atau sisa >2 token -> null (tidak
+ * menebak merek dari kalimat pemasaran).
+ */
+export function ekstrakMerekDariNamaProduk(
+  namaProduk?: string | null
+): string | null {
+  const nama = String(namaProduk || "")
+    .replace(/[()[\]{}|/\\]+/g, " ")
+    .trim();
+  if (!nama) return null;
+  const token = nama
+    .split(/\s+/)
+    .map((t) => t.replace(/^[^\p{L}\p{N}&.'-]+|[^\p{L}\p{N}&.'-]+$/gu, ""))
+    .filter(Boolean);
+  if (!token.length || token.length > 6) return null;
+  const sisa = token.filter((t) => {
+    const rendah = t.toLowerCase();
+    if (KATA_UMUM_NAMA_PRODUK.has(rendah)) return false;
+    if (/^\d+(?:[.,]\d+)?$/.test(rendah)) return false;
+    if (/^(?:xs|s|m|l|xl|xxl|xxxl|all)$/.test(rendah) && token.length > 1) return false;
+    return /[\p{L}]/u.test(t);
+  });
+  if (!sisa.length || sisa.length > 2) return null;
+  const merek = sisa.join(" ").trim();
+  return merek.length >= 2 ? merek : null;
+}
+
 export function susunRencana(params: {
   infoProyek: InfoProyek;
   cfg: KonfigurasiData;
@@ -903,7 +1057,12 @@ export function susunRencana(params: {
       ...(typeof p.brand_visibility_score === "number"
         ? { brand_visibility_score: Number(p.brand_visibility_score) }
         : {}),
-      ...(p.is_packaging_hero ? { is_packaging_hero: true } : {}),
+      // False eksplisit dari vision dipertahankan (bukan dibuang jadi
+      // tidak diketahui) agar mutasi/QC tidak mensintesis ulang hero.
+      ...(typeof p.is_packaging_hero === "boolean"
+        ? { is_packaging_hero: p.is_packaging_hero }
+        : {}),
+      ...(p.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
       ...(p.brand_focus_box ? { brand_focus_box: p.brand_focus_box } : {}),
       ...(p.keadaan_produk ? { keadaan_produk: p.keadaan_produk } : {}),
       ...(p.keadaan_produk_keyakinan != null
@@ -924,7 +1083,6 @@ export function susunRencana(params: {
             ...(p.pengenalan_peran ? { pengenalan_peran: p.pengenalan_peran } : {}),
             ...(p.pengenalan_tingkat ? { pengenalan_tingkat: p.pengenalan_tingkat } : {}),
             ...(p.reveal_qc_flag ? { reveal_qc_flag: p.reveal_qc_flag } : {}),
-            ...(p.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
             ...(p.jangkar_kata ? { jangkar_kata: p.jangkar_kata } : {}),
             ...(p.jangkar_merek ? { jangkar_merek: p.jangkar_merek } : {}),
             ...(typeof p.jangkar_tercapai === "boolean"
@@ -1019,6 +1177,7 @@ export function susunRencana(params: {
   const pengaturan = { ...cfg } as Record<string, any>;
   return {
     versi_skema: VERSI_SKEMA_RENCANA,
+    versi_logika_pemilihan: VERSI_LOGIKA_PEMILIHAN,
     proyek: infoProyek.nama,
     dibuat_pada: new Date().toISOString().slice(0, 19),
     algoritma: cfg.algoritma,

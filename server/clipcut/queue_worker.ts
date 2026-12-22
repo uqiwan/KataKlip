@@ -15,7 +15,7 @@ import {
   memoriTersediaGb,
 } from "./ffmpeg.ts";
 import { jalankanPipeline } from "./pipeline.ts";
-import { muatRencana } from "./project.ts";
+import { keputusanRenderOnly, muatRencana } from "./project.ts";
 import {
   ensureInitialVersionArchived,
   getStudioSettings,
@@ -786,8 +786,19 @@ async function processQueueJob(
             Array.isArray(candidate.slot) &&
             candidate.slot.length > 0 &&
             candidate.slot.every((sl) => Boolean(sl.video_path && fs.existsSync(sl.video_path)));
-          if (audioExists && allClipsExist) {
+          const keputusan = keputusanRenderOnly(candidate);
+          if (audioExists && allClipsExist && keputusan.aksi === "render_only") {
             loadedRencana = candidate;
+          } else if (audioExists && allClipsExist) {
+            // Gelombang 11: rencana logika lama tidak dirender diam-diam;
+            // jatuh ke replanning full pipeline di bawah (slot terkunci
+            // dipertahankan pipeline).
+            console.warn(
+              `[queue_worker] ${keputusan.alasan} (${nextJob.proyek_key})`
+            );
+            nextJob.step = "Menyusun ulang adegan dengan logika pemilihan terbaru...";
+            nextJob.progress_pct = 12;
+            persistQueueState();
           } else {
             console.warn(
               `[queue_worker] Media pada rencana.json berubah/hilang untuk ${nextJob.proyek_key}, menyusun ulang timeline...`

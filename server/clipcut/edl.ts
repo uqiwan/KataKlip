@@ -83,6 +83,7 @@ import {
 import {
   muatRencana,
   pathOutputProyek,
+  penggantiMenurunkanKontrakUtama,
   simpanRencana,
 } from "./project.ts";
 import {
@@ -435,6 +436,13 @@ export function perbaikiRencanaOtomatisQC(
       s.brand_visibility_score = cand.brand_visibility_score;
     }
     if (typeof cand.is_packaging_hero === "boolean") s.is_packaging_hero = cand.is_packaging_hero;
+    // Status pengenalan ikut kandidat pengganti (Gelombang 11).
+    if (typeof cand.keadaan_produk === "string") s.keadaan_produk = cand.keadaan_produk;
+    if (typeof cand.merek_terbaca === "string") s.merek_terbaca = cand.merek_terbaca;
+    if (typeof cand.pengenalan_lolos === "boolean") s.pengenalan_lolos = cand.pengenalan_lolos;
+    if (typeof cand.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = cand.rangkaian_lengkap;
+    if (typeof cand.merek_status === "string") s.merek_status = cand.merek_status;
+    if (typeof cand.merek_disebut === "string") s.merek_disebut = cand.merek_disebut;
     if (cand.brand_focus_box !== undefined) {
       s.brand_focus_box = cand.brand_focus_box;
       if (cand.brand_focus_box) s.roi_box = cand.brand_focus_box;
@@ -545,7 +553,10 @@ export function perbaikiRencanaOtomatisQC(
           (sl as any).pengenalan_peran === "pengenalan_utama" ||
           sl.anchor_type === "DETAIL_PRODUK" ||
           sl.anchor_type === "CTA",
-        alternatif: (Array.isArray(sl.kandidat_alternatif) ? sl.kandidat_alternatif : []).map(
+        alternatif: (Array.isArray(sl.kandidat_alternatif) ? sl.kandidat_alternatif : [])
+          // Full-bermerek slot utama tidak turun ke lolos lemah.
+          .filter((cand) => !penggantiMenurunkanKontrakUtama(sl, cand))
+          .map(
           (cand) => ({
             jendela: {
               videoId: cand.video_id,
@@ -607,6 +618,7 @@ export function perbaikiRencanaOtomatisQC(
       const curSkor = typeof target.skor_bukti_klaim === "number" ? target.skor_bukti_klaim : 62;
       const alts = Array.isArray(target.kandidat_alternatif) ? target.kandidat_alternatif : [];
       const diffAlt = alts.find((cand) => {
+        if (penggantiMenurunkanKontrakUtama(target, cand)) return false;
         if (cekBentrokTimeline(targetIdx, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
           return false;
         }
@@ -642,6 +654,7 @@ export function perbaikiRencanaOtomatisQC(
     const baseSkor = curSkor ?? 50;
     const bestAlt = alts
       .filter((cand) => {
+        if (penggantiMenurunkanKontrakUtama(s, cand)) return false;
         if (typeof cand.skor_bukti_klaim !== "number") return false;
         if (cand.skor_bukti_klaim < Math.max(70, baseSkor + 14)) return false;
         if (cekBentrokTimeline(i, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
@@ -698,6 +711,7 @@ export function perbaikiRencanaOtomatisQC(
         const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
         const altMatch = alts.find(
           (c) =>
+            !penggantiMenurunkanKontrakUtama(s, c) &&
             (c.kategori_media === missingRole || videoMap.get(Number(c.video_id))?.role === missingRole) &&
             !cekBentrokTimeline(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
         );
@@ -1515,7 +1529,7 @@ export function gantiKlipSlot(
   }
   s.frame_tengah = Math.round((mulaiBersih + sumberDur * 0.5) / Math.max(0.1, cfgAktif.step_sampel));
   s.alasan = alasan || `Dipilih manual (${s.video_file} [${mulaiBersih.toFixed(1)}s])`;
-  Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, event_mulai: null, event_akhir: null });
+  Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, pengenalan_lolos: null, event_mulai: null, event_akhir: null });
 
   rehitungTimelineSlot(rencana, cfgAktif);
   tegakkanAntiUlangManualServer(rencana, [slotIdx]);
@@ -4460,7 +4474,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-const VERSI_RENDER_CACHE_FINAL = "g5-retention-1";
+const VERSI_RENDER_CACHE_FINAL = "g11-reveal-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null

@@ -368,12 +368,13 @@ export function inferCanonicalSceneClassFromLegacy(ev: {
   ) {
     return "CTA";
   }
+  // Gelombang 11: skor merek tinggi saja (mis. nametag pada produk
+  // dipakai) bukan bukti kemasan/unboxing; perlu flag/kategori kemasan.
   if (
     ev.is_unboxing_reveal ||
-    ev.is_packaging_hero ||
+    ev.is_packaging_hero === true ||
     ev.content_category === "kemasan" ||
-    ev.affiliate_pillar === "solusi_produk" ||
-    (typeof ev.brand_visibility_score === "number" && ev.brand_visibility_score >= 0.65)
+    ev.affiliate_pillar === "solusi_produk"
   ) {
     return "PRODUK_SOLUSI";
   }

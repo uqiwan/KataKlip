@@ -556,6 +556,15 @@ export interface KandidatAlternatif {
   source_sha256?: string;
   syarat_keras_lolos?: boolean;
   skor_keselarasan_total?: number;
+  /** Gelombang 11: status pengenalan alternatif agar mutasi pasca-beam/QC
+   * tidak menurunkan tingkat kontrak slot pengenalan_utama. */
+  pengenalan_lolos?: boolean | null;
+  pengenalan_skor?: number | null;
+  pengenalan_peran?: string | null;
+  rangkaian_lengkap?: boolean;
+  merek_status?: string | null;
+  merek_disebut?: string | null;
+  slot_pengenalan_produk?: boolean;
 }
 
 export interface SlotOverlay {
@@ -792,6 +801,9 @@ export interface OverlayInfo {
 
 export interface Rencana {
   versi_skema: number;
+  /** Gelombang 11: versi logika pemilihan klip pembuat rencana ini.
+   * Tidak ada/lebih tua dari kini -> render_only wajib replanning. */
+  versi_logika_pemilihan?: number;
   proyek: string;
   dibuat_pada: string;
   algoritma: string;

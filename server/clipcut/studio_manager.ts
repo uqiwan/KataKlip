@@ -27,6 +27,7 @@ import {
 } from "./config.ts";
 import {
   bersihkanNamaFile,
+  ekstrakMerekDariNamaProduk,
   muatRencana,
   pathOutputProyek,
   simpanRencana,
@@ -3379,7 +3380,10 @@ export function previewAutoPair(
         .filter(Boolean)
         .join(" "),
       targetDurationSec: Math.max(3, Number(cand.vo.durasi || 15)),
-      merekDisebut: ekstrakMerekDisebut(String(campDefaults?.nama_produk || "")),
+      // Nama produk polos ("Riliza"/"Celana Kulot Riliza") juga merek.
+      merekDisebut:
+        ekstrakMerekDisebut(String(campDefaults?.nama_produk || "")) ||
+        ekstrakMerekDariNamaProduk(campDefaults?.nama_produk),
     })),
     sources: usableAll.map((e) => ({
       id: e.id,

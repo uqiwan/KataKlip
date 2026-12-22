@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { jalankanPerintah, verifikasiTigaTitikKlip } from "./ffmpeg.ts";
+import { penggantiMenurunkanKontrakUtama } from "./project.ts";
 import type { Rencana, SlotRencana, ValidasiResult } from "./types.ts";
 import {
   antiUlangAktif,
@@ -228,6 +229,7 @@ export function repairImpactedSlotsForPostQc(
         (c) =>
           isDifferentAlt(c) &&
           bebasAntiUlang(c) &&
+          !penggantiMenurunkanKontrakUtama(s, c) &&
           (allowAbsent || c.has_product_visible !== false) &&
           c.status_bukti !== "perlu_cek"
       ) ||
@@ -235,6 +237,7 @@ export function repairImpactedSlotsForPostQc(
         (c) =>
           isDifferentAlt(c) &&
           bebasAntiUlang(c) &&
+          !penggantiMenurunkanKontrakUtama(s, c) &&
           (allowAbsent || c.has_product_visible !== false)
       );
 
@@ -250,6 +253,13 @@ export function repairImpactedSlotsForPostQc(
     if (typeof alt.has_product_visible === "boolean") {
       s.has_product_visible = alt.has_product_visible;
     }
+    if (typeof alt.is_packaging_hero === "boolean") s.is_packaging_hero = alt.is_packaging_hero;
+    if (typeof alt.keadaan_produk === "string") s.keadaan_produk = alt.keadaan_produk;
+    if (typeof alt.merek_terbaca === "string") s.merek_terbaca = alt.merek_terbaca;
+    if (typeof alt.pengenalan_lolos === "boolean") s.pengenalan_lolos = alt.pengenalan_lolos;
+    if (typeof alt.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = alt.rangkaian_lengkap;
+    if (typeof alt.merek_status === "string") s.merek_status = alt.merek_status;
+    if (typeof alt.merek_disebut === "string") s.merek_disebut = alt.merek_disebut;
     s.unusable_fallback = false;
     s.hold_with_prev = false;
     s.visual_hold_group_id = null;

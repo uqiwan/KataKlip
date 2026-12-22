@@ -42,11 +42,14 @@ import { hitungRencanaOverlay } from "./overlay.ts";
 import {
   bacaSkripNarasi,
   cariFileMedia,
+  ekstrakMerekDariNamaProduk,
   muatInfoProyek,
+  penggantiMenurunkanKontrakUtama,
   selesaikanAudio,
   simpanRencana,
   susunRencana,
   terapkanPresetProyek,
+  tingkatKontrakPengenalanKandidat,
   validasiVideo,
 } from "./project.ts";
 import { pulihkanMediaFolderVideo } from "./studio_manager.ts";
@@ -121,6 +124,7 @@ import {
   critiqueStoryboardWithGemini,
   isGeminiConfigured,
   rerankStoryboardWithGemini,
+  tentukanPackagingHero,
 } from "./services/gemini_client.ts";
 import type {
   AffiliateStoryPillar,
@@ -439,11 +443,9 @@ export function ekstrakMerekSlot(
   const arahan = String(slotInfo.arahan_visual || slotInfo.visual_cue || "");
   const dariTeks = ekstrakMerekDisebut(teks) || ekstrakMerekDisebut(arahan);
   if (dariTeks) return dariTeks;
-  const nama = String(productName || "").trim();
-  if (nama && nama.split(/\s+/).length <= 2) {
-    return ekstrakMerekDisebut("", nama) || nama;
-  }
-  return null;
+  // Nama produk polos: "Riliza" / "Celana Kulot Riliza" -> "Riliza"
+  // (sebelumnya nama >2 kata menghasilkan null).
+  return ekstrakMerekDariNamaProduk(productName);
 }
 
 export interface HasilPengenalanSlot {
@@ -1068,7 +1070,10 @@ export function carveNonOverlappingWindowsForLongClips(
             has_color_variants: ev.has_color_variants || u.has_color_variants,
             activity_phase: ev.activity_phase || u.activity_phase,
             unboxing_stage: ev.unboxing_stage || u.unboxing_stage,
-            is_packaging_hero: ev.is_packaging_hero || u.is_packaging_hero,
+            is_packaging_hero:
+              typeof ev.is_packaging_hero === "boolean"
+                ? ev.is_packaging_hero
+                : u.is_packaging_hero,
             brand_visibility_score: ev.brand_visibility_score ?? u.brand_visibility_score,
             visible_text_ocr: ev.visible_text_ocr?.length ? ev.visible_text_ocr : u.visible_text_ocr,
             brand_focus_box: ev.brand_focus_box || u.brand_focus_box,
@@ -2110,7 +2115,25 @@ export function skorUnitDasar(params: {
 
   const unitOcrTexts = Array.isArray(unit.visible_text_ocr) ? unit.visible_text_ocr : [];
   const brandScore = Number(unit.brand_visibility_score ?? 0);
-  const isPackagingHero = Boolean(unit.is_packaging_hero || brandScore >= 0.7);
+  // Gelombang 11: hero tidak disintesis dari skor merek saja; false
+  // eksplisit vision menang, sintesis perlu bukti kemasan.
+  const packagingHero = tentukanPackagingHero({
+    flagEksplisit:
+      typeof unit.is_packaging_hero === "boolean" ? unit.is_packaging_hero : null,
+    brandVisibilityScore: brandScore,
+    contentCategory: unit.content_category,
+    keadaanProduk: unit.keadaan_produk,
+    unboxingStage: unit.unboxing_stage,
+    isUnboxingReveal: unit.is_unboxing_reveal,
+    teksBukti: [
+      unit.event_label,
+      unit.visual_summary,
+      ...(unit.visible_objects || []),
+      ...(unit.visible_parts || []),
+      ...(unit.visual_tags || []),
+    ],
+  });
+  const isPackagingHero = packagingHero === true;
   if (unitOcrTexts.length > 0) {
     const targetTokens = extractProductBrandTokens(productName, slotTextStr, arahanVisual);
     const ocrJoined = unitOcrTexts.join(" ").toLowerCase();
@@ -2474,7 +2497,7 @@ export function skorUnitDasar(params: {
     ...(effectiveRoiBox ? { roi_box: effectiveRoiBox } : {}),
     ...(unitOcrTexts.length ? { visible_text_ocr: unitOcrTexts } : {}),
     ...(brandScore > 0 ? { brand_visibility_score: brandScore } : {}),
-    ...(isPackagingHero ? { is_packaging_hero: true } : {}),
+    ...(packagingHero !== undefined ? { is_packaging_hero: packagingHero } : {}),
     ...(unit.brand_focus_box ? { brand_focus_box: unit.brand_focus_box } : {}),
     ...(unit.visual_dhash ? { visual_dhash: unit.visual_dhash } : {}),
     ...(unit.luma_avg != null ? { luma_avg: unit.luma_avg } : {}),
@@ -2808,21 +2831,34 @@ export function pilihKlipGlobalOptimal(params: {
           )
         : candidateSource;
     let jarakSource = roleFiltered.length > 0 ? roleFiltered : candidateSource;
-    // Gelombang 8: slot pengenalan tidak boleh kehabisan kandidat hanya
-    // karena filter jarak dekat/jauh pasangan atau durasi minimum —
-    // shot unboxing/merek yang lolos di footage pasangan lain tetap
-    // masuk pool (konsep pasangan tetap dihormati selama ada yang lolos
-    // di pool jarak yang benar).
-    const maksudPool = klasifikasiMaksudKlausa({
-      teksKlausa: String(slotInfo.teks_asli || ""),
-      panduanVisual: String(slotInfo.arahan_visual || slotInfo.visual_cue || ""),
-      pilar: slotPillarCur || slotInfo.peran_alur || null,
-      anchorType: anchorSlot,
-    }).maksud;
-    const adaLolosPengenalan = (units: VisualUnitAnalysis[]) =>
-      units.some(
-        (u) =>
-          nilaiPengenalanUnit({
+    // Gelombang 11: pool slot pengenalan_utama SELALU kedua sisi
+    // pasangan (demo + detail), bukan hanya diperlebar bila sisi jarak
+    // nol lolos. Kandidat demo lolos lemah (merek ditunjukkan pada
+    // produk mau dipakai) tidak boleh mengunci unboxing kemasan utuh
+    // bermerek di footage detail keluar pool; tier beam yang
+    // menentukan pemenang. Slot lain tetap filter jarak pasangan.
+    const slotPengenalanPool =
+      productIntroAktif() && peranPerSlot[slotIdx] === "pengenalan_utama";
+    if (slotPengenalanPool) {
+      jarakSource = candidateSource;
+    }
+    const eligible = jarakSource.filter(
+      (u) => u.durasi * cfg.slowmo_maks >= butuh - 1e-6
+    );
+    let pool = eligible.length ? eligible : jarakSource;
+    if (slotPengenalanPool && pool !== jarakSource) {
+      // Filter durasi minimum juga tidak boleh membuang tingkat
+      // kontrak tertinggi (mis. full-bermerek detail yang pendek)
+      // selama tingkat itu ada di pool kedua sisi.
+      const maksudPool = klasifikasiMaksudKlausa({
+        teksKlausa: String(slotInfo.teks_asli || ""),
+        panduanVisual: String(slotInfo.arahan_visual || slotInfo.visual_cue || ""),
+        pilar: slotPillarCur || slotInfo.peran_alur || null,
+        anchorType: anchorSlot,
+      }).maksud;
+      const tingkatMaks = (units: VisualUnitAnalysis[]) =>
+        units.reduce((maks, u) => {
+          const hasil = nilaiPengenalanUnit({
             unit: u,
             slotInfo,
             slotIdx,
@@ -2830,29 +2866,18 @@ export function pilihKlipGlobalOptimal(params: {
             anchorType: anchorSlot,
             maksud: maksudPool,
             productName,
-          }).nilai?.lolos
-      );
-    const slotPengenalanPool =
-      productIntroAktif() && peranPerSlot[slotIdx] === "pengenalan_utama";
-    if (
-      slotPengenalanPool &&
-      jarakSource !== candidateSource &&
-      !adaLolosPengenalan(jarakSource) &&
-      adaLolosPengenalan(candidateSource)
-    ) {
-      jarakSource = candidateSource;
-    }
-    const eligible = jarakSource.filter(
-      (u) => u.durasi * cfg.slowmo_maks >= butuh - 1e-6
-    );
-    let pool = eligible.length ? eligible : jarakSource;
-    if (
-      slotPengenalanPool &&
-      pool !== jarakSource &&
-      !adaLolosPengenalan(pool) &&
-      adaLolosPengenalan(jarakSource)
-    ) {
-      pool = jarakSource;
+          });
+          const tingkat = tingkatKontrakPengenalanKandidat({
+            pengenalan_lolos: hasil.nilai?.lolos === true,
+            rangkaian_lengkap: Boolean(hasil.nilai?.rangkaianLengkap),
+            merek_status: hasil.merekStatus,
+            merek_disebut: hasil.merekDisebut,
+          });
+          return Math.max(maks, tingkat);
+        }, 0);
+      if (tingkatMaks(pool) < tingkatMaks(jarakSource)) {
+        pool = jarakSource;
+      }
     }
     const simRow = semanticSimMatrix?.[slotIdx];
     const priorSig = rerollSeed ? priorSlotMap.get(slotIdx) : undefined;
@@ -3118,7 +3143,8 @@ export function pilihKlipGlobalOptimal(params: {
           (cand.rangkaian_lengkap ? `unboxing:${cand.video}:${cand.unit}` : null),
         kunciSumber: cand.source_sha256 || null,
         isPackingHero: Boolean(unitObj?.is_packing_hero),
-        isBrandHero: Boolean(cand.is_packaging_hero || (cand.brand_visibility_score ?? 0) >= 0.6),
+        // Skor merek saja bukan brand hero (nametag produk dipakai).
+        isBrandHero: cand.is_packaging_hero === true,
         isMacroDetail: Boolean((unitObj?.macro_detail_quality ?? 0) >= 0.55 || cand.jenis_bidikan === "close-up"),
         isClosingHero: Boolean(unitObj?.is_packing_hero || unitObj?.is_product_in_use || unitObj?.has_color_variants),
         unmatchedVisualGap: Boolean(cand.unmatched_visual_gap),
@@ -3449,6 +3475,13 @@ export function pilihKlipGlobalOptimal(params: {
             c.anchor_type === "CTA",
           alternatif: (scoredMatrix[i] || [])
             .filter((alt) => !unitById.get(alt.unit)?.is_unusable && !alt.scene_forbidden)
+            // Anti-ulang tidak boleh menurunkan kontrak utama:
+            // full-bermerek hanya diganti tingkat setara/lebih tinggi,
+            // sisanya terflag kekurangan adegan unik.
+            .filter(
+              (alt) =>
+                !penggantiMenurunkanKontrakUtama(c, alt, peranPerSlot[i])
+            )
             .map((alt) => ({
               jendela: jendelaDariKandidat(alt, i),
               skor: alt.skor_detail.total,
@@ -3680,6 +3713,14 @@ export function tegakkanAntiUlangPilihanServer(params: {
           c?.anchor_type === "CTA",
         alternatif: (scoredMatrix[i] || [])
           .filter((alt: any) => !unitById.get(alt.unit)?.is_unusable && !alt.scene_forbidden)
+          .filter(
+            (alt: any) =>
+              !penggantiMenurunkanKontrakUtama(
+                c,
+                alt,
+                slots[i]?.pengenalan_peran || c?.pengenalan_peran
+              )
+          )
           .filter((alt: any) => {
             if (!alt.rangkaian_lengkap) return true;
             const peran = slots[i]?.pengenalan_peran || alt.pengenalan_peran;
@@ -3995,8 +4036,9 @@ async function jalankanPipelineInternal(params: {
           if (typeof ev.brand_visibility_score === "number") {
             u.brand_visibility_score = ev.brand_visibility_score;
           }
-          if (ev.is_packaging_hero) {
-            u.is_packaging_hero = true;
+          // False eksplisit menimpa warisan unit dasar (bukan dibuang).
+          if (typeof ev.is_packaging_hero === "boolean") {
+            u.is_packaging_hero = ev.is_packaging_hero;
           }
           if (ev.brand_focus_box) {
             u.brand_focus_box = ev.brand_focus_box;
@@ -4280,8 +4322,8 @@ async function jalankanPipelineInternal(params: {
         if (typeof v.brand_visibility_score === "number") {
           u.brand_visibility_score = v.brand_visibility_score;
         }
-        if (v.is_packaging_hero) {
-          u.is_packaging_hero = true;
+        if (typeof v.is_packaging_hero === "boolean") {
+          u.is_packaging_hero = v.is_packaging_hero;
         }
         if (v.brand_focus_box) {
           u.brand_focus_box = v.brand_focus_box;
@@ -4705,6 +4747,12 @@ async function jalankanPipelineInternal(params: {
               // Swap direktur tidak boleh menurunkan slot lolos syarat keras menjadi gagal.
               !(chosenPerSlot[idx]?.hard_gate_pass && c.hard_gate_pass === false) &&
               !(chosenPerSlot[idx]?.pengenalan_lolos && c.pengenalan_lolos === false) &&
+              // Full-bermerek tidak turun ke lolos lemah.
+              !penggantiMenurunkanKontrakUtama(
+                chosenPerSlot[idx],
+                c,
+                slots[idx]?.pengenalan_peran
+              ) &&
               (adj.suggested_alt_start == null || Math.abs(c.mulai - adj.suggested_alt_start) <= 1.2)
           );
           const avoidsImmediateDup =
@@ -4764,6 +4812,7 @@ async function jalankanPipelineInternal(params: {
       if (cand.unit === cur.unit) return false;
       if (cur.hard_gate_pass && cand.hard_gate_pass === false) return false;
       if (cur.pengenalan_lolos && cand.pengenalan_lolos === false) return false;
+      if (penggantiMenurunkanKontrakUtama(cur, cand, slots[i]?.pengenalan_peran)) return false;
       if (prevSlot && (prevSlot.unit === cand.unit || (prevSlot.video === cand.video && durasiVideo.length > 1))) {
         return false;
       }
@@ -4970,9 +5019,24 @@ async function jalankanPipelineInternal(params: {
         ...(typeof alt.brand_visibility_score === "number"
           ? { brand_visibility_score: alt.brand_visibility_score }
           : {}),
-        ...(alt.is_packaging_hero ? { is_packaging_hero: true } : {}),
+        ...(typeof alt.is_packaging_hero === "boolean"
+          ? { is_packaging_hero: alt.is_packaging_hero }
+          : {}),
         ...(alt.brand_focus_box ? { brand_focus_box: alt.brand_focus_box } : {}),
         ...(alt.keadaan_produk ? { keadaan_produk: alt.keadaan_produk } : {}),
+        // Status pengenalan alternatif (Gelombang 11): guard mutasi
+        // QC/anti-ulang/post-QC membaca tingkat kontrak dari sini.
+        ...(typeof alt.pengenalan_lolos === "boolean"
+          ? { pengenalan_lolos: alt.pengenalan_lolos }
+          : {}),
+        ...(alt.pengenalan_skor != null ? { pengenalan_skor: alt.pengenalan_skor } : {}),
+        ...((alt.pengenalan_peran || slotInfo.pengenalan_peran)
+          ? { pengenalan_peran: alt.pengenalan_peran || slotInfo.pengenalan_peran }
+          : {}),
+        ...(alt.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
+        ...(alt.merek_status ? { merek_status: alt.merek_status } : {}),
+        ...(alt.merek_disebut ? { merek_disebut: alt.merek_disebut } : {}),
+        ...(alt.slot_pengenalan_produk ? { slot_pengenalan_produk: true } : {}),
         ...(alt.keadaan_produk_keyakinan != null
           ? { keadaan_produk_keyakinan: alt.keadaan_produk_keyakinan }
           : {}),
@@ -5396,6 +5460,7 @@ async function jalankanPipelineInternal(params: {
             !c.scene_forbidden &&
             c.hard_gate_pass !== false &&
             !(current.pengenalan_lolos && c.pengenalan_lolos === false) &&
+            !penggantiMenurunkanKontrakUtama(current, c, slots[i]?.pengenalan_peran) &&
             kandidatBebasAntiUlangServer(c, i, pilihan, slots) &&
             (typeof c.skor_keselarasan?.total !== "number" ||
               typeof current.skor_keselarasan?.total !== "number" ||
