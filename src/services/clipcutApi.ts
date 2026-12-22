@@ -1623,7 +1623,7 @@ export const clipcutApi = {
     if (isLocalClipcutMode()) {
       return (await getLocalEngine()).auditAndAutoFixQuality(proyekKey, autoFix);
     }
-    const [renResp, { auditAndAutoFixLocalRencana }, { validateLocalRencana }] = await Promise.all([
+    const [renResp, { auditAndAutoFixLocalRencana }, { validateLocalRencana, tegakkanAntiUlangRencanaLokal }] = await Promise.all([
       requestJson<RencanaResponse>(`/api/clipcut/rencana?proyek=${encodeURIComponent(proyekKey)}`),
       import('../utils/clipcutQualityAudit'),
       import('../utils/clipcutLocalPlanner'),
@@ -1637,6 +1637,7 @@ export const clipcutApi = {
       voDuration: renResp.rencana.durasi_audio,
       applyFix: autoFix,
     });
+    tegakkanAntiUlangRencanaLokal(audited.rencana);
     const nextValidasi = validateLocalRencana(
       audited.rencana,
       audited.validasiPatch,

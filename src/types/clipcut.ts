@@ -697,6 +697,20 @@ export interface SlotRencana {
   repick_hasil?: string | null;
   alasan_potong?: string | null;
   breath_before_sec?: number | null;
+  sub_indeks?: number | null;
+  pengenalan_peran?: 'pengenalan_utama' | 'pengenalan_lanjutan' | 'bukan_pengenalan';
+  pengenalan_tingkat?: 'penuh' | 'pengenalan' | 'fallback_qc' | 'gagal' | 'tidak_berlaku';
+  reveal_qc_flag?: string | null;
+  rangkaian_lengkap?: boolean;
+  adegan_berulang_dengan?: number[];
+  pakai_ulang_slot?: boolean;
+  unit?: number | string | null;
+  sceneKey?: string | null;
+  visual_dhash?: string | null;
+  dhash?: string | null;
+  callback_eksplisit?: boolean;
+  event_mulai?: number | null;
+  event_akhir?: number | null;
 }
 
 export interface OverlayInfo {
@@ -792,6 +806,12 @@ export interface Rencana {
     qc_coverage_pra_render?: CoverageQcReport;
     /** Verifier vision selektif per slot; tidak memblokir render. */
     qc_verifier_slot?: SlotVerifierReport;
+    kekurangan_adegan_unik?: {
+      ada: boolean;
+      pasangan: Array<{ slotA: number; slotB: number; overlapDetik: number; sebab: 'stok_habis' | 'pool_gate' | 'terkunci' | 'post_qc'; pesan: string }>;
+      saran: string | null;
+    };
+    kekurangan_adegan_unik_pesan?: string | null;
   };
   struktur_sumber?: 'gagaswara' | 'manual';
   struktur_id?: string | null;
@@ -926,6 +946,21 @@ export interface KandidatItem {
   brand_focus_box?: SubjectBox | null;
   syarat_keras_lolos?: boolean;
   skor_keselarasan_total?: number;
+  unit?: number | string | null;
+  scene_id?: string | null;
+  sceneKey?: string | null;
+  source_sha256?: string | null;
+  visual_dhash?: string | null;
+  dhash?: string | null;
+  rangkaian_lengkap?: boolean;
+  pengenalan_peran?: 'pengenalan_utama' | 'pengenalan_lanjutan' | 'bukan_pengenalan';
+  pengenalan_tingkat?: 'penuh' | 'pengenalan' | 'fallback_qc' | 'gagal' | 'tidak_berlaku';
+  reveal_qc_flag?: string | null;
+  event_mulai?: number | null;
+  event_akhir?: number | null;
+  bentrok_adegan?: boolean;
+  is_unusable?: boolean;
+  scene_forbidden?: boolean;
 }
 
 export type SmartMediaKind = 'audio' | 'video' | 'script' | 'unsupported';

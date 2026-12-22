@@ -9,6 +9,12 @@
  * 3. Dynamic Cognitive Pacing Budget (Emotion x Concept Density x Visual Complexity + Rhythm Wave)
  */
 
+import {
+  antiUlangAktif,
+  bentrokDenganTerpakai,
+  type JendelaSumber,
+} from '../../shared/clipcutAntiUlangAdegan';
+
 export interface ProWordTiming {
   kata: string;
   mulai: number;
@@ -1475,6 +1481,16 @@ export interface VisualHoldSlotLike {
   hold_with_prev?: boolean;
   alasan?: string;
   teks_asli?: string | null;
+  source_sha256?: string | null;
+  visual_dhash?: string | null;
+  dhash?: string | null;
+  sceneKey?: string | null;
+  rangkaian_lengkap?: boolean;
+  pengenalan_peran?: string | null;
+  unit?: number | string | null;
+  callback_eksplisit?: boolean;
+  event_mulai?: number | null;
+  event_akhir?: number | null;
 }
 
 /**
@@ -1584,10 +1600,61 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
         ? prevVidDur - prevSrcEnd >= neededSrcForCur - 0.02
         : false;
 
+    const gidCalon = activeGroupId || `hold_${i - 1}`;
+    const jendelaHold = (slot: VisualHoldSlotLike, idx: number, mulai: number, durasi: number, gid: string | null): JendelaSumber => ({
+      videoId: slot.video_id,
+      kunciSumber: slot.source_sha256 || null,
+      mulai,
+      durasi,
+      unitId: slot.unit ?? null,
+      sceneKey:
+        slot.sceneKey ||
+        (slot.rangkaian_lengkap ? `unboxing:${slot.video_id}:${slot.unit || 'full'}` : null),
+      dhash: slot.visual_dhash || slot.dhash || null,
+      slotIndeks: idx,
+      terkunci: Boolean(slot.terkunci),
+      holdGroupId: gid,
+      callbackEksplisit: Boolean(slot.callback_eksplisit),
+    });
+    const curCalon: VisualHoldSlotLike = {
+      ...cur,
+      video_id: prev.video_id,
+      video_file: prev.video_file,
+      video_path: prev.video_path,
+      kategori_media: prev.kategori_media,
+      source_sha256: prev.source_sha256,
+      visual_dhash: prev.visual_dhash,
+      dhash: prev.dhash,
+      sceneKey: prev.sceneKey,
+      rangkaian_lengkap: prev.rangkaian_lengkap,
+      unit: prev.unit,
+      sumber_mulai: prevSrcEnd,
+      sumber_durasi: neededSrcForCur,
+    };
+    const fullDiBukanUtama =
+      Boolean(prev.rangkaian_lengkap) &&
+      cur.pengenalan_peran &&
+      cur.pengenalan_peran !== 'pengenalan_utama';
+    const holdBebas =
+      !antiUlangAktif() ||
+      (!fullDiBukanUtama &&
+        !bentrokDenganTerpakai(
+          jendelaHold(curCalon, i, prevSrcEnd, neededSrcForCur, gidCalon),
+          slots
+            .map((lain, j) => {
+              if (j === i) return null;
+              if (j === i - 1) {
+                return jendelaHold(prev, j, prevSrcStart, prevSrcSpan, gidCalon);
+              }
+              return jendelaHold(lain, j, Number(lain.sumber_mulai || 0), Math.max(0.3, Number(lain.sumber_durasi || lain.durasi || 0.8)), lain.visual_hold_group_id || null);
+            })
+            .filter(Boolean) as JendelaSumber[]
+        ));
     const canChain =
       roleCompatible &&
       !wouldEraseSoleRole &&
       hasRemainingFrames &&
+      holdBebas &&
       (sameClip || prevSrcSpan + neededSrcForCur <= (prevVidDur ?? 0) * 0.94);
 
     if (!canChain) {
@@ -1629,6 +1696,14 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
     if (prev.arah_zoom) cur.arah_zoom = prev.arah_zoom;
     if ((prev as any).kecemerlangan != null) (cur as any).kecemerlangan = (prev as any).kecemerlangan;
     if ((prev as any).luma_avg != null) (cur as any).luma_avg = (prev as any).luma_avg;
+    cur.source_sha256 = prev.source_sha256;
+    cur.visual_dhash = prev.visual_dhash;
+    cur.dhash = prev.dhash;
+    cur.sceneKey = prev.sceneKey;
+    cur.rangkaian_lengkap = prev.rangkaian_lengkap;
+    cur.unit = prev.unit;
+    cur.event_mulai = prev.event_mulai;
+    cur.event_akhir = prev.event_akhir;
     cur.kekuatan_zoom = unifiedZoom;
     cur.variasi_ulang = 'normal';
     cur.boomerang = false;

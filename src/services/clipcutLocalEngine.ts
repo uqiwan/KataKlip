@@ -118,8 +118,10 @@ import {
   generateLocalKandidatRanked,
   parseSrtCues,
   recordLocalManualSwapFeedback,
+  kandidatBebasAntiUlangLokal,
   repairLocalRencanaQC,
   slugAman,
+  tegakkanAntiUlangRencanaLokal,
   summarizeLocalCampaign,
   validateLocalRencana,
 } from '../utils/clipcutLocalPlanner';
@@ -1767,6 +1769,20 @@ Kembalikan JSON valid:
 
       const safeStart = Math.max(0, Math.min(maxStart, alignedStart));
       const safeDur = Math.max(0.5, Math.min(slotDur, Math.max(0.5, srcDur - safeStart)));
+      const calonDirektur = {
+        ...slot,
+        video_id: src.id,
+        sumber_mulai: Number(safeStart.toFixed(3)),
+        sumber_durasi: Number(safeDur.toFixed(3)),
+        unit: (matchedCand as any).unit ?? null,
+        sceneKey: (matchedCand as any).sceneKey || null,
+        rangkaian_lengkap: Boolean((matchedCand as any).rangkaian_lengkap),
+        source_sha256: (matchedCand as any).source_sha256 || (altEntry as any)?.source_sha256 || (altEntry as any)?.sha256 || null,
+        visual_dhash: (matchedCand as any).visual_dhash || matchedEv?.dhash || altEntry?.visual_dhash || null,
+        event_mulai: (matchedCand as any).event_mulai ?? (matchedEv ? matchedEv.start_frac * srcDur : null),
+        event_akhir: (matchedCand as any).event_akhir ?? (matchedEv ? matchedEv.end_frac * srcDur : null),
+      };
+      if (!kandidatBebasAntiUlangLokal(calonDirektur, sIdx, rencana.slot as any[])) continue;
 
       slot.video_id = src.id;
       slot.video_file = src.file;
@@ -1775,6 +1791,17 @@ Kembalikan JSON valid:
       slot.sumber_durasi = Number(safeDur.toFixed(3));
       slot.jenis_bidikan = matchedCand.jenis_bidikan || slot.jenis_bidikan;
       slot.kategori_media = matchedCand.kategori_media || slot.kategori_media;
+      Object.assign(slot, {
+        unit: calonDirektur.unit,
+        sceneKey: calonDirektur.sceneKey,
+        rangkaian_lengkap: calonDirektur.rangkaian_lengkap,
+        source_sha256: calonDirektur.source_sha256 || undefined,
+        visual_dhash: calonDirektur.visual_dhash,
+        event_mulai: calonDirektur.event_mulai,
+        event_akhir: calonDirektur.event_akhir,
+        hold_with_prev: false,
+        visual_hold_group_id: null,
+      });
       slot.isi_utama = matchedCand.isi_utama || altEntry?.visual_summary || slot.isi_utama;
       slot.alasan = `QA Sutradara AI: ${String(adj?.alasan || matchedCand.alasan || src.file).slice(0, 90)}`;
       slot.catatan_bukti = slot.alasan;
@@ -1817,6 +1844,7 @@ Kembalikan JSON valid:
         s.kandidat_alternatif = generateLocalKandidatRanked(rencana, idx, sourceEntries).alternatif;
       });
       repairLocalRencanaQC(rencana);
+      tegakkanAntiUlangRencanaLokal(rencana);
     }
     rencana.ringkasan = rencana.ringkasan || {};
     (rencana.ringkasan as any).director_qa_done = true;
@@ -2386,6 +2414,7 @@ async function renderProjectLocally(
     applyFix: true,
   });
   const effectiveRencana = preRenderAudit.rencana;
+  tegakkanAntiUlangRencanaLokal(effectiveRencana);
   const effectiveValidasi = validateLocalRencana(
     effectiveRencana,
     preRenderAudit.validasiPatch,
@@ -2429,6 +2458,7 @@ async function renderProjectLocally(
         const repaired = repairLocalImpactedSlotsForPostQc(effectiveRencana, qc);
         if (repaired.length === 0) break;
         allRepairedSlots.push(...repaired);
+        tegakkanAntiUlangRencanaLokal(effectiveRencana, { sebabKekurangan: 'post_qc' });
         effectiveRencana.slot = recomputeSlotTimings(
           effectiveRencana.slot,
           effectiveRencana.durasi_audio
@@ -5896,6 +5926,13 @@ Kembalikan JSON valid:
     });
 
     rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio, 1.35);
+    {
+      const manualSlot: any = rec.rencana.slot[payload.slot_indeks];
+      const kunciAsli = manualSlot?.terkunci;
+      if (manualSlot) manualSlot.terkunci = true;
+      tegakkanAntiUlangRencanaLokal(rec.rencana);
+      if (manualSlot) manualSlot.terkunci = kunciAsli;
+    }
     const contAdj = computeSlotColorContinuityAdjustments(rec.rencana.slot);
     rec.rencana.slot.forEach((s, idx) => {
       s.color_continuity_luma_delta = contAdj[idx]?.lumaDelta ?? 0;
@@ -5954,6 +5991,13 @@ Kembalikan JSON valid:
     }
     if (payload.peran_alur !== undefined) slot.peran_alur = payload.peran_alur;
     rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio, slowmoMaks);
+    {
+      const manualSlot: any = rec.rencana.slot[payload.slot_indeks];
+      const kunciAsli = manualSlot?.terkunci;
+      if (manualSlot) manualSlot.terkunci = true;
+      tegakkanAntiUlangRencanaLokal(rec.rencana);
+      if (manualSlot) manualSlot.terkunci = kunciAsli;
+    }
     rec.validasi = validateLocalRencana(rec.rencana);
     rec.updated_at = nowIso();
     await saveLocalRencanaRecord(rec);
@@ -6039,14 +6083,19 @@ Kembalikan JSON valid:
     }
     const splitAt = Math.min(target.durasi - 0.3, Math.max(0.3, titikDetikLokal || target.durasi / 2));
     const first = { ...target, durasi: splitAt, sumber_durasi: Math.min(target.sumber_durasi, splitAt) };
+    const gidPisah = `hold_pisah_${slotIndeks}_${Date.now()}`;
+    const firstHold = { ...target, durasi: splitAt, sumber_durasi: Math.min(target.sumber_durasi, splitAt), visual_hold_group_id: gidPisah, hold_with_prev: false };
     const second = {
       ...target,
       durasi: target.durasi - splitAt,
       sumber_mulai: target.sumber_mulai + splitAt,
       sumber_durasi: Math.max(0.3, target.sumber_durasi - splitAt),
+      visual_hold_group_id: gidPisah,
+      hold_with_prev: true,
     };
-    rec.rencana.slot.splice(slotIndeks, 1, first, second);
+    rec.rencana.slot.splice(slotIndeks, 1, firstHold, second);
     rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio);
+    tegakkanAntiUlangRencanaLokal(rec.rencana);
     rec.validasi = validateLocalRencana(rec.rencana);
     await saveLocalRencanaRecord(rec);
     return { ok: true, rencana: rec.rencana, validasi: rec.validasi };
@@ -6062,6 +6111,7 @@ Kembalikan JSON valid:
     if (snapshot.produk) rec.rencana.produk = { ...rec.rencana.produk, ...snapshot.produk };
     if (snapshot.pengaturan) rec.rencana.pengaturan = { ...rec.rencana.pengaturan, ...snapshot.pengaturan };
     if (snapshot.overlay) rec.rencana.overlay = { ...rec.rencana.overlay, ...snapshot.overlay } as any;
+    tegakkanAntiUlangRencanaLokal(rec.rencana);
     rec.validasi = validateLocalRencana(rec.rencana);
     await saveLocalRencanaRecord(rec);
     return { ok: true, rencana: rec.rencana, validasi: rec.validasi };
@@ -6084,6 +6134,7 @@ Kembalikan JSON valid:
       voDuration: video?.vo_durasi || rec.rencana.durasi_audio,
       applyFix: autoFix,
     });
+    tegakkanAntiUlangRencanaLokal(audited.rencana);
     const nextValidasi = validateLocalRencana(
       audited.rencana,
       audited.validasiPatch,
