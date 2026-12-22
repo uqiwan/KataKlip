@@ -1470,7 +1470,9 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
   ): { collides: boolean; overlapAmount: number; nearTimeDist: number; adjacentDup: boolean } => {
     const useCnt = beam.usedUnits.get(cand.unitId) || 0;
     const candEnd = cand.startSec + cand.durationSec;
-    let collides = useCnt > 0 && !cand.holdGroupId;
+    // Unit panjang yang diiris disjoint bukan adegan berulang;
+    // identitas adegan dijaga sceneKey/full sequence + jendela.
+    let collides = !antiUlang && useCnt > 0 && !cand.holdGroupId;
     let overlapAmount = 0;
     let adjacentDup = false;
     let minTimeDist = Infinity;

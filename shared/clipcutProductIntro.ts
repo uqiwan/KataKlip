@@ -1727,9 +1727,18 @@ export function tandaiPeranPengenalanSlot(
     );
     const panduanAdaIntro = teksGrup.some((t) => RE_PANDUAN_PENGENALAN.test(t.panduan));
     grup.namaReveal = namaReveal && !afterBefore;
+    const namaRevealKuat = teksGrup.some((t) =>
+      /\b(product reveal|reveal produk|reveal curiosity|reveal|curiosity|unboxing|pengenalan produk|kenalin produk|spill merek)\b/.test(t.nama)
+    );
     if (afterBefore) {
       grup.reveal = false;
       grup.alasan = 'segmen before/after: hasil dipakai, bukan unboxing';
+    } else if (panduanLainEksplisit && !panduanAdaIntro && !namaRevealKuat) {
+      // Panduan tahap 4 eksplisit (model memakai/hasil/detail/CTA)
+      // dihormati walau subtype/pilar bernama solusi; hanya nama
+      // segmen reveal sendiri yang tidak diveto panduan campuran.
+      grup.reveal = false;
+      grup.alasan = 'panduan tahap 4 eksplisit meminta visual lain';
     } else if (namaReveal || subtypeReveal) {
       // Nama segmen reveal sendiri: panduan campuran tidak memveto.
       grup.reveal = true;

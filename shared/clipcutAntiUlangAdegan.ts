@@ -59,6 +59,8 @@ export interface JendelaSumber {
   holdGroupId?: string | null;
   /** Indeks slot pemilik jendela (untuk laporan pasangan). */
   slotIndeks?: number | null;
+  /** Callback/loop eksplisit panduan untuk slot ini. */
+  callbackEksplisit?: boolean;
 }
 
 export type SebabBentrok =
@@ -80,7 +82,11 @@ export interface HasilBentrok {
 
 function kunciEfektif(j: JendelaSumber): string | null {
   const k = String(j.kunciSumber ?? '').trim();
-  if (k) return `kunci:${k}`;
+  // Hanya hash isi yang masuk akal yang membuktikan duplikat file.
+  // Placeholder pendek (mis. sha_test pada metadata lama/fixture)
+  // tidak boleh membuat semua video berbeda dianggap file yang sama.
+  const hash = k.replace(/^sha256:/i, '');
+  if (/^[a-f0-9]{32,}$/i.test(hash)) return `kunci:${hash.toLowerCase()}`;
   if (j.videoId != null && String(j.videoId).trim() !== '') {
     return `video:${String(j.videoId)}`;
   }
@@ -167,7 +173,7 @@ export function bentrok(
   const celah = celahDetik(a, b);
   const hd = jarakDhash(a.dhash, b.dhash);
   const dasar = { overlapDetik: ov, celahDetik: celah, jarakDhash: hd };
-  if (opsi.izinkanCallback) {
+  if (opsi.izinkanCallback || a.callbackEksplisit || b.callbackEksplisit) {
     return { ...dasar, bentrok: false, sebab: null, pesan: 'callback/loop eksplisit panduan diizinkan' };
   }
   const holdSama =
@@ -193,7 +199,11 @@ export function bentrok(
       pesan: 'adegan/event yang sama dipakai dua slot walau jendelanya tidak tumpang tindih',
     };
   }
-  if (hd != null && hd <= ambangDhash && !holdSama) {
+  const sumberSama = kunciEfektif(a) != null && kunciEfektif(a) === kunciEfektif(b);
+  // Dhash metadata event yang sama tidak boleh melarang irisan
+  // disjoint berjarak cukup dari satu footage panjang; dhash tetap
+  // menangkap frame sama pada file berbeda/duplikat atau jendela rapat.
+  if (hd != null && hd <= ambangDhash && !holdSama && !(sumberSama && celah >= buffer)) {
     return {
       ...dasar,
       bentrok: true,
@@ -460,6 +470,8 @@ export interface SlotAntiUlang {
   alternatif?: Array<KandidatPengganti<unknown>>;
   /** Rentang event layak slot ini untuk geser jendela (bukan buta). */
   rentangEvent?: RentangEventLayak | null;
+  callbackEksplisit?: boolean;
+  sebabKekurangan?: SebabKekuranganAdegan;
 }
 
 export interface HasilTegakkanAntiUlang {
@@ -488,7 +500,7 @@ export function tegakkanAntiUlang(
 ): HasilTegakkanAntiUlang {
   const jendelaFinal = new Map<number, JendelaSumber>();
   for (const s of slots) {
-    jendelaFinal.set(s.indeks, { ...s.jendela, slotIndeks: s.indeks, terkunci: Boolean(s.terkunci ?? s.jendela.terkunci) });
+    jendelaFinal.set(s.indeks, { ...s.jendela, slotIndeks: s.indeks, terkunci: Boolean(s.terkunci ?? s.jendela.terkunci), callbackEksplisit: Boolean(s.callbackEksplisit ?? s.jendela.callbackEksplisit) });
   }
   const diganti = new Map<number, KandidatPengganti<unknown>>();
   const digeser = new Map<number, { mulai: number; durasi: number }>();
@@ -557,7 +569,7 @@ export function tegakkanAntiUlang(
         }
         sebab.set(
           `${p.slotA}:${p.slotB}`,
-          korban.alternatif?.length ? 'pool_gate' : 'stok_habis'
+          korban.sebabKekurangan ?? slotA.sebabKekurangan ?? slotB.sebabKekurangan ?? (korban.alternatif?.length ? 'pool_gate' : 'stok_habis')
         );
       }
       if (!maju) break;
