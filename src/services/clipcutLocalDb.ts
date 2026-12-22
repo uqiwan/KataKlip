@@ -77,6 +77,12 @@ export interface LocalVisualEvent {
   human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
   emotion_mood?: string;
   has_talking_head?: boolean;
+  /** Keadaan produk event ini saja (Gelombang 11, dari vision). */
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
 }
 
 export interface LocalLedgerRecord extends LedgerEntry {
@@ -125,6 +131,13 @@ export interface LocalLedgerRecord extends LedgerEntry {
   best_moments?: BestMomentSegment[];
   ai_vision_done?: boolean;
   vision_schema_version?: number;
+  /** Stempel field vision lokal (keadaan/merek/warna/varian per event). */
+  vision_local_version?: number;
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
   human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
   emotion_mood?: string;
   visual_tags?: string[];
@@ -151,6 +164,132 @@ export interface LocalRencanaRecord {
   rencana: Rencana;
   validasi: ValidasiResult | null;
   updated_at: string;
+}
+
+/**
+ * Versi lokal Gelombang 11 (konstanta src sendiri; versi vision bersama
+ * di shared tidak disentuh). Rencana lama tanpa stempel versi ini wajib
+ * dibangun ulang sekali agar pool tier-pertama + field keadaan vision
+ * benar-benar terpakai, bukan rencana basi yang dikembalikan apa adanya.
+ */
+export const LOCAL_PLANNER_VERSION = 11;
+export const LOCAL_VISION_FIELD_VERSION = 1;
+
+export interface StempelVersiRencanaLokal {
+  planner_local_version?: number | null;
+  vision_local_version?: number | null;
+  vision_schema_version?: number | null;
+}
+
+/** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */
+export function rencanaLokalPerluDibangunUlang(
+  rencana: { ringkasan?: Record<string, any> | null } | null | undefined,
+  versiVisionBersamaSaatIni?: number | null
+): boolean {
+  const r = (rencana?.ringkasan || {}) as StempelVersiRencanaLokal;
+  if (Number(r.planner_local_version || 0) < LOCAL_PLANNER_VERSION) return true;
+  if (Number(r.vision_local_version || 0) < LOCAL_VISION_FIELD_VERSION) return true;
+  if (
+    typeof versiVisionBersamaSaatIni === 'number' &&
+    Number(r.vision_schema_version || 0) < versiVisionBersamaSaatIni
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Stempel versi yang ditulis ke ringkasan rencana hasil bangun lokal. */
+export function stempelVersiRencanaLokal(
+  versiVisionBersamaSaatIni?: number | null
+): Required<StempelVersiRencanaLokal> {
+  return {
+    planner_local_version: LOCAL_PLANNER_VERSION,
+    vision_local_version: LOCAL_VISION_FIELD_VERSION,
+    vision_schema_version: Number(versiVisionBersamaSaatIni || 0),
+  };
+}
+
+/**
+ * Entry perlu vision (ulang) bila belum pernah, event kosong, versi
+ * vision bersama tertinggal, atau field keadaan lokal belum tersimpan.
+ */
+export function entryPerluVisionLokal(
+  entry:
+    | {
+        ai_vision_done?: boolean;
+        visual_events?: unknown[] | null;
+        vision_schema_version?: number | null;
+        vision_local_version?: number | null;
+        media_key?: string | null;
+      }
+    | null
+    | undefined,
+  versiVisionBersamaSaatIni: number
+): boolean {
+  if (!entry || !entry.media_key) return false;
+  return (
+    !entry.ai_vision_done ||
+    !entry.visual_events?.length ||
+    Number(entry.vision_schema_version || 0) < versiVisionBersamaSaatIni ||
+    Number(entry.vision_local_version || 0) < LOCAL_VISION_FIELD_VERSION
+  );
+}
+
+const KEADAAN_PRODUK_VISION_LOKAL = new Set([
+  'terbungkus',
+  'dikeluarkan',
+  'baru_dibuka',
+  'merek_ditunjukkan',
+  'dipakai_model',
+  'detail_bahan',
+  'lainnya',
+]);
+
+export interface FieldKeadaanVisionLokal {
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+}
+
+/**
+ * Petakan field keadaan produk dari respons vision (klip maupun
+ * sub_event) ke bentuk tersimpan lokal. Nilai tak dikenal/kosong
+ * dibuang, bukan ditebak.
+ */
+export function petakanFieldKeadaanVisionLokal(
+  raw: Record<string, any> | null | undefined
+): FieldKeadaanVisionLokal {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: FieldKeadaanVisionLokal = {};
+  const keadaan = String(
+    raw.keadaan_produk ?? raw.keadaanProduk ?? raw.product_state ?? ''
+  )
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (KEADAAN_PRODUK_VISION_LOKAL.has(keadaan)) out.keadaan_produk = keadaan;
+  const keyakinan = Number(
+    raw.keadaan_produk_keyakinan ?? raw.keadaanProdukKeyakinan
+  );
+  if (out.keadaan_produk && Number.isFinite(keyakinan)) {
+    out.keadaan_produk_keyakinan = Math.max(
+      0,
+      Math.min(1, Number(keyakinan.toFixed(2)))
+    );
+  }
+  const teks = (v: unknown, maks: number) => {
+    const s = typeof v === 'string' ? v.trim().slice(0, maks) : '';
+    return s || undefined;
+  };
+  const merek = teks(raw.merek_terbaca ?? raw.merekTerbaca, 60);
+  if (merek) out.merek_terbaca = merek;
+  const warna = teks(raw.warna_dominan_produk ?? raw.warnaDominanProduk, 40);
+  if (warna) out.warna_dominan_produk = warna;
+  const varian = teks(raw.varian_label ?? raw.varianLabel, 60);
+  if (varian) out.varian_label = varian;
+  return out;
 }
 
 export interface LocalMediaRecord {

@@ -47,6 +47,7 @@ import { BlueprintSyncPanel } from './BlueprintSyncPanel';
 import { QcCoveragePanel } from './QcCoveragePanel';
 import {
   candidateAlignmentLabel,
+  revealDiagnostikSatuBaris,
   summarizeQcCoverage,
 } from './qcCoverageView';
 import type {
@@ -1450,6 +1451,10 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
     | PanduanVisualPreflightReport
     | undefined;
   const qcCoverage = summarizeQcCoverage(rencana?.ringkasan?.qc_coverage_pra_render);
+  const revealDiagnostik = revealDiagnostikSatuBaris(
+    rencana?.slot,
+    rencana?.video_sumber
+  );
   const qcCoverageNeedsAction = Boolean(
     qcCoverage &&
       (qcCoverage.status === 'perlu_swap' || qcCoverage.status === 'perlu_footage')
@@ -1827,6 +1832,20 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
           </button>
         </div>
       </header>
+
+      {/* Peringatan reveal sebelum render (Gelombang 11): terlihat
+          tanpa membuka QC, tidak memblokir render. Ketuk untuk detail. */}
+      {revealDiagnostik?.peringatan && (
+        <button
+          type="button"
+          data-testid="clipcut-reveal-warning-banner"
+          onClick={() => setQcPanelOpen(true)}
+          className="mx-2 mt-2 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-left text-[11px] font-bold leading-snug text-amber-200 cursor-pointer"
+        >
+          Peringatan sebelum render — {revealDiagnostik.teks}. Render
+          tetap bisa dilanjutkan; ketuk untuk detail QC.
+        </button>
+      )}
 
       {/* 2. UPPER STAGE: 9:16 VERTICAL VIDEO PREVIEW (MAXIMIZED AREA) */}
       <main
@@ -3675,7 +3694,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
               </div>
             )}
 
-            {(qcCoverage || hasSlotAlignment) && (
+            {(qcCoverage || hasSlotAlignment || revealDiagnostik) && (
               <QcCoveragePanel
                 rencana={rencana}
                 defaultExpanded={qcCoverageNeedsAction}

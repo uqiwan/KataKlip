@@ -402,9 +402,10 @@ test('Gelombang 8 QC view: storyboard + baris slot menampilkan status pengenalan
   assert.equal(sb.baris[1].statusBukti, 'belum_ada');
   assert.match(sb.baris[1].saranShot || '', /kemasan utuh/i);
   const rows = buildSlotAlignmentRows(slots);
-  assert.equal(
-    rows[1].pengenalanLabel,
-    'Pengenalan: Belum ada shot unboxing/merek'
-  );
+  // Gelombang 11: baris slot utama = diagnostik reveal satu baris
+  // (keadaan terpilih, status merek, alasan fallback).
+  assert.match(rows[1].pengenalanLabel || '', /^Reveal: Sudah dipakai model/);
+  assert.match(rows[1].pengenalanLabel || '', /Belum ada shot unboxing\/merek/);
+  assert.match(rows[1].pengenalanLabel || '', /belum unboxing kemasan utuh/);
   assert.equal(rows[0].pengenalanLabel, null);
 });

@@ -358,6 +358,7 @@ export function buildSlotAlignmentRows(
     return [];
   }
 
+  const diagnostikReveal = revealDiagnostikSatuBaris(slots);
   return slots.map((slot, index) => {
     const audit = slot?.skor_keselarasan;
     const syarat = slot?.syarat_keras || audit?.syarat_keras;
@@ -424,6 +425,9 @@ export function buildSlotAlignmentRows(
       repickHasil: slot?.repick_hasil || null,
       alasanPotong: slot?.alasan_potong || null,
       pengenalanLabel: (() => {
+        if (diagnostikReveal && diagnostikReveal.slotIndeks === index) {
+          return diagnostikReveal.teks;
+        }
         const peng = pengenalanFieldsDari(
           slot as unknown as Record<string, unknown>
         );
@@ -838,4 +842,113 @@ export function buildStoryboardView(
     };
   });
   return bangunStoryboard(input);
+}
+
+/**
+ * ─── Diagnostik reveal satu baris (Gelombang 11) ───
+ * Bahasa manusia untuk slot utama reveal: keadaan terpilih, sumber
+ * footage demo/detail, status merek, dan alasan fallback bila belum
+ * unboxing kemasan utuh. Ditampilkan selalu (bukan terkubur lipatan
+ * QC) dan tidak pernah memblokir render.
+ */
+export interface RevealDiagnostikView {
+  slotIndeks: number;
+  teks: string;
+  /** True bila reveal belum unboxing kemasan utuh bermerek. */
+  peringatan: boolean;
+  keadaan: string | null;
+  sumberRole: string | null;
+  statusMerek: string | null;
+  alasanFallback: string | null;
+}
+
+const ALASAN_FALLBACK_REVEAL: Record<string, string> = {
+  reveal_awal_belum_terpenuhi:
+    'belum ada shot kemasan utuh/unboxing untuk awal reveal',
+  reveal_awal_tanpa_full_bermerek:
+    'shot unboxing lengkap bermerek belum terpakai di awal reveal',
+  reveal_awal_tanpa_full_sequence:
+    'belum rangkaian unboxing lengkap dari kemasan utuh sampai merek terbaca',
+  reveal_awal_merek_belum_terbaca:
+    'merek pada bungkus belum terbaca jelas',
+  shot_pengenalan_dipakai_slot_lain:
+    'shot unboxing terbaik bentrok/dipakai adegan lain',
+  jendela_reveal_bentrok_adegan_lain:
+    'jendela awal reveal bentrok dengan adegan lain',
+};
+
+export function revealDiagnostikSatuBaris(
+  slots: SlotRencana[] | null | undefined,
+  videoSumber?: Array<{ id: number; role?: string | null }> | null
+): RevealDiagnostikView | null {
+  if (!Array.isArray(slots) || slots.length === 0) return null;
+  const indeks = slots.findIndex((s) => {
+    const r = s as unknown as Record<string, unknown>;
+    return (
+      r?.pengenalan_peran === 'pengenalan_utama' ||
+      r?.slot_pengenalan === true ||
+      r?.slot_pengenalan_produk === true
+    );
+  });
+  if (indeks < 0) return null;
+  const slot = slots[indeks] as unknown as Record<string, any>;
+  const peng = pengenalanFieldsDari(slot);
+  const keadaan = peng.keadaan_produk || null;
+  const statusMerek = peng.belum_ada_shot_pengenalan
+    ? 'belum_ada_shot'
+    : peng.status_merek || null;
+  const rangkaian = Boolean(
+    slot.rangkaian_lengkap || slot.pengenalan_produk?.rangkaian_lengkap
+  );
+  const tingkat =
+    typeof slot.pengenalan_tingkat === 'string'
+      ? slot.pengenalan_tingkat
+      : null;
+  const flag =
+    typeof slot.reveal_qc_flag === 'string' && slot.reveal_qc_flag
+      ? slot.reveal_qc_flag
+      : null;
+  const penuh =
+    tingkat === 'penuh' ||
+    (rangkaian &&
+      !flag &&
+      (statusMerek === 'cocok' || !peng.merek_disebut));
+  const peringatan = !penuh;
+  const sumberRole =
+    (typeof slot.reveal_sumber_role === 'string' && slot.reveal_sumber_role) ||
+    (typeof slot.kategori_media === 'string' && slot.kategori_media) ||
+    videoSumber?.find((v) => Number(v.id) === Number(slot.video_id))?.role ||
+    null;
+  const keadaanLabel = keadaan
+    ? LABEL_KEADAAN_PRODUK[keadaan] || keadaan.replace(/_/g, ' ')
+    : 'keadaan belum dinilai';
+  const statusLabel =
+    statusMerek && statusMerek in LABEL_STATUS_MEREK
+      ? LABEL_STATUS_MEREK[statusMerek as StatusMerekStoryboard]
+      : 'merek belum dinilai';
+  const alasanFallback = peringatan
+    ? (flag && ALASAN_FALLBACK_REVEAL[flag]) ||
+      (peng.belum_ada_shot_pengenalan
+        ? ALASAN_FALLBACK_REVEAL.reveal_awal_belum_terpenuhi
+        : keadaan === 'dipakai_model'
+          ? 'yang terpilih produk mau/sudah dipakai, bukan kemasan utuh mau di-unboxing'
+          : keadaan === 'detail_bahan'
+            ? 'yang terpilih detail jarak dekat, bukan kemasan utuh mau di-unboxing'
+            : ALASAN_FALLBACK_REVEAL.reveal_awal_tanpa_full_sequence)
+    : null;
+  const teks =
+    `Reveal: ${keadaanLabel}` +
+    (sumberRole ? ` · dari footage ${sumberRole}` : '') +
+    ` · ${statusLabel}` +
+    (rangkaian ? ' · unboxing kemasan utuh lengkap' : '') +
+    (alasanFallback ? ` · belum unboxing kemasan utuh: ${alasanFallback}` : '');
+  return {
+    slotIndeks: indeks,
+    teks,
+    peringatan,
+    keadaan,
+    sumberRole,
+    statusMerek,
+    alasanFallback,
+  };
 }

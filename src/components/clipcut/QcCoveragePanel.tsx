@@ -27,6 +27,7 @@ import { qcOneLineSummary } from '../../utils/simpleFlowUi';
 import {
   buildSlotAlignmentRows,
   buildStoryboardView,
+  revealDiagnostikSatuBaris,
   summarizeQcCoverage,
   summarizeQcVerifier,
   type QcCoverageTone,
@@ -95,13 +96,18 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
       ),
     [rencana?.ringkasan?.qc_coverage_pra_render, rencana?.slot]
   );
+  const revealDiagnostik = useMemo(
+    () => revealDiagnostikSatuBaris(rencana?.slot, rencana?.video_sumber),
+    [rencana?.slot, rencana?.video_sumber]
+  );
   const [expanded, setExpanded] = useState(defaultExpanded);
 
   if (
     !summary &&
     slotRows.length === 0 &&
     !verifier &&
-    storyboard.baris.length === 0
+    storyboard.baris.length === 0 &&
+    !revealDiagnostik
   ) {
     return null;
   }
@@ -137,6 +143,23 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
           <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
         )}
       </button>
+
+      {revealDiagnostik && (
+        <p
+          data-testid="clipcut-reveal-diagnostik"
+          className={`mx-3 mb-2.5 rounded-lg border px-2.5 py-2 font-bold leading-snug ${
+            revealDiagnostik.peringatan
+              ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+              : 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200'
+          }`}
+        >
+          {revealDiagnostik.peringatan ? 'Peringatan sebelum render — ' : ''}
+          {revealDiagnostik.teks}
+          {revealDiagnostik.peringatan
+            ? '. Render tetap bisa dilanjutkan.'
+            : ''}
+        </p>
+      )}
 
       {!expanded && (
         <p data-testid="clipcut-qc-one-line" className="px-3 pb-2.5 text-zinc-300">
