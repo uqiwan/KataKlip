@@ -1486,6 +1486,7 @@ export interface VisualHoldSlotLike {
   dhash?: string | null;
   sceneKey?: string | null;
   rangkaian_lengkap?: boolean;
+  pengenalan_tier?: number | null;
   pengenalan_peran?: string | null;
   unit?: number | string | null;
   callback_eksplisit?: boolean;
@@ -1631,8 +1632,11 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
       sumber_mulai: prevSrcEnd,
       sumber_durasi: neededSrcForCur,
     };
+    // Kemasan utuh bermerek tier 3 hanya slot pertama reveal;
+    // hold tidak boleh memanjangkannya ke slot berikutnya.
     const fullDiBukanUtama =
-      Boolean(prev.rangkaian_lengkap) &&
+      (Boolean(prev.rangkaian_lengkap) ||
+        Number(prev.pengenalan_tier || 0) >= 3) &&
       cur.pengenalan_peran &&
       cur.pengenalan_peran !== 'pengenalan_utama';
     const holdBebas =

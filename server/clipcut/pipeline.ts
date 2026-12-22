@@ -44,15 +44,20 @@ import {
   cariFileMedia,
   ekstrakMerekDariNamaProduk,
   muatInfoProyek,
+  geserJendelaMenurunkanRevealUtama,
   penggantiMenurunkanKontrakUtama,
+  pilihAlternatifSplitAntiFreezeUtama,
   selesaikanAudio,
   simpanRencana,
   susunRencana,
   terapkanPresetProyek,
-  tingkatKontrakPengenalanKandidat,
+  tierRevealUtamaServer,
   validasiVideo,
 } from "./project.ts";
-import { pulihkanMediaFolderVideo } from "./studio_manager.ts";
+import {
+  perbaruiMetadataIntroLedgerDariFolderVideo,
+  pulihkanMediaFolderVideo,
+} from "./studio_manager.ts";
 import {
   assignCameraMotionToSlots,
   computeSlotColorContinuityAdjustments,
@@ -353,6 +358,19 @@ interface ScoredCandidate {
   jangkar_kata?: string;
   jangkar_merek?: string | null;
   jangkar_tercapai?: boolean;
+  /** Gelombang 12: bukti + tier reveal kandidat (guard tier-aware). */
+  pengenalan_tier?: number;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  kategori_produk?: string | null;
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
   maksud_klausa?: string;
   bukti_maksud_skor?: number;
   bukti_maksud_lolos?: boolean;
@@ -404,30 +422,240 @@ export function tandaiPeranSlotServer(slots: Array<Record<string, any>>): PeranP
   return peran.map((h) => h.peran);
 }
 
-/** Metadata keadaan produk satu unit untuk clipcutProductIntro. */
-export function metaKeadaanDariUnit(unit: VisualUnitAnalysis): Record<string, unknown> {
+/**
+ * Metadata keadaan produk satu unit untuk clipcutProductIntro.
+ * Gelombang 12: SEMUA field bukti diteruskan (visible_objects,
+ * visual_tags, fit_roles, scene_class, kategori produk, dst.) —
+ * sebelumnya bukti kemasan plastik bening/hangtag yang hanya ada di
+ * visible_objects/visual_tags/fit_roles dibuang di sini sehingga
+ * klasifikasi keadaan menelan label detail/dipakai yang salah.
+ * False eksplisit (is_product_in_use/is_packaging_hero/
+ * is_unboxing_reveal) dipertahankan sebagai false, bukan null.
+ */
+export function metaKeadaanDariUnit(
+  unit: VisualUnitAnalysis,
+  kategoriProduk?: string | null
+): Record<string, unknown> {
   const ocr = [
     ...(Array.isArray(unit.visible_text_ocr) ? unit.visible_text_ocr : []),
     ...(unit.merek_terbaca ? [unit.merek_terbaca] : []),
   ];
+  const kategori =
+    unit.kategori_produk || kategoriProduk || null;
   return {
     keadaan_produk: unit.keadaan_produk || null,
+    keadaan_produk_keyakinan: unit.keadaan_produk_keyakinan ?? null,
     is_product_in_use: unit.is_product_in_use ?? null,
     is_packaging_hero: unit.is_packaging_hero ?? null,
+    is_packing_hero: unit.is_packing_hero ?? null,
     is_unboxing_reveal: unit.is_unboxing_reveal ?? null,
     unboxing_stage: unit.unboxing_stage || null,
     content_category: unit.content_category || null,
     visible_text_ocr: ocr,
+    merek_terbaca: unit.merek_terbaca || null,
     brand_visibility_score: unit.brand_visibility_score ?? null,
     event_label: unit.event_label || null,
     visual_summary: unit.visual_summary || null,
     visible_actions: unit.visible_actions || [],
     visible_parts: unit.visible_parts || [],
+    visible_objects: unit.visible_objects || [],
+    visual_tags: unit.visual_tags || [],
+    tags_visual: unit.tags_visual || [],
+    fit_roles: unit.fit_roles || [],
+    anti_match_tags: unit.anti_match_tags || [],
+    scene_class: unit.scene_class || null,
+    affiliate_pillar: unit.affiliate_pillar || null,
+    activity_phase: unit.activity_phase || null,
+    human_presence: unit.human_presence || null,
+    has_product_visible: unit.has_product_visible ?? null,
+    has_meaningful_activity: unit.has_meaningful_activity ?? null,
+    empty_moment_type: unit.empty_moment_type || null,
+    shot_type: unit.jenis_bidikan || null,
+    jenis_bidikan: unit.jenis_bidikan || null,
+    kategori_produk: kategori,
+    product_category: kategori,
+    kategori,
+    jendela_awal_terbungkus: unit.jendela_awal_terbungkus ?? null,
+    awal_terbungkus: unit.awal_terbungkus ?? null,
+    kemasan_utuh_mulai: unit.kemasan_utuh_mulai ?? null,
+    kemasan_utuh_akhir: unit.kemasan_utuh_akhir ?? null,
     warna_dominan_produk: unit.warna_dominan_produk || null,
     varian_label: unit.varian_label || null,
     has_color_variants: unit.has_color_variants ?? null,
     macro_detail_quality: unit.macro_detail_quality ?? null,
     brand_focus_box: unit.brand_focus_box || null,
+  };
+}
+
+const RE_BUKTI_TERBUNGKUS_EVENT =
+  /\b(kemasan\s*(plastik|utuh|bening|transparan)|plastik\s*(bening|transparan)|bungkus\s*plastik|hangtag|hang\s*tag|masih\s+terbungkus|terbungkus\s+rapi|kemasan\s+masih\s+utuh|box\s+utuh|kotak\s+utuh|teks\s+merek\s+besar|merek\s+besar\s+pada\s+(plastik|bungkus|kemasan)|memegang\s+kemasan|mau\s+membuka\s+kemasan|baru\s+mau\s+dibuka|sealed\s+package|still\s+sealed)\b/i;
+
+/**
+ * Gelombang 12: event peak memuat fase terbungkus/kemasan utuh?
+ * Bukti dari keadaan/stage/hero/kategori kemasan atau teks bukti
+ * (label, objek, bagian, aksi, tag) — bukan sekadar OCR merek,
+ * karena nametag produk dipakai juga ber-OCR merek.
+ */
+export function eventPunyaBuktiTerbungkus(ev: any): boolean {
+  if (!ev || typeof ev !== "object") return false;
+  const keadaan = String(ev.keadaan_produk || "").toLowerCase();
+  const stage = String(ev.unboxing_stage || "").toLowerCase();
+  if (
+    keadaan === "terbungkus" ||
+    stage === "sealed_package" ||
+    stage === "full_unboxing_sequence" ||
+    ev.is_packaging_hero === true ||
+    String(ev.content_category || "").toLowerCase() === "kemasan" ||
+    (typeof ev.kemasan_utuh_mulai === "number" && ev.kemasan_utuh_mulai >= 0)
+  ) {
+    return true;
+  }
+  const blob = [
+    ev.event_label,
+    ev.visual_summary,
+    ...(Array.isArray(ev.visible_objects) ? ev.visible_objects : []),
+    ...(Array.isArray(ev.visible_parts) ? ev.visible_parts : []),
+    ...(Array.isArray(ev.visible_actions) ? ev.visible_actions : []),
+    ...(Array.isArray(ev.visual_tags) ? ev.visual_tags : []),
+    ...(Array.isArray(ev.fit_roles) ? ev.fit_roles : []),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .replace(/[_-]+/g, " ");
+  return RE_BUKTI_TERBUNGKUS_EVENT.test(blob);
+}
+
+/**
+ * Gelombang 12 unitisasi: event panjang yang memuat fase terbungkus
+ * melahirkan unit jendela AWAL terbungkus tersendiri. Sebelumnya
+ * event membuka/detail panjang hanya jadi satu unit dengan apex di
+ * momen membuka/detail dan pre_roll 0,32 dtk, sehingga momen kemasan
+ * utuh bermerek di awal event tidak pernah jadi kandidat slot reveal.
+ *
+ * Jendela awal mulai di kemasan_utuh_mulai vision bila ada, selain
+ * itu di awal event (pre_roll/apex_start), dan berhenti sebelum ekor
+ * event. Metadata unit awal ditegaskan terbungkus (stage full tetap
+ * dipertahankan agar rangkaian lengkap tidak hilang), is_product_in_use
+ * false eksplisit. Mengembalikan null bila event pendek, tanpa bukti
+ * terbungkus, atau unit dasarnya sendiri sudah jendela terbungkus
+ * yang sempit.
+ */
+export function buatUnitAwalTerbungkusDariEvent(
+  unitDasar: VisualUnitAnalysis,
+  ev: PeakVisualEvent
+): VisualUnitAnalysis | null {
+  if (!ev || ev.usable === false) return null;
+  if (!eventPunyaBuktiTerbungkus(ev)) return null;
+  const awalEvent = Math.min(
+    Number.isFinite(ev.pre_roll_start) ? ev.pre_roll_start : ev.apex_start,
+    ev.apex_start
+  );
+  const akhirEvent = Math.max(ev.apex_end, awalEvent);
+  const spanEvent = akhirEvent - awalEvent;
+  const kemasanMulai =
+    typeof ev.kemasan_utuh_mulai === "number" && ev.kemasan_utuh_mulai >= 0
+      ? ev.kemasan_utuh_mulai
+      : null;
+  // Event pendek yang apex-nya sendiri momen terbungkus sudah jadi
+  // kandidat kemasan; tidak perlu unit duplikat.
+  const keadaanEv = String(ev.keadaan_produk || "").toLowerCase();
+  const stageEv = String(ev.unboxing_stage || "").toLowerCase();
+  const apexSudahTerbungkus =
+    (keadaanEv === "terbungkus" || stageEv === "sealed_package") &&
+    (ev.apex_peak_t == null || ev.apex_peak_t - awalEvent <= 1.8);
+  if (spanEvent < 3.0 && apexSudahTerbungkus && kemasanMulai == null) {
+    return null;
+  }
+  if (spanEvent < 2.2 && kemasanMulai == null) return null;
+  const mulai = Number(
+    Math.max(0, kemasanMulai != null ? kemasanMulai : awalEvent).toFixed(3)
+  );
+  const kemasanAkhir =
+    typeof ev.kemasan_utuh_akhir === "number" &&
+    ev.kemasan_utuh_akhir > mulai
+      ? ev.kemasan_utuh_akhir
+      : null;
+  const durasiAwal = Math.max(
+    1.4,
+    Math.min(3.0, spanEvent * 0.38, Math.max(1.4, akhirEvent - mulai - 0.6))
+  );
+  const akhir = Number(
+    Math.min(
+      Math.max(mulai + 1.2, akhirEvent),
+      kemasanAkhir != null
+        ? Math.max(mulai + 1.2, Math.min(kemasanAkhir + 0.35, mulai + 3.2))
+        : mulai + durasiAwal
+    ).toFixed(3)
+  );
+  if (akhir - mulai < 1.0) return null;
+  // Unit dasar sudah persis jendela awal ini: tidak ada yang dilahirkan.
+  if (
+    unitDasar.jendela_awal_terbungkus &&
+    Math.abs(unitDasar.a - mulai) < 0.05 &&
+    Math.abs(unitDasar.b - akhir) < 0.05
+  ) {
+    return null;
+  }
+  const durasi = Number((akhir - mulai).toFixed(3));
+  const stageAwal =
+    stageEv === "full_unboxing_sequence"
+      ? "full_unboxing_sequence"
+      : "sealed_package";
+  return {
+    ...unitDasar,
+    a: mulai,
+    b: akhir,
+    durasi,
+    is_unusable: false,
+    unusable_reason: undefined,
+    is_action_peak: true,
+    apex_start: mulai,
+    apex_end: Number(Math.min(akhir, mulai + Math.max(0.6, durasi * 0.6)).toFixed(3)),
+    apex_peak_t: Number((mulai + Math.min(0.6, durasi * 0.35)).toFixed(3)),
+    pre_roll_start: mulai,
+    awal_terbungkus: mulai,
+    kemasan_utuh_mulai: kemasanMulai ?? mulai,
+    kemasan_utuh_akhir: kemasanAkhir,
+    jendela_awal_terbungkus: true,
+    keadaan_produk: "terbungkus",
+    keadaan_produk_keyakinan:
+      ev.keadaan_produk_keyakinan ?? unitDasar.keadaan_produk_keyakinan ?? 0.9,
+    unboxing_stage: stageAwal as VisualUnitAnalysis["unboxing_stage"],
+    is_unboxing_reveal: true,
+    is_packaging_hero:
+      typeof ev.is_packaging_hero === "boolean"
+        ? ev.is_packaging_hero
+        : unitDasar.is_packaging_hero,
+    // Kemasan utuh belum dipakai: false eksplisit menang warisan unit.
+    is_product_in_use: false,
+    content_category: "kemasan",
+    scene_class: "PRODUK_SOLUSI",
+    affiliate_pillar: "solusi_produk",
+    event_label: `kemasan utuh awal: ${ev.event_label || unitDasar.event_label || "produk terbungkus bermerek"}`,
+    visual_summary:
+      ev.event_label || unitDasar.visual_summary || "kemasan utuh bermerek baru mau dibuka",
+    visible_text_ocr: ev.visible_text_ocr?.length
+      ? ev.visible_text_ocr
+      : unitDasar.visible_text_ocr,
+    merek_terbaca: ev.merek_terbaca || unitDasar.merek_terbaca,
+    brand_visibility_score:
+      ev.brand_visibility_score ?? unitDasar.brand_visibility_score,
+    brand_focus_box: ev.brand_focus_box || unitDasar.brand_focus_box,
+    visible_objects: ev.visible_objects?.length
+      ? ev.visible_objects
+      : unitDasar.visible_objects,
+    visible_parts: ev.visible_parts?.length
+      ? ev.visible_parts
+      : unitDasar.visible_parts,
+    visible_actions: ev.visible_actions?.length
+      ? ev.visible_actions
+      : unitDasar.visible_actions,
+    visual_tags: ev.visual_tags?.length ? ev.visual_tags : unitDasar.visual_tags,
+    fit_roles: ev.fit_roles?.length ? ev.fit_roles : unitDasar.fit_roles,
+    human_presence: ev.human_presence || unitDasar.human_presence,
+    jenis_bidikan: ev.shot_type || unitDasar.jenis_bidikan,
+    kategori_produk: ev.kategori_produk || unitDasar.kategori_produk || null,
+    tags_visual: [...(unitDasar.tags_visual || [])],
   };
 }
 
@@ -465,6 +693,7 @@ export function nilaiPengenalanUnit(params: {
   anchorType?: string | null;
   maksud?: string | null;
   productName?: string | null;
+  productCategory?: string | null;
 }): HasilPengenalanSlot {
   const { unit, slotInfo, slotIdx } = params;
   const arahan = String(slotInfo.arahan_visual || slotInfo.visual_cue || "");
@@ -491,10 +720,11 @@ export function nilaiPengenalanUnit(params: {
   // Nilai selalu dihitung: beam/reservasi perlu tahu full sequence +
   // merek kandidat di slot mana pun, bukan hanya slot utama.
   const nilai = nilaiPengenalanProduk({
-    meta: metaKeadaanDariUnit(unit) as never,
+    meta: metaKeadaanDariUnit(unit, params.productCategory) as never,
     merekDisebut,
     panduanVisual: arahan,
     teksKlausa: String(slotInfo.teks_asli || ""),
+    kategoriProduk: params.productCategory || unit.kategori_produk || null,
   });
   const merekStatus = !merekDisebut ? "tidak_disebut" : nilai.merek.status;
   return {
@@ -973,7 +1203,20 @@ export function carveNonOverlappingWindowsForLongClips(
   const hasLongEventCarveCandidate = usable.some((u) => {
     if (u.durasi < 4.2) return false;
     const evs = peakEventsByVideo?.get(u.video) || [];
-    return evs.filter((ev) => ev.usable && ev.apex_end > u.a + 0.6 && ev.pre_roll_start < u.b - 0.6).length >= 2;
+    const tumpang = evs.filter(
+      (ev) => ev.usable && ev.apex_end > u.a + 0.6 && ev.pre_roll_start < u.b - 0.6
+    );
+    // Gelombang 12: satu event panjang berfase terbungkus saja cukup
+    // alasan carve — jendela awal kemasan utuh harus lahir walau pool
+    // unit sudah cukup banyak.
+    return (
+      tumpang.length >= 2 ||
+      tumpang.some(
+        (ev) =>
+          eventPunyaBuktiTerbungkus(ev) &&
+          ev.apex_end - Math.min(ev.pre_roll_start, ev.apex_start) >= 3.0
+      )
+    );
   });
   if (usable.length >= targetSlotCount && durasiVideo.length > 2 && !hasLongEventCarveCandidate) {
     return analyzedUnits;
@@ -1019,12 +1262,27 @@ export function carveNonOverlappingWindowsForLongClips(
 
   for (const u of analyzedUnits) {
     const vidPeaksAll = peakEventsByVideo?.get(u.video) || [];
+    const evTumpangU = vidPeaksAll.filter(
+      (ev) => ev.usable && ev.apex_end > u.a + 0.6 && ev.pre_roll_start < u.b - 0.6
+    );
+    const hasTerbungkusAwal =
+      !u.is_unusable &&
+      u.durasi >= 3.2 &&
+      evTumpangU.some(
+        (ev) =>
+          eventPunyaBuktiTerbungkus(ev) &&
+          ev.apex_end - Math.min(ev.pre_roll_start, ev.apex_start) >= 3.0
+      );
     const hasEventSplit =
       !u.is_unusable &&
       u.durasi >= 4.2 &&
-      vidPeaksAll.filter((ev) => ev.usable && ev.apex_end > u.a + 0.6 && ev.pre_roll_start < u.b - 0.6).length >= 2;
+      evTumpangU.length >= 2;
     // Keep short clips (< 3.2s) and already-sufficient pools intact unless the unit houses >=2 distinct semantic events
-    if (u.is_unusable || u.durasi < 3.2 || (usable.length >= targetSlotCount + 2 && !hasEventSplit)) {
+    if (
+      u.is_unusable ||
+      u.durasi < 3.2 ||
+      (usable.length >= targetSlotCount + 2 && !hasEventSplit && !hasTerbungkusAwal)
+    ) {
       carved.push(u);
       continue;
     }
@@ -1039,7 +1297,7 @@ export function carveNonOverlappingWindowsForLongClips(
       )
       .sort((a, b) => a.pre_roll_start - b.pre_roll_start);
 
-    if (vidPeaks.length >= 2) {
+    if (vidPeaks.length >= 2 || hasTerbungkusAwal) {
       const eventWindows: VisualUnitAnalysis[] = [];
       let prevEnd = u.a;
       for (const ev of vidPeaks) {
@@ -1064,10 +1322,30 @@ export function carveNonOverlappingWindowsForLongClips(
             is_scroll_stopper: ev.is_scroll_stopper || u.is_scroll_stopper,
             scroll_stop_score: ev.scroll_stop_score ?? u.scroll_stop_score,
             visible_parts: ev.visible_parts?.length ? ev.visible_parts : u.visible_parts,
-            is_unboxing_reveal: ev.is_unboxing_reveal || u.is_unboxing_reveal,
-            is_packing_hero: ev.is_packing_hero || u.is_packing_hero,
-            is_product_in_use: ev.is_product_in_use || u.is_product_in_use,
-            has_color_variants: ev.has_color_variants || u.has_color_variants,
+            visible_objects: ev.visible_objects?.length ? ev.visible_objects : u.visible_objects,
+            visible_actions: ev.visible_actions?.length ? ev.visible_actions : u.visible_actions,
+            visual_tags: ev.visual_tags?.length ? ev.visual_tags : u.visual_tags,
+            fit_roles: ev.fit_roles?.length ? ev.fit_roles : u.fit_roles,
+            scene_class: ev.scene_class || u.scene_class,
+            kemasan_utuh_mulai: ev.kemasan_utuh_mulai ?? u.kemasan_utuh_mulai ?? null,
+            kemasan_utuh_akhir: ev.kemasan_utuh_akhir ?? u.kemasan_utuh_akhir ?? null,
+            // False eksplisit event menang warisan unit (bukan OR).
+            is_unboxing_reveal:
+              typeof ev.is_unboxing_reveal === "boolean"
+                ? ev.is_unboxing_reveal
+                : u.is_unboxing_reveal,
+            is_packing_hero:
+              typeof ev.is_packing_hero === "boolean"
+                ? ev.is_packing_hero
+                : u.is_packing_hero,
+            is_product_in_use:
+              typeof ev.is_product_in_use === "boolean"
+                ? ev.is_product_in_use
+                : u.is_product_in_use,
+            has_color_variants:
+              typeof ev.has_color_variants === "boolean"
+                ? ev.has_color_variants
+                : u.has_color_variants,
             activity_phase: ev.activity_phase || u.activity_phase,
             unboxing_stage: ev.unboxing_stage || u.unboxing_stage,
             is_packaging_hero:
@@ -1089,8 +1367,27 @@ export function carveNonOverlappingWindowsForLongClips(
           prevEnd = wb + gapSec;
         }
       }
+      // Gelombang 12: lahirkan jendela awal terbungkus dari event
+      // panjang berfase kemasan utuh, di samping jendela event utama.
+      for (const ev of vidPeaks) {
+        const awalTerbungkus = buatUnitAwalTerbungkusDariEvent(u, ev);
+        if (
+          awalTerbungkus &&
+          !eventWindows.some(
+            (w) =>
+              Math.abs(w.a - awalTerbungkus.a) < 0.05 &&
+              Math.abs(w.b - awalTerbungkus.b) < 0.05
+          )
+        ) {
+          eventWindows.push(awalTerbungkus);
+        }
+      }
       if (eventWindows.length >= 2) {
         carved.push(...eventWindows);
+        continue;
+      }
+      if (hasTerbungkusAwal && eventWindows.length === 1) {
+        carved.push(u, ...eventWindows);
         continue;
       }
     }
@@ -1602,6 +1899,7 @@ export function skorUnitDasar(params: {
   sliceTotal?: number;
   semanticSim?: number | null;
   productName?: string | null;
+  productCategory?: string | null;
   totalSlots?: number;
 }): ScoredCandidate {
   const {
@@ -1617,6 +1915,7 @@ export function skorUnitDasar(params: {
     sliceTotal,
     semanticSim,
     productName = null,
+    productCategory = null,
     totalSlots,
   } = params;
   const butuh = Math.max(0.25, Number(slotInfo.akhir) - Number(slotInfo.mulai));
@@ -2230,6 +2529,7 @@ export function skorUnitDasar(params: {
     anchorType,
     maksud: maksudSlot,
     productName,
+    productCategory,
   });
   let jangkarMerek: string | null = null;
   if (pengenalan.slotPengenalan && pengenalan.nilai) {
@@ -2243,7 +2543,13 @@ export function skorUnitDasar(params: {
       const jendela = bentukJendelaUnboxingMikro({
         mulai: unit.a,
         akhir: sceneEnd,
-        awalRangkaian: unit.pre_roll_start ?? unit.a,
+        // Awal kemasan utuh menang atas pre_roll apex (0,32 dtk sebelum
+        // momen membuka) yang bisa melewati momen terbungkus.
+        awalRangkaian:
+          unit.awal_terbungkus ??
+          unit.kemasan_utuh_mulai ??
+          unit.pre_roll_start ??
+          unit.a,
         puncak: unit.apex_peak_t ?? unit.apex_end ?? null,
         durasiTarget: butuh,
       });
@@ -2284,7 +2590,29 @@ export function skorUnitDasar(params: {
           Math.min(panjangFinal, Number(kataMerek.mulai || 0) - Number(slotInfo.mulai || 0))
         );
         const diinginkan = puncakSumber - offsetKata;
-        const terbatas = Math.max(unit.a, Math.min(sceneEnd - panjangFinal, diinginkan));
+        let terbatas = Math.max(unit.a, Math.min(sceneEnd - panjangFinal, diinginkan));
+        // Gelombang 12: jangkar apex generik tidak boleh menggeser
+        // jendela terbungkus/full bermerek (tier 3) keluar momen
+        // kemasan utuh demi mengejar puncak membuka/detail. Teks merek
+        // besar pada bungkus adalah puncak reveal-nya sendiri.
+        const tierKandidat = tierRevealUtamaServer({
+          pengenalan_lolos: nilai.lolos,
+          keadaan_produk: nilai.keadaan,
+          rangkaian_lengkap: nilai.rangkaianLengkap,
+          merek_status: pengenalan.merekStatus,
+          merek_disebut: pengenalan.merekDisebut,
+          merek_terbaca: unit.merek_terbaca,
+          visible_text_ocr: unit.visible_text_ocr,
+          unboxing_stage: unit.unboxing_stage,
+          is_product_in_use: unit.is_product_in_use,
+          jendela_awal_terbungkus: unit.jendela_awal_terbungkus,
+        });
+        if (
+          tierKandidat >= 3 &&
+          Math.abs(terbatas - mulaiFinal) > 0.35
+        ) {
+          terbatas = mulaiFinal;
+        }
         if (Math.abs(terbatas - mulaiFinal) >= 0.04) {
           mulaiFinal = Number(terbatas.toFixed(4));
         }
@@ -2586,6 +2914,42 @@ export function skorUnitDasar(params: {
     ...(unit.varian_label ? { varian_label: unit.varian_label } : {}),
     pengenalan_peran: pengenalan.peran,
     rangkaian_lengkap: Boolean(pengenalan.nilai?.rangkaianLengkap),
+    // Gelombang 12: bukti + tier ikut kandidat agar guard mutasi
+    // pasca-beam (swap/rescue/re-pick/QC/reroll/anti-freeze) menilai
+    // tier reveal dari bukti yang sama dengan beam.
+    pengenalan_tier: tierRevealUtamaServer({
+      pengenalan_lolos: pengenalan.nilai?.lolos ?? null,
+      keadaan_produk: pengenalan.nilai?.keadaan || unit.keadaan_produk,
+      rangkaian_lengkap: Boolean(pengenalan.nilai?.rangkaianLengkap),
+      merek_status: pengenalan.merekStatus,
+      merek_disebut: pengenalan.merekDisebut,
+      merek_terbaca: unit.merek_terbaca,
+      visible_text_ocr: unitOcrTexts,
+      unboxing_stage: unit.unboxing_stage,
+      is_product_in_use: unit.is_product_in_use,
+      jendela_awal_terbungkus: unit.jendela_awal_terbungkus,
+    }),
+    ...(unit.unboxing_stage ? { unboxing_stage: unit.unboxing_stage } : {}),
+    ...(typeof unit.is_unboxing_reveal === "boolean"
+      ? { is_unboxing_reveal: unit.is_unboxing_reveal }
+      : {}),
+    ...(typeof unit.is_product_in_use === "boolean"
+      ? { is_product_in_use: unit.is_product_in_use }
+      : {}),
+    ...(unit.visible_objects?.length ? { visible_objects: unit.visible_objects } : {}),
+    ...(unit.visible_parts?.length ? { visible_parts: unit.visible_parts } : {}),
+    ...(unit.visible_actions?.length ? { visible_actions: unit.visible_actions } : {}),
+    ...(unit.visual_tags?.length ? { visual_tags: unit.visual_tags } : {}),
+    ...(unit.fit_roles?.length ? { fit_roles: unit.fit_roles } : {}),
+    ...((unit.kategori_produk || productCategory)
+      ? { kategori_produk: unit.kategori_produk || productCategory }
+      : {}),
+    ...(unit.jendela_awal_terbungkus ? { jendela_awal_terbungkus: true } : {}),
+    ...(typeof unit.awal_terbungkus === "number"
+      ? { awal_terbungkus: unit.awal_terbungkus }
+      : typeof unit.kemasan_utuh_mulai === "number"
+        ? { awal_terbungkus: unit.kemasan_utuh_mulai }
+        : {}),
     ...(pengenalan.slotPengenalan || pengenalan.peran === "pengenalan_lanjutan"
       ? {
           slot_pengenalan_produk: pengenalan.slotPengenalan,
@@ -2726,6 +3090,7 @@ export function pilihKlipGlobalOptimal(params: {
   swapLearning?: SwapLearningState | null;
   videoFiles?: string[];
   productName?: string | null;
+  productCategory?: string | null;
   durAudio?: number;
   hookLedgerUsed?: HookLedgerEntry[];
   currentVideoId?: string;
@@ -2761,6 +3126,7 @@ export function pilihKlipGlobalOptimal(params: {
     manualFeedbackRules = null,
     videoFiles = [],
     productName = null,
+    productCategory = null,
   } = params;
   const nSlots = slots.length;
   const peranPerSlot = tandaiPeranSlotServer(slots);
@@ -2866,12 +3232,19 @@ export function pilihKlipGlobalOptimal(params: {
             anchorType: anchorSlot,
             maksud: maksudPool,
             productName,
+            productCategory,
           });
-          const tingkat = tingkatKontrakPengenalanKandidat({
+          const tingkat = tierRevealUtamaServer({
             pengenalan_lolos: hasil.nilai?.lolos === true,
+            keadaan_produk: hasil.nilai?.keadaan || u.keadaan_produk,
             rangkaian_lengkap: Boolean(hasil.nilai?.rangkaianLengkap),
             merek_status: hasil.merekStatus,
             merek_disebut: hasil.merekDisebut,
+            merek_terbaca: u.merek_terbaca,
+            visible_text_ocr: u.visible_text_ocr,
+            unboxing_stage: u.unboxing_stage,
+            is_product_in_use: u.is_product_in_use,
+            jendela_awal_terbungkus: u.jendela_awal_terbungkus,
           });
           return Math.max(maks, tingkat);
         }, 0);
@@ -2897,6 +3270,7 @@ export function pilihKlipGlobalOptimal(params: {
         sliceTotal,
         semanticSim: simVal,
         productName,
+        productCategory,
         totalSlots: nSlots,
       });
       const dirDelta = directorBonuses?.get(`${slotIdx}:${u.unit}`) ?? 0;
@@ -2977,7 +3351,14 @@ export function pilihKlipGlobalOptimal(params: {
           scored.alasan = `${scored.alasan} [bias swap ${swapBias > 0 ? "+" : ""}${swapBias.toFixed(3)}]`;
         }
       }
-      if (priorSig) {
+      // Gelombang 12: reroll tidak menghindari jendela terbungkus/
+      // full bermerek (tier 3) slot utama — penalti prior + jitter
+      // reroll dilewati untuk kandidat itu agar momen kemasan utuh
+      // yang benar tidak kalah hanya karena pernah terpilih.
+      const rerollDilindungi =
+        peranPerSlot[slotIdx] === "pengenalan_utama" &&
+        tierRevealUtamaServer(scored) >= 3;
+      if (priorSig && !rerollDilindungi) {
         const sameVideo = scored.video === priorSig.video_id;
         const nearStart = sameVideo && Math.abs(scored.mulai - priorSig.sumber_mulai) <= 1.25;
         if (nearStart) {
@@ -2991,7 +3372,7 @@ export function pilihKlipGlobalOptimal(params: {
         }
       }
       const activeSeed = rerollSeed ? `${seedAntiDup}:${rerollSeed}` : seedAntiDup;
-      if (activeSeed) {
+      if (activeSeed && !rerollDilindungi) {
         const h = crypto
           .createHash("sha256")
           .update(`${activeSeed}:${slotIdx}:${scored.video}:${scored.bin}:${scored.unit}`)
@@ -3140,7 +3521,17 @@ export function pilihKlipGlobalOptimal(params: {
           (typeof cand.scene_id === "string" && cand.scene_id.startsWith("unboxing:")
             ? cand.scene_id
             : null) ||
-          (cand.rangkaian_lengkap ? `unboxing:${cand.video}:${cand.unit}` : null),
+          (cand.rangkaian_lengkap || cand.jendela_awal_terbungkus
+            ? `unboxing:${cand.video}:${cand.unit}`
+            : null),
+        // Gelombang 12: kemasan utuh diteruskan ke beam (sebelumnya
+        // hilang, tier beam tidak melihat terbungkus-bermerek server).
+        kemasanUtuh: Boolean(
+          cand.jendela_awal_terbungkus ||
+            cand.keadaan_produk === "terbungkus" ||
+            unitObj?.unboxing_stage === "sealed_package"
+        ),
+        isPackagingHero: cand.is_packaging_hero ?? unitObj?.is_packaging_hero ?? null,
         kunciSumber: cand.source_sha256 || null,
         isPackingHero: Boolean(unitObj?.is_packing_hero),
         // Skor merek saja bukan brand hero (nametag produk dipakai).
@@ -3257,8 +3648,18 @@ export function pilihKlipGlobalOptimal(params: {
             bestOffset = clamped;
           }
         }
-        base.mulai = Number(bestOffset.toFixed(4));
-        if (lowestOverlap > 0.25) {
+        // Gelombang 12: jendela sekunder anti-tumpang tidak boleh
+        // menggeser slot utama tier 3 keluar momen kemasan utuh;
+        // bentroknya terflag pakai ulang, bukan digeser diam-diam.
+        const geserDitolak = geserJendelaMenurunkanRevealUtama(
+          base,
+          bestOffset,
+          peranPerSlot[i]
+        );
+        if (!geserDitolak) {
+          base.mulai = Number(bestOffset.toFixed(4));
+        }
+        if (geserDitolak || lowestOverlap > 0.25) {
           base.pakai_ulang_slot = true;
           base.level = 2;
           base.variasi_ulang = lowestOverlap > 0.35 ? "zoom_ketat" : variasiPool[(prevUse - 1) % variasiPool.length];
@@ -3275,7 +3676,15 @@ export function pilihKlipGlobalOptimal(params: {
         base.variasi_ulang = "zoom_ketat";
         base.skor_detail.total = Number(Math.max(-2, base.skor_detail.total - 0.25 * prevUse).toFixed(4));
       }
-    } else if (rerollSeed || (seedAntiDup && slots[i].fase_pacing !== "opening" && slots[i].peran_alur !== "Hook")) {
+    } else if (
+      (rerollSeed || (seedAntiDup && slots[i].fase_pacing !== "opening" && slots[i].peran_alur !== "Hook")) &&
+      // Gelombang 12: reroll/anti-duplikat tidak menggeser jendela
+      // terbungkus/full bermerek slot utama keluar momen kemasan.
+      !(
+        peranPerSlot[i] === "pengenalan_utama" &&
+        tierRevealUtamaServer(base) >= 3
+      )
+    ) {
       const unitObj = unitById.get(base.unit);
       const priorSig = rerollSeed ? priorSlotMap.get(i) : undefined;
       const matchesPriorNear =
@@ -3453,7 +3862,9 @@ export function pilihKlipGlobalOptimal(params: {
       (typeof c.scene_id === "string" && c.scene_id.startsWith("unboxing:")
         ? c.scene_id
         : null) ||
-      (c.rangkaian_lengkap ? `unboxing:${c.video}:${c.unit}` : null),
+      (c.rangkaian_lengkap || c.jendela_awal_terbungkus
+        ? `unboxing:${c.video}:${c.unit}`
+        : null),
     dhash: c.visual_dhash || null,
     slotIndeks: idx,
     terkunci: Boolean((slots[idx] as any)?.terkunci),
@@ -3490,7 +3901,13 @@ export function pilihKlipGlobalOptimal(params: {
           rentangEvent: unitObj
           ? {
               mulai: unitObj.a,
-              akhir: unitObj.b,
+              // Gelombang 12: geser anti-ulang slot utama tier 3
+              // dibatasi di sekitar momen kemasan utuh terpilih.
+              akhir:
+                peranPerSlot[i] === "pengenalan_utama" &&
+                tierRevealUtamaServer(c) >= 3
+                  ? Math.min(unitObj.b, c.mulai + c.panjang + 0.35)
+                  : unitObj.b,
               sceneKey: jendelaSumberDariKandidat(c, i, slots[i]).sceneKey,
               dhash: c?.visual_dhash || null,
             }
@@ -3508,10 +3925,38 @@ export function pilihKlipGlobalOptimal(params: {
         alasan: `${alt.alasan} · anti-ulang: diganti kandidat bebas`,
       };
     }
+    const geserDitolakIdx = new Set<number>();
     for (const [idx, geser] of hasilGerbang.digeser) {
+      if (
+        geserJendelaMenurunkanRevealUtama(
+          chosenPerSlot[idx],
+          geser.mulai,
+          peranPerSlot[idx]
+        )
+      ) {
+        geserDitolakIdx.add(idx);
+        continue;
+      }
       chosenPerSlot[idx].mulai = geser.mulai;
     }
     kekuranganAdeganUnik = hasilGerbang.kekurangan;
+    if (geserDitolakIdx.size) {
+      kekuranganAdeganUnik = {
+        ada: true,
+        pasangan: [
+          ...kekuranganAdeganUnik.pasangan,
+          ...[...geserDitolakIdx].map((idx) => ({
+            slotA: idx,
+            slotB: idx,
+            overlapDetik: 0,
+            sebab: "stok_habis" as const,
+            pesan:
+              "Jendela kemasan utuh bermerek slot reveal tidak digeser keluar momen kemasan; adegan bentrok terflag kekurangan.",
+          })),
+        ],
+        saran: kekuranganAdeganUnik.saran,
+      };
+    }
     for (const flag of hasilGerbang.flagPakaiUlang) {
       const c = chosenPerSlot[flag.slotIndeks];
       if (!c) continue;
@@ -3527,6 +3972,15 @@ export function pilihKlipGlobalOptimal(params: {
           c.suggested_shot_to_record || kekuranganAdeganUnik.saran || undefined;
       }
     }
+    for (const idx of geserDitolakIdx) {
+      const c = chosenPerSlot[idx];
+      if (!c) continue;
+      c.pakai_ulang_slot = true;
+      c.footage_kurang = true;
+      c.missing_reason =
+        c.missing_reason ||
+        "Adegan kemasan utuh bermerek bentrok dengan slot lain dan tidak digeser keluar momen kemasan.";
+    }
   }
   // Jendela tayang slot utama: puncak reveal/merek wajib terlihat.
   const revealUtamaFallbackSlots: number[] = [];
@@ -3535,7 +3989,13 @@ export function pilihKlipGlobalOptimal(params: {
     if (peranPerSlot[i] !== "pengenalan_utama") return;
     const unitObj = unitById.get(c.unit);
     const adaFullBermerek = analyzedUnits.some((u) => {
-      const n = nilaiPengenalanUnit({ unit: u, slotInfo: slots[i], slotIdx: i, productName });
+      const n = nilaiPengenalanUnit({
+        unit: u,
+        slotInfo: slots[i],
+        slotIdx: i,
+        productName,
+        productCategory,
+      });
       return Boolean(n.nilai?.rangkaianLengkap && (n.merekStatus === "cocok" || !n.merekDisebut));
     });
     const kontrak = nilaiKontrakPeranPengenalan({
@@ -3548,7 +4008,9 @@ export function pilihKlipGlobalOptimal(params: {
             merek: { status: c.merek_status || "tidak_terbaca", disebut: c.merek_disebut || null },
           } as never),
       adaFullBermerek,
-      adaFullSequence: analyzedUnits.some((u) => isRangkaianUnboxingLengkap(metaKeadaanDariUnit(u) as never)),
+      adaFullSequence: analyzedUnits.some((u) =>
+        isRangkaianUnboxingLengkap(metaKeadaanDariUnit(u, productCategory) as never)
+      ),
     });
     c.pengenalan_tingkat = kontrak.tingkat;
     if (!kontrak.lolosPenuh) {
@@ -3565,7 +4027,11 @@ export function pilihKlipGlobalOptimal(params: {
         mulai: c.mulai,
         durasi: c.panjang,
         puncak: unitObj.apex_peak_t ?? unitObj.apex_end ?? null,
-        awalRangkaian: unitObj.pre_roll_start ?? unitObj.a,
+        awalRangkaian:
+          unitObj.awal_terbungkus ??
+          unitObj.kemasan_utuh_mulai ??
+          unitObj.pre_roll_start ??
+          unitObj.a,
         rentangMulai: unitObj.a,
         rentangAkhir: unitObj.b,
       });
@@ -3643,7 +4109,7 @@ export function jendelaSumberDariKandidat(c: any, idx: number, slotInfo?: any): 
     sceneKey:
       c?.sceneKey ||
       (typeof c?.scene_id === "string" && c.scene_id.startsWith("unboxing:") ? c.scene_id : null) ||
-      (c?.rangkaian_lengkap
+      (c?.rangkaian_lengkap || c?.jendela_awal_terbungkus
         ? `unboxing:${c?.video ?? c?.video_id ?? "tanpa-video"}:${c?.unit ?? "full"}`
         : null),
     dhash: c?.visual_dhash || c?.dhash || null,
@@ -3669,11 +4135,15 @@ export function kandidatBebasAntiUlangServer(
 ): boolean {
   if (!antiUlangServerAktif()) return true;
   const peran = slots?.[idx]?.pengenalan_peran || cand?.pengenalan_peran;
-  if (cand?.rangkaian_lengkap && peran && peran !== "pengenalan_utama") {
+  if (
+    (cand?.rangkaian_lengkap || cand?.jendela_awal_terbungkus) &&
+    peran &&
+    peran !== "pengenalan_utama"
+  ) {
     const utamaIdx = (slots || []).findIndex((sl: any) => sl?.pengenalan_peran === "pengenalan_utama");
     if (utamaIdx >= 0) {
       const utama = pilihan[utamaIdx];
-      if (!utama?.rangkaian_lengkap) return false;
+      if (!utama?.rangkaian_lengkap && !utama?.jendela_awal_terbungkus) return false;
       if (jendelaSumberDariKandidat(cand, idx, slots?.[idx]).sceneKey === jendelaSumberDariKandidat(utama, utamaIdx, slots?.[utamaIdx]).sceneKey) return false;
     }
   }
@@ -3722,13 +4192,13 @@ export function tegakkanAntiUlangPilihanServer(params: {
               )
           )
           .filter((alt: any) => {
-            if (!alt.rangkaian_lengkap) return true;
+            if (!alt.rangkaian_lengkap && !alt.jendela_awal_terbungkus) return true;
             const peran = slots[i]?.pengenalan_peran || alt.pengenalan_peran;
             if (!peran || peran === "pengenalan_utama") return true;
             const utamaIdx = slots.findIndex((sl: any) => sl?.pengenalan_peran === "pengenalan_utama");
             if (utamaIdx < 0) return true;
             const utama = pilihan[utamaIdx];
-            return Boolean(utama?.rangkaian_lengkap) &&
+            return Boolean(utama?.rangkaian_lengkap || utama?.jendela_awal_terbungkus) &&
               jendelaSumberDariKandidat(alt, i, slots[i]).sceneKey !==
                 jendelaSumberDariKandidat(utama, utamaIdx, slots[utamaIdx]).sceneKey;
           })
@@ -3740,7 +4210,17 @@ export function tegakkanAntiUlangPilihanServer(params: {
         rentangEvent: unitObj
           ? {
               mulai: unitObj.a,
-              akhir: unitObj.b,
+              akhir:
+                (slots[i]?.pengenalan_peran === "pengenalan_utama" ||
+                  c?.pengenalan_peran === "pengenalan_utama") &&
+                tierRevealUtamaServer(c) >= 3
+                  ? Math.min(
+                      unitObj.b,
+                      Number(c?.mulai ?? c?.sumber_mulai ?? unitObj.a) +
+                        Number(c?.panjang ?? c?.sumber_durasi ?? 0) +
+                        0.35
+                    )
+                  : unitObj.b,
               sceneKey: jendelaSumberDariKandidat(c, i, slots[i]).sceneKey,
               dhash: c?.visual_dhash || null,
             }
@@ -3759,8 +4239,20 @@ export function tegakkanAntiUlangPilihanServer(params: {
       alasan: `${alt.alasan || ""} · anti-ulang: diganti kandidat bebas`,
     };
   }
+  const geserDitolak = new Set<number>();
   for (const [idx, geser] of hasil.digeser) {
-    if (pilihan[idx]) pilihan[idx].mulai = geser.mulai;
+    if (!pilihan[idx]) continue;
+    if (
+      geserJendelaMenurunkanRevealUtama(
+        pilihan[idx],
+        geser.mulai,
+        slots[idx]?.pengenalan_peran || pilihan[idx]?.pengenalan_peran
+      )
+    ) {
+      geserDitolak.add(idx);
+      continue;
+    }
+    pilihan[idx].mulai = geser.mulai;
   }
   for (const flag of hasil.flagPakaiUlang) {
     const c = pilihan[flag.slotIndeks];
@@ -3776,6 +4268,32 @@ export function tegakkanAntiUlangPilihanServer(params: {
       c.suggested_shot_to_record =
         c.suggested_shot_to_record || hasil.kekurangan.saran || undefined;
     }
+  }
+  if (geserDitolak.size) {
+    for (const idx of geserDitolak) {
+      const c = pilihan[idx];
+      if (!c) continue;
+      c.pakai_ulang_slot = true;
+      c.footage_kurang = true;
+      c.missing_reason =
+        c.missing_reason ||
+        "Adegan kemasan utuh bermerek bentrok dengan slot lain dan tidak digeser keluar momen kemasan.";
+    }
+    return {
+      ada: true,
+      pasangan: [
+        ...hasil.kekurangan.pasangan,
+        ...[...geserDitolak].map((idx) => ({
+          slotA: idx,
+          slotB: idx,
+          overlapDetik: 0,
+          sebab: "stok_habis" as const,
+          pesan:
+            "Jendela kemasan utuh bermerek slot reveal tidak digeser keluar momen kemasan; adegan bentrok terflag kekurangan.",
+        })),
+      ],
+      saran: hasil.kekurangan.saran,
+    };
   }
   return hasil.kekurangan;
 }
@@ -4055,10 +4573,17 @@ async function jalankanPipelineInternal(params: {
           if (typeof ev.scroll_stop_score === "number") u.scroll_stop_score = ev.scroll_stop_score;
           if (ev.scroll_stop_reason) u.scroll_stop_reason = ev.scroll_stop_reason;
           if (Array.isArray(ev.visible_parts) && ev.visible_parts.length) u.visible_parts = ev.visible_parts;
-          if (ev.is_unboxing_reveal) u.is_unboxing_reveal = true;
-          if (ev.is_packing_hero) u.is_packing_hero = true;
-          if (ev.is_product_in_use) u.is_product_in_use = true;
-          if (ev.has_color_variants) u.has_color_variants = true;
+          // Gelombang 12: false eksplisit event menang warisan unit
+          // dasar (is_product_in_use=false kemasan utuh tidak boleh
+          // kalah OR dari unit demo/detail yang memuatnya).
+          if (typeof ev.is_unboxing_reveal === "boolean") u.is_unboxing_reveal = ev.is_unboxing_reveal;
+          if (typeof ev.is_packing_hero === "boolean") u.is_packing_hero = ev.is_packing_hero;
+          if (typeof ev.is_product_in_use === "boolean") u.is_product_in_use = ev.is_product_in_use;
+          if (typeof ev.has_color_variants === "boolean") u.has_color_variants = ev.has_color_variants;
+          if (typeof ev.kemasan_utuh_mulai === "number") u.kemasan_utuh_mulai = ev.kemasan_utuh_mulai;
+          if (typeof ev.kemasan_utuh_akhir === "number") u.kemasan_utuh_akhir = ev.kemasan_utuh_akhir;
+          u.kategori_produk =
+            ev.kategori_produk || infoProyek.kategori_produk || infoProyek.preset || u.kategori_produk;
           if (ev.activity_phase) u.activity_phase = ev.activity_phase;
           if (ev.unboxing_stage) u.unboxing_stage = ev.unboxing_stage;
           if (typeof ev.macro_detail_quality === "number") {
@@ -4220,6 +4745,11 @@ async function jalankanPipelineInternal(params: {
             }
             if (!evUnit.is_unusable) {
               extraPeakUnits.push(evUnit);
+              // Gelombang 12: event panjang terbungkus→membuka/detail
+              // melahirkan unit jendela awal terbungkus di samping
+              // unit event utama (apex membuka tidak menelan kemasan).
+              const unitAwal = buatUnitAwalTerbungkusDariEvent(evUnit, ev);
+              if (unitAwal && !unitAwal.is_unusable) extraPeakUnits.push(unitAwal);
             }
           }
           return;
@@ -4239,6 +4769,10 @@ async function jalankanPipelineInternal(params: {
           }
           if (bestEv) {
             applyEventToUnit(u, bestEv);
+            const unitAwalFallback = buatUnitAwalTerbungkusDariEvent(u, bestEv);
+            if (unitAwalFallback && !unitAwalFallback.is_unusable) {
+              extraPeakUnits.push(unitAwalFallback);
+            }
             // Trim unusable transition/setup edges when a unit overlaps an unusable event at its start or end
             if (!u.is_unusable && bestEv.usable && u.durasi >= 2.2) {
               const badStart = Math.max(u.a, Math.min(bestEv.pre_roll_start, bestEv.apex_start));
@@ -4271,6 +4805,8 @@ async function jalankanPipelineInternal(params: {
                 };
                 applyEventToUnit(subUnit, ev);
                 extraPeakUnits.push(subUnit);
+                const unitAwalSub = buatUnitAwalTerbungkusDariEvent(subUnit, ev);
+                if (unitAwalSub && !unitAwalSub.is_unusable) extraPeakUnits.push(unitAwalSub);
               }
             }
           }
@@ -4368,6 +4904,16 @@ async function jalankanPipelineInternal(params: {
           u.unusable_reason = sbUsability.reason || v.unusable_reason || "Momen kosong / tanpa produk";
         }
         if (v.shot_type) u.jenis_bidikan = v.shot_type;
+        // Gelombang 12: bukti storyboard kemasan utuh ikut unit,
+        // termasuk false eksplisit is_product_in_use.
+        if (v.unboxing_stage) u.unboxing_stage = v.unboxing_stage as typeof u.unboxing_stage;
+        if (typeof v.is_unboxing_reveal === "boolean") u.is_unboxing_reveal = v.is_unboxing_reveal;
+        if (typeof v.is_product_in_use === "boolean") u.is_product_in_use = v.is_product_in_use;
+        if (v.visible_actions?.length) u.visible_actions = v.visible_actions;
+        if (v.visible_parts?.length) u.visible_parts = v.visible_parts;
+        if (v.visible_objects?.length) u.visible_objects = v.visible_objects;
+        u.kategori_produk =
+          infoProyek.kategori_produk || infoProyek.preset || u.kategori_produk;
       }
     };
 
@@ -4417,6 +4963,81 @@ async function jalankanPipelineInternal(params: {
   );
   analyzedUnits.splice(0, analyzedUnits.length, ...carvedUnits);
   annotateSceneStructure(analyzedUnits, frameMetricsByVideo);
+  for (const u of analyzedUnits) {
+    u.kategori_produk =
+      u.kategori_produk || infoProyek.kategori_produk || infoProyek.preset || null;
+  }
+  // Gelombang 12: tulis balik metadata intro hasil vision ke ledger
+  // campaign agar allocator skrip berikutnya tidak buta intro
+  // (footage kemasan utuh bermerek tidak yatim). Non-fatal; hanya
+  // unit ber-bukti vision nyata, label heuristik offline tidak ikut.
+  try {
+    const kategoriProdukLedger =
+      infoProyek.kategori_produk || infoProyek.preset || null;
+    const itemsLedger = videoSah
+      .map((vp, vi) => {
+        const unitsVideo = analyzedUnits.filter(
+          (u) =>
+            u.video === vi &&
+            !u.is_unusable &&
+            (u.keadaan_produk ||
+              u.merek_terbaca ||
+              (u.visible_text_ocr || []).length ||
+              u.is_packaging_hero === true ||
+              (u.unboxing_stage && u.unboxing_stage !== "none"))
+        );
+        if (!unitsVideo.length) return null;
+        const terbaik = [...unitsVideo].sort(
+          (x, y) =>
+            tierRevealUtamaServer({
+              pengenalan_lolos: true,
+              keadaan_produk: y.keadaan_produk,
+              merek_terbaca: y.merek_terbaca,
+              visible_text_ocr: y.visible_text_ocr,
+              unboxing_stage: y.unboxing_stage,
+              is_product_in_use: y.is_product_in_use,
+              jendela_awal_terbungkus: y.jendela_awal_terbungkus,
+            }) -
+            tierRevealUtamaServer({
+              pengenalan_lolos: true,
+              keadaan_produk: x.keadaan_produk,
+              merek_terbaca: x.merek_terbaca,
+              visible_text_ocr: x.visible_text_ocr,
+              unboxing_stage: x.unboxing_stage,
+              is_product_in_use: x.is_product_in_use,
+              jendela_awal_terbungkus: x.jendela_awal_terbungkus,
+            })
+        )[0];
+        return {
+          filename: path.basename(vp),
+          sha256: terbaik.source_sha256 || null,
+          metadata: {
+            ...metaKeadaanDariUnit(terbaik, kategoriProdukLedger),
+            visual_summary: terbaik.visual_summary || terbaik.event_label || null,
+            is_product_intro_shot:
+              terbaik.keadaan_produk === "terbungkus" ||
+              terbaik.is_packaging_hero === true ||
+              terbaik.unboxing_stage === "sealed_package" ||
+              terbaik.unboxing_stage === "full_unboxing_sequence",
+            visual_events: unitsVideo.map((u) => ({
+              ...metaKeadaanDariUnit(u, kategoriProdukLedger),
+              mulai: u.a,
+              akhir: u.b,
+              apex_start: u.apex_start ?? u.a,
+              apex_end: u.apex_end ?? u.b,
+              apex_peak_t: u.apex_peak_t ?? null,
+              pre_roll_start: u.pre_roll_start ?? u.a,
+            })),
+          },
+        };
+      })
+      .filter(Boolean) as any[];
+    if (itemsLedger.length) {
+      perbaruiMetadataIntroLedgerDariFolderVideo(folderAbs, itemsLedger);
+    }
+  } catch {
+    // Ledger write-back tidak boleh menggagalkan pipeline.
+  }
   // Offline signal enrichment when Gemini Vision labels are absent (never rely purely on filename tokens)
   for (const u of analyzedUnits) {
     if (!u.content_category) {
@@ -4564,6 +5185,7 @@ async function jalankanPipelineInternal(params: {
     swapLearning: swapLearningState,
     videoFiles: videoSah,
     productName: infoProyek.nama_produk,
+    productCategory: infoProyek.kategori_produk || infoProyek.preset,
     durAudio,
     hookLedgerUsed,
     currentVideoId,
@@ -4681,6 +5303,7 @@ async function jalankanPipelineInternal(params: {
         swapLearning: swapLearningState,
         videoFiles: videoSah,
         productName: infoProyek.nama_produk,
+        productCategory: infoProyek.kategori_produk || infoProyek.preset,
         durAudio,
       }));
     }
@@ -4919,7 +5542,10 @@ async function jalankanPipelineInternal(params: {
       (c) =>
         !(c.video === best.video && Math.abs(c.mulai - best.mulai) < 0.55) &&
         kandidatBebasAntiUlangServer(c, i, chosenPerSlot, slots) &&
-        !(c.rangkaian_lengkap && slotInfo.pengenalan_peran !== "pengenalan_utama")
+        !(
+          (c.rangkaian_lengkap || c.jendela_awal_terbungkus) &&
+          slotInfo.pengenalan_peran !== "pengenalan_utama"
+        )
     );
 
     const scoredPool = pool.map((c) => {
@@ -5044,6 +5670,28 @@ async function jalankanPipelineInternal(params: {
         ...(alt.warna_dominan_produk ? { warna_dominan_produk: alt.warna_dominan_produk } : {}),
         ...(alt.varian_label ? { varian_label: alt.varian_label } : {}),
         ...(alt.scene_class ? { scene_class: alt.scene_class } : {}),
+        // Gelombang 12: bukti/tier alternatif ikut agar guard QC
+        // menilai tier dari bukti, bukan label saja.
+        ...(typeof alt.pengenalan_tier === "number"
+          ? { pengenalan_tier: alt.pengenalan_tier }
+          : {}),
+        ...(alt.unboxing_stage ? { unboxing_stage: alt.unboxing_stage } : {}),
+        ...(typeof alt.is_unboxing_reveal === "boolean"
+          ? { is_unboxing_reveal: alt.is_unboxing_reveal }
+          : {}),
+        ...(typeof alt.is_product_in_use === "boolean"
+          ? { is_product_in_use: alt.is_product_in_use }
+          : {}),
+        ...(alt.visible_objects?.length ? { visible_objects: alt.visible_objects } : {}),
+        ...(alt.visible_parts?.length ? { visible_parts: alt.visible_parts } : {}),
+        ...(alt.visible_actions?.length ? { visible_actions: alt.visible_actions } : {}),
+        ...(alt.visual_tags?.length ? { visual_tags: alt.visual_tags } : {}),
+        ...(alt.fit_roles?.length ? { fit_roles: alt.fit_roles } : {}),
+        ...(alt.kategori_produk ? { kategori_produk: alt.kategori_produk } : {}),
+        ...(alt.jendela_awal_terbungkus ? { jendela_awal_terbungkus: true } : {}),
+        ...(typeof alt.awal_terbungkus === "number"
+          ? { awal_terbungkus: alt.awal_terbungkus }
+          : {}),
         ...(alt.source_sha256 ? { source_sha256: alt.source_sha256 } : {}),
         ...(alt.hard_gate_pass != null ? { syarat_keras_lolos: alt.hard_gate_pass } : {}),
         ...(alt.skor_keselarasan
@@ -5198,6 +5846,13 @@ async function jalankanPipelineInternal(params: {
           });
           if (
             Math.abs(hasil.geser) >= 0.04 &&
+            // Gelombang 12: jangkar generik tidak menggeser slot
+            // utama tier 3 keluar momen kemasan utuh.
+            !geserJendelaMenurunkanRevealUtama(
+              picked,
+              hasil.mulai,
+              slotInfo.pengenalan_peran || picked.pengenalan_peran
+            ) &&
             kandidatBebasAntiUlangServer({ ...picked, mulai: hasil.mulai }, i, pilihan, slots)
           ) {
             picked.mulai = hasil.mulai;
@@ -5815,9 +6470,40 @@ async function jalankanPipelineInternal(params: {
     if (vidDur * slowmoHardCap >= slotDur - 0.05) continue;
 
     const halfBCek = Number((slotDur - Number((slotDur * 0.5).toFixed(4))).toFixed(4));
+    // Gelombang 12: split anti-freeze slot utama hanya ke alternatif
+    // tier pengenalan sama/lebih tinggi dengan jendela+metadata
+    // alternatif itu; tanpa alternatif layak, boomerang (bukan
+    // separuh slot diganti fase dipakai tanpa cek tier).
+    const altUtama = pilihAlternatifSplitAntiFreezeUtama(
+      cur,
+      cur.kandidat_alternatif,
+      cur.pengenalan_peran
+    );
+    const utamaBerTier =
+      cur.pengenalan_peran === "pengenalan_utama" &&
+      tierRevealUtamaServer(cur) > 0;
+    if (utamaBerTier && !altUtama) {
+      cur.boomerang = true;
+      continue;
+    }
     let altSrc: any = null;
     let bebasB: { mulai: number; durasi: number } | null = null;
-    for (const calonSrc of rencana.video_sumber || []) {
+    if (utamaBerTier && altUtama) {
+      altSrc =
+        (rencana.video_sumber || []).find(
+          (v: any) => Number(v.id) === Number(altUtama.video_id)
+        ) || null;
+      if (altSrc) {
+        bebasB = {
+          mulai: Number(altUtama.sumber_mulai || 0),
+          durasi: Math.max(
+            0.3,
+            Math.min(halfBCek, Number(altUtama.sumber_durasi || halfBCek))
+          ),
+        };
+      }
+    }
+    for (const calonSrc of utamaBerTier ? [] : rencana.video_sumber || []) {
       if (Number(calonSrc.id) === Number(cur.video_id) || Number(calonSrc.durasi || 0) < 0.6) continue;
       const durB = Math.max(0.3, Math.min(halfBCek, Number(calonSrc.durasi || halfBCek)));
       const bebas = antiUlangServerAktif()
@@ -5924,6 +6610,35 @@ async function jalankanPipelineInternal(params: {
       hold_with_prev: false,
       visual_hold_group_id: null,
       alasan: `Sub-klip lanjutan anti-freeze (${altSrc.file})`,
+      ...(utamaBerTier && altUtama
+        ? {
+            // Metadata separuh B dari alternatif tier setara, bukan
+            // warisan slot A yang visualnya berbeda.
+            keadaan_produk: altUtama.keadaan_produk,
+            pengenalan_lolos: altUtama.pengenalan_lolos,
+            pengenalan_tier: altUtama.pengenalan_tier,
+            rangkaian_lengkap: Boolean(altUtama.rangkaian_lengkap),
+            merek_status: altUtama.merek_status,
+            merek_disebut: altUtama.merek_disebut,
+            merek_terbaca: altUtama.merek_terbaca,
+            visible_text_ocr: altUtama.visible_text_ocr,
+            is_packaging_hero: altUtama.is_packaging_hero,
+            unboxing_stage: altUtama.unboxing_stage,
+            is_unboxing_reveal: altUtama.is_unboxing_reveal,
+            is_product_in_use: altUtama.is_product_in_use,
+            visible_objects: altUtama.visible_objects,
+            visible_parts: altUtama.visible_parts,
+            visible_actions: altUtama.visible_actions,
+            visual_tags: altUtama.visual_tags,
+            fit_roles: altUtama.fit_roles,
+            kategori_produk: altUtama.kategori_produk,
+            jendela_awal_terbungkus: altUtama.jendela_awal_terbungkus,
+            awal_terbungkus: altUtama.awal_terbungkus,
+            scene_class: altUtama.scene_class,
+            source_sha256: altUtama.source_sha256,
+            event_label: altUtama.event_label,
+          }
+        : {}),
     };
     rencana.slot.splice(i, 1, slotA, slotB);
     i++;

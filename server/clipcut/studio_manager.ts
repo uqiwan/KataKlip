@@ -807,6 +807,168 @@ export function saveLedger(ledger: ProjectLedger, wsRoot?: string | null): void 
   atomicWriteJsonSync(path.join(cDir, "_ledger.json"), ledger);
 }
 
+/** Field metadata intro/pengenalan ledger (Gelombang 12). */
+export const FIELD_METADATA_INTRO_LEDGER = [
+  "keadaan_produk",
+  "unboxing_stage",
+  "is_unboxing_reveal",
+  "is_packaging_hero",
+  "is_product_in_use",
+  "content_category",
+  "visible_text_ocr",
+  "brand_visibility_score",
+  "merek_terbaca",
+  "visible_objects",
+  "visible_parts",
+  "visible_actions",
+  "visual_tags",
+  "fit_roles",
+  "scene_class",
+  "kategori_produk",
+  "event_label",
+  "visual_summary",
+  "visual_events",
+  "is_product_intro_shot",
+] as const;
+
+/**
+ * Gelombang 12: tulis balik metadata intro hasil vision pipeline ke
+ * ledger campaign (folder video = .../videos/<videoId>) agar allocator
+ * skrip berikutnya tidak buta intro. Cocok per SHA lalu filename.
+ * Mengembalikan jumlah entry terperbarui; kegagalan dibiarkan ke
+ * pemanggil (pipeline membungkusnya non-fatal).
+ */
+export function perbaruiMetadataIntroLedgerDariFolderVideo(
+  folderVideo: string,
+  items: Array<{
+    filename: string;
+    sha256?: string | null;
+    metadata: Record<string, unknown>;
+  }>
+): number {
+  const cDir = path.dirname(path.dirname(path.resolve(folderVideo)));
+  const lp = path.join(cDir, "_ledger.json");
+  if (!fs.existsSync(lp) || !items.length) return 0;
+  const ledger = JSON.parse(fs.readFileSync(lp, "utf8")) as ProjectLedger;
+  if (!Array.isArray(ledger.entries)) return 0;
+  let diperbarui = 0;
+  for (const item of items) {
+    const entry =
+      (item.sha256
+        ? ledger.entries.find(
+            (e: any) => e.sha256 === item.sha256 || e.sha256_raw === item.sha256
+          )
+        : undefined) ||
+      ledger.entries.find((e) => e.filename === item.filename);
+    if (!entry) continue;
+    let berubah = false;
+    for (const field of FIELD_METADATA_INTRO_LEDGER) {
+      const nilai = (item.metadata as any)?.[field];
+      if (nilai === undefined || nilai === null) continue;
+      if (Array.isArray(nilai) && nilai.length === 0) continue;
+      (entry as any)[field] = nilai;
+      berubah = true;
+    }
+    if (berubah) {
+      (entry as any).ai_vision_done = true;
+      diperbarui++;
+    }
+  }
+  if (diperbarui > 0) atomicWriteJsonSync(lp, ledger);
+  return diperbarui;
+}
+
+/**
+ * Gelombang 12: sumber allocator dari entry ledger dengan metadata
+ * intro lengkap (sebelumnya allocator buta intro: semanticText hanya
+ * visual_summary/shot_type dan visual_events sering kosong).
+ */
+export function sumberAllocatorDariEntryLedger(
+  e: LedgerEntry,
+  kategoriProduk?: string | null
+): Record<string, unknown> {
+  const x = e as any;
+  const visualEvents =
+    (Array.isArray(x.visual_events) && x.visual_events.length
+      ? x.visual_events
+      : null) ||
+    (Array.isArray(x.peak_events) && x.peak_events.length ? x.peak_events : null) ||
+    (x.keadaan_produk || x.is_packaging_hero || x.unboxing_stage || x.merek_terbaca
+      ? [
+          {
+            keadaan_produk: x.keadaan_produk,
+            unboxing_stage: x.unboxing_stage,
+            is_unboxing_reveal: x.is_unboxing_reveal,
+            is_packaging_hero: x.is_packaging_hero,
+            is_product_in_use: x.is_product_in_use,
+            content_category: x.content_category,
+            visible_text_ocr: x.visible_text_ocr,
+            brand_visibility_score: x.brand_visibility_score,
+            merek_terbaca: x.merek_terbaca,
+            visible_objects: x.visible_objects,
+            visible_parts: x.visible_parts,
+            visible_actions: x.visible_actions,
+            visual_tags: x.visual_tags,
+            fit_roles: x.fit_roles,
+            scene_class: x.scene_class,
+            kategori_produk: x.kategori_produk || kategoriProduk || null,
+            event_label: x.event_label,
+            visual_summary: x.visual_summary,
+          },
+        ]
+      : undefined);
+  const semanticText = [
+    String(e.filename || "").replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " "),
+    x.visual_summary,
+    x.event_label,
+    x.shot_type,
+    x.keadaan_produk,
+    x.unboxing_stage,
+    x.content_category,
+    ...(x.visible_objects || []),
+    ...(x.visible_parts || []),
+    ...(x.visible_actions || []),
+    ...(x.visual_tags || []),
+    ...(x.fit_roles || []),
+    ...(x.visible_text_ocr || []),
+    x.merek_terbaca,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return {
+    id: e.id,
+    filename: e.filename,
+    bucket: e.bucket,
+    mediaRole: e.media_role,
+    distanceRole: x.distance_role,
+    pairId: x.pair_id,
+    sourceGroupId: x.source_group_id,
+    durationSec: Number(e.durasi || 0) || undefined,
+    semanticText,
+    keadaan_produk: x.keadaan_produk,
+    unboxing_stage: x.unboxing_stage,
+    is_unboxing_reveal: x.is_unboxing_reveal,
+    is_packaging_hero: x.is_packaging_hero,
+    is_product_in_use: x.is_product_in_use,
+    content_category: x.content_category,
+    visible_text_ocr: x.visible_text_ocr,
+    brand_visibility_score: x.brand_visibility_score,
+    merek_terbaca: x.merek_terbaca,
+    visible_objects: x.visible_objects,
+    visible_parts: x.visible_parts,
+    visible_actions: x.visible_actions,
+    visual_tags: x.visual_tags,
+    fit_roles: x.fit_roles,
+    scene_class: x.scene_class,
+    kategori_produk: x.kategori_produk || kategoriProduk || null,
+    kategoriProduk: x.kategori_produk || kategoriProduk || null,
+    event_label: x.event_label,
+    visual_summary: x.visual_summary,
+    visual_events: visualEvents,
+    isProductIntroShot: x.is_product_intro_shot,
+  };
+}
+
 function loadVideoMeta(vDir: string, fallbackOrder = 1): VideoUnitMeta {
   const mp = path.join(vDir, "_video_meta.json");
   const vid = path.basename(vDir);
@@ -3384,28 +3546,17 @@ export function previewAutoPair(
       merekDisebut:
         ekstrakMerekDisebut(String(campDefaults?.nama_produk || "")) ||
         ekstrakMerekDariNamaProduk(campDefaults?.nama_produk),
+      kategoriProduk:
+        [campDefaults?.preset, campDefaults?.nama_produk].filter(Boolean).join(" ") ||
+        null,
     })),
-    sources: usableAll.map((e) => ({
-      id: e.id,
-      filename: e.filename,
-      bucket: e.bucket,
-      mediaRole: e.media_role,
-      distanceRole: (e as any).distance_role,
-      pairId: (e as any).pair_id,
-      sourceGroupId: (e as any).source_group_id,
-      durationSec: Number(e.durasi || 0) || undefined,
-      semanticText: String((e as any).visual_summary || (e as any).shot_type || ""),
-      keadaan_produk: (e as any).keadaan_produk,
-      unboxing_stage: (e as any).unboxing_stage,
-      is_unboxing_reveal: (e as any).is_unboxing_reveal,
-      is_packaging_hero: (e as any).is_packaging_hero,
-      is_product_in_use: (e as any).is_product_in_use,
-      content_category: (e as any).content_category,
-      visible_text_ocr: (e as any).visible_text_ocr,
-      brand_visibility_score: (e as any).brand_visibility_score,
-      visual_summary: (e as any).visual_summary,
-      visual_events: (e as any).visual_events || (e as any).peak_events,
-    })),
+    sources: usableAll.map((e) =>
+      sumberAllocatorDariEntryLedger(
+        e,
+        [campDefaults?.preset, campDefaults?.nama_produk].filter(Boolean).join(" ") ||
+          null
+      )
+    ) as never[],
   });
   const planByVoId = new Map(allocation.plans.map((pl) => [pl.scriptId, pl]));
   for (let i = 0; i < targetCount; i++) {
@@ -5594,6 +5745,13 @@ export async function importOldClipsToCampaign(
       ...(srcEntry.visual_summary ? { visual_summary: srcEntry.visual_summary } : {}),
       ...(srcEntry.shot_type ? { shot_type: srcEntry.shot_type } : {}),
       ...(srcEntry.ai_vision_done ? { ai_vision_done: srcEntry.ai_vision_done } : {}),
+      // Gelombang 12: metadata intro ikut aset bersama agar allocator
+      // campaign tujuan tidak buta kemasan utuh bermerek.
+      ...Object.fromEntries(
+        FIELD_METADATA_INTRO_LEDGER.filter(
+          (f) => (srcEntry as any)[f] !== undefined && (srcEntry as any)[f] !== null
+        ).map((f) => [f, (srcEntry as any)[f]])
+      ),
     };
     targetLedger.entries.push(newEntry);
     imported.push(newEntry);

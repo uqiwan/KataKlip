@@ -511,6 +511,13 @@ export interface PeakVisualEvent {
   };
   source_sha256?: string;
   confidence?: number;
+  /** Gelombang 12: detik kemasan utuh bermerek pertama jelas terlihat/
+   * dipegang (sebelum mulai dibuka), dari vision; null bila tidak ada.
+   * Unitisasi melahirkan jendela awal terbungkus dari momen ini agar
+   * apex membuka/detail event panjang tidak menelannya. */
+  kemasan_utuh_mulai?: number | null;
+  kemasan_utuh_akhir?: number | null;
+  kategori_produk?: string | null;
 }
 
 export interface KandidatAlternatif {
@@ -565,6 +572,19 @@ export interface KandidatAlternatif {
   merek_status?: string | null;
   merek_disebut?: string | null;
   slot_pengenalan_produk?: boolean;
+  /** Gelombang 12: bukti + tier reveal alternatif (guard tier-aware). */
+  pengenalan_tier?: number;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  kategori_produk?: string | null;
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
 }
 
 export interface SlotOverlay {
@@ -723,6 +743,19 @@ export interface SlotRencana {
   reveal_qc_flag?: string | null;
   adegan_berulang_dengan?: number[];
   rangkaian_lengkap?: boolean;
+  /** Gelombang 12: bukti + tier reveal slot (guard mutasi/QC). */
+  pengenalan_tier?: number;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  kategori_produk?: string | null;
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
   jangkar_kata?: string | null;
   jangkar_merek?: string | null;
   jangkar_tercapai?: boolean;
@@ -801,7 +834,7 @@ export interface OverlayInfo {
 
 export interface Rencana {
   versi_skema: number;
-  /** Gelombang 11: versi logika pemilihan klip pembuat rencana ini.
+  /** Gelombang 12: versi logika pemilihan klip pembuat rencana ini.
    * Tidak ada/lebih tua dari kini -> render_only wajib replanning. */
   versi_logika_pemilihan?: number;
   proyek: string;
@@ -1051,6 +1084,14 @@ export interface VisualUnitAnalysis {
   scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
   discard_reason?: string | null;
   source_sha256?: string;
+  /** Gelombang 12: kategori produk proyek untuk kemasan khas kategori. */
+  kategori_produk?: string | null;
+  /** Gelombang 12: unit jendela awal terbungkus hasil unitisasi event
+   * panjang (momen kemasan utuh di awal event membuka/detail). */
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
+  kemasan_utuh_mulai?: number | null;
+  kemasan_utuh_akhir?: number | null;
   // Gelombang 6: struktur adegan (segmentasi shot + kurva aktivitas).
   scene_forbidden?: boolean;
   scene_forbidden_reasons?: string[];
@@ -1135,6 +1176,28 @@ export interface LedgerEntry {
   visual_summary?: string;
   shot_type?: string;
   ai_vision_done?: boolean;
+  /** Gelombang 12: metadata intro/pengenalan footage agar allocator
+   * tidak buta intro (ditulis pipeline sesudah vision, diteruskan ke
+   * allocator; footage berintro tidak yatim diam-diam). */
+  keadaan_produk?: string | null;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_packaging_hero?: boolean;
+  is_product_in_use?: boolean;
+  content_category?: string | null;
+  visible_text_ocr?: string[];
+  brand_visibility_score?: number;
+  merek_terbaca?: string | null;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  scene_class?: string | null;
+  kategori_produk?: string | null;
+  event_label?: string | null;
+  visual_events?: Array<Record<string, unknown>>;
+  is_product_intro_shot?: boolean;
 }
 
 export interface ProjectLedger {

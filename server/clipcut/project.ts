@@ -778,12 +778,14 @@ export function muatRencana(rencanaPath: string): Rencana {
 }
 
 /**
- * Gelombang 11: versi logika pemilihan klip yang menghasilkan rencana.
+ * Gelombang 12: versi logika pemilihan klip yang menghasilkan rencana.
  * Naikkan setiap kali aturan pemilihan berubah material (pool reveal,
  * kontrak pengenalan, anti-ulang) agar render_only tidak diam-diam
- * merender ulang susunan lama yang dibuat logika usang.
+ * merender ulang susunan lama yang dibuat logika usang. G12: tier
+ * reveal terbungkus-bermerek setara full-bermerek, unit jendela awal
+ * terbungkus, guard mutasi/reroll/anti-freeze tier-aware.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 11;
+export const VERSI_LOGIKA_PEMILIHAN = 12;
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";
@@ -830,23 +832,126 @@ export function keputusanRenderOnly(
 }
 
 /**
- * Tingkat kontrak pengenalan satu kandidat/slot/alternatif (server):
- * 3 = rangkaian unboxing lengkap + merek cocok/tidak disebut (penuh),
- * 2 = rangkaian lengkap tetapi merek belum cocok/terbaca,
- * 1 = lolos pengenalan lemah (mis. merek ditunjukkan tanpa rangkaian),
- * 0 = tidak lolos / tidak diketahui.
+ * Gelombang 12 — tier reveal utama satu kandidat/slot/alternatif
+ * (server, selaras tier shared yang berubah di G12):
+ * 3 = terbungkus bermerek (kemasan utuh, teks merek pada bungkus
+ *     terbaca cocok) ATAU rangkaian unboxing lengkap bermerek;
+ * 2 = baru dibuka, nametag/merek ditunjukkan bermerek, terbungkus
+ *     tanpa merek terbaca, atau rangkaian lengkap tanpa merek;
+ * 1 = lolos pengenalan lain (dikeluarkan, merek ditunjukkan tanpa
+ *     merek cocok, pengenalan lolos tanpa keadaan tegas);
+ * 0 = tidak lolos / dipakai / detail / merek beda / tidak diketahui.
+ *
+ * Guard lama menyamakan terbungkus-bermerek, baru dibuka, dan nametag
+ * sebagai "lolos lemah" yang sama, sehingga swap/rescue/re-pick/QC
+ * bisa mengganti kemasan utuh bermerek dengan nametag produk yang
+ * sudah dikeluarkan tanpa terdeteksi penurunan. Tier ini membedakannya.
+ *
+ * Bentuk kandidat yang diterima beragam (kandidat beam, alternatif
+ * rencana, slot rencana): pengenalan_lolos boleh tidak ada pada
+ * alternatif lama — keadaan pengenalan tegas + merek tidak beda +
+ * tidak sedang dipakai cukup untuk menurunkan lolosnya. Tier numerik
+ * tersimpan (pengenalan_tier) hanya cadangan bila tidak ada bukti
+ * keadaan/rangkaian sama sekali, agar tier warisan pada jendela yang
+ * sudah diganti tidak menutupi bukti kini.
+ */
+export function tierRevealUtamaServer(c: any): number {
+  if (!c || typeof c !== "object") return 0;
+  const keadaan = String(c.keadaan_produk || c.keadaanProduk || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const stage = String(c.unboxing_stage || c.unboxingStage || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const rangkaian =
+    Boolean(c.rangkaian_lengkap ?? c.rangkaianLengkap) ||
+    stage === "full_unboxing_sequence" ||
+    stage === "full_sequence";
+  const merekStatus = String(c.merek_status || c.merekStatus || "")
+    .trim()
+    .toLowerCase();
+  if (merekStatus === "beda") return 0;
+  const sedangDipakai =
+    c.is_product_in_use === true || c.isProductInUse === true;
+  // Rangkaian lengkap adalah satu-satunya pengecualian is_product_in_use:
+  // jendela mikro berhenti sesudah reveal, sebelum produk dipakai.
+  if (sedangDipakai && !rangkaian) return 0;
+  const keadaanPengenalan = [
+    "terbungkus",
+    "dikeluarkan",
+    "baru_dibuka",
+    "merek_ditunjukkan",
+  ].includes(keadaan);
+  const lolosEksplisit =
+    typeof c.pengenalan_lolos === "boolean"
+      ? c.pengenalan_lolos
+      : typeof c.pengenalanLolos === "boolean"
+        ? c.pengenalanLolos
+        : null;
+  if (lolosEksplisit === false) return 0;
+  const lolos =
+    lolosEksplisit === true ||
+    keadaanPengenalan ||
+    rangkaian ||
+    stage === "sealed_package" ||
+    stage === "opening_process" ||
+    c.jendela_awal_terbungkus === true;
+  if (!lolos) {
+    const tierTersimpan = Number(c.pengenalan_tier ?? c.tier_pengenalan);
+    return Number.isFinite(tierTersimpan)
+      ? Math.max(0, Math.min(3, Math.round(tierTersimpan)))
+      : 0;
+  }
+  const merekDisebut = String(c.merek_disebut || c.merekDisebut || "").trim();
+  const merekTerbaca = String(c.merek_terbaca || c.merekTerbaca || "").trim();
+  const ocr = Array.isArray(c.visible_text_ocr)
+    ? c.visible_text_ocr.map((t: unknown) => String(t || "").trim()).filter(Boolean)
+    : [];
+  // Bermerek = merek cocok dengan yang disebut VO, atau (tanpa merek
+  // disebut) teks merek benar-benar terbaca pada kemasan/nametag.
+  // OCR asing tanpa status cocok tidak dihitung bermerek.
+  const bermerek =
+    merekStatus === "cocok" ||
+    (!merekDisebut && merekStatus !== "tidak_terbaca" && Boolean(merekTerbaca || ocr.length));
+  const terbungkus =
+    keadaan === "terbungkus" ||
+    stage === "sealed_package" ||
+    c.jendela_awal_terbungkus === true;
+  if ((terbungkus || rangkaian) && bermerek) return 3;
+  if (
+    keadaan === "baru_dibuka" ||
+    stage === "opening_process" ||
+    terbungkus ||
+    rangkaian ||
+    (keadaan === "merek_ditunjukkan" && bermerek)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Tingkat kontrak pengenalan kandidat (nama lama, semantik tier G12
+ * di atas). Dipertahankan sebagai alias agar pemanggil lama ikut
+ * tier-aware tanpa definisi kedua yang bisa menyimpang.
  */
 export function tingkatKontrakPengenalanKandidat(c: any): number {
-  if (!c || c.pengenalan_lolos !== true) return 0;
-  if (!c.rangkaian_lengkap) return 1;
-  const merekCocok = c.merek_status === "cocok" || !c.merek_disebut;
-  return merekCocok ? 3 : 2;
+  return tierRevealUtamaServer(c);
+}
+
+function slotRevealUtama(kini: any, pengganti: any, peranSlot?: string | null): boolean {
+  const peran =
+    peranSlot || kini?.pengenalan_peran || pengganti?.pengenalan_peran || null;
+  return peran === "pengenalan_utama" || Boolean(kini?.slot_pengenalan_produk);
 }
 
 /**
  * Guard mutasi pasca-beam: pengganti slot pengenalan_utama tidak boleh
- * menurunkan tingkat kontrak yang sudah dicapai pilihan kini (mis.
- * full-bermerek diganti lolos lemah oleh swap/rescue/re-pick/QC).
+ * menurunkan tier reveal yang sudah dicapai pilihan kini (mis.
+ * terbungkus-bermerek/full-bermerek tier 3 diganti nametag tier 2 atau
+ * dikeluarkan tier 1 oleh swap/rescue/re-pick/QC/anti-ulang).
  * Slot bukan utama tidak dibatasi guard ini.
  */
 export function penggantiMenurunkanKontrakUtama(
@@ -854,15 +959,55 @@ export function penggantiMenurunkanKontrakUtama(
   pengganti: any,
   peranSlot?: string | null
 ): boolean {
-  const peran =
-    peranSlot || kini?.pengenalan_peran || pengganti?.pengenalan_peran || null;
-  const slotUtama =
-    peran === "pengenalan_utama" || Boolean(kini?.slot_pengenalan_produk);
-  if (!slotUtama) return false;
-  return (
-    tingkatKontrakPengenalanKandidat(pengganti) <
-    tingkatKontrakPengenalanKandidat(kini)
+  if (!slotRevealUtama(kini, pengganti, peranSlot)) return false;
+  return tierRevealUtamaServer(pengganti) < tierRevealUtamaServer(kini);
+}
+
+/**
+ * Guard geser jendela slot utama tier 3 (terbungkus/full bermerek):
+ * reroll, anti-ulang, jangkar apex generik, dan anti-freeze tidak
+ * boleh menggeser awal jendela terpilih keluar momen kemasan utuh
+ * (geser maju melewati kemasan, atau mundur jauh ke sebelum kemasan
+ * terlihat). Geser kecil <=0,35 dtk untuk penyesuaian halus tetap
+ * boleh. Tier di bawah 3 tidak dibatasi guard ini.
+ */
+export function geserJendelaMenurunkanRevealUtama(
+  kini: any,
+  mulaiBaru: number,
+  peranSlot?: string | null
+): boolean {
+  if (!slotRevealUtama(kini, null, peranSlot)) return false;
+  if (tierRevealUtamaServer(kini) < 3) return false;
+  const mulaiKini = Number(kini?.mulai ?? kini?.sumber_mulai);
+  if (!Number.isFinite(mulaiKini) || !Number.isFinite(mulaiBaru)) return false;
+  return Math.abs(mulaiBaru - mulaiKini) > 0.35;
+}
+
+/**
+ * Alternatif separuh kedua split anti-freeze slot utama: hanya
+ * kandidat dengan tier reveal sama/lebih tinggi yang boleh mengganti
+ * separuh jendela utama; video sumber lain tanpa metadata pengenalan
+ * (tier 0) tidak pernah cukup. Mengembalikan alternatif terbaik
+ * (tier tertinggi, lalu skor bukti) atau null = jangan split.
+ */
+export function pilihAlternatifSplitAntiFreezeUtama(
+  kini: any,
+  alternatif: any[] | null | undefined,
+  peranSlot?: string | null
+): any | null {
+  if (!slotRevealUtama(kini, null, peranSlot)) return null;
+  const tierKini = tierRevealUtamaServer(kini);
+  if (tierKini <= 0) return null;
+  const layak = (Array.isArray(alternatif) ? alternatif : []).filter(
+    (alt) => tierRevealUtamaServer(alt) >= tierKini
   );
+  if (!layak.length) return null;
+  return [...layak].sort(
+    (a, b) =>
+      tierRevealUtamaServer(b) - tierRevealUtamaServer(a) ||
+      Number(b?.skor_bukti_klaim ?? b?.skor?.total ?? 0) -
+        Number(a?.skor_bukti_klaim ?? a?.skor?.total ?? 0)
+  )[0];
 }
 
 const KATA_UMUM_NAMA_PRODUK = new Set([
@@ -1065,6 +1210,39 @@ export function susunRencana(params: {
       ...(p.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
       ...(p.brand_focus_box ? { brand_focus_box: p.brand_focus_box } : {}),
       ...(p.keadaan_produk ? { keadaan_produk: p.keadaan_produk } : {}),
+      // Gelombang 12: bukti pengenalan ikut ke rencana agar guard
+      // mutasi/QC sesudah beam menilai tier dari bukti yang sama,
+      // bukan menebak ulang dari label keadaan saja.
+      ...(Array.isArray(p.visible_objects) && p.visible_objects.length
+        ? { visible_objects: p.visible_objects }
+        : {}),
+      ...(Array.isArray(p.visible_parts) && p.visible_parts.length
+        ? { visible_parts: p.visible_parts }
+        : {}),
+      ...(Array.isArray(p.visible_actions) && p.visible_actions.length
+        ? { visible_actions: p.visible_actions }
+        : {}),
+      ...(Array.isArray(p.visual_tags) && p.visual_tags.length
+        ? { visual_tags: p.visual_tags }
+        : {}),
+      ...(Array.isArray(p.fit_roles) && p.fit_roles.length
+        ? { fit_roles: p.fit_roles }
+        : {}),
+      ...(p.kategori_produk ? { kategori_produk: p.kategori_produk } : {}),
+      ...(p.unboxing_stage ? { unboxing_stage: p.unboxing_stage } : {}),
+      ...(typeof p.is_unboxing_reveal === "boolean"
+        ? { is_unboxing_reveal: p.is_unboxing_reveal }
+        : {}),
+      ...(typeof p.is_product_in_use === "boolean"
+        ? { is_product_in_use: p.is_product_in_use }
+        : {}),
+      ...(typeof p.pengenalan_tier === "number"
+        ? { pengenalan_tier: p.pengenalan_tier }
+        : {}),
+      ...(p.jendela_awal_terbungkus ? { jendela_awal_terbungkus: true } : {}),
+      ...(typeof p.awal_terbungkus === "number"
+        ? { awal_terbungkus: p.awal_terbungkus }
+        : {}),
       ...(p.keadaan_produk_keyakinan != null
         ? { keadaan_produk_keyakinan: Number(p.keadaan_produk_keyakinan) }
         : {}),

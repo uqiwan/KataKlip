@@ -2489,6 +2489,10 @@ export async function analisisNarasi(params: {
         indeks: i,
         teks: String(s.teks_asli || ""),
         visualDirection: String(s.arahan_visual || s.visual_cue || ""),
+        // Gelombang 12: paritas dengan pipeline agar peran reveal
+        // utama (VO solusi/nama merek) tidak hilang di narration.
+        anchorType: s.anchor_type || null,
+        maksud: s.maksud_klausa || null,
       })),
       { aktif: revealAwalAktif() }
     );

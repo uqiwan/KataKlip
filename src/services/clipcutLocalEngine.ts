@@ -184,8 +184,10 @@ import {
   saveLocalRencanaRecord,
   saveLocalVideo,
   entryPerluVisionLokal,
+  hashInputRencanaLokal,
   LOCAL_VISION_FIELD_VERSION,
   petakanFieldKeadaanVisionLokal,
+  petakanFieldVisionSmartLokal,
   rencanaLokalPerluDibangunUlang,
   setProyekMediaBinding,
   setVideoCoverThumbKey,
@@ -202,11 +204,11 @@ import {
  */
 const ADDENDUM_PROMPT_VISION_LOKAL = `
 CATATAN LOKAL WAJIB (keadaan_produk per klip DAN per sub_event):
-- Pakaian/produk tekstil yang masih di dalam kemasan plastik berlabel merek (plastik bening/ziplock dengan stiker/label merek, belum dibuka) = keadaan_produk "terbungkus", unboxing_stage "sealed_package" bila kemasan utuh terlihat.
-- Box/dus elektronik (mis. kotak HP/gadget/accessories) yang masih utuh/tertutup dengan merek pada box = keadaan_produk "terbungkus", unboxing_stage "sealed_package".
-- Tangan mulai membuka plastik/box itu = "baru_dibuka"; produk dikeluarkan dari plastik/box = "dikeluarkan"; label/merek pada kemasan didekatkan sampai terbaca = "merek_ditunjukkan".
-- Produk yang sudah dipakai/dikenakan model = "dipakai_model" meskipun mereknya terbaca; jangan labeli kemasan utuh sebagai detail_bahan/dipakai_model.
-- Isi merek_terbaca persis dari teks pada kemasan/box bila terbaca, warna_dominan_produk dan varian_label dari yang terlihat pada event itu saja.`;
+- Pakaian/celana terlipat di dalam kemasan plastik bening/transparan yang masih utuh tersegel, dengan teks merek BESAR terbaca pada plastik (mis. tulisan merek memenuhi bungkus) dan/atau hangtag merek, tangan memegang kemasan utuh itu baru mau dibuka = keadaan_produk "terbungkus", unboxing_stage "sealed_package", is_packaging_hero true, is_unboxing_reveal true, is_product_in_use false, human_presence "hands_or_fingers_only" bila hanya tangan, visible_parts memuat "kemasan plastik", "hangtag", "tangan" sesuai yang terlihat, merek_terbaca persis teks besar pada plastik. Ini shot reveal utama: jangan labeli sebagai nametag/merek_ditunjukkan, dikeluarkan, detail_bahan, atau dipakai_model selama produk masih di dalam plastik utuh.
+- Box/dus elektronik (mis. kotak HP/gadget/accessories) yang masih utuh/tertutup dengan merek pada box = keadaan_produk "terbungkus", unboxing_stage "sealed_package", is_packaging_hero true.
+- Tangan mulai membuka plastik/box itu = "baru_dibuka" (unboxing_stage "opening_process"); produk dikeluarkan dari plastik/box = "dikeluarkan" (unboxing_stage "product_reveal"); label/nametag/hangtag pada produk yang sudah keluar kemasan didekatkan sampai terbaca = "merek_ditunjukkan".
+- Produk yang sudah dipakai/dikenakan model = "dipakai_model", is_product_in_use true, meskipun mereknya terbaca; jangan labeli kemasan utuh sebagai detail_bahan/dipakai_model.
+- Isi merek_terbaca persis dari teks pada kemasan/box bila terbaca, warna_dominan_produk dan varian_label dari yang terlihat pada event itu saja. Setiap sub_event wajib membawa unboxing_stage, is_unboxing_reveal, is_product_in_use, human_presence, dan visible_parts untuk event tersebut.`;
 
 type QueueListener = (state: QueueState) => void;
 const queueListeners = new Set<QueueListener>();
@@ -238,6 +240,11 @@ interface LocalSmartBatchSession {
       merek_terbaca?: string;
       warna_dominan_produk?: string;
       varian_label?: string;
+      human_presence?: string;
+      visible_parts?: string[];
+      unboxing_stage?: string;
+      is_unboxing_reveal?: boolean;
+      is_product_in_use?: boolean;
     }
   >;
 }
@@ -821,14 +828,9 @@ async function computeLocalSemanticMatrices(params: {
   const resolveCueSegment = (idx: number) => {
     if (segments.length === 0) return undefined;
     let segIdx: number;
+    // Cue map basi (panjang beda) diabaikan, bukan diinterpolasi.
     if (cueSegmentMap.length === cues.length && cueSegmentMap[idx] != null) {
       segIdx = Number(cueSegmentMap[idx]);
-    } else if (cueSegmentMap.length > 0) {
-      const mappedIdx = Math.min(
-        cueSegmentMap.length - 1,
-        Math.round((idx * (cueSegmentMap.length - 1)) / Math.max(1, cues.length - 1))
-      );
-      segIdx = Number(cueSegmentMap[mappedIdx]) || 0;
     } else {
       segIdx = Math.floor((idx / Math.max(1, cues.length)) * segments.length);
     }
@@ -1315,7 +1317,10 @@ async function analyzeLedgerEntryWithGeminiVision(params: {
       }
     }
     if (typeof parsed?.is_packaging_hero === 'boolean') {
-      patch.is_packaging_hero = parsed.is_packaging_hero || (patch.brand_visibility_score ?? 0) >= 0.72;
+      // Hero false eksplisit tidak ditimpa skor merek.
+      patch.is_packaging_hero = parsed.is_packaging_hero;
+    } else if ((patch.brand_visibility_score ?? 0) >= 0.72) {
+      patch.is_packaging_hero = true;
     }
     const topFocusBox = normalizeFocusBox(parsed?.brand_focus_box);
     if (topFocusBox) patch.brand_focus_box = topFocusBox;
@@ -1417,7 +1422,11 @@ async function analyzeLedgerEntryWithGeminiVision(params: {
         if (!patch.is_scroll_stopper && mergedSubEvents.some((e) => e.usable !== false && e.is_scroll_stopper)) {
           patch.is_scroll_stopper = true;
         }
-        if (!patch.is_packaging_hero && mergedSubEvents.some((e) => e.usable !== false && e.is_packaging_hero)) {
+        if (
+          patch.is_packaging_hero !== false &&
+          !patch.is_packaging_hero &&
+          mergedSubEvents.some((e) => e.usable !== false && e.is_packaging_hero)
+        ) {
           patch.is_packaging_hero = true;
         }
         if (!patch.brand_focus_box) {
@@ -1466,9 +1475,23 @@ async function analyzeLedgerEntryWithGeminiVision(params: {
       patch.usable = true;
     }
 
-    patch.ai_vision_done = true;
-    patch.vision_schema_version = CURRENT_EDITORIAL_VISION_VERSION;
-    patch.vision_local_version = LOCAL_VISION_FIELD_VERSION;
+    // Vision gagal/kosong tidak distempel done permanen: tanpa hasil
+    // nyata (ringkasan/sub_event/keadaan), entry tetap perlu vision
+    // pada generate berikutnya.
+    const adaHasilVision = Boolean(
+      summaryTxt ||
+        shotTxt ||
+        (Array.isArray(parsed?.sub_events) && parsed.sub_events.length > 0) ||
+        parsed?.keadaan_produk ||
+        parsed?.product_state
+    );
+    if (adaHasilVision) {
+      patch.ai_vision_done = true;
+      patch.vision_schema_version = CURRENT_EDITORIAL_VISION_VERSION;
+      patch.vision_local_version = LOCAL_VISION_FIELD_VERSION;
+    } else {
+      patch.ai_vision_done = false;
+    }
   } catch {
     // Graceful fallback: keep local sub-event pixel/OCR metrics
   }
@@ -1861,7 +1884,10 @@ Kembalikan JSON valid:
             peran: peranSlot,
             nilaiSebelum,
             nilaiKandidat,
-            utamaTerpenuhi: Boolean(utamaSlot?.rangkaian_lengkap),
+            utamaTerpenuhi: Boolean(
+              utamaSlot?.rangkaian_lengkap ||
+                Number(utamaSlot?.pengenalan_tier || 0) >= 3
+            ),
           })
         ) {
           continue;
@@ -2227,13 +2253,41 @@ async function ensureRencanaForLocalVideo(
     }>;
   } | null
 ): Promise<{ rencana: Rencana; validasi: ValidasiResult }> {
+  const byId = new Map(ledger.map((l) => [l.id, l]));
+  const voEntry = video.vo_entry_id ? byId.get(video.vo_entry_id) || null : null;
+  let sourceEntries = [
+    ...(video.detail_entry_ids || []),
+    ...(video.demo_entry_ids || []),
+    ...(video.umum_entry_ids || []),
+  ]
+    .map((id) => byId.get(id))
+    .filter((e): e is LocalLedgerRecord => Boolean(e));
+  // Gelombang 12: rencana lama hanya dipakai ulang bila versi DAN
+  // hash input (footage+skrip/SRT+blueprint+versi vision) sama, dan
+  // tidak ada footage yang masih perlu vision. Generate berulang
+  // proyek sama sesudah footage/skrip berubah membangun ulang.
+  const hashInputSaatIni = hashInputRencanaLokal({
+    footage: sourceEntries as any[],
+    scriptText: video.script_text || voEntry?.script_text || '',
+    srtText: video.srt_text || voEntry?.srt_text || '',
+    blueprint: (video.blueprint || voEntry?.blueprint || null) as any,
+    namaProduk: campaign.nama_produk || campaign.title,
+    versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
+  });
+  const adaPerluVision =
+    resolveDirectApiKeys().length > 0 &&
+    sourceEntries.some((e) =>
+      entryPerluVisionLokal(e, CURRENT_EDITORIAL_VISION_VERSION)
+    );
   const existing = await getLocalRencanaRecord(video.proyek_key);
   if (
     existing?.rencana &&
     !rerollOpts &&
+    !adaPerluVision &&
     !rencanaLokalPerluDibangunUlang(
       existing.rencana,
-      CURRENT_EDITORIAL_VISION_VERSION
+      CURRENT_EDITORIAL_VISION_VERSION,
+      hashInputSaatIni
     )
   ) {
     await hydrateVideoMediaUrls(video, ledger);
@@ -2242,12 +2296,9 @@ async function ensureRencanaForLocalVideo(
       validasi: existing.validasi || validateLocalRencana(existing.rencana),
     };
   }
-  // Rencana lama tanpa stempel versi planner/vision lokal (atau versi
-  // tertinggal) dibangun ulang di bawah, termasuk vision bila perlu,
-  // bukan dikembalikan apa adanya.
-
-  const byId = new Map(ledger.map((l) => [l.id, l]));
-  const voEntry = video.vo_entry_id ? byId.get(video.vo_entry_id) || null : null;
+  // Rencana lama tanpa stempel versi/hash (atau input berubah)
+  // dibangun ulang di bawah, termasuk vision bila perlu, bukan
+  // dikembalikan apa adanya.
   let voDuration = Number(voEntry?.durasi || 0);
   const voBlob = voEntry?.media_key ? await getLocalMediaBlob(voEntry.media_key).catch(() => null) : null;
   if (voBlob && voEntry && voDuration <= 0) {
@@ -2257,14 +2308,6 @@ async function ensureRencanaForLocalVideo(
       await saveLocalLedgerEntry(voEntry);
     }
   }
-
-  let sourceEntries = [
-    ...(video.detail_entry_ids || []),
-    ...(video.demo_entry_ids || []),
-    ...(video.umum_entry_ids || []),
-  ]
-    .map((id) => byId.get(id))
-    .filter((e): e is LocalLedgerRecord => Boolean(e));
 
   const srtStr = video.srt_text || voEntry?.srt_text || '';
   const parsedCuesForEmb = parseSrtCues(srtStr);
@@ -4753,8 +4796,11 @@ export const clipcutLocalEngine = {
       ]
         .filter(Boolean)
         .join(' | ');
+      // Forced bucket tetap dianalisis vision (bucket pengguna tidak
+      // ditimpa di bawah); tanpa ini footage detail pilihan pengguna
+      // tidak pernah punya label kemasan utuh bermerek.
       const candidates = sess.summary.items
-        .filter((it) => it.media_kind === 'video' && !it.forced_bucket && !it.duplicate_of)
+        .filter((it) => it.media_kind === 'video' && !it.duplicate_of)
         .slice(0, 24);
 
       for (const item of candidates) {
@@ -4780,8 +4826,8 @@ Tentukan:
 - brand_visibility_score: angka 0-1 seberapa jelas label merek / kemasan produk terlihat fokus.
 - is_packaging_hero: boolean true jika menampilkan kemasan/botol/name tag merek utuh & jelas.
 - brand_focus_box: kotak koordinat ternormalisasi {x,y,w,h} (0..1) di sekitar kemasan/label/merek jika terlihat, atau null.
-- sub_events: array maks 4 kejadian temporal berurutan [{"start_frac":0.0,"end_frac":0.33,"apex_start_frac":0.08,"apex_end_frac":0.28,"event_label":"...","content_category":"detail_produk|demo_pemakaian|masalah|hasil|kemasan|broll","shot_type":"close-up|medium|action|wide","polarity":"problem|process|payoff|neutral","fit_roles":["opening","before_problem","demo_pemakaian","produk_hero","after_result","closing"],"is_scroll_stopper":false,"is_packaging_hero":false,"brand_visibility_score":0.0,"visible_text_ocr":[],"brand_focus_box":null,"visible_actions":[],"anti_match_tags":[],"usable":true,"quality_score":80,"keadaan_produk":"terbungkus","keadaan_produk_keyakinan":0.9,"merek_terbaca":"","warna_dominan_produk":"","varian_label":""}].
-- keadaan_produk: "terbungkus"|"dikeluarkan"|"baru_dibuka"|"merek_ditunjukkan"|"dipakai_model"|"detail_bahan"|"lainnya"; keadaan_produk_keyakinan: 0-1; merek_terbaca: teks merek persis terbaca atau ""; warna_dominan_produk: warna terlihat atau ""; varian_label: label varian terlihat atau "". Setiap sub_event juga wajib membawa kelima field itu untuk event tersebut.
+- sub_events: array maks 4 kejadian temporal berurutan [{"start_frac":0.0,"end_frac":0.33,"apex_start_frac":0.08,"apex_end_frac":0.28,"event_label":"...","content_category":"detail_produk|demo_pemakaian|masalah|hasil|kemasan|broll","shot_type":"close-up|medium|action|wide","polarity":"problem|process|payoff|neutral","fit_roles":["opening","before_problem","demo_pemakaian","produk_hero","after_result","closing"],"is_scroll_stopper":false,"is_packaging_hero":false,"brand_visibility_score":0.0,"visible_text_ocr":[],"brand_focus_box":null,"visible_actions":[],"anti_match_tags":[],"usable":true,"quality_score":80,"unboxing_stage":"sealed_package","is_unboxing_reveal":true,"is_product_in_use":false,"human_presence":"hands_or_fingers_only","visible_parts":["kemasan plastik","hangtag","tangan"],"keadaan_produk":"terbungkus","keadaan_produk_keyakinan":0.9,"merek_terbaca":"","warna_dominan_produk":"","varian_label":""}].
+- keadaan_produk: "terbungkus"|"dikeluarkan"|"baru_dibuka"|"merek_ditunjukkan"|"dipakai_model"|"detail_bahan"|"lainnya"; keadaan_produk_keyakinan: 0-1; merek_terbaca: teks merek persis terbaca atau ""; warna_dominan_produk: warna terlihat atau ""; varian_label: label varian terlihat atau "". Juga wajib: unboxing_stage (sealed_package|opening_process|product_reveal|full_unboxing_sequence|none), is_unboxing_reveal/is_product_in_use boolean, human_presence (none|hands_or_fingers_only|half_body|full_body), visible_parts array bagian terlihat. Setiap sub_event juga wajib membawa semua field itu untuk event tersebut.
 - confidence: angka 0.5-0.98.
 Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
           });
@@ -4792,9 +4838,21 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
             timeoutMs: 26000,
           });
           const roleRaw = String(parsed?.media_role || '').toLowerCase();
-          if (roleRaw === 'detail' || roleRaw === 'demo' || roleRaw === 'hybrid') {
-            item.media_role = roleRaw as MediaRole;
-            item.detected_bucket = roleRaw === 'detail' ? 'detail' : 'demo';
+          const roleValid =
+            roleRaw === 'detail' || roleRaw === 'demo' || roleRaw === 'hybrid';
+          const adaHasilSmart = Boolean(
+            parsed &&
+              (parsed.visual_summary ||
+                (Array.isArray(parsed.sub_events) && parsed.sub_events.length > 0) ||
+                parsed.keadaan_produk ||
+                parsed.product_state ||
+                roleValid)
+          );
+          if (adaHasilSmart) {
+            if (roleValid && !item.forced_bucket) {
+              item.media_role = roleRaw as MediaRole;
+              item.detected_bucket = roleRaw === 'detail' ? 'detail' : 'demo';
+            }
             item.ai_used = true;
             item.confidence = Math.max(0.55, Math.min(0.99, Number(parsed?.confidence || 0.88)));
             const summaryTxt = String(parsed?.visual_summary || '').trim();
@@ -4803,7 +4861,7 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
               entry.visual_summary = summaryTxt;
               item.reasons = [`AI Vision (${roleRaw}): ${summaryTxt}`];
             } else {
-              item.reasons = [`AI Vision mengklasifikasikan klip sebagai ${roleRaw}`];
+              item.reasons = [`AI Vision menganalisis klip (${item.media_role || roleRaw || 'smart'})`];
             }
             if (shotTxt) entry.shot_type = shotTxt;
             if (typeof parsed?.is_scroll_stopper === 'boolean') {
@@ -4824,12 +4882,21 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
                 entry.brand_visibility_score = Math.max(0, Math.min(1, Number(bScore.toFixed(2))));
               }
             }
-            entry.is_packaging_hero = Boolean(parsed?.is_packaging_hero) || (entry.brand_visibility_score ?? 0) >= 0.72;
+            Object.assign(
+              entry,
+              petakanFieldVisionSmartLokal(parsed, entry.brand_visibility_score)
+            );
             const smartFocusBox = normalizeFocusBox(parsed?.brand_focus_box);
             if (smartFocusBox) entry.brand_focus_box = smartFocusBox;
             Object.assign(entry, petakanFieldKeadaanVisionLokal(parsed));
-            entry.ai_vision_done = true;
-            entry.vision_local_version = LOCAL_VISION_FIELD_VERSION;
+            // Stempel done hanya bila ada hasil vision nyata; gagal/
+            // kosong tetap perlu analisis saat generate.
+            if (summaryTxt || parsed?.sub_events?.length || parsed?.keadaan_produk) {
+              entry.ai_vision_done = true;
+              entry.vision_local_version = LOCAL_VISION_FIELD_VERSION;
+            } else {
+              entry.ai_vision_done = false;
+            }
 
             if (Array.isArray(parsed?.sub_events) && parsed.sub_events.length > 0) {
               const localPrev = entry.visual_events || [];
@@ -4873,7 +4940,7 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
                     ...(typeof se?.is_scroll_stopper === 'boolean' ? { is_scroll_stopper: se.is_scroll_stopper } : {}),
           ...(Number.isFinite(Number(se?.scroll_stop_score)) ? { scroll_stop_score: Math.max(0, Math.min(1, Number(se.scroll_stop_score))) } : {}),
           ...(Array.isArray(se?.visible_parts) ? { visible_parts: se.visible_parts.map((p: unknown) => String(p).trim().toLowerCase()).filter(Boolean).slice(0, 6) } : {}),
-                    ...(typeof se?.is_packaging_hero === 'boolean' ? { is_packaging_hero: se.is_packaging_hero } : {}),
+                    ...petakanFieldVisionSmartLokal(se),
                     ...(Number.isFinite(evBrandVis) ? { brand_visibility_score: Math.max(0, Math.min(1, Number(evBrandVis.toFixed(2)))) } : {}),
                     ...(evOcr?.length ? { visible_text_ocr: evOcr } : {}),
                     ...(evFocus ? { brand_focus_box: evFocus } : {}),
@@ -5015,6 +5082,11 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
         merek_terbaca: fileEntry.merek_terbaca,
         warna_dominan_produk: fileEntry.warna_dominan_produk,
         varian_label: fileEntry.varian_label,
+        human_presence: fileEntry.human_presence,
+        visible_parts: fileEntry.visible_parts,
+        unboxing_stage: fileEntry.unboxing_stage as any,
+        is_unboxing_reveal: fileEntry.is_unboxing_reveal,
+        is_product_in_use: fileEntry.is_product_in_use,
         added_at: nowIso(),
         usage_render_count: 0,
         last_rendered_video_id: null,

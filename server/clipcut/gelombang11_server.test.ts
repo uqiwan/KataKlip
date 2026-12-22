@@ -170,7 +170,7 @@ test("G11 guard mutasi: full-bermerek tidak turun ke lolos lemah", () => {
     keadaan_produk: "merek_ditunjukkan", merek_terbaca: "Riliza",
   };
   assert.equal(tingkatKontrakPengenalanKandidat(full), 3);
-  assert.equal(tingkatKontrakPengenalanKandidat(lemah), 1);
+  assert.equal(tingkatKontrakPengenalanKandidat(lemah), 2);
   assert.equal(penggantiMenurunkanKontrakUtama(full, lemah), true);
   assert.equal(penggantiMenurunkanKontrakUtama(lemah, full), false);
   assert.equal(

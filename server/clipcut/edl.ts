@@ -81,6 +81,7 @@ import {
   hitungRencanaOverlay,
 } from "./overlay.ts";
 import {
+  geserJendelaMenurunkanRevealUtama,
   muatRencana,
   pathOutputProyek,
   penggantiMenurunkanKontrakUtama,
@@ -443,6 +444,23 @@ export function perbaikiRencanaOtomatisQC(
     if (typeof cand.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = cand.rangkaian_lengkap;
     if (typeof cand.merek_status === "string") s.merek_status = cand.merek_status;
     if (typeof cand.merek_disebut === "string") s.merek_disebut = cand.merek_disebut;
+    // Gelombang 12: bukti/tier kandidat pengganti ikut slot, termasuk
+    // false eksplisit, agar guard berikutnya menilai tier yang benar.
+    if (typeof cand.pengenalan_tier === "number") s.pengenalan_tier = cand.pengenalan_tier;
+    if (cand.unboxing_stage) s.unboxing_stage = cand.unboxing_stage;
+    if (typeof cand.is_unboxing_reveal === "boolean") s.is_unboxing_reveal = cand.is_unboxing_reveal;
+    if (typeof cand.is_product_in_use === "boolean") s.is_product_in_use = cand.is_product_in_use;
+    if (cand.visible_objects?.length) s.visible_objects = cand.visible_objects;
+    if (cand.visible_parts?.length) s.visible_parts = cand.visible_parts;
+    if (cand.visible_actions?.length) s.visible_actions = cand.visible_actions;
+    if (cand.visual_tags?.length) s.visual_tags = cand.visual_tags;
+    if (cand.fit_roles?.length) s.fit_roles = cand.fit_roles;
+    if (cand.kategori_produk) s.kategori_produk = cand.kategori_produk;
+    if (typeof cand.jendela_awal_terbungkus === "boolean") {
+      s.jendela_awal_terbungkus = cand.jendela_awal_terbungkus;
+    }
+    if (typeof cand.awal_terbungkus === "number") s.awal_terbungkus = cand.awal_terbungkus;
+    if (cand.scene_class) s.scene_class = cand.scene_class;
     if (cand.brand_focus_box !== undefined) {
       s.brand_focus_box = cand.brand_focus_box;
       if (cand.brand_focus_box) s.roi_box = cand.brand_focus_box;
@@ -507,6 +525,16 @@ export function perbaikiRencanaOtomatisQC(
             })
           : { mulai: Math.max(0, durVid - minSrcNeeded), durasi: expanded0 };
         const shiftedStart = bebas ? bebas.mulai : activeStart;
+        // Gelombang 12: anti-freeze tidak menggeser slot utama tier 3
+        // (kemasan utuh bermerek) ke ekor; pertahankan awal kemasan
+        // dan boomerang.
+        if (geserJendelaMenurunkanRevealUtama(s, shiftedStart)) {
+          s.boomerang = true;
+          logPerbaikan.push(
+            `Adegan #${i + 1} kemasan utuh bermerek dipertahankan di awal kemasan; anti-freeze memakai boomerang, bukan geser ke ekor.`
+          );
+          perluRehitung = true;
+        } else {
         const expanded = Math.min(slotDur, durVid - shiftedStart);
         if (!bebas) {
           s.boomerang = true;
@@ -517,6 +545,7 @@ export function perbaikiRencanaOtomatisQC(
         s.faktor_slowmo = Number(Math.min(slowmoMaksQC, Math.max(1.0, slotDur / expanded)).toFixed(6));
         logPerbaikan.push(`Adegan #${i + 1} digeser awal sumbernya agar klip tidak berhenti di ujung.`);
         perluRehitung = true;
+        }
       } else {
         // Bukan sumber_mulai=0 buta: cari offset bebas, atau tetap +
         // boomerang + flag kekurangan.
@@ -530,7 +559,9 @@ export function perbaikiRencanaOtomatisQC(
               slotIndeks: i,
             })
           : null;
-        if (bebas) s.sumber_mulai = Number(bebas.mulai.toFixed(6));
+        if (bebas && !geserJendelaMenurunkanRevealUtama(s, bebas.mulai)) {
+          s.sumber_mulai = Number(bebas.mulai.toFixed(6));
+        }
         s.sumber_durasi = Number(Math.max(0.3, Math.min(durVid, durVid - Number(s.sumber_mulai || 0))).toFixed(6));
         s.boomerang = true;
         logPerbaikan.push(`Adegan #${i + 1} memakai boomerang mulus karena klip mentah (${durVid.toFixed(1)}s) lebih pendek dari durasi adegan.`);
@@ -563,7 +594,7 @@ export function perbaikiRencanaOtomatisQC(
               mulai: Number(cand.sumber_mulai || 0),
               durasi: Math.max(0.3, Number(cand.sumber_durasi || sl.durasi || 0.8)),
               slotIndeks: idx,
-              sceneKey: (cand as any).sceneKey || (typeof (cand as any).scene_id === 'string' && (cand as any).scene_id.startsWith('unboxing:') ? (cand as any).scene_id : null) || ((cand as any).rangkaian_lengkap ? `unboxing:${cand.video_id}:${(cand as any).unit ?? 'full'}` : null),
+              sceneKey: (cand as any).sceneKey || (typeof (cand as any).scene_id === 'string' && (cand as any).scene_id.startsWith('unboxing:') ? (cand as any).scene_id : null) || (((cand as any).rangkaian_lengkap || (cand as any).jendela_awal_terbungkus) ? `unboxing:${cand.video_id}:${(cand as any).unit ?? 'full'}` : null),
             } as JendelaSumber,
             skor: Number(cand.skor_bukti_klaim ?? 50),
             data: cand,
@@ -4474,7 +4505,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-const VERSI_RENDER_CACHE_FINAL = "g11-reveal-1";
+export const VERSI_RENDER_CACHE_FINAL = "g12-reveal-kemasan-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null

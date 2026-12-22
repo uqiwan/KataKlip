@@ -103,6 +103,8 @@ export interface LocalLedgerRecord extends LedgerEntry {
   visible_parts?: string[];
   is_unboxing_reveal?: boolean;
   is_packing_hero?: boolean;
+  is_product_in_use?: boolean;
+  unboxing_stage?: UnboxingStage;
   macro_detail_quality?: number;
   affiliate_pillar?: AffiliateStoryPillar;
   is_frozen?: boolean;
@@ -167,24 +169,88 @@ export interface LocalRencanaRecord {
 }
 
 /**
- * Versi lokal Gelombang 11 (konstanta src sendiri; versi vision bersama
+ * Versi lokal Gelombang 12 (konstanta src sendiri; versi vision bersama
  * di shared tidak disentuh). Rencana lama tanpa stempel versi ini wajib
- * dibangun ulang sekali agar pool tier-pertama + field keadaan vision
- * benar-benar terpakai, bukan rencana basi yang dikembalikan apa adanya.
+ * dibangun ulang sekali agar tier halus reveal (kemasan plastik utuh
+ * bermerek menang atas nametag demo) + field vision smart benar-benar
+ * terpakai, bukan rencana basi yang dikembalikan apa adanya. Hash input
+ * di bawah membuat generate ulang proyek yang sama membangun ulang
+ * bila footage/skrip/SRT/blueprint/versi vision berubah.
  */
-export const LOCAL_PLANNER_VERSION = 11;
-export const LOCAL_VISION_FIELD_VERSION = 1;
+export const LOCAL_PLANNER_VERSION = 12;
+export const LOCAL_VISION_FIELD_VERSION = 2;
 
 export interface StempelVersiRencanaLokal {
   planner_local_version?: number | null;
   vision_local_version?: number | null;
   vision_schema_version?: number | null;
+  planner_input_hash?: string | null;
+}
+
+/**
+ * Hash input rencana lokal (FNV-1a 32-bit, deterministik): identitas +
+ * peran + stempel vision tiap footage, skrip/SRT, blueprint (segmen +
+ * cue map), dan nama produk. Generate ulang dengan input berubah tidak
+ * boleh mengembalikan rencana lama versi sama.
+ */
+export function hashInputRencanaLokal(input: {
+  footage?: Array<Record<string, any>> | null;
+  scriptText?: string | null;
+  srtText?: string | null;
+  blueprint?: Record<string, any> | null;
+  namaProduk?: string | null;
+  versiVisionBersama?: number | null;
+}): string {
+  const footage = (input.footage || [])
+    .map((e) =>
+      [
+        e.id || e.media_key || e.filename || '',
+        e.sha256 || e.source_sha256 || '',
+        e.bucket || e.media_role || e.role || '',
+        e.durasi ?? '',
+        e.ai_vision_done ? 1 : 0,
+        e.vision_schema_version ?? '',
+        e.vision_local_version ?? '',
+        Array.isArray(e.visual_events) ? e.visual_events.length : 0,
+      ].join(':')
+    )
+    .join('|');
+  const bp = input.blueprint || null;
+  const bpTeks = bp
+    ? JSON.stringify({
+        segments: (bp.segments || []).map((sg: any) => [
+          sg.segment_name || sg.original_segment_name || '',
+          sg.segment_subtype || '',
+          sg.spoken_dialogue || '',
+          sg.visual_direction || '',
+          sg.pillar || '',
+        ]),
+        cue_segment_map: bp.cue_segment_map || [],
+      })
+    : '';
+  const bahan = [
+    `planner:${LOCAL_PLANNER_VERSION}`,
+    `visionLokal:${LOCAL_VISION_FIELD_VERSION}`,
+    `visionBersama:${input.versiVisionBersama ?? ''}`,
+    `produk:${input.namaProduk || ''}`,
+    `footage:${footage}`,
+    `skrip:${input.scriptText || ''}`,
+    `srt:${input.srtText || ''}`,
+    `blueprint:${bpTeks}`,
+  ].join('\n');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bahan.length; i++) {
+    h ^= bahan.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `g12-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
 }
 
 /** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */
 export function rencanaLokalPerluDibangunUlang(
   rencana: { ringkasan?: Record<string, any> | null } | null | undefined,
-  versiVisionBersamaSaatIni?: number | null
+  versiVisionBersamaSaatIni?: number | null,
+  hashInputSaatIni?: string | null
 ): boolean {
   const r = (rencana?.ringkasan || {}) as StempelVersiRencanaLokal;
   if (Number(r.planner_local_version || 0) < LOCAL_PLANNER_VERSION) return true;
@@ -195,17 +261,25 @@ export function rencanaLokalPerluDibangunUlang(
   ) {
     return true;
   }
+  // Hash input diberikan pemanggil: rencana tanpa hash (lama) atau
+  // hash beda (footage/skrip/SRT/vision berubah) wajib dibangun ulang
+  // walau nomor versi planner-nya sama.
+  if (hashInputSaatIni && r.planner_input_hash !== hashInputSaatIni) {
+    return true;
+  }
   return false;
 }
 
 /** Stempel versi yang ditulis ke ringkasan rencana hasil bangun lokal. */
 export function stempelVersiRencanaLokal(
-  versiVisionBersamaSaatIni?: number | null
+  versiVisionBersamaSaatIni?: number | null,
+  hashInput?: string | null
 ): Required<StempelVersiRencanaLokal> {
   return {
     planner_local_version: LOCAL_PLANNER_VERSION,
     vision_local_version: LOCAL_VISION_FIELD_VERSION,
     vision_schema_version: Number(versiVisionBersamaSaatIni || 0),
+    planner_input_hash: hashInput || null,
   };
 }
 
@@ -245,6 +319,62 @@ const KEADAAN_PRODUK_VISION_LOKAL = new Set([
   'lainnya',
 ]);
 
+/**
+ * Gelombang 12: label keadaan Inggris dari vision tidak boleh gugur.
+ * Petakan alias Inggris (sealed_package, brand_shown, in_use, dst.)
+ * ke keadaan lokal; nilai tak dikenal tetap dibuang, bukan ditebak.
+ */
+const ALIAS_KEADAAN_INGGRIS_LOKAL: Record<string, string> = {
+  sealed: 'terbungkus',
+  sealed_package: 'terbungkus',
+  unopened: 'terbungkus',
+  in_packaging: 'terbungkus',
+  packaged: 'terbungkus',
+  packaging_hero: 'terbungkus',
+  still_wrapped: 'terbungkus',
+  wrapped: 'terbungkus',
+  opening: 'baru_dibuka',
+  opening_process: 'baru_dibuka',
+  just_opened: 'baru_dibuka',
+  being_opened: 'baru_dibuka',
+  unboxing: 'baru_dibuka',
+  full_unboxing_sequence: 'baru_dibuka',
+  taken_out: 'dikeluarkan',
+  removed_from_packaging: 'dikeluarkan',
+  product_reveal: 'dikeluarkan',
+  reveal: 'dikeluarkan',
+  unboxed: 'dikeluarkan',
+  brand_shown: 'merek_ditunjukkan',
+  brand_reveal: 'merek_ditunjukkan',
+  showing_brand: 'merek_ditunjukkan',
+  nametag: 'merek_ditunjukkan',
+  name_tag: 'merek_ditunjukkan',
+  label_shown: 'merek_ditunjukkan',
+  in_use: 'dipakai_model',
+  worn: 'dipakai_model',
+  wearing: 'dipakai_model',
+  on_model: 'dipakai_model',
+  try_on: 'dipakai_model',
+  being_used: 'dipakai_model',
+  fabric_detail: 'detail_bahan',
+  material_detail: 'detail_bahan',
+  macro_detail: 'detail_bahan',
+  other: 'lainnya',
+  unknown: 'lainnya',
+};
+
+export function normalisasiKeadaanVisionLokal(
+  raw: unknown
+): string | undefined {
+  const t = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (!t) return undefined;
+  if (KEADAAN_PRODUK_VISION_LOKAL.has(t)) return t;
+  return ALIAS_KEADAAN_INGGRIS_LOKAL[t];
+}
+
 export interface FieldKeadaanVisionLokal {
   keadaan_produk?: string;
   keadaan_produk_keyakinan?: number;
@@ -263,13 +393,10 @@ export function petakanFieldKeadaanVisionLokal(
 ): FieldKeadaanVisionLokal {
   if (!raw || typeof raw !== 'object') return {};
   const out: FieldKeadaanVisionLokal = {};
-  const keadaan = String(
-    raw.keadaan_produk ?? raw.keadaanProduk ?? raw.product_state ?? ''
-  )
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-  if (KEADAAN_PRODUK_VISION_LOKAL.has(keadaan)) out.keadaan_produk = keadaan;
+  const keadaan = normalisasiKeadaanVisionLokal(
+    raw.keadaan_produk ?? raw.keadaanProduk ?? raw.product_state
+  );
+  if (keadaan) out.keadaan_produk = keadaan;
   const keyakinan = Number(
     raw.keadaan_produk_keyakinan ?? raw.keadaanProdukKeyakinan
   );
@@ -289,6 +416,82 @@ export function petakanFieldKeadaanVisionLokal(
   if (warna) out.warna_dominan_produk = warna;
   const varian = teks(raw.varian_label ?? raw.varianLabel, 60);
   if (varian) out.varian_label = varian;
+  return out;
+}
+
+/**
+ * Gelombang 12: parser vision smart import. Field reveal tidak boleh
+ * dibuang parser: unboxing_stage/is_unboxing_reveal/is_product_in_use/
+ * human_presence/visible_parts dipertahankan per klip dan per
+ * sub_event, dan is_packaging_hero false eksplisit tidak ditimpa
+ * skor merek.
+ */
+const ALIAS_UNBOXING_STAGE_LOKAL: Record<string, string> = {
+  sealed: 'sealed_package',
+  sealed_package: 'sealed_package',
+  unopened: 'sealed_package',
+  opening: 'opening_process',
+  opening_process: 'opening_process',
+  product_reveal: 'product_reveal',
+  reveal: 'product_reveal',
+  full_unboxing: 'full_unboxing_sequence',
+  full_unboxing_sequence: 'full_unboxing_sequence',
+  none: 'none',
+};
+
+export function normalisasiUnboxingStageLokal(
+  raw: unknown
+): string | undefined {
+  const t = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  return t ? ALIAS_UNBOXING_STAGE_LOKAL[t] : undefined;
+}
+
+export interface FieldVisionSmartLokal {
+  is_packaging_hero?: boolean;
+  human_presence?: string;
+  visible_parts?: string[];
+  unboxing_stage?: string;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  has_color_variants?: boolean;
+}
+
+export function petakanFieldVisionSmartLokal(
+  raw: Record<string, any> | null | undefined,
+  brandVisibilityScore?: number | null
+): FieldVisionSmartLokal {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: FieldVisionSmartLokal = {};
+  if (typeof raw.is_packaging_hero === 'boolean') {
+    out.is_packaging_hero = raw.is_packaging_hero;
+  } else if (Number(brandVisibilityScore ?? raw.brand_visibility_score ?? 0) >= 0.72) {
+    out.is_packaging_hero = true;
+  }
+  if (raw.human_presence) {
+    out.human_presence = String(raw.human_presence).trim();
+  }
+  if (Array.isArray(raw.visible_parts)) {
+    out.visible_parts = raw.visible_parts
+      .map((x: unknown) => String(x).trim().toLowerCase())
+      .filter(Boolean)
+      .slice(0, 6);
+  }
+  const stage = normalisasiUnboxingStageLokal(
+    raw.unboxing_stage ?? raw.unboxingStage
+  );
+  if (stage && stage !== 'none') out.unboxing_stage = stage;
+  if (typeof raw.is_unboxing_reveal === 'boolean') {
+    out.is_unboxing_reveal = raw.is_unboxing_reveal;
+  }
+  if (typeof raw.is_product_in_use === 'boolean') {
+    out.is_product_in_use = raw.is_product_in_use;
+  }
+  if (typeof raw.has_color_variants === 'boolean') {
+    out.has_color_variants = raw.has_color_variants;
+  }
   return out;
 }
 

@@ -136,10 +136,22 @@ export function tentukanPackagingHero(
   return adaBuktiKemasan ? true : undefined;
 }
 
+/** Gelombang 12: versi cache vision (storyboard + peak events). */
+export const VERSI_CACHE_VISION = "v10_kemasan_utuh_bermerek";
+
+const RE_BUKTI_KEMASAN_CACHE =
+  /\b(kemasan|plastik|bungkus|hangtag|hang tag|terbungkus|tersegel|segel kemasan|box utuh|kotak utuh|kemasan utuh|mau dibuka|baru mau dibuka)\b/i;
+
 /**
- * Gelombang 11: kelengkapan cache vision (peak/storyboard). Setiap
+ * Gelombang 12: kelengkapan cache vision (peak/storyboard). Setiap
  * event/verdict wajib membawa keadaan_produk; event yang mengklaim
  * kemasan/unboxing/pengenalan wajib membawa merek terbaca atau OCR.
+ * Label detail_bahan/dipakai_model yang buktinya sendiri menunjukkan
+ * kemasan/merek pada bungkus (OCR merek + kemasan/plastik/hangtag,
+ * packaging hero, atau tahap unboxing) adalah label salah yang
+ * terkunci cache lama — ditolak agar dianalisis ulang, bukan dipakai.
+ * Nametag merek pada produk yang benar-benar sudah dipakai (OCR saja,
+ * tanpa bukti kemasan) tetap sah dipakai_model.
  * Cache tidak lengkap tidak dipakai (analisis ulang sekali pada run
  * itu) dan hasil analisis baru yang tetap tidak lengkap diterima
  * untuk run tersebut tetapi TIDAK di-cache, agar tidak ada loop dalam
@@ -150,6 +162,44 @@ export function visionCacheLengkap(rows: unknown): boolean {
   return rows.every((row: any) => {
     const keadaan = normalizeKeadaanProdukVision(row?.keadaan_produk);
     if (!keadaan) return false;
+    const merek = String(row?.merek_terbaca || "").trim();
+    const ocr = Array.isArray(row?.visible_text_ocr)
+      ? row.visible_text_ocr.filter((t: unknown) => String(t || "").trim())
+      : [];
+    const stage = String(row?.unboxing_stage || "").trim().toLowerCase();
+    const blobBukti = [
+      row?.event_label,
+      row?.visual_summary,
+      ...(Array.isArray(row?.visible_objects) ? row.visible_objects : []),
+      ...(Array.isArray(row?.visible_parts) ? row.visible_parts : []),
+      ...(Array.isArray(row?.visible_actions) ? row.visible_actions : []),
+      ...(Array.isArray(row?.visual_tags) ? row.visual_tags : []),
+      ...(Array.isArray(row?.fit_roles) ? row.fit_roles : []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/[_-]+/g, " ");
+    const buktiKemasan =
+      RE_BUKTI_KEMASAN_CACHE.test(blobBukti) ||
+      row?.is_packaging_hero === true ||
+      stage === "sealed_package" ||
+      stage === "opening_process" ||
+      stage === "full_unboxing_sequence";
+    if (
+      (keadaan === "detail_bahan" || keadaan === "dipakai_model") &&
+      (merek || ocr.length) &&
+      buktiKemasan
+    ) {
+      return false;
+    }
+    if (
+      keadaan === "detail_bahan" &&
+      (merek || ocr.length) &&
+      Number(row?.brand_visibility_score ?? 0) >= 0.7
+    ) {
+      // Close-up yang fokusnya merek terbaca jelas bukan detail bahan.
+      return false;
+    }
     const klaimKemasan =
       row?.is_packaging_hero === true ||
       row?.is_unboxing_reveal === true ||
@@ -160,10 +210,6 @@ export function visionCacheLengkap(rows: unknown): boolean {
       keadaan === "baru_dibuka" ||
       keadaan === "merek_ditunjukkan";
     if (!klaimKemasan) return true;
-    const merek = String(row?.merek_terbaca || "").trim();
-    const ocr = Array.isArray(row?.visible_text_ocr)
-      ? row.visible_text_ocr.filter((t: unknown) => String(t || "").trim())
-      : [];
     return Boolean(merek || ocr.length);
   });
 }
@@ -171,6 +217,7 @@ export function visionCacheLengkap(rows: unknown): boolean {
 export const PROMPT_KEADAAN_PRODUK =
   `- keadaan_produk: TEPAT SATU dari 7 golongan keadaan produk yang BENAR-BENAR terlihat: terbungkus (masih di kemasan/segel/plastik, belum dibuka) | dikeluarkan (sedang/baru dikeluarkan dari kotak/kemasan, belum dipakai) | baru_dibuka (sedang/baru membuka kemasan/segel) | merek_ditunjukkan (merek/nametag/label ditunjuk/didekatkan sampai terbaca jelas, belum dipakai) | dipakai_model (sudah dipakai/dikenakan/digunakan model) | detail_bahan (close-up bagian/tekstur/jahitan/fitur) | lainnya. Produk yang sudah dipakai model WAJIB dipakai_model meskipun merek terbaca; close-up bagian WAJIB detail_bahan. Jangan menebak dari nama produk/brief.\n` +
   `- KEMASAN PER KATEGORI (wajib dikenali sebagai awal unboxing, bukan dipakai/detail): PAKAIAN — produk terlipat di dalam kemasan plastik transparan dengan label/merek pada plastiknya = terbungkus walau produk terlihat menembus plastik; tangan mulai membuka plastik = baru_dibuka; produk ditarik keluar dari plastik = dikeluarkan. ELEKTRONIK — box/kotak/dus bersegel atau bermerek yang belum dibuka = terbungkus; membuka segel/box = baru_dibuka; unit dikeluarkan dari box = dikeluarkan. KECANTIKAN/MAKANAN — botol/kotak/sachet bersegel utuh bermerek = terbungkus. Pada semua kategori, kemasan utuh bermerek yang ditunjukkan ke kamera adalah momen pengenalan produk (is_packaging_hero=true), sedangkan produk yang sudah dipakai/dikenakan model BUKAN kemasan hero walau merek/nametag terbaca jelas (is_packaging_hero=false).\n` +
+  `- KEMASAN PLASTIK BENING PAKAIAN (momen reveal terpenting, wajib dikenali persis): pakaian/celana terlipat di dalam kemasan plastik bening/transparan, TEKS MEREK BESAR tercetak pada plastiknya (huruf besar memenuhi bungkus, terbaca jelas), ada hangtag/tag kertas tergantung, dan tangan memegang kemasan utuh yang BARU MAU DIBUKA (belum dirobek/dibuka) = keadaan_produk "terbungkus", is_packaging_hero=true, is_product_in_use=false, content_category "kemasan", scene_class PRODUK_SOLUSI, merek_terbaca = teks merek besar pada plastik itu, visible_text_ocr memuat teks tersebut. Ini BUKAN detail_bahan dan BUKAN dipakai_model walaupun bidikannya close-up, berada di footage detail, dan produk terlihat menembus plastik bening. Tangan mulai merobek/membuka segel plastik = baru_dibuka; produk ditarik keluar dari plastik = dikeluarkan; hangtag saja pada produk yang sudah keluar/dipakai BUKAN terbungkus (nilai sesuai keadaan sebenarnya).\n` +
   `- keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.\n` +
   `- merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag, atau "" jika tidak terbaca jelas (jangan mengisi dari brief/nama produk).\n` +
   `- warna_dominan_produk: warna dominan produk yang benar-benar terlihat (mis. "abu-abu", "navy"), atau "" jika tidak terlihat/beberapa warna setara; jangan menebak dari brief.\n` +
@@ -1029,6 +1076,13 @@ export interface UnitStoryboardVerdict {
   has_meaningful_activity?: boolean;
   empty_moment_type?: EmptyMomentType;
   unusable_reason?: string;
+  /** Gelombang 12: tahap unboxing + bukti aksi/bagian/objek storyboard. */
+  unboxing_stage?: string;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_actions?: string[];
+  visible_parts?: string[];
+  visible_objects?: string[];
 }
 
 export async function analyzeVideoStoryboardWithGemini(params: {
@@ -1054,7 +1108,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       const videoContentHash = computeFileContentSha256(videoPath, folderCache);
       const key = cryptoMod.default
         .createHash("sha256")
-        .update(`${videoContentHash}:${sig}:sb_v9_kemasan_kategori`)
+        .update(`${videoContentHash}:${sig}:sb_${VERSI_CACHE_VISION}`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -1106,6 +1160,12 @@ export async function analyzeVideoStoryboardWithGemini(params: {
             `- is_packaging_hero: true HANYA jika frame menonjolkan KEMASAN utuh (plastik transparan berisi produk terlipat berlabel merek, box/kotak bersegel, botol/sachet bersegel) atau label kemasan secara jelas & fokus; false jika produk sudah dipakai/dikenakan model walau merek/nametag terbaca jelas — skor merek tinggi saja bukan kemasan hero\n` +
             `- brand_focus_box_x, brand_focus_box_y, brand_focus_box_w, brand_focus_box_h: rasio 0.0-1.0 kotak posisi label/kemasan/merek jika terlihat jelas (isi 0 semua jika tidak terlihat)\n` +
             PROMPT_KEADAAN_PRODUK +
+            `- unboxing_stage: TEPAT SATU dari sealed_package (kemasan utuh belum dibuka, termasuk kemasan plastik bening pakaian berteks merek besar + hangtag dipegang tangan baru mau dibuka) | opening_process (sedang membuka kemasan/segel) | product_reveal (produk baru dikeluarkan/terlihat utuh) | full_unboxing_sequence (rangkaian terbungkus -> dibuka -> merek terlihat dalam unit ini) | none\n` +
+            `- is_unboxing_reveal: true jika unit menampakkan kemasan utuh mau dibuka / proses membuka / reveal produk sebagai solusi; false jika tidak (termasuk produk sudah dipakai/detail bahan)\n` +
+            `- is_product_in_use: true HANYA jika produk sedang dipakai/dikenakan/diperagakan nyata; false eksplisit bila produk masih terbungkus/baru dibuka/dikeluarkan/detail (jangan dikosongkan)\n` +
+            `- visible_actions: 0-5 aksi nyata terlihat (mis. ["memegang_kemasan_utuh", "mau_membuka_kemasan", "membuka_plastik", "menunjukkan_hangtag", "memakai_produk"])\n` +
+            `- visible_parts: 0-6 bagian spesifik terlihat (mis. ["teks_merek_besar_pada_plastik", "hangtag", "kemasan_plastik_bening", "jahitan", "tekstur_kain", "label_merek"])\n` +
+            `- visible_objects: 1-5 benda/subjek fisik jelas tampak (mis. ["kemasan_plastik_bening", "hangtag", "tangan", "celana_terlipat"])\n` +
             `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di frame, false jika produk tidak terlihat\n` +
             `- has_meaningful_activity: boolean true jika ada pemakaian, demonstrasi, ekspresi, atau sorotan produk bermakna; false jika hanya ruangan/meja/background kosong, diam menunggu, atau orang baru berjalan ke kamera\n` +
             `- empty_moment_type: TEPAT SATU dari "none" | "empty_background" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked"\n` +
@@ -1198,6 +1258,12 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     merek_terbaca: { type: Type.STRING },
                     warna_dominan_produk: { type: Type.STRING },
                     varian_label: { type: Type.STRING },
+                    unboxing_stage: { type: Type.STRING },
+                    is_unboxing_reveal: { type: Type.BOOLEAN },
+                    is_product_in_use: { type: Type.BOOLEAN },
+                    visible_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    visible_parts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    visible_objects: { type: Type.ARRAY, items: { type: Type.STRING } },
                     has_product_visible: { type: Type.BOOLEAN },
                     has_meaningful_activity: { type: Type.BOOLEAN },
                     empty_moment_type: { type: Type.STRING },
@@ -1219,6 +1285,12 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     "keadaan_produk",
                     "keadaan_produk_keyakinan",
                     "merek_terbaca",
+                    "unboxing_stage",
+                    "is_unboxing_reveal",
+                    "is_product_in_use",
+                    "visible_actions",
+                    "visible_parts",
+                    "visible_objects",
                     "has_product_visible",
                     "has_meaningful_activity",
                     "empty_moment_type",
@@ -1298,6 +1370,16 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                 }
               : null;
             const visualSummaryStr = String(row?.visual_summary || "").trim().slice(0, 120);
+            const visible_actions = Array.isArray(row?.visible_actions)
+              ? row.visible_actions.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const visible_parts = Array.isArray(row?.visible_parts)
+              ? row.visible_parts.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const visible_objects = Array.isArray(row?.visible_objects)
+              ? row.visible_objects.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const unboxingStageSb = normalizeUnboxingStage(row?.unboxing_stage);
             const pkgHero = tentukanPackagingHero({
               flagEksplisit:
                 typeof row?.is_packaging_hero === "boolean"
@@ -1306,7 +1388,16 @@ export async function analyzeVideoStoryboardWithGemini(params: {
               brandVisibilityScore: brand_visibility_score,
               contentCategory: content_category,
               keadaanProduk: row?.keadaan_produk,
-              teksBukti: [visualSummaryStr, ...visual_tags, ...fit_roles],
+              unboxingStage: unboxingStageSb,
+              isUnboxingReveal: row?.is_unboxing_reveal === true,
+              teksBukti: [
+                visualSummaryStr,
+                ...visual_tags,
+                ...fit_roles,
+                ...visible_objects,
+                ...visible_parts,
+                ...visible_actions,
+              ],
             });
             const isPkgHero = pkgHero === true;
             const hasProductVisible =
@@ -1347,6 +1438,18 @@ export async function analyzeVideoStoryboardWithGemini(params: {
               ...(pkgHero !== undefined ? { is_packaging_hero: pkgHero } : {}),
               ...(brand_focus_box ? { brand_focus_box } : {}),
               ...parseKeadaanMerekVision(row),
+              // Gelombang 12: false eksplisit dipertahankan agar tidak
+              // kalah warisan unit dasar di pipeline.
+              unboxing_stage: unboxingStageSb,
+              ...(typeof row?.is_unboxing_reveal === "boolean"
+                ? { is_unboxing_reveal: row.is_unboxing_reveal }
+                : {}),
+              ...(typeof row?.is_product_in_use === "boolean"
+                ? { is_product_in_use: row.is_product_in_use }
+                : {}),
+              ...(visible_actions.length ? { visible_actions } : {}),
+              ...(visible_parts.length ? { visible_parts } : {}),
+              ...(visible_objects.length ? { visible_objects } : {}),
             });
           }
         }
@@ -1408,7 +1511,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       // so renaming the file, copying to a new batch, or renaming the product NEVER invalidates analysis.
       const key = crypto
         .createHash("sha256")
-        .update(`${sourceVideoSha256}:peak_events_v9_kemasan_kategori`)
+        .update(`${sourceVideoSha256}:peak_events_${VERSI_CACHE_VISION}`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
@@ -1542,6 +1645,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `Tugas: Identifikasi daftar peristiwa visual kronologis (2-6 event utama yang terpisah jelas) dalam video ini beserta momen puncak & atmosfer emosionalnya:\n` +
       `- apex_start, apex_end: rentang detik presisi saat aksi visual/pembuktian/ekspresi terbaik berlangsung (0..${durasi.toFixed(2)}, minimal 0.6s). WAJIB bebas dari momen transisi kosong, panning/geser kamera, atau berjalan mendekati/menjauhi tripod di awal/akhir rekaman.\n` +
       `- apex_peak_t: satu detik paling puncak (instan klimaks tepat saat dampak aksi/ekspresi/demonstrasi produk terjadi ke kamera, antara apex_start dan apex_end).\n` +
+      `- EVENT KEMASAN UTUH WAJIB TERPISAH: bila video memuat kemasan utuh bermerek yang baru mau dibuka (pakaian dalam plastik bening berteks merek BESAR + hangtag dipegang tangan, box utuh bermerek, botol/sachet bersegel), buat event tersendiri untuk momen terbungkus itu — apex_start saat kemasan utuh pertama jelas terlihat/dipegang, apex_end sebelum/saat mulai dibuka, apex_peak_t saat teks merek besar + hangtag paling jelas terbaca (BUKAN momen membuka/detail sesudahnya), keadaan_produk terbungkus, unboxing_stage sealed_package, is_packaging_hero true, is_product_in_use false, content_category kemasan, scene_class PRODUK_SOLUSI. Event panjang yang mulai terbungkus lalu membuka/mengeluarkan/detail WAJIB dipecah minimal 2 event (terbungkus awal + membuka/detail berikutnya) dengan keadaan/stage masing-masing; jangan menelan momen terbungkus ke dalam apex membuka/detail.\n` +
+      `- kemasan_utuh_mulai, kemasan_utuh_akhir: detik kemasan utuh bermerek pertama jelas terlihat/dipegang dan detik terakhir masih utuh sebelum dibuka, untuk event apa pun yang memuat fase terbungkus (termasuk full_unboxing_sequence/opening_process); isi -1 dan -1 bila tidak ada kemasan utuh.\n` +
       `- is_action_peak: true HANYA untuk 1-2 momen klimaks demonstrasi produk/pemakaian/reaksi paling kuat (JANGAN memilih gerakan berjalan menyalakan/mematikan kamera atau masuk/keluar frame).\n` +
       `- event_label: deskripsi ringkas konkret 3-6 kata bahasa Indonesia.\n` +
       `- content_category: TEPAT SATU dari detail_produk | demo_pemakaian | masalah | hasil | kemasan | broll.\n` +
@@ -1561,8 +1666,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       PROMPT_KEADAAN_PRODUK +
       `- fit_roles: 1-3 kecocokan peran (opening, detail_bahan, demo_pemakaian, before_problem, after_result, produk_hero, emotional_broll, closing).\n` +
       `- polarity: TEPAT SATU dari problem | process | payoff | neutral (problem=kondisi kusam/keluhan/before, process=sedang dioles/dipakai/uji/tekstur, payoff=hasil cerah/senyum puas/kemasan hero).\n` +
-      `- visible_actions: 0-5 kata kerja aksi nyata yang terlihat (mis. ["mengoles", "menekan", "membuka", "tersenyum"]).\n` +
-      `- visible_objects: 1-5 benda/subjek fisik yang jelas tampak (mis. ["botol_serum", "tangan", "pipi", "kemasan"]).\n` +
+      `- visible_actions: 0-5 kata kerja aksi nyata yang terlihat (mis. ["memegang_kemasan_utuh", "mau_membuka_kemasan", "membuka_plastik", "mengoles", "menekan", "tersenyum"]).\n` +
+      `- visible_objects: 1-5 benda/subjek fisik yang jelas tampak; kemasan plastik bening/hangtag/tangan yang terlihat WAJIB disebut (mis. ["kemasan_plastik_bening", "hangtag", "tangan", "celana_terlipat"]).\n` +
       `- anti_match_tags: 0-4 tag konteks yang SALAH jika dipasangkan dengan klip ini (mis. ["masalah_jerawat", "kulit_kusam"] untuk klip senyum glowing; atau ["hasil_akhir", "senyum_puas"] untuk klip masalah).\n` +
       `- affiliate_pillar: TEPAT SATU dari hook | solusi_produk | penjelasan_produk | penutup:\n` +
       `  * hook: visual kuat, dinamis/unik/mengejutkan/kontras yang menghentikan scroll.\n` +
@@ -1580,10 +1685,10 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `- scroll_stop_reason: alasan singkat mengapa momen ini cocok sebagai scroll-stopper (atau string kosong).\n` +
       `- is_unboxing_reveal: true jika menampakkan adegan membuka kemasan/reveal produk sebagai solusi.\n` +
       `- is_packing_hero: true jika menampakkan hero shot produk rapi/siap dibeli atau pengemasan menarik untuk penutup.\n` +
-      `- is_product_in_use: true jika produk sedang dipakai/dikenakan/diperagakan secara nyata.\n` +
+      `- is_product_in_use: true HANYA jika produk sedang dipakai/dikenakan/diperagakan secara nyata; false eksplisit bila masih terbungkus/baru dibuka/dikeluarkan/detail (jangan dikosongkan).\n` +
       `- has_color_variants: true jika menampilkan pilihan warna, variasi, atau beberapa varian produk sekaligus.\n` +
       `- macro_detail_quality: angka 0.0-1.0 kejelasan tekstur/jahitan/detail fisik produk.\n` +
-      `- visible_parts: daftar 0-6 bagian spesifik produk yang terlihat jelas (mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"]).\n` +
+      `- visible_parts: daftar 0-6 bagian spesifik produk yang terlihat jelas; teks merek besar pada plastik dan hangtag WAJIB disebut bila terlihat (mis. ["teks_merek_besar_pada_plastik", "hangtag", "jahitan", "tekstur_kain", "label_merek"]).\n` +
       `- visual_tags: 4-10 kata kunci objek, aksi, emosi, suasana, dan sinonim bahasa Indonesia.\n` +
       `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di segmen ini, false jika produk tidak terlihat.\n` +
       `- has_meaningful_activity: boolean true jika ada demonstrasi, pemakaian, ekspresi, peragaan, atau sorotan produk bermakna; false jika hanya ruangan/latar/meja kosong, momen transisi kosong, diam menunggu tanpa aksi, atau berjalan ke kamera.\n` +
@@ -1619,6 +1724,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 apex_start: { type: Type.NUMBER },
                 apex_end: { type: Type.NUMBER },
                 apex_peak_t: { type: Type.NUMBER },
+                kemasan_utuh_mulai: { type: Type.NUMBER },
+                kemasan_utuh_akhir: { type: Type.NUMBER },
                 is_action_peak: { type: Type.BOOLEAN },
                 event_label: { type: Type.STRING },
                 content_category: { type: Type.STRING },
@@ -1679,6 +1786,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
               required: [
                 "apex_start",
                 "apex_end",
+                "kemasan_utuh_mulai",
+                "kemasan_utuh_akhir",
                 "is_action_peak",
                 "event_label",
                 "content_category",
@@ -1740,6 +1849,18 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       if (!Number.isFinite(peakT)) peakT = (a + b) * 0.5;
       peakT = Math.max(a, Math.min(b, peakT));
 
+      const kemasanMulaiRaw = Number(row?.kemasan_utuh_mulai);
+      const kemasanAkhirRaw = Number(row?.kemasan_utuh_akhir);
+      const kemasan_utuh_mulai =
+        Number.isFinite(kemasanMulaiRaw) && kemasanMulaiRaw >= 0
+          ? Number(Math.max(0, Math.min(durasi, kemasanMulaiRaw)).toFixed(3))
+          : null;
+      const kemasan_utuh_akhir =
+        kemasan_utuh_mulai != null &&
+        Number.isFinite(kemasanAkhirRaw) &&
+        kemasanAkhirRaw > kemasan_utuh_mulai
+          ? Number(Math.max(kemasan_utuh_mulai, Math.min(durasi, kemasanAkhirRaw)).toFixed(3))
+          : null;
       const preRoll = Math.max(0, Number((a - 0.32).toFixed(3)));
       const humanPresence = normalizeHumanPresence(row?.human_presence);
       const catRaw = String(row?.content_category || "broll").trim().toLowerCase();
@@ -1928,12 +2049,25 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         ...(scroll_stop_score !== undefined ? { scroll_stop_score } : {}),
         ...(row?.scroll_stop_reason ? { scroll_stop_reason: String(row.scroll_stop_reason).trim().slice(0, 96) } : {}),
         ...(visible_parts.length ? { visible_parts } : {}),
-        ...(row?.is_unboxing_reveal === true ? { is_unboxing_reveal: true } : {}),
-        ...(row?.is_packing_hero === true ? { is_packing_hero: true } : {}),
-        ...(row?.is_product_in_use === true ? { is_product_in_use: true } : {}),
-        ...(row?.has_color_variants === true ? { has_color_variants: true } : {}),
+        // Gelombang 12: false eksplisit dipertahankan (terutama
+        // is_product_in_use=false pada kemasan utuh) agar tidak kalah
+        // warisan OR unit dasar di pipeline.
+        ...(typeof row?.is_unboxing_reveal === "boolean"
+          ? { is_unboxing_reveal: row.is_unboxing_reveal }
+          : {}),
+        ...(typeof row?.is_packing_hero === "boolean"
+          ? { is_packing_hero: row.is_packing_hero }
+          : {}),
+        ...(typeof row?.is_product_in_use === "boolean"
+          ? { is_product_in_use: row.is_product_in_use }
+          : {}),
+        ...(typeof row?.has_color_variants === "boolean"
+          ? { has_color_variants: row.has_color_variants }
+          : {}),
         ...(activityPhase !== "unknown" ? { activity_phase: activityPhase } : {}),
-        ...(unboxingStage !== "none" ? { unboxing_stage: unboxingStage } : {}),
+        unboxing_stage: unboxingStage,
+        kemasan_utuh_mulai,
+        kemasan_utuh_akhir,
         ...(macro_detail_quality !== undefined ? { macro_detail_quality } : {}),
         ...(hasProductVisible !== undefined ? { has_product_visible: hasProductVisible } : {}),
         ...(hasMeaningfulActivity !== undefined ? { has_meaningful_activity: hasMeaningfulActivity } : {}),
