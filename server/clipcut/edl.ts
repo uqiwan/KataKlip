@@ -368,7 +368,7 @@ export function perbaikiRencanaOtomatisQC(
       mulai: mulai ?? Number(sl?.sumber_mulai || 0),
       durasi: dur ?? Math.max(0.3, Number(sl?.sumber_durasi || sl?.durasi || 0.8)),
       unitId: sl?.unit ?? null,
-      sceneKey: sl?.scene_id || ((sl as any)?.rangkaian_lengkap ? `unboxing:${sl.video_id}:${sl.unit}` : null),
+      sceneKey: (sl as any)?.sceneKey || (typeof sl?.scene_id === 'string' && sl.scene_id.startsWith('unboxing:') ? sl.scene_id : null) || ((sl as any)?.rangkaian_lengkap ? `unboxing:${sl.video_id}:${sl.unit ?? 'full'}` : null),
       slotIndeks: idx,
       terkunci: Boolean(sl?.terkunci),
       holdGroupId: sl?.visual_hold_group_id || null,
@@ -552,7 +552,7 @@ export function perbaikiRencanaOtomatisQC(
               mulai: Number(cand.sumber_mulai || 0),
               durasi: Math.max(0.3, Number(cand.sumber_durasi || sl.durasi || 0.8)),
               slotIndeks: idx,
-              sceneKey: (cand as any).scene_id || null,
+              sceneKey: (cand as any).sceneKey || (typeof (cand as any).scene_id === 'string' && (cand as any).scene_id.startsWith('unboxing:') ? (cand as any).scene_id : null) || ((cand as any).rangkaian_lengkap ? `unboxing:${cand.video_id}:${(cand as any).unit ?? 'full'}` : null),
             } as JendelaSumber,
             skor: Number(cand.skor_bukti_klaim ?? 50),
             data: cand,
@@ -1426,6 +1426,24 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
   };
 }
 
+
+/** Gerbang anti-ulang mutasi manual server: pilihan pengguna dikunci
+ * sementara, slot lain diganti kandidat bebas/terflag, lalu kunci asli
+ * dipulihkan. Dipakai ganti/ubah/pisah/hapus/pindah/restore. */
+function tegakkanAntiUlangManualServer(rencana: Rencana, indeksManual: number[] = []): void {
+  const kunciAsli = rencana.slot.map((sl) => Boolean(sl.terkunci));
+  for (const idx of indeksManual) {
+    if (rencana.slot[idx]) rencana.slot[idx].terkunci = true;
+  }
+  try {
+    perbaikiRencanaOtomatisQC(rencana);
+  } finally {
+    rencana.slot.forEach((sl, i) => {
+      sl.terkunci = kunciAsli[i] ?? Boolean(sl.terkunci);
+    });
+  }
+}
+
 export function gantiKlipSlot(
   rencana: Rencana,
   params: {
@@ -1497,7 +1515,10 @@ export function gantiKlipSlot(
   }
   s.frame_tengah = Math.round((mulaiBersih + sumberDur * 0.5) / Math.max(0.1, cfgAktif.step_sampel));
   s.alasan = alasan || `Dipilih manual (${s.video_file} [${mulaiBersih.toFixed(1)}s])`;
+  Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, event_mulai: null, event_akhir: null });
 
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1586,6 +1607,8 @@ export function ubahMulaiDanDurasiSlot(
   }
 
   rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx]);
+  rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
 
@@ -1619,6 +1642,8 @@ export function hapusSlot(rencana: Rencana, slotIdx: number): Rencana {
   tujuan.label_bukti = buktiGabung;
 
   rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [targetIdx]);
+  rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
 
@@ -1632,6 +1657,8 @@ export function pindahSlot(rencana: Rencana, dariIdx: number, keIdx: number): Re
   const cfgAktif = cfgDariRencana(rencana);
   const [item] = slots.splice(dariIdx, 1);
   slots.splice(keIdx, 0, item);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [keIdx]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1781,7 +1808,12 @@ export function pisahSlot(
     label_bukti: Array.isArray(s.label_bukti) ? [...s.label_bukti] : [],
   };
 
+  const holdGroupId = (s as any).visual_hold_group_id || `hold_pisah_${slotIdx}_${Date.now()}`;
+  Object.assign(slotA, { visual_hold_group_id: holdGroupId });
+  Object.assign(slotB, { visual_hold_group_id: holdGroupId, hold_with_prev: true });
   slots.splice(slotIdx, 1, slotA, slotB);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx, slotIdx + 1]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1818,6 +1850,8 @@ export function pulihkanSnapshotRencana(
     };
   }
   const cfgAktif = cfgDariRencana(rencana);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, []);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }

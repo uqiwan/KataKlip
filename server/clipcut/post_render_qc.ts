@@ -205,7 +205,7 @@ export function repairImpactedSlotsForPostQc(
                 kunciSumber: lain.source_sha256 || null,
                 mulai: Number(lain.sumber_mulai || 0),
                 durasi: Math.max(0.3, Number(lain.sumber_durasi || lain.durasi || 0.8)),
-                sceneKey: lain.scene_id || null,
+                sceneKey: (lain as any).sceneKey || (typeof lain.scene_id === 'string' && lain.scene_id.startsWith('unboxing:') ? lain.scene_id : null) || ((lain as any).rangkaian_lengkap ? `unboxing:${lain.video_id}:${(lain as any).unit ?? 'full'}` : null),
                 slotIndeks: j,
                 terkunci: Boolean(lain.terkunci),
                 holdGroupId: lain.visual_hold_group_id || null,
@@ -217,7 +217,7 @@ export function repairImpactedSlotsForPostQc(
           videoId: c.video_id,
           mulai: Number(c.sumber_mulai || 0),
           durasi: Math.max(0.3, Number(c.sumber_durasi || s.durasi || 1)),
-          sceneKey: (c as any).scene_id || null,
+          sceneKey: (c as any).sceneKey || (typeof (c as any).scene_id === 'string' && (c as any).scene_id.startsWith('unboxing:') ? (c as any).scene_id : null) || ((c as any).rangkaian_lengkap ? `unboxing:${c.video_id}:${(c as any).unit ?? 'full'}` : null),
           slotIndeks: idx,
         },
         terpakai

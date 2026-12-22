@@ -28,6 +28,15 @@ import type {
   SlotRencana,
 } from "./types.ts";
 import { atomicWriteJsonSync } from "./utils/fs_safe.ts";
+import {
+  antiUlangAktif,
+  auditJendelaFinal,
+  bentukKekuranganAdeganUnik,
+  cariJendelaBebas,
+  hitungFlagPakaiUlang,
+  pesanKekuranganAdeganUnik,
+  type JendelaSumber,
+} from "../../shared/clipcutAntiUlangAdegan.ts";
 
 const ABAIKAN_FOLDER = new Set([
   "editor",
@@ -667,7 +676,23 @@ export function muatRencana(rencanaPath: string): Rencana {
     }
   }
 
-  for (const item of data.slot) {
+  const jendelaProyek = (item: any, idx: number): JendelaSumber => ({
+    videoId: item?.video_id ?? null,
+    kunciSumber: item?.source_sha256 || null,
+    mulai: Number(item?.sumber_mulai || 0),
+    durasi: Number(item?.sumber_durasi || item?.durasi || 0),
+    unitId: item?.unit ?? null,
+    sceneKey:
+      item?.sceneKey ||
+      (item?.rangkaian_lengkap ? `unboxing:${item?.video_id}:${item?.unit || "full"}` : null),
+    dhash: item?.visual_dhash || item?.dhash || null,
+    slotIndeks: idx,
+    terkunci: Boolean(item?.terkunci),
+    holdGroupId: item?.visual_hold_group_id || null,
+    callbackEksplisit: Boolean(item?.callback_eksplisit),
+  });
+  for (let idxSlot = 0; idxSlot < data.slot.length; idxSlot++) {
+    const item = data.slot[idxSlot];
     const resolvedVid = resolveSlotVideoPath(item);
     if (!resolvedVid) {
       throw new Error(`Video sumber pada slot ${item.indeks} tidak ditemukan: ${item.video_path}`);
@@ -678,7 +703,33 @@ export function muatRencana(rencanaPath: string): Rencana {
       repaired = true;
     }
     if (!Number.isFinite(Number(item.sumber_mulai)) || Number(item.sumber_mulai) < 0) {
-      item.sumber_mulai = 0;
+      const durSumber =
+        Number((data.video_sumber || []).find((v: any) => Number(v.id) === Number(item.video_id))?.durasi || 0) ||
+        Math.max(0.5, Number(item.sumber_durasi || item.durasi || 1));
+      const durJendela = Math.max(0.3, Math.min(Number(item.sumber_durasi || item.durasi || 1), durSumber));
+      const rentang =
+        Number.isFinite(Number((item as any).event_mulai)) && Number.isFinite(Number((item as any).event_akhir))
+          ? { mulai: Number((item as any).event_mulai), akhir: Number((item as any).event_akhir), sceneKey: (item as any).sceneKey || null, dhash: (item as any).visual_dhash || null }
+          : { mulai: 0, akhir: durSumber, sceneKey: (item as any).sceneKey || null, dhash: (item as any).visual_dhash || null };
+      const bebas = antiUlangAktif()
+        ? cariJendelaBebas({
+            videoId: item.video_id,
+            kunciSumber: (item as any).source_sha256 || null,
+            rentangEvent: rentang,
+            durasi: Math.min(durJendela, rentang.akhir - rentang.mulai),
+            terpakai: data.slot.map((lain: any, j: number) => (j === idxSlot ? null : jendelaProyek(lain, j))).filter(Boolean) as JendelaSumber[],
+            mulaiDiinginkan: rentang.mulai,
+            slotIndeks: idxSlot,
+          })
+        : { mulai: rentang.mulai, durasi: durJendela };
+      item.sumber_mulai = bebas ? Number(bebas.mulai.toFixed(3)) : rentang.mulai;
+      if (!bebas) {
+        (item as any).footage_kurang = true;
+        (item as any).missing_reason =
+          "Offset sumber tidak valid dan tidak ada jendela bebas dari adegan slot lain — tambah footage adegan lain.";
+        (item as any).suggested_shot_to_record =
+          "Tambahkan footage adegan lain (shot berbeda dari produk yang sama).";
+      }
       repaired = true;
     }
     if (!Number.isFinite(Number(item.sumber_durasi)) || Number(item.sumber_durasi) < 0.15) {
@@ -689,6 +740,31 @@ export function muatRencana(rencanaPath: string): Rencana {
       item.faktor_slowmo = 1;
       repaired = true;
     }
+  }
+
+  if (antiUlangAktif() && Array.isArray(data.slot)) {
+    const jendela = data.slot.map((item: any, idx: number) => jendelaProyek(item, idx));
+    const kekurangan = bentukKekuranganAdeganUnik(auditJendelaFinal(jendela));
+    const flags = hitungFlagPakaiUlang(jendela);
+    flags.forEach((flag) => {
+      const item: any = data.slot[flag.slotIndeks];
+      if (!item) return;
+      item.pakai_ulang_slot = flag.pakaiUlang;
+      item.adegan_berulang_dengan = flag.berulangDengan;
+      if (flag.pakaiUlang) {
+        item.footage_kurang = true;
+        item.missing_reason = item.missing_reason || pesanKekuranganAdeganUnik(kekurangan) || undefined;
+        item.suggested_shot_to_record = item.suggested_shot_to_record || kekurangan.saran || undefined;
+      }
+    });
+    data.ringkasan = {
+      ...(data.ringkasan || {}),
+      kekurangan_adegan_unik: kekurangan,
+      ...(pesanKekuranganAdeganUnik(kekurangan)
+        ? { kekurangan_adegan_unik_pesan: pesanKekuranganAdeganUnik(kekurangan) }
+        : {}),
+    } as any;
+    if (!kekurangan.ada) delete (data.ringkasan as any).kekurangan_adegan_unik_pesan;
   }
 
   if (repaired) {

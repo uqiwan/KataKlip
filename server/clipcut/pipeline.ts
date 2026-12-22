@@ -106,6 +106,7 @@ import {
   antiUlangAktif,
   auditJendelaFinal,
   bentrokDenganTerpakai,
+  cariJendelaBebas,
   hitungFlagPakaiUlang,
   pesanKekuranganAdeganUnik,
   tegakkanAntiUlang,
@@ -3111,7 +3112,9 @@ export function pilihKlipGlobalOptimal(params: {
         merekStatus: cand.merek_status || null,
         rangkaianLengkap: Boolean(cand.rangkaian_lengkap),
         sceneKey:
-          cand.scene_id ||
+          (typeof cand.scene_id === "string" && cand.scene_id.startsWith("unboxing:")
+            ? cand.scene_id
+            : null) ||
           (cand.rangkaian_lengkap ? `unboxing:${cand.video}:${cand.unit}` : null),
         kunciSumber: cand.source_sha256 || null,
         isPackingHero: Boolean(unitObj?.is_packing_hero),
@@ -3420,7 +3423,11 @@ export function pilihKlipGlobalOptimal(params: {
     mulai: c.mulai,
     durasi: c.panjang,
     unitId: c.unit,
-    sceneKey: c.scene_id || (c.rangkaian_lengkap ? `unboxing:${c.video}:${c.unit}` : null),
+    sceneKey:
+      (typeof c.scene_id === "string" && c.scene_id.startsWith("unboxing:")
+        ? c.scene_id
+        : null) ||
+      (c.rangkaian_lengkap ? `unboxing:${c.video}:${c.unit}` : null),
     dhash: c.visual_dhash || null,
     slotIndeks: idx,
     terkunci: Boolean((slots[idx] as any)?.terkunci),
@@ -3447,7 +3454,15 @@ export function pilihKlipGlobalOptimal(params: {
               skor: alt.skor_detail.total,
               data: alt,
             })),
-          rentangEvent: unitObj ? { mulai: unitObj.a, akhir: unitObj.b } : null,
+          rentangEvent: unitObj
+          ? {
+              mulai: unitObj.a,
+              akhir: unitObj.b,
+              sceneKey: jendelaSumberDariKandidat(c, i, slots[i]).sceneKey,
+              dhash: c?.visual_dhash || null,
+            }
+          : null,
+        callbackEksplisit: jendelaSumberDariKandidat(c, i, slots[i]).callbackEksplisit,
         };
       }),
       { aktif: true }
@@ -3592,11 +3607,23 @@ export function jendelaSumberDariKandidat(c: any, idx: number, slotInfo?: any): 
     mulai: Number(c?.mulai ?? c?.sumber_mulai ?? 0),
     durasi: Number(c?.panjang ?? c?.sumber_durasi ?? c?.durasi ?? 0),
     unitId: c?.unit ?? null,
-    sceneKey: c?.scene_id || (c?.rangkaian_lengkap ? `unboxing:${c?.video}:${c?.unit}` : null),
-    dhash: c?.visual_dhash || null,
+    sceneKey:
+      c?.sceneKey ||
+      (typeof c?.scene_id === "string" && c.scene_id.startsWith("unboxing:") ? c.scene_id : null) ||
+      (c?.rangkaian_lengkap
+        ? `unboxing:${c?.video ?? c?.video_id ?? "tanpa-video"}:${c?.unit ?? "full"}`
+        : null),
+    dhash: c?.visual_dhash || c?.dhash || null,
     slotIndeks: idx,
     terkunci: Boolean(c?.terkunci || slotInfo?.terkunci),
     holdGroupId: slotInfo?.visual_hold_group_id || c?.visual_hold_group_id || null,
+    callbackEksplisit: Boolean(
+      c?.callback_eksplisit ||
+        slotInfo?.callback_eksplisit ||
+        /\b(callback|loop(?:ing)?|kembali ke (?:adegan|shot) (?:awal|pembuka)|ulang(?:i)? adegan (?:awal|pembuka))\b/i.test(
+          String(slotInfo?.arahan_visual || slotInfo?.visual_direction || "")
+        )
+    ),
   };
 }
 
@@ -3608,6 +3635,15 @@ export function kandidatBebasAntiUlangServer(
   slots?: any[]
 ): boolean {
   if (!antiUlangServerAktif()) return true;
+  const peran = slots?.[idx]?.pengenalan_peran || cand?.pengenalan_peran;
+  if (cand?.rangkaian_lengkap && peran && peran !== "pengenalan_utama") {
+    const utamaIdx = (slots || []).findIndex((sl: any) => sl?.pengenalan_peran === "pengenalan_utama");
+    if (utamaIdx >= 0) {
+      const utama = pilihan[utamaIdx];
+      if (!utama?.rangkaian_lengkap) return false;
+      if (jendelaSumberDariKandidat(cand, idx, slots?.[idx]).sceneKey === jendelaSumberDariKandidat(utama, utamaIdx, slots?.[utamaIdx]).sceneKey) return false;
+    }
+  }
   const terpakai = pilihan
     .map((lain, j) => (j === idx || !lain ? null : jendelaSumberDariKandidat(lain, j, slots?.[j])))
     .filter(Boolean) as JendelaSumber[];
@@ -3644,12 +3680,31 @@ export function tegakkanAntiUlangPilihanServer(params: {
           c?.anchor_type === "CTA",
         alternatif: (scoredMatrix[i] || [])
           .filter((alt: any) => !unitById.get(alt.unit)?.is_unusable && !alt.scene_forbidden)
+          .filter((alt: any) => {
+            if (!alt.rangkaian_lengkap) return true;
+            const peran = slots[i]?.pengenalan_peran || alt.pengenalan_peran;
+            if (!peran || peran === "pengenalan_utama") return true;
+            const utamaIdx = slots.findIndex((sl: any) => sl?.pengenalan_peran === "pengenalan_utama");
+            if (utamaIdx < 0) return true;
+            const utama = pilihan[utamaIdx];
+            return Boolean(utama?.rangkaian_lengkap) &&
+              jendelaSumberDariKandidat(alt, i, slots[i]).sceneKey !==
+                jendelaSumberDariKandidat(utama, utamaIdx, slots[utamaIdx]).sceneKey;
+          })
           .map((alt: any) => ({
             jendela: jendelaSumberDariKandidat(alt, i, slots[i]),
             skor: Number(alt.skor_detail?.total ?? 0),
             data: alt,
           })),
-        rentangEvent: unitObj ? { mulai: unitObj.a, akhir: unitObj.b } : null,
+        rentangEvent: unitObj
+          ? {
+              mulai: unitObj.a,
+              akhir: unitObj.b,
+              sceneKey: jendelaSumberDariKandidat(c, i, slots[i]).sceneKey,
+              dhash: c?.visual_dhash || null,
+            }
+          : null,
+        callbackEksplisit: jendelaSumberDariKandidat(c, i, slots[i]).callbackEksplisit,
       };
     }),
     { aktif: true }
@@ -5694,10 +5749,47 @@ async function jalankanPipelineInternal(params: {
     if (slotDur <= 1.8 || vidDur <= 0.3 || vidDur >= 990) continue;
     if (vidDur * slowmoHardCap >= slotDur - 0.05) continue;
 
-    const altSrc = (rencana.video_sumber || []).find(
-      (v) => Number(v.id) !== Number(cur.video_id) && Number(v.durasi || 0) >= 0.6
-    );
-    if (!altSrc) {
+    const halfBCek = Number((slotDur - Number((slotDur * 0.5).toFixed(4))).toFixed(4));
+    let altSrc: any = null;
+    let bebasB: { mulai: number; durasi: number } | null = null;
+    for (const calonSrc of rencana.video_sumber || []) {
+      if (Number(calonSrc.id) === Number(cur.video_id) || Number(calonSrc.durasi || 0) < 0.6) continue;
+      const durB = Math.max(0.3, Math.min(halfBCek, Number(calonSrc.durasi || halfBCek)));
+      const bebas = antiUlangServerAktif()
+        ? cariJendelaBebas({
+            videoId: calonSrc.id,
+            kunciSumber: (calonSrc as any).source_sha256 || null,
+            rentangEvent: { mulai: 0, akhir: Number(calonSrc.durasi || 0) },
+            durasi: durB,
+            terpakai: rencana.slot
+              .map((lain: any, j) =>
+                j === i
+                  ? {
+                      videoId: cur.video_id,
+                      kunciSumber: (cur as any).source_sha256 || null,
+                      mulai: Number(cur.sumber_mulai || 0),
+                      durasi: Math.max(0.3, Math.min(slotDur * 0.5, vidDur - Number(cur.sumber_mulai || 0))),
+                      sceneKey: (cur as any).sceneKey || null,
+                      slotIndeks: i,
+                    }
+                  : jendelaSumberDariKandidat(
+                      { video: lain.video_id, sumber_mulai: lain.sumber_mulai, sumber_durasi: lain.sumber_durasi, unit: (lain as any).unit, rangkaian_lengkap: (lain as any).rangkaian_lengkap, sceneKey: (lain as any).sceneKey, source_sha256: (lain as any).source_sha256, visual_dhash: (lain as any).visual_dhash, terkunci: lain.terkunci, visual_hold_group_id: lain.visual_hold_group_id },
+                      j,
+                      lain
+                    )
+              )
+              .filter(Boolean) as JendelaSumber[],
+            mulaiDiinginkan: 0,
+            slotIndeks: i + 1,
+          })
+        : { mulai: 0, durasi: durB };
+      if (bebas) {
+        altSrc = calonSrc;
+        bebasB = bebas;
+        break;
+      }
+    }
+    if (!altSrc || !bebasB) {
       cur.boomerang = true;
       continue;
     }
@@ -5729,7 +5821,7 @@ async function jalankanPipelineInternal(params: {
 
     const srcDurA = Math.max(0.3, Math.min(halfA, vidDur - Number(cur.sumber_mulai || 0)));
     const altDur = Math.max(0.3, Number(altSrc.durasi || halfB));
-    const srcDurB = Math.max(0.3, Math.min(halfB, altDur));
+    const srcDurB = Math.max(0.3, Math.min(halfB, bebasB.durasi));
 
     const slotA: any = {
       ...cur,
@@ -5755,8 +5847,13 @@ async function jalankanPipelineInternal(params: {
       video_file: altSrc.file,
       video_path: altSrc.path,
       ...(altSrc.role ? { kategori_media: altSrc.role } : {}),
-      sumber_mulai: 0,
+      sumber_mulai: Number(bebasB.mulai.toFixed(6)),
       sumber_durasi: Number(srcDurB.toFixed(6)),
+      unit: null,
+      sceneKey: null,
+      rangkaian_lengkap: false,
+      event_mulai: null,
+      event_akhir: null,
       faktor_slowmo: Number(Math.min(slowmoHardCap, Math.max(1.0, halfB / srcDurB)).toFixed(6)),
       boomerang: srcDurB * slowmoHardCap < halfB - 0.04,
       hold_with_prev: false,
