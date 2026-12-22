@@ -23,6 +23,13 @@
  * dekat (near) detail kemasan/merek sama-sama menguatkan cadangan.
  * Tanpa metadata keadaan sama sekali, perilaku lama persis (status
  * pengenalan "tidak_diketahui", tanpa peringatan baru).
+ *
+ * Gelombang 11: pemasangan near/far mempertimbangkan intro —
+ * surplus near/far berunboxing menggantikan sisi non-intro yang
+ * menang nama file, dan hybrid/umum berintro dipasangkan dengan
+ * surplus se-grup atau menggantikan sisi non-intro pasangan
+ * se-grup, bukan yatim diam-diam. Yatim berintro selalu terflag
+ * eksplisit sebagai shot pengenalan yang tidak terpasang.
  */
 
 import {
@@ -68,6 +75,10 @@ export interface AllocatorSource {
   brand_visibility_score?: number | null;
   visualSummary?: string | null;
   visual_summary?: string | null;
+  /** Gelombang 11: kategori produk untuk kemasan khas kategori. */
+  kategoriProduk?: string | null;
+  kategori_produk?: string | null;
+  productCategory?: string | null;
   /** Event visual per adegan; satu event pengenalan cukup mencadangkan sumber. */
   visualEvents?: MetadataKeadaanProduk[] | null;
   visual_events?: MetadataKeadaanProduk[] | null;
@@ -83,6 +94,10 @@ export interface AllocatorScript {
   targetDurationSec?: number;
   /** Merek yang disebut skrip; shot bermerek beda tidak dicadangkan. */
   merekDisebut?: string | null;
+  /** Gelombang 11: kategori/brief/panduan untuk kemasan khas kategori. */
+  kategoriProduk?: string | null;
+  brief?: string | null;
+  panduanVisual?: string | null;
   /** Default true bila metadata keadaan tersedia; false = tanpa cadangan. */
   butuhPengenalanProduk?: boolean;
 }
@@ -277,9 +292,23 @@ function metaKeadaanSumber(source: AllocatorSource): MetadataKeadaanProduk[] {
     brand_visibility_score:
       source.brand_visibility_score ?? source.brandVisibilityScore,
     visual_summary: source.visual_summary ?? source.visualSummary,
+    kategori_produk:
+      source.kategori_produk ?? source.kategoriProduk ?? source.productCategory,
   };
   if (Object.values(metaKlip).some((v) => v != null && v !== '')) {
     metas.push(metaKlip);
+  }
+  // Gelombang 11: sumber hybrid/detail yang hanya dideskripsikan
+  // semanticText ("kemasan plastik celana terlipat label merek")
+  // tetap bisa dikenali shot pengenalannya.
+  if (
+    metas.length === 0 &&
+    source.semanticText?.trim() &&
+    /\b(unboxing|kemasan|terbungkus|tersegel|plastik|box|kotak|merek|label|segel|dikeluarkan|dibuka)\b/i.test(
+      source.semanticText
+    )
+  ) {
+    metas.push({ visual_summary: source.semanticText });
   }
   return metas;
 }
@@ -309,10 +338,26 @@ function nilaiIntroSumber(
     const nilai = nilaiPengenalanProduk({
       meta,
       merekDisebut: script.merekDisebut || null,
+      kategoriProduk: script.kategoriProduk || null,
+      brief: script.brief || null,
+      panduanVisual: script.panduanVisual || script.semanticText || null,
     });
     if (nilai.lolos) terbaik = Math.max(terbaik, nilai.skor);
   }
   return terbaik;
+}
+
+/**
+ * Nilai intro terbaik lintas skrip untuk keputusan pemasangan:
+ * shot yang bermerek cocok untuk salah satu skrip tidak boleh yatim
+ * hanya karena kalah urutan nama file. Tanpa skrip, nilai generik.
+ */
+function nilaiIntroMaks(
+  scripts: AllocatorScript[],
+  source: AllocatorSource
+): number {
+  if (!scripts.length) return nilaiIntroSumber({ id: '' }, source);
+  return Math.max(...scripts.map((script) => nilaiIntroSumber(script, source)));
 }
 
 /**
@@ -365,34 +410,75 @@ function compareUnits(a: AllocationUnit, b: AllocationUnit): number {
 /**
  * Membentuk unit pasangan dari daftar near dan far yang sudah sekelompok
  * (pairId sama, atau sama-sama tanpa pairId dalam grup yang sama).
- * Keduanya diurutkan nama file -> id lalu dipasangkan sejajar; sisanya yatim.
+ *
+ * Gelombang 11: subset yang dipasangkan dipilih mempertimbangkan
+ * intro — surplus near/far beradegan unboxing/merek menggantikan
+ * near/far non-intro yang menang urutan nama file, bukan jadi yatim.
+ * Pasangan terpilih tetap disejajarkan urut nama file -> id.
  */
 function pairUp(
   nearSources: AllocatorSource[],
   farSources: AllocatorSource[],
   units: AllocationUnit[],
-  orphans: AllocatorSource[]
+  orphans: AllocatorSource[],
+  introNilai: (source: AllocatorSource) => number
 ): void {
-  const near = [...nearSources].sort(compareSources);
-  const far = [...farSources].sort(compareSources);
-  const pairCount = Math.min(near.length, far.length);
+  const pairCount = Math.min(nearSources.length, farSources.length);
+  const pilih = (sources: AllocatorSource[]): AllocatorSource[] =>
+    [...sources]
+      .sort(
+        (a, b) => introNilai(b) - introNilai(a) || compareSources(a, b)
+      )
+      .slice(0, pairCount)
+      .sort(compareSources);
+  const near = pilih(nearSources);
+  const far = pilih(farSources);
+  const terpilih = new Set([...near, ...far]);
   for (let i = 0; i < pairCount; i += 1) {
     units.push(makeUnit('pair', [near[i], far[i]]));
   }
-  orphans.push(...near.slice(pairCount), ...far.slice(pairCount));
+  orphans.push(
+    ...nearSources.filter((source) => !terpilih.has(source)),
+    ...farSources.filter((source) => !terpilih.has(source))
+  );
+}
+
+function labelSumber(source: AllocatorSource): string {
+  return source.filename ? `${source.id} (${source.filename})` : source.id;
 }
 
 function buildUnits(
   sources: AllocatorSource[],
-  category: FootageCategory
-): { units: AllocationUnit[]; orphans: AllocatorSource[] } {
+  category: FootageCategory,
+  scripts: AllocatorScript[] = []
+): {
+  units: AllocationUnit[];
+  orphans: AllocatorSource[];
+  orphanReasons: Map<string, string>;
+  introNilaiById: Map<string, number>;
+} {
+  const introCache = new Map<string, number>();
+  const introNilai = (source: AllocatorSource): number => {
+    let hit = introCache.get(source.id);
+    if (hit == null) {
+      hit = nilaiIntroMaks(scripts, source);
+      introCache.set(source.id, hit);
+    }
+    return hit;
+  };
   if (category === 'single_source') {
     // Di kategori ini sumber apa pun diperlakukan sebagai single.
-    return { units: sources.map((source) => makeUnit('single', [source])), orphans: [] };
+    return {
+      units: sources.map((source) => makeUnit('single', [source])),
+      orphans: [],
+      orphanReasons: new Map(),
+      introNilaiById: introCache,
+    };
   }
 
   const units: AllocationUnit[] = [];
-  const orphans: AllocatorSource[] = [];
+  let orphans: AllocatorSource[] = [];
+  const orphanReasons = new Map<string, string>();
 
   // Pasangan bernama: hanya near/far dengan pairId sama DAN grup sama.
   // Pasangan tanpa pairId: hanya dipasangkan sesama tanpa pairId se-grup.
@@ -402,7 +488,8 @@ function buildUnits(
   for (const source of sources) {
     const role = inferDistanceRole(source);
     if (role === 'single') {
-      // Sumber single/hybrid tidak bisa membentuk pasangan utuh.
+      // Sumber single/hybrid awalnya yatim; yang berintro diselamatkan
+      // di bawah bila bisa dipasangkan se-grup.
       orphans.push(source);
       continue;
     }
@@ -417,15 +504,138 @@ function buildUnits(
     bucket[role].push(source);
   }
 
-  for (const bucket of named.values()) pairUp(bucket.near, bucket.far, units, orphans);
-  for (const bucket of unnamed.values()) pairUp(bucket.near, bucket.far, units, orphans);
+  for (const bucket of named.values()) {
+    pairUp(bucket.near, bucket.far, units, orphans, introNilai);
+  }
+  for (const bucket of unnamed.values()) {
+    pairUp(bucket.near, bucket.far, units, orphans, introNilai);
+  }
 
-  return { units, orphans };
+  // Gelombang 11: hybrid/umum beradegan unboxing/merek tidak boleh
+  // yatim diam-diam di mode pasangan. Ia dipasangkan dengan surplus
+  // far/near se-grup (sebagai near detail kemasan lebih dulu), atau
+  // menggantikan sisi non-intro pasangan se-grup; sisi yang tergeser
+  // menjadi yatim terflag. Tanpa jalan itu, yatimnya eksplisit.
+  const hybridIntro = orphans
+    .filter(
+      (source) =>
+        inferDistanceRole(source) === 'single' && introNilai(source) > 0
+    )
+    .sort((a, b) => introNilai(b) - introNilai(a) || compareSources(a, b));
+  for (const hybrid of hybridIntro) {
+    if (!orphans.includes(hybrid)) continue;
+    const groupId = groupIdOf(hybrid);
+    const pairIdHybrid = String(hybrid.pairId || '').trim();
+    const cocokPairId = (source: AllocatorSource): boolean => {
+      const pairId = String(source.pairId || '').trim();
+      return !pairIdHybrid || !pairId || pairId === pairIdHybrid;
+    };
+
+    const pasanganYatim = orphans
+      .filter(
+        (source) =>
+          source !== hybrid &&
+          inferDistanceRole(source) !== 'single' &&
+          groupIdOf(source) === groupId &&
+          cocokPairId(source)
+      )
+      .sort((a, b) => {
+        const peran = (s: AllocatorSource) =>
+          inferDistanceRole(s) === 'far' ? 0 : 1;
+        const pairIdPersis = (s: AllocatorSource) =>
+          pairIdHybrid && String(s.pairId || '').trim() === pairIdHybrid
+            ? 0
+            : 1;
+        return (
+          peran(a) - peran(b) ||
+          pairIdPersis(a) - pairIdPersis(b) ||
+          introNilai(b) - introNilai(a) ||
+          compareSources(a, b)
+        );
+      })[0];
+    if (pasanganYatim) {
+      const sourcesPasangan =
+        inferDistanceRole(pasanganYatim) === 'far'
+          ? [hybrid, pasanganYatim]
+          : [pasanganYatim, hybrid];
+      units.push(makeUnit('pair', sourcesPasangan));
+      orphans = orphans.filter(
+        (source) => source !== hybrid && source !== pasanganYatim
+      );
+      continue;
+    }
+
+    // Gantikan sisi non-intro: near lebih dulu (hybrid sebagai detail
+    // kemasan/merek), utamakan pasangan yang belum punya intro sama
+    // sekali agar cadangan menyebar, bukan menumpuk.
+    const tingkatGanti: Array<(unit: AllocationUnit) => number> = [
+      (unit) =>
+        introNilai(unit.sources[0]) === 0 && introNilai(unit.sources[1]) === 0
+          ? 0
+          : -1,
+      (unit) => (introNilai(unit.sources[0]) === 0 ? 0 : -1),
+      (unit) =>
+        introNilai(unit.sources[1]) === 0 && introNilai(unit.sources[0]) === 0
+          ? 1
+          : -1,
+      (unit) => (introNilai(unit.sources[1]) === 0 ? 1 : -1),
+    ];
+    let terganti = false;
+    for (const tingkat of tingkatGanti) {
+      const kandidat = units
+        .map((unit, index) => ({ unit, index, sisi: tingkat(unit) }))
+        .filter(
+          ({ unit, sisi }) =>
+            sisi >= 0 &&
+            unit.groupId === groupId &&
+            unit.sources.every(cocokPairId)
+        )
+        .sort(
+          (a, b) =>
+            compareUnits(a.unit, b.unit) || a.index - b.index
+        )[0];
+      if (!kandidat) continue;
+      const displaced = kandidat.unit.sources[kandidat.sisi];
+      const sourcesBaru = [...kandidat.unit.sources];
+      sourcesBaru[kandidat.sisi] = hybrid;
+      units[kandidat.index] = makeUnit('pair', sourcesBaru);
+      orphans = orphans.filter((source) => source !== hybrid);
+      orphans.push(displaced);
+      orphanReasons.set(
+        displaced.id,
+        `Footage ${inferDistanceRole(displaced)} ${labelSumber(displaced)} ` +
+          `digantikan footage hybrid beradegan unboxing/merek ${labelSumber(hybrid)} ` +
+          `agar shot pengenalan tidak yatim, sehingga tidak dialokasikan.`
+      );
+      terganti = true;
+      break;
+    }
+    if (!terganti) {
+      orphanReasons.set(
+        hybrid.id,
+        `Footage hybrid ${labelSumber(hybrid)} beradegan unboxing/merek ` +
+          `tetapi tidak ada pasangan near/far se-grup yang bisa dipasangkan ` +
+          `atau digantikan, sehingga shot pengenalan tidak dialokasikan. ` +
+          `Tambah footage demo/detail se-grup atau pakai kategori single_source.`
+      );
+    }
+  }
+
+  return { units, orphans, orphanReasons, introNilaiById: introCache };
 }
 
-function orphanWarning(source: AllocatorSource): string {
+function orphanWarning(source: AllocatorSource, introNilai = 0): string {
   const role = inferDistanceRole(source);
-  const label = source.filename ? `${source.id} (${source.filename})` : source.id;
+  const label = labelSumber(source);
+  if (introNilai > 0) {
+    const pasangan =
+      role === 'single' ? 'near/far' : role === 'near' ? 'far' : 'near';
+    return (
+      `Footage ${role} ${label} beradegan unboxing/merek tetapi tidak ` +
+      `memiliki pasangan ${pasangan} yang utuh se-grup sehingga shot ` +
+      `pengenalan tidak dialokasikan.`
+    );
+  }
   if (role === 'single') {
     return `Footage ${label} berperan single sehingga tidak bisa membentuk pasangan near/far dan tidak dialokasikan.`;
   }
@@ -464,10 +674,17 @@ export function allocateFootage(input: {
     warnings.push(`Sumber footage duplikat diabaikan: ${id}.`);
   }
 
-  const { units, orphans } = buildUnits(uniqueSources, category);
+  const { units, orphans, orphanReasons, introNilaiById } = buildUnits(
+    uniqueSources,
+    category,
+    scripts
+  );
   const sortedOrphans = [...orphans].sort(compareSources);
   for (const orphan of sortedOrphans) {
-    warnings.push(orphanWarning(orphan));
+    warnings.push(
+      orphanReasons.get(orphan.id) ??
+        orphanWarning(orphan, introNilaiById.get(orphan.id) ?? 0)
+    );
   }
   const orphanSourceIds = sortedOrphans.map((s) => s.id);
 

@@ -1217,6 +1217,10 @@ export interface UnifiedBeamCandidate {
   merekStatus?: string | null;
   /** Gelombang 10: rangkaian unboxing lengkap (kemasan utuh -> merek). */
   rangkaianLengkap?: boolean | null;
+  /** Gelombang 11: kemasan masih utuh/terbungkus (plastik pakaian/box elektronik). */
+  kemasanUtuh?: boolean | null;
+  /** Gelombang 11: flag vision kemasan ditonjolkan (is_packaging_hero). */
+  isPackagingHero?: boolean | null;
   /** Identitas adegan/event untuk anti-ulang (disjoint tetap sama). */
   sceneKey?: string | null;
   /** Kunci file sumber (duplikat file = kunci sama). */
@@ -1301,6 +1305,57 @@ function unboxingStageOrderRank(raw?: UnboxingStage | string | null): number {
   if (s === 'opening_process') return 2;
   if (s === 'full_unboxing_sequence') return 2.5;
   if (s === 'product_reveal') return 3;
+  return 0;
+}
+
+/**
+ * Gelombang 11: tier kandidat slot utama reveal.
+ * 3 = full unboxing sequence bermerek cocok (atau tanpa merek disebut),
+ * 2 = full unboxing sequence,
+ * 1 = terbungkus bermerek / kemasan utuh (sealed_package, flag
+ *     kemasanUtuh, atau terbungkus + merek terbaca/hero kemasan),
+ * 0 = lolos pengenalan lain (dikeluarkan/baru dibuka/merek saja)
+ *     atau bukan kandidat pengenalan (dipakai/merek beda).
+ * Tanpa tier 1, kemasan utuh bermerek di footage detail kalah skor
+ * demo yang sudah dikeluarkan/mau dipakai di slot pertama reveal.
+ */
+export type TierRevealUtama = 3 | 2 | 1 | 0;
+
+export function tierRevealUtamaKandidat(
+  cand: Pick<
+    UnifiedBeamCandidate,
+    | 'keadaanProduk'
+    | 'merekStatus'
+    | 'merekTerbaca'
+    | 'rangkaianLengkap'
+    | 'unboxingStage'
+    | 'isProductInUse'
+    | 'isBrandHero'
+    | 'isPackagingHero'
+    | 'kemasanUtuh'
+  >,
+  merekDisebut?: string | null
+): TierRevealUtama {
+  if (cand.merekStatus === 'beda') return 0;
+  const stage = normalizeUnboxingStage(cand.unboxingStage);
+  const full =
+    Boolean(cand.rangkaianLengkap) || stage === 'full_unboxing_sequence';
+  if (full) {
+    return cand.merekStatus === 'cocok' || !merekDisebut ? 3 : 2;
+  }
+  if (cand.isProductInUse) return 0;
+  const merekTerbacaAda =
+    cand.merekStatus === 'cocok' ||
+    Boolean(String(cand.merekTerbaca || '').trim()) ||
+    Boolean(cand.isBrandHero);
+  const terbungkus = cand.keadaanProduk === 'terbungkus';
+  if (
+    stage === 'sealed_package' ||
+    cand.kemasanUtuh === true ||
+    (terbungkus && (merekTerbacaAda || cand.isPackagingHero === true))
+  ) {
+    return 1;
+  }
   return 0;
 }
 
@@ -1600,6 +1655,8 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           indeks: slotMeta.slotIndex ?? i,
           teks: slotMeta.narrationText,
           visualDirection: slotMeta.visualDirection,
+          segmen_subtype: slotMeta.segmenSubtype,
+          segmen_nama: slotMeta.segmenNama,
         }));
     // Gelombang 10: gerbang keras pengenalan hanya slot utama reveal.
     // Lanjutan boleh detail curiosity/close-up/demo awal sesuai klausa.
@@ -1624,7 +1681,12 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       ? nonUnusableOnly.filter(
           (c) =>
             (c.pengenalanLolos === true || lolosPengenalanLegacy(c)) &&
-            !c.hardContradiction
+            !c.hardContradiction &&
+            // Gelombang 11: label lolos basi tidak menyelamatkan
+            // produk yang sudah dipakai (kecuali full sequence) atau
+            // merek terbaca beda.
+            c.merekStatus !== 'beda' &&
+            !(c.isProductInUse && !kandidatFull(c))
         )
       : [];
     const adaPengenalanLolos = pengenalanLolosPool.length > 0;
@@ -1648,16 +1710,21 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           : nonUnusableOnly.length > 0
             ? nonUnusableOnly
             : rawCands;
-    // Gelombang 10 gerbang bertingkat slot utama: full unboxing
-    // sequence + merek cocok bila ada; bila tidak, full sequence;
-    // bila tidak ada keduanya, pool pengenalan biasa + flag fallback.
+    // Gelombang 10+11 gerbang bertingkat slot utama:
+    // full-bermerek > full > terbungkus-bermerek/kemasan utuh >
+    // lolos pengenalan lain. Pool dibatasi tier tertinggi yang ada
+    // agar kemasan utuh bermerek tidak kalah skor demo dikeluarkan.
     if (revealAktif && peranSlot === 'pengenalan_utama' && adaPengenalanLolos) {
-      const fullPool = pengenalanLolosPool.filter((c) => kandidatFull(c));
-      const fullBermerekPool = fullPool.filter(
-        (c) => c.merekStatus === 'cocok' || !slotMeta.merekDisebut
+      const tierTerbaik = Math.max(
+        ...pengenalanLolosPool.map((c) =>
+          tierRevealUtamaKandidat(c, slotMeta.merekDisebut)
+        )
       );
-      if (fullBermerekPool.length > 0) allMatrixCands = fullBermerekPool;
-      else if (fullPool.length > 0) allMatrixCands = fullPool;
+      if (tierTerbaik > 0) {
+        allMatrixCands = pengenalanLolosPool.filter(
+          (c) => tierRevealUtamaKandidat(c, slotMeta.merekDisebut) === tierTerbaik
+        );
+      }
     }
     // Reservasi: satu-satunya full sequence tidak boleh dihabiskan
     // slot lanjutan / slot sebelum utama selama ada kandidat lain.
@@ -1875,6 +1942,16 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
           } else {
             adj -= 0.45;
           }
+        } else if (
+          revealAktif &&
+          slotMeta.productIntroAktif !== false &&
+          peranSlot === 'pengenalan_utama' &&
+          tierRevealUtamaKandidat(cand, slotMeta.merekDisebut) === 1
+        ) {
+          // Gelombang 11: terbungkus bermerek/kemasan utuh di bawah
+          // full, di atas lolos lain (pool sudah dibatasi tier;
+          // bonus menjaga urutan bila pool dilebarkan anti-ulang).
+          adj += 0.9;
         }
         if (slotLanjutan) {
           // Lanjutan menyesuaikan klausa: pengenalan tetap dihargai,
@@ -4265,6 +4342,8 @@ export function buildClauseVisualBrief(params: {
             maksud: params.maksudKlausa || contract?.maksudKlausa,
             teks,
             visualDirection: params.visualDirection || contract?.visualDirection,
+            segmen_subtype: contract?.segmentSubtype,
+            segmen_nama: contract?.originalSegmentName,
           })
         : false));
   const wajibTerlihat = Array.from(new Set([
@@ -4480,6 +4559,8 @@ export function evaluateSlotHardRequirements(
           maksud: contract.maksudKlausa,
           teks: contract.narrationText,
           visualDirection: contract.visualDirection,
+          segmen_subtype: contract.segmentSubtype,
+          segmen_nama: contract.originalSegmentName,
         }));
     const saranPengenalan = saranShotPengenalanProduk(
       contract.merekDisebut || null

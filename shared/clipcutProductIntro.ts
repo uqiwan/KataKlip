@@ -99,7 +99,28 @@ export interface MetadataKeadaanProduk {
   hasColorVariants?: boolean | null;
   macro_detail_quality?: number | null;
   macroDetailQuality?: number | null;
+  // Gelombang 11: kategori produk (bukan kategori konten) untuk
+  // mengenali kemasan khas kategori — pakaian dalam plastik
+  // transparan terlipat berlabel, handphone/elektronik dalam box.
+  kategori_produk?: string | null;
+  kategoriProduk?: string | null;
+  product_category?: string | null;
+  productCategory?: string | null;
+  kategori?: string | null;
+  brief?: string | null;
+  panduan_visual?: string | null;
+  panduanVisual?: string | null;
   [key: string]: unknown;
+}
+
+/** Konteks kategori dari brief/panduan/klausa bila metadata tidak memuatnya. */
+export interface OpsiKlasifikasiKeadaan {
+  kategoriProduk?: string | null;
+  kategori_produk?: string | null;
+  brief?: string | null;
+  panduanVisual?: string | null;
+  panduan_visual?: string | null;
+  teksKlausa?: string | null;
 }
 
 export type StatusMerekTerbaca = 'cocok' | 'beda' | 'tidak_terbaca';
@@ -156,6 +177,19 @@ export interface InputSlotPengenalan {
   visual_direction?: string | null;
   panduanVisual?: string | null;
   arahan_visual?: string | null;
+  // Gelombang 11: identitas segmen; subtype reveal_curiosity tidak
+  // boleh diveto panduan walau nama segmen ternormalisasi tanpa
+  // kata reveal.
+  segmen_subtype?: string | null;
+  segment_subtype?: string | null;
+  subtype?: string | null;
+  segmen_nama?: string | null;
+  segment_name?: string | null;
+  nama_segmen?: string | null;
+  struktur_asli?: {
+    nama_segmen?: string | null;
+    subtype?: string | null;
+  } | null;
   [key: string]: unknown;
 }
 
@@ -382,7 +416,7 @@ function petakanNilaiKeadaan(raw: string): KeadaanProduk | null {
     return 'dikeluarkan';
   }
   if (
-    /\b(terbungkus|tersegel|sealed|unopened|kemasan utuh|masih dalam kemasan|in packaging|packaged|packaging hero)\b/.test(t)
+    /\b(terbungkus|tersegel|sealed|unopened|kemasan utuh|kemasan plastik|plastik transparan|plastik bening|box utuh|kotak utuh|terlipat di dalam|masih dalam kemasan|in packaging|packaged|packaging hero)\b/.test(t)
   ) {
     return 'terbungkus';
   }
@@ -396,7 +430,7 @@ function petakanNilaiKeadaan(raw: string): KeadaanProduk | null {
 }
 
 const RE_DIPAKAI_HEURISTIK =
-  /\b(model|perempuan|wanita|pria|orang|cewek|cowok|ia|dia|she|he|woman|man|girl)\b[^.]{0,40}\b(memakai|mengenakan|wearing|wears)\b|\b(sedang|lagi|tengah)\s+(dipakai|memakai|mengenakan)\b|\bdipakai\s+(model|di badan|di wajah|di kulit|langsung)\b|\b(worn by|being worn|try on|trying on|demo pemakaian|product in use|in use by)\b|\b(mengoleskan|mengoles|applying|applies)\b[^.]{0,30}\b(wajah|kulit|face|skin|bibir|lengan)\b|\b(memakai|mengenakan)\s+(produk|celana|baju|dress|sepatu|tas|hijab|jaket|rok|atasan|bawahan)\b/;
+  /\b(model|perempuan|wanita|pria|orang|cewek|cowok|ia|dia|she|he|woman|man|girl)\b[^.]{0,40}\b(memakai|mengenakan|menggunakan|wearing|wears|using)\b|\b(sedang|lagi|tengah|sudah)\s+(dipakai|memakai|mengenakan|digunakan|menggunakan)\b|\bdipakai\s+(model|di badan|di wajah|di kulit|langsung|seharian)\b|\b(worn by|being worn|try on|trying on|demo pemakaian|product in use|in use by)\b|\b(mengoleskan|mengoles|applying|applies)\b[^.]{0,30}\b(wajah|kulit|face|skin|bibir|lengan)\b|\b(memakai|mengenakan)\s+(produk|celana|kulot|baju|dress|sepatu|tas|hijab|jaket|rok|atasan|bawahan|kaos|kemeja|gamis|tunik)\b|\bmenggunakan\s+(produk|handphone|smartphone|ponsel|hp|serum|skincare)\b/;
 const RE_MEREK_DITUNJUK_HEURISTIK =
   /\b(menunjuk|menunjukkan|mendekatkan|mengarahkan|memperlihatkan|pointing( at| to)?|showing|holds? up|bringing closer)\b[^.]{0,40}\b(merek|brand|label|nametag|name tag|logo)\b|\b(nametag|name tag|label merek|logo merek|brand label|merek)\b[^.]{0,40}\b(terbaca|jelas|dekat kamera|ditunjuk|didekatkan|fokus|readable|clear|close to (the )?camera)\b|\b(merek|brand)\b[^.]{0,20}\b(ditunjukkan|ditunjuk|terbaca jelas|shown)\b/;
 const RE_DIKELUARKAN_HEURISTIK =
@@ -408,18 +442,128 @@ const RE_TERBUNGKUS_HEURISTIK =
 const RE_DETAIL_HEURISTIK =
   /\b(macro|makro|detail bahan|close ?up)\b[^.]{0,40}\b(jahitan|tekstur|serat|bahan|kain|stitching|fabric|texture)?\b|\b(jahitan|tekstur kain|serat kain|stitching|fabric texture)\b[^.]{0,30}\b(dekat|jelas|rapi|detail|close)\b|\bdetail (jahitan|tekstur|bahan|kain)\b/;
 
+// Gelombang 11: "mau/siap dipakai" adalah awal demo, bukan unboxing.
+// Produk yang baru mau/siap dipakai (tanpa kemasan utuh yang masih
+// terlihat) tidak boleh lolos slot pengenalan hanya karena stage-nya
+// bernama product_reveal.
+// Aksi menunjuk/mendekatkan merek adalah merek_ditunjukkan; merek
+// yang sekadar terbaca pada kemasan utuh tetap terbungkus (status
+// merek dinilai terpisah, dan tier beam terbungkus-bermerek).
+const RE_AKSI_MENUNJUK_MEREK =
+  /\b(menunjuk|menunjukkan|mendekatkan|mengarahkan|pointing( at| to)?|holds? up|bringing closer)\b[^.]{0,40}\b(merek|brand|label|nametag|name tag|logo)\b|\b(nametag|name tag|label merek|logo merek)\b[^.]{0,40}\b(ditunjuk|didekatkan|dekat kamera|close to (the )?camera)\b/;
+const RE_MAU_DIPAKAI_HEURISTIK =
+  /\b(mau|akan|siap|hendak|ingin|pengen|pingin|berencana)\s+(untuk\s+)?(dipakai|memakai|mengenakan|pakai|digunakan|menggunakan)\b|\bsiap\s+pakai\b|\b(about to|ready to|going to|will)\s+(wear|use)\b/;
+
+// Kemasan khas kategori (arufi): pakaian/celana datang dalam kemasan
+// plastik transparan, produk terlipat di dalam, label/merek pada
+// plastik; handphone/elektronik datang dalam box/kotak. Itu sinyal
+// terbungkus/awal unboxing — produk polos terlipat tanpa plastik
+// atau handphone polos tanpa box BUKAN sinyal ini.
+const RE_KATA_PAKAIAN =
+  /\b(celana|kulot|pakaian|baju|dress|hijab|jaket|rok|atasan|bawahan|kaos|kemeja|legging|gamis|tunik|blus|blouse|shirt|pants|trousers|clothing|apparel|fashion)\b/;
+const RE_KATA_ELEKTRONIK =
+  /\b(handphone|smartphone|ponsel|elektronik|gadget|tablet|laptop|earphone|earbuds|headphone|smartwatch|kamera|charger|powerbank|speaker|iphone|android|hp)\b/;
+const RE_PLASTIK_TRANSPARAN =
+  /\b(kemasan|bungkus|plastik)\b[^.]{0,30}\b(transparan|bening)\b|\b(transparan|bening)\b[^.]{0,30}\b(kemasan|bungkus|plastik)\b/;
+const RE_TERLIPAT_DALAM_KEMASAN =
+  /\b(terlipat|dilipat|lipatan)\b[^.]{0,40}\b(di dalam|dalam)\b[^.]{0,24}\b(plastik|kemasan|bungkus)\b|\b(di dalam|dalam)\b[^.]{0,24}\b(plastik|kemasan|bungkus)\b[^.]{0,40}\b(terlipat|dilipat|lipatan)\b/;
+const RE_LABEL_PADA_KEMASAN =
+  /\b(label|merek|logo|brand|nametag|name tag)\b[^.]{0,36}\b(pada|di)\b[^.]{0,24}\b(plastik|kemasan|bungkus|box|kotak|dus|kardus)\b|\b(plastik|kemasan|bungkus|box|kotak)\b[^.]{0,36}\b(label|merek|logo|brand)\b/;
+const RE_BOX_ELEKTRONIK =
+  /\b(box|kotak|dus|kardus)\b[^.]{0,40}\b(handphone|smartphone|ponsel|elektronik|gadget|tablet|laptop|earphone|earbuds|headphone|smartwatch|kamera|charger|powerbank|speaker|iphone|android|hp)\b|\b(handphone|smartphone|ponsel|elektronik|gadget|tablet|laptop|earphone|earbuds|headphone|smartwatch|kamera|charger|powerbank|speaker|iphone|android|hp)\b[^.]{0,40}\b(box|kotak|dus|kardus)\b/;
+const RE_KEMASAN_UTUH_KUAT =
+  /\b(masih terbungkus|masih tersegel|terbungkus rapi|kemasan utuh|kemasan masih utuh|kemasan produk utuh|kotak produk utuh|box utuh|kotak utuh|sealed package|sealed box|still sealed|unopened|kemasan bermerek|box bermerek|kotak bermerek|kemasan plastik|bungkus plastik|segel kemasan|segel box|segel kotak|masih di dalam (kemasan|plastik|box|kotak)|produk dalam (kotak|kemasan|box|plastik)|di dalam kemasan|packaging hero)\b/;
+const RE_KEMASAN_SUBJEK =
+  /\b(close ?up|detail|sorot|menyorot|memperlihatkan|menunjukkan|menunjuk|dipegang|memegang|ditunjukkan|terlihat jelas)\b[^.]{0,36}\b(kemasan|plastik|box|kotak|bungkus)\b|\b(kemasan|plastik|box|kotak|bungkus)\b[^.]{0,36}\b(close ?up|detail|terbaca|merek|label|logo|utuh|transparan|bening|segel|tersegel|bermerek|produk)\b/;
+
+/** Buang klausa negasi pakai ("belum/sebelum/jangan dipakai") sebelum uji dipakai. */
+function tanpaNegasiPakai(blob: string): string {
+  return blob.replace(
+    /\b(belum|sebelum|jangan|tanpa)\b[^.,;]{0,48}?\b(dipakai|memakai|mengenakan|pakai|digunakan)\b/g,
+    ' '
+  );
+}
+
+interface BuktiKemasanUtuh {
+  /** Ada sinyal kemasan sebagai subjek (cukup untuk mengalahkan detail_produk). */
+  ada: boolean;
+  /** Kemasan utuh/terbungkus khas kategori (cukup mengalahkan demo/hero generik). */
+  kuat: boolean;
+  /** Merek/label pada kemasan terbaca (OCR/visibilitas/teks). */
+  merekTerbaca: boolean;
+  alasan: string;
+}
+
+function buktiKemasanUtuh(params: {
+  blob: string;
+  kategoriTeks: string;
+  ocr: string[];
+  brandScore: number | null;
+}): BuktiKemasanUtuh {
+  const { blob, kategoriTeks, ocr, brandScore } = params;
+  const pakaian =
+    RE_KATA_PAKAIAN.test(kategoriTeks) || RE_KATA_PAKAIAN.test(blob);
+  const elektronik =
+    RE_KATA_ELEKTRONIK.test(kategoriTeks) || RE_KATA_ELEKTRONIK.test(blob);
+  const plastikTransparan = RE_PLASTIK_TRANSPARAN.test(blob);
+  const terlipatDalam = RE_TERLIPAT_DALAM_KEMASAN.test(blob);
+  const labelPadaKemasan = RE_LABEL_PADA_KEMASAN.test(blob);
+  const boxElektronik =
+    RE_BOX_ELEKTRONIK.test(blob) ||
+    (elektronik &&
+      /\b(box|kotak|dus|kardus)\b/.test(blob) &&
+      /\b(utuh|segel|tersegel|merek|logo|baru|dipegang|memegang|ditunjukkan|menunjukkan|di atas meja|kemasan)\b/.test(
+        blob
+      ));
+  const plastikPakaian =
+    (plastikTransparan &&
+      (pakaian ||
+        terlipatDalam ||
+        labelPadaKemasan ||
+        /\b(produk|terlipat|dilipat)\b/.test(blob))) ||
+    terlipatDalam ||
+    (pakaian &&
+      /\b(di dalam|dalam)\b[^.]{0,24}\b(plastik|kemasan|bungkus)\b/.test(blob));
+  const kuat =
+    RE_KEMASAN_UTUH_KUAT.test(blob) ||
+    RE_TERBUNGKUS_HEURISTIK.test(blob) ||
+    plastikPakaian ||
+    boxElektronik ||
+    labelPadaKemasan;
+  const ada =
+    kuat ||
+    RE_KEMASAN_SUBJEK.test(blob) ||
+    (ocr.length > 0 && /\b(kemasan|plastik|box|kotak|bungkus)\b/.test(blob));
+  const merekTerbaca =
+    (ocr.length > 0 && ((brandScore ?? 0) >= 0.6 || labelPadaKemasan || kuat)) ||
+    /\b(merek|label|logo|brand)\b[^.]{0,36}\b(terbaca|jelas|terlihat)\b/.test(blob) ||
+    (labelPadaKemasan && ocr.length > 0);
+  const alasan = plastikPakaian
+    ? 'kemasan plastik transparan pakaian: produk terlipat di dalam dengan label/merek pada plastik'
+    : boxElektronik
+      ? 'box/kotak handphone/elektronik masih utuh sebagai awal unboxing'
+      : labelPadaKemasan
+        ? 'label/merek pada kemasan/plastik/box terlihat'
+        : 'kemasan utuh/terbungkus terlihat';
+  return { ada, kuat, merekTerbaca, alasan };
+}
+
 /**
  * Klasifikasikan keadaan produk satu kandidat dari metadata vision.
  *
- * Urutan bukti (paling kuat dulu): field keadaan eksplisit ->
- * unboxing_stage -> flag vision -> kategori konten -> heuristik teks.
- * Hati-hati pada konflik: is_product_in_use eksplisit mengalahkan
- * kemasan generik (is_packaging_hero), tetapi unboxing_stage yang
- * spesifik (sealed/opening/reveal/full sequence) tetap dipercaya
- * karena jendela mikro bisa berhenti sebelum produk dipakai.
+ * Gelombang 11 — urutan bukti pada konflik (paling kuat dulu):
+ * full unboxing sequence -> is_product_in_use / teks sudah dipakai
+ * (mengalahkan stage/keadaan/hero, kecuali full sequence) ->
+ * mau/siap dipakai tanpa kemasan utuh -> kemasan utuh khas kategori
+ * (plastik transparan pakaian terlipat berlabel; box elektronik;
+ * mengalahkan detail_produk/demo generik) -> field keadaan eksplisit
+ * -> unboxing_stage -> flag vision (hero tidak mengalahkan
+ * demo_pemakaian tanpa bukti kemasan) -> kategori konten ->
+ * heuristik teks.
  */
 export function klasifikasiKeadaanProduk(
-  meta: MetadataKeadaanProduk | null | undefined
+  meta: MetadataKeadaanProduk | null | undefined,
+  opsi: OpsiKlasifikasiKeadaan = {}
 ): HasilKlasifikasiKeadaan {
   if (!meta || typeof meta !== 'object') {
     return {
@@ -447,8 +591,6 @@ export function klasifikasiKeadaanProduk(
     ambilString(meta, 'content_category', 'contentCategory')
   );
   const blob = blobDeskriptif(meta);
-
-  // 1) Field keadaan eksplisit.
   const eksplisitRaw = ambilString(
     meta,
     'keadaan_produk',
@@ -458,8 +600,141 @@ export function klasifikasiKeadaanProduk(
     'produk_keadaan',
     'produkKeadaan'
   );
+  const keadaanEksplisit = eksplisitRaw
+    ? petakanNilaiKeadaan(eksplisitRaw)
+    : null;
+  const stage = normalisasiTeks(
+    ambilString(meta, 'unboxing_stage', 'unboxingStage')
+  );
+  const kategoriTeks = normalisasiTeks(
+    [
+      ambilString(
+        meta,
+        'kategori_produk',
+        'kategoriProduk',
+        'product_category',
+        'productCategory',
+        'kategori'
+      ),
+      ambilString(meta, 'brief', 'panduan_visual', 'panduanVisual'),
+      opsi.kategoriProduk ?? opsi.kategori_produk ?? '',
+      opsi.brief ?? '',
+      opsi.panduanVisual ?? opsi.panduan_visual ?? '',
+      opsi.teksKlausa ?? '',
+    ].join(' ')
+  );
+  const buktiKemasan = buktiKemasanUtuh({
+    blob,
+    kategoriTeks,
+    ocr,
+    brandScore,
+  });
+  const blobTanpaNegasi = tanpaNegasiPakai(blob);
+  const dipakaiAktual = RE_DIPAKAI_HEURISTIK.test(blobTanpaNegasi);
+  const mauDipakai = RE_MAU_DIPAKAI_HEURISTIK.test(blobTanpaNegasi);
+  const membukaKemasan = RE_BARU_DIBUKA_HEURISTIK.test(blob);
+  const mengeluarkanProduk = RE_DIKELUARKAN_HEURISTIK.test(blob);
+  const kategoriDemo =
+    /\b(demo pemakaian|try on|in use|pemakaian|wearing)\b/.test(kategori);
+  const kategoriDetail =
+    /\b(detail produk|detail bahan|macro|makro|tekstur)\b/.test(kategori);
+  const fullSequenceKuat =
+    stage === 'full unboxing sequence' ||
+    stage === 'full sequence' ||
+    /\b(full|complete|lengkap)\b.*\b(unboxing|rangkaian|sequence)\b/.test(
+      normalisasiTeks(eksplisitRaw)
+    ) ||
+    /\b(full unboxing|complete unboxing|rangkaian lengkap|full sequence|dari terbungkus sampai (dibuka|merek|terlihat))\b/.test(
+      blob
+    );
+
+  // 0) Rangkaian lengkap: satu-satunya pengecualian in_use — jendela
+  // mikro berhenti sesudah reveal, sebelum produk dipakai.
+  if (fullSequenceKuat) {
+    return {
+      keadaan: 'baru_dibuka',
+      keyakinan: 0.95,
+      sumber: 'metadata',
+      alasan:
+        'full unboxing sequence: rangkaian lengkap terbungkus -> dibuka -> merek terlihat',
+    };
+  }
+
+  // 1) Sudah dipakai menang atas stage/keadaan/hero. Stage
+  // product_reveal + is_product_in_use adalah demo yang dikeluarkan,
+  // bukan unboxing; teks "model memakai" membatalkan label terbungkus.
+  if (inUse === true) {
+    return {
+      keadaan: 'dipakai_model',
+      keyakinan: 0.94,
+      sumber: 'metadata',
+      alasan:
+        'is_product_in_use true mengalahkan unboxing_stage/keadaan/is_packaging_hero: produk sudah dipakai',
+    };
+  }
+  if (dipakaiAktual) {
+    return {
+      keadaan: 'dipakai_model',
+      keyakinan: 0.86,
+      sumber: 'heuristik',
+      alasan:
+        'teks visual menunjukkan produk sudah dipakai, mengalahkan stage/keadaan pengenalan',
+    };
+  }
+
+  // 2) Mau/siap dipakai tanpa kemasan utuh yang masih terlihat dan
+  // tanpa proses membuka: awal demo, bukan pengenalan. Kemasan utuh
+  // yang siap di-unboxing (sealed/opening/terbungkus) tetap lolos.
+  if (
+    mauDipakai &&
+    !buktiKemasan.kuat &&
+    !membukaKemasan &&
+    stage !== 'sealed package' &&
+    stage !== 'opening process' &&
+    keadaanEksplisit !== 'terbungkus' &&
+    keadaanEksplisit !== 'baru_dibuka'
+  ) {
+    return {
+      keadaan: 'dipakai_model',
+      keyakinan: 0.82,
+      sumber: 'heuristik',
+      alasan:
+        'produk mau/siap dipakai tanpa kemasan utuh/unboxing: awal demo pemakaian, bukan pengenalan',
+    };
+  }
+
+  // 3) Kemasan utuh khas kategori mengalahkan label detail/demo/
+  // reveal yang menelannya (close-up kemasan plastik celana
+  // bermerek di footage detail adalah shot pengenalan). Proses
+  // membuka/mengeluarkan yang eksplisit tetap dinilai sebagai aksi
+  // unboxing di bawah, bukan kemasan diam.
+  if (
+    (buktiKemasan.kuat ||
+      (buktiKemasan.ada &&
+        (kategoriDetail ||
+          keadaanEksplisit === 'detail_bahan' ||
+          keadaanEksplisit === 'lainnya'))) &&
+    !membukaKemasan &&
+    !mengeluarkanProduk &&
+    stage !== 'opening process' &&
+    keadaanEksplisit !== 'baru_dibuka' &&
+    keadaanEksplisit !== 'dipakai_model'
+  ) {
+    return {
+      keadaan: RE_AKSI_MENUNJUK_MEREK.test(blob)
+        ? 'merek_ditunjukkan'
+        : 'terbungkus',
+      keyakinan: buktiKemasan.merekTerbaca ? 0.9 : 0.88,
+      sumber: 'heuristik',
+      alasan: buktiKemasan.merekTerbaca
+        ? `${buktiKemasan.alasan}; merek terbaca pada kemasan`
+        : buktiKemasan.alasan,
+    };
+  }
+
+  // 4) Field keadaan eksplisit.
   if (eksplisitRaw) {
-    const keadaan = petakanNilaiKeadaan(eksplisitRaw);
+    const keadaan = keadaanEksplisit;
     if (keadaan && keadaan !== 'lainnya') {
       return {
         keadaan,
@@ -478,10 +753,7 @@ export function klasifikasiKeadaanProduk(
     }
   }
 
-  // 2) unboxing_stage spesifik.
-  const stage = normalisasiTeks(
-    ambilString(meta, 'unboxing_stage', 'unboxingStage')
-  );
+  // 5) unboxing_stage spesifik (full sequence sudah ditangani di 0).
   if (stage === 'sealed package') {
     return {
       keadaan: 'terbungkus',
@@ -506,33 +778,24 @@ export function klasifikasiKeadaanProduk(
       alasan: 'unboxing_stage product_reveal: produk baru dikeluarkan/terlihat utuh',
     };
   }
-  if (stage === 'full unboxing sequence' || stage === 'full sequence') {
-    return {
-      keadaan: 'baru_dibuka',
-      keyakinan: 0.95,
-      sumber: 'metadata',
-      alasan:
-        'unboxing_stage full_unboxing_sequence: rangkaian lengkap terbungkus -> dibuka -> merek terlihat',
-    };
-  }
-
-  // 3) Flag vision. Dipakai eksplisit mengalahkan kemasan generik.
-  if (inUse === true) {
-    return {
-      keadaan: 'dipakai_model',
-      keyakinan: 0.92,
-      sumber: 'metadata',
-      alasan: packagingHero
-        ? 'is_product_in_use true mengalahkan is_packaging_hero generik: produk sudah dipakai'
-        : 'is_product_in_use true: produk sudah dipakai model',
-    };
-  }
+  // 6) Flag vision. Hero generik tidak mengalahkan demo_pemakaian
+  // tanpa bukti kemasan utuh (bukti kuat sudah menang di langkah 3).
   if (unboxingReveal === true) {
     return {
       keadaan: 'dikeluarkan',
       keyakinan: 0.88,
       sumber: 'metadata',
       alasan: 'is_unboxing_reveal true: produk baru dikeluarkan dari kemasan',
+    };
+  }
+  if (kategoriDemo && !buktiKemasan.kuat) {
+    return {
+      keadaan: 'dipakai_model',
+      keyakinan: 0.85,
+      sumber: 'metadata',
+      alasan: packagingHero
+        ? `content_category "${kategori}" mengalahkan is_packaging_hero generik tanpa bukti kemasan utuh: produk didemo/dipakai`
+        : `content_category "${kategori}": produk sedang dipakai/didemo`,
     };
   }
   if (packagingHero === true) {
@@ -561,8 +824,8 @@ export function klasifikasiKeadaanProduk(
     };
   }
 
-  // 4) Kategori konten yang tegas.
-  if (/\b(demo pemakaian|try on|in use|pemakaian|wearing)\b/.test(kategori)) {
+  // 7) Kategori konten yang tegas.
+  if (kategoriDemo) {
     return {
       keadaan: 'dipakai_model',
       keyakinan: 0.85,
@@ -570,9 +833,32 @@ export function klasifikasiKeadaanProduk(
       alasan: `content_category "${kategori}": produk sedang dipakai/didemo`,
     };
   }
-  if (/\b(detail produk|detail bahan|macro|makro|tekstur)\b/.test(kategori)) {
-    // Detail hanya bila tidak ada tanda unboxing di teks.
-    if (!RE_BARU_DIBUKA_HEURISTIK.test(blob) && !RE_DIKELUARKAN_HEURISTIK.test(blob)) {
+  if (kategoriDetail) {
+    // Detail kemasan/plastik/box/merek terbaca adalah pengenalan,
+    // bukan detail bahan — footage detail sering memuat close-up
+    // kemasan utuh bermerek. Detail bahan murni tetap detail.
+    if (buktiKemasan.ada && !membukaKemasan && !mengeluarkanProduk) {
+      return {
+        keadaan: RE_AKSI_MENUNJUK_MEREK.test(blob)
+          ? 'merek_ditunjukkan'
+          : 'terbungkus',
+        keyakinan: 0.84,
+        sumber: 'heuristik',
+        alasan: `content_category "${kategori}" tetapi ${buktiKemasan.alasan}`,
+      };
+    }
+    if (
+      buktiKemasan.merekTerbaca &&
+      !/\b(jahitan|tekstur|serat|bahan|kain)\b/.test(blob)
+    ) {
+      return {
+        keadaan: 'merek_ditunjukkan',
+        keyakinan: 0.8,
+        sumber: 'heuristik',
+        alasan: `content_category "${kategori}" tetapi merek terbaca jelas di frame`,
+      };
+    }
+    if (!membukaKemasan && !mengeluarkanProduk) {
       return {
         keadaan: 'detail_bahan',
         keyakinan: 0.85,
@@ -601,16 +887,9 @@ export function klasifikasiKeadaanProduk(
     };
   }
 
-  // 5) Heuristik teks deskriptif (Indonesia/Inggris).
+  // 8) Heuristik teks deskriptif (Indonesia/Inggris). Sudah/mau
+  // dipakai dan kemasan utuh kuat sudah ditangani di langkah 1-3.
   if (blob) {
-    if (RE_DIPAKAI_HEURISTIK.test(blob)) {
-      return {
-        keadaan: 'dipakai_model',
-        keyakinan: 0.78,
-        sumber: 'heuristik',
-        alasan: 'teks visual menunjukkan model sudah memakai produk',
-      };
-    }
     if (RE_MEREK_DITUNJUK_HEURISTIK.test(blob)) {
       return {
         keadaan: 'merek_ditunjukkan',
@@ -649,12 +928,22 @@ export function klasifikasiKeadaanProduk(
         alasan: 'teks visual menunjukkan kemasan sedang/baru dibuka',
       };
     }
-    if (RE_TERBUNGKUS_HEURISTIK.test(blob)) {
+    if (buktiKemasan.ada || RE_TERBUNGKUS_HEURISTIK.test(blob)) {
       return {
-        keadaan: 'terbungkus',
-        keyakinan: 0.72,
+        keadaan: RE_AKSI_MENUNJUK_MEREK.test(blob)
+          ? 'merek_ditunjukkan'
+          : 'terbungkus',
+        keyakinan: 0.74,
         sumber: 'heuristik',
-        alasan: 'teks visual menunjukkan produk masih terbungkus/kemasan utuh',
+        alasan: `teks visual menunjukkan ${buktiKemasan.alasan}`,
+      };
+    }
+    if (mauDipakai) {
+      return {
+        keadaan: 'dipakai_model',
+        keyakinan: 0.74,
+        sumber: 'heuristik',
+        alasan: 'teks visual menunjukkan produk mau/siap dipakai, bukan unboxing',
       };
     }
     if (RE_DETAIL_HEURISTIK.test(blob)) {
@@ -1054,9 +1343,17 @@ export function nilaiPengenalanProduk(input: {
   merekDisebut?: string | null;
   panduanVisual?: string | null;
   teksKlausa?: string | null;
+  /** Gelombang 11: kategori/brief untuk kemasan khas kategori. */
+  kategoriProduk?: string | null;
+  brief?: string | null;
 }): NilaiPengenalanProduk {
   const meta = input?.meta ?? {};
-  const klasifikasi = klasifikasiKeadaanProduk(meta);
+  const klasifikasi = klasifikasiKeadaanProduk(meta, {
+    kategoriProduk: input?.kategoriProduk ?? null,
+    brief: input?.brief ?? null,
+    panduanVisual: input?.panduanVisual ?? null,
+    teksKlausa: input?.teksKlausa ?? null,
+  });
   const { keadaan, keyakinan } = klasifikasi;
   const rangkaianLengkap = isRangkaianUnboxingLengkap(meta);
   const merekDisebut =
@@ -1159,11 +1456,24 @@ const RE_PANDUAN_NEGASI_PAKAI =
  * model/detail/CTA/testimoni menghasilkan false; panduan unboxing/
  * kemasan/merek menghasilkan true. Tanpa panduan tegas, pillar/
  * anchor/maksud solusi dan posisi sesudah hook yang menentukan.
+ * Pengecualian Gelombang 11: subtype segmen reveal_curiosity adalah
+ * identitas struktur tahap 3 dan tidak diveto panduan — nama segmen
+ * ternormalisasi bisa kehilangan kata reveal ("Bagian 2"), panduan
+ * campuran detail/demo awal tidak membatalkan slot reveal-nya.
  */
 export function isSlotPengenalanProduk(
   input: InputSlotPengenalan | null | undefined
 ): boolean {
   if (!input || typeof input !== 'object') return false;
+
+  const subtypeSegmen = normalisasiTeks(
+    input.segmen_subtype ??
+      input.segment_subtype ??
+      input.subtype ??
+      input.struktur_asli?.subtype ??
+      ''
+  ).replace(/ /g, '_');
+  if (subtypeSegmen === 'reveal_curiosity') return true;
 
   const panduan = normalisasiTeks(
     input.visualDirection ??
@@ -1730,21 +2040,34 @@ export function tandaiPeranPengenalanSlot(
     const namaRevealKuat = teksGrup.some((t) =>
       /\b(product reveal|reveal produk|reveal curiosity|reveal|curiosity|unboxing|pengenalan produk|kenalin produk|spill merek)\b/.test(t.nama)
     );
-    if (afterBefore) {
+    // Gelombang 11: subtype reveal_curiosity adalah identitas
+    // struktur; panduan campuran (detail/demo awal) tidak memvetonya
+    // walau nama segmen ternormalisasi kehilangan kata reveal.
+    const subtypeRevealCuriosity = teksGrup.some(
+      (t) => t.subtype === 'reveal_curiosity'
+    );
+    if (afterBefore && !subtypeRevealCuriosity) {
       grup.reveal = false;
       grup.alasan = 'segmen before/after: hasil dipakai, bukan unboxing';
-    } else if (panduanLainEksplisit && !panduanAdaIntro && !namaRevealKuat) {
+    } else if (
+      panduanLainEksplisit &&
+      !panduanAdaIntro &&
+      !namaRevealKuat &&
+      !subtypeRevealCuriosity
+    ) {
       // Panduan tahap 4 eksplisit (model memakai/hasil/detail/CTA)
-      // dihormati walau subtype/pilar bernama solusi; hanya nama
-      // segmen reveal sendiri yang tidak diveto panduan campuran.
+      // dihormati walau subtype/pilar bernama solusi; nama segmen
+      // reveal dan subtype reveal_curiosity tidak diveto panduan.
       grup.reveal = false;
       grup.alasan = 'panduan tahap 4 eksplisit meminta visual lain';
     } else if (namaReveal || subtypeReveal) {
-      // Nama segmen reveal sendiri: panduan campuran tidak memveto.
+      // Nama/subtype reveal sendiri: panduan campuran tidak memveto.
       grup.reveal = true;
-      grup.alasan = namaReveal
-        ? 'nama segmen reveal/solusi/pengenalan'
-        : 'subtype segmen reveal/solusi/unboxing';
+      grup.alasan = subtypeRevealCuriosity
+        ? 'subtype segmen reveal_curiosity (tidak diveto panduan)'
+        : namaReveal
+          ? 'nama segmen reveal/solusi/pengenalan'
+          : 'subtype segmen reveal/solusi/unboxing';
     } else if (subtypeBukan) {
       grup.reveal = false;
       grup.alasan = 'subtype segmen bukan reveal';

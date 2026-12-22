@@ -155,6 +155,12 @@ export interface KlausaQcStoryboardInput {
   visualDirection?: string | null;
   visual_direction?: string | null;
   arahan_visual?: string | null;
+  /** Gelombang 11: subtype reveal_curiosity tidak diveto panduan. */
+  segmen_subtype?: string | null;
+  segment_subtype?: string | null;
+  subtype?: string | null;
+  segmen_nama?: string | null;
+  segment_name?: string | null;
   /** Metadata pengenalan produk slot terpilih (planner lokal/server). */
   slotPengenalan?: boolean | null;
   slot_pengenalan?: boolean | null;
@@ -495,6 +501,8 @@ function pengenalanDariKlausa(
         visualDirection:
           k.visualDirection ?? k.visual_direction ?? k.panduanVisual ??
           k.arahan_visual ?? k.brief,
+        segmen_subtype: k.segmen_subtype ?? k.segment_subtype ?? k.subtype,
+        segmen_nama: k.segmen_nama ?? k.segment_name,
       }));
   if (!adalahSlotPengenalan) return null;
 
