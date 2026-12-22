@@ -4,6 +4,25 @@
  * mood/SFX guidance, and pre-flight readiness aligned across Server, Local/Android, and UI.
  */
 
+import { sinyalRevealKuatDariTeks } from "./clipcutProductIntro.ts";
+
+/**
+ * Gelombang 12: panduan tahap 4 produk sebagai solusi / hangtag /
+ * kemasan plastik dipegang adalah pengenalan produk, bukan detail.
+ */
+const RE_PANDUAN_PENGENALAN_BLUEPRINT =
+  /\bproduk\s+sebagai\s+solusi\b|\b(hangtag|hang\s+tag)\b[^.!?]{0,60}\b(kemasan|plastik|plastic|packaging|dipegang|memegang|terbaca|merek|utuh|terbungkus)\b|\b(kemasan|plastik|plastic|packaging)\b[^.!?]{0,60}\b(hangtag|hang\s+tag)\b|\bkemasan\s+plastik\b[^.!?]{0,60}\b(dipegang|memegang|tangan|utuh|terbaca|merek|bening|transparan)\b|\b(dipegang|memegang|tangan\s+memegang)\b[^.!?]{0,60}\b(kemasan\s+plastik|kemasan\s+utuh|plastik\s+bening|plastik\s+transparan|clear\s+plastic|hangtag)\b|\bclear\s+plastic\s+packaging\b/;
+
+function dialogRevealKuat(spokenDialogue?: string | null): boolean {
+  return sinyalRevealKuatDariTeks(spokenDialogue).kuat;
+}
+
+function panduanPengenalanKuat(visualDirection?: string | null): boolean {
+  return RE_PANDUAN_PENGENALAN_BLUEPRINT.test(
+    String(visualDirection || "").toLowerCase()
+  );
+}
+
 export type BlueprintSegmentPillar =
   | "hook"
   | "solusi_produk"
@@ -61,9 +80,26 @@ export function deriveSegmentSubtype(params: {
   spokenDialogue?: string | null;
 }): BlueprintSegmentSubtype {
   const name = String(params.segmentName || "").toLowerCase();
+  const fromName = subtypeFromText(name);
+  // Gelombang 12: kalimat reveal bermerek di dialog ("spill celana
+  // formal dari riliza") dan panduan produk sebagai solusi/hangtag/
+  // kemasan plastik dipegang mengalahkan nama segmen lain
+  // (detail/demo/benefit/...) — dulu kalimat reveal diratakan jadi
+  // detail. Nama hook/before/after/cta/penutup eksplisit tetap
+  // dihormati di level segmen; slot reveal di dalamnya ditandai
+  // tandaiPeranPengenalanSlot dari teks VO per klausa.
+  const namaTerjaga = ["hook", "before", "after", "cta", "penutup"].includes(
+    fromName
+  );
+  if (
+    !namaTerjaga &&
+    (dialogRevealKuat(params.spokenDialogue) ||
+      panduanPengenalanKuat(params.visualDirection))
+  ) {
+    return "reveal_curiosity";
+  }
   // Nama segmen adalah sumber utama; panduan visual/dialog hanya cadangan
   // bila nama generik ("Segmen 3") tidak memberi sinyal apa pun.
-  const fromName = subtypeFromText(name);
   if (fromName !== "lainnya") return fromName;
   if (name.trim() && !/^(segmen|segment|bagian|part)\s*\d*$/.test(name.trim())) return "lainnya";
   const fallback = `${String(params.visualDirection || "").toLowerCase()} ${String(
@@ -77,6 +113,14 @@ function subtypeFromText(text: string): BlueprintSegmentSubtype {
   if (/\b(before|sebelum|kondisi awal|awal mula)\b/.test(t)) return "before";
   if (/\b(after|sesudah|transformasi|hasil akhir|hasilnya)\b/.test(t)) return "after";
   if (/\b(product reveal|reveal produk|reveal curiosity|reveal|curiosity)\b/.test(t)) return "reveal_curiosity";
+  // Gelombang 12: frasa reveal narasi/panduan sebelum detail/demo.
+  if (
+    /\b(akhirnya (nemu|ketemu|dapat)|untungnya|spill|kenalin|produk ini|solusinya)\b[^.!?]{0,80}\bdari\b/.test(t) ||
+    /\bproduk sebagai solusi\b/.test(t) ||
+    RE_PANDUAN_PENGENALAN_BLUEPRINT.test(t)
+  ) {
+    return "reveal_curiosity";
+  }
   if (/\b(unbox|unboxing|buka kemasan|pembukaan paket)\b/.test(t)) return "unboxing";
   if (/\b(hook|pembuka|teaser|stop scroll|scroll stopper)\b/.test(t)) return "hook";
   if (/\b(problem|masalah|pain|keluhan|kendala)\b/.test(t)) return "problem";
@@ -215,9 +259,25 @@ export function inferStructuredSegmentSpec(params: {
   const textLow = String(params.spokenDialogue || "").toLowerCase();
   const noteLow = String(params.audioNote || "").toLowerCase();
   const combined = `${nameLow} ${visLow} ${textLow}`;
+  // Gelombang 12: dialog reveal bermerek / panduan pengenalan kuat
+  // memaksa pilar solusi_produk walau nama segmen detail/demo dan
+  // walau posisinya bukan segmen kedua; nama hook/after/before/cta/
+  // penutup eksplisit dan ajakan checkout di segmen akhir terjaga.
+  const revealKuat =
+    dialogRevealKuat(params.spokenDialogue) ||
+    panduanPengenalanKuat(params.visualDirection);
+  const namaTerjaga =
+    /\b(hook|pembuka|teaser|stop\s*scroll|after|before|cta|call\s*to\s*action|closing|penutup)\b/.test(
+      nameLow
+    );
+  const ajakanAkhir =
+    idx === total - 1 &&
+    /\b(keranjang|checkout|klik\s+tautan|beli\s+sekarang)\b/.test(textLow);
 
   let pillar: BlueprintSegmentPillar = "penjelasan_produk";
-  if (
+  if (revealKuat && !namaTerjaga && !ajakanAkhir) {
+    pillar = "solusi_produk";
+  } else if (
     idx === 0 ||
     /\b(hook|pembuka|teaser|stop\s*scroll|panduan\s*1)\b/.test(nameLow)
   ) {
@@ -241,7 +301,7 @@ export function inferStructuredSegmentSpec(params: {
     (/\b(solusi|solution|produk\s+sebagai\s+solusi|perkenalan|reveal|curiosity|unboxing|kemasan|panduan\s*2)\b/.test(
       nameLow
     ) ||
-    /\b(terbungkus|tersegel|mau\s+dibuka|buka\s+kemasan|unboxing|label|identitas\s+merek|merek\s+jelas|kotak|box)\b/.test(
+    /\b(terbungkus|tersegel|mau\s+dibuka|buka\s+kemasan|unboxing|label|hangtag|kemasan\s+plastik|produk\s+sebagai\s+solusi|identitas\s+merek|merek\s+jelas|kotak|box)\b/.test(
       `${visLow} ${textLow}`
     ))
   ) {
@@ -251,7 +311,11 @@ export function inferStructuredSegmentSpec(params: {
   }
 
   let required_shot_type: BlueprintShotType = "medium";
-  if (
+  if (revealKuat && pillar === "solusi_produk") {
+    // Kemasan utuh bermerek dipegang: medium agar merek besar +
+    // hangtag + produk terbaca, bukan close-up detail bahan.
+    required_shot_type = "medium";
+  } else if (
     pillar === "penjelasan_produk" ||
     /\b(close[\s-]?up|macro|makro|jarak\s+dekat|detail|tekstur|jahitan|pori|label|bahan|serat|kancing|resleting)\b/.test(
       `${visLow} ${nameLow}`
@@ -283,14 +347,14 @@ export function inferStructuredSegmentSpec(params: {
   const isRevealCuriosity = subtypeSegmen === "reveal_curiosity";
   let required_unboxing_stage: BlueprintUnboxingStage = "none";
   if (pillar === "solusi_produk") {
-    if (isRevealCuriosity) {
-      // Slot pertama reveal menargetkan rangkaian lengkap: kemasan
-      // utuh -> unboxing -> merek pada bungkus terbaca.
+    if (/\b(rangkaian lengkap|full unboxing|kemasan utuh dibuka sampai|dibuka sampai merek|sampai merek terbaca)\b/.test(combined)) {
       required_unboxing_stage = "full_unboxing_sequence";
-    } else if (/\b(tersegel|masih\s+terbungkus|segel|sealed|belum\s+dibuka)\b/.test(combined)) {
+    } else if (/\b(tersegel|masih\s+terbungkus|terbungkus rapi|kemasan utuh|segel|sealed|belum\s+dibuka)\b/.test(combined)) {
       required_unboxing_stage = "sealed_package";
     } else if (/\b(buka\s+kemasan|membuka|robek|sobek|mau\s+dibuka|unboxing|unbox)\b/.test(combined)) {
       required_unboxing_stage = "opening_process";
+    } else if (isRevealCuriosity) {
+      required_unboxing_stage = "full_unboxing_sequence";
     } else {
       required_unboxing_stage = "product_reveal";
     }

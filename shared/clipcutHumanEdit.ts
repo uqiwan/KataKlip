@@ -254,11 +254,26 @@ const POLA_MAKSUD: Record<MaksudKlausa, PolaMaksud[]> = {
     pola('sering (?:rusak|lecek|kusut|gatal|panas)', 1.8, 'sering … (keluhan berulang)'),
   ],
   solusi: [
+    // Gelombang 12: kalimat reveal bermerek arufi adalah maksud
+    // solusi (produk sebagai solusi diperkenalkan), bukan sekadar
+    // menunjukkan/detail: "akhirnya nemu solusi dari Riliza",
+    // "untungnya ada produk ini dari Riliza", "nah ini solusinya
+    // celana jumbo dari Riliza", "spill celana formal dari Riliza",
+    // "kenalin celana formal dari Riliza".
+    pola('akhirnya (?:nemu|ketemu|dapat|dapet|menemukan) [^.]{0,60} dari', 3.4, 'akhirnya nemu … dari merek'),
+    pola('untungnya (?:ada )?[^.]{0,60} dari|untung ada [^.]{0,60} dari', 3.4, 'untungnya ada … dari merek'),
+    pola('spill [^.]{0,80} dari', 3.4, 'spill … dari merek'),
+    pola('kenalin [^.]{0,80} dari|kenalkan [^.]{0,80} dari|perkenalkan [^.]{0,80} dari', 3.4, 'kenalin … dari merek'),
+    pola('produk ini dari|produknya dari', 3.2, 'produk ini dari merek'),
+    pola('solusi(?:nya)? [^.]{0,80} dari', 3.2, 'solusinya … dari merek'),
+    pola('produk sebagai solusi', 3.0, 'produk sebagai solusi'),
+    pola('kemasan plastik [^.]{0,60} (?:dipegang|hangtag|utuh|terbaca)|hangtag [^.]{0,60} (?:kemasan|plastik|dipegang|terbaca)', 2.8, 'kemasan plastik/hangtag dipegang'),
+    pola('untungnya|untung ada', 2.6, 'untungnya'),
     pola('solusinya|ini solusinya', 2.6, 'solusinya'),
     pola('jawabannya', 2.4, 'jawabannya'),
     pola('langsung beres|langsung rapi|langsung lega', 2.0, 'langsung beres'),
     pola('tinggal pakai|tinggal oles|tinggal klik', 1.8, 'tinggal pakai'),
-    pola('akhirnya (?:nemu|ketemu|dapat)', 1.8, 'akhirnya nemu'),
+    pola('akhirnya (?:nemu|ketemu|dapat)', 2.2, 'akhirnya nemu'),
     pola('tidak perlu|nggak perlu|gak perlu', 1.6, 'tidak perlu …'),
     pola('praktis', 1.4, 'praktis'),
     pola('beres|lega', 1.2, 'beres/lega'),
@@ -367,7 +382,7 @@ function bonusPilar(acc: AkumulasiSinyal, input: InputKlasifikasiMaksud): void {
   const peta: Array<[RegExp, MaksudKlausa, string]> = [
     [/\bcta\b|penutup|closing/, 'mengajak', 'pilar penutup/CTA'],
     [/detail|macro|close/, 'membuktikan', 'pilar detail'],
-    [/solusi/, 'solusi', 'pilar solusi'],
+    [/solusi|reveal|curiosity|unboxing/, 'solusi', 'pilar solusi/reveal'],
     [/hook|pembuka|opening/, 'menunjukkan', 'pilar hook'],
     [/masalah|pain|problem/, 'masalah', 'pilar masalah'],
     [/demo|pemakaian|in[_ ]?use|try/, 'merasakan', 'kelas demo/pemakaian'],

@@ -297,7 +297,7 @@ const candBeam = (unitId: number, score: number, extra: any = {}) => ({
   ...extra,
 });
 
-test('G11 tier beam: full-bermerek > full > terbungkus bermerek > lolos lain', () => {
+test('G11/G12 tier beam: full/terbungkus bermerek tertinggi > full tanpa merek > lolos lain', () => {
   assert.equal(
     tierRevealUtamaKandidat(
       { rangkaianLengkap: true, merekStatus: 'cocok' },
@@ -322,14 +322,14 @@ test('G11 tier beam: full-bermerek > full > terbungkus bermerek > lolos lain', (
       },
       'Riliza'
     ),
-    1
+    3
   );
   assert.equal(
     tierRevealUtamaKandidat(
       { keadaanProduk: 'dikeluarkan', merekStatus: 'cocok' },
       'Riliza'
     ),
-    0
+    1
   );
   assert.equal(
     tierRevealUtamaKandidat(
@@ -384,10 +384,10 @@ test('G11 beam sealed bermerek menang demo dikeluarkan walau skor demo jauh lebi
   });
   assert.equal(beam.chosenPerSlot[0].candidate.unitId, 1);
   assert.deepEqual(beam.pengenalanPeranPerSlot, ['pengenalan_utama']);
-  // Sealed bermerek bukan full sequence: fallback QC tetap terflag.
-  assert.deepEqual(beam.revealUtamaFallbackSlots, [0]);
+  // G12: sealed bermerek adalah reveal penuh, tanpa fallback QC.
+  assert.deepEqual(beam.revealUtamaFallbackSlots, []);
 
-  // Full sequence tetap di atas sealed bermerek.
+  // G12: sealed bermerek setara full bermerek (tier 3), sealed menang skor.
   const full = candBeam(3, 0.5, {
     keadaanProduk: 'baru_dibuka',
     pengenalanLolos: true,
@@ -402,7 +402,7 @@ test('G11 beam sealed bermerek menang demo dikeluarkan walau skor demo jauh lebi
     scoredMatrix: [[sealed, full]],
     videoCount: 1,
   });
-  assert.equal(beamFull.chosenPerSlot[0].candidate.unitId, 3);
+  assert.equal(beamFull.chosenPerSlot[0].candidate.unitId, 1);
   assert.deepEqual(beamFull.revealUtamaFallbackSlots, []);
 });
 
