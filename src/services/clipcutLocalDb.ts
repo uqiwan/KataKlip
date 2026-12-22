@@ -181,7 +181,7 @@ export interface LocalRencanaRecord {
  * di bawah membuat generate ulang proyek yang sama membangun ulang
  * bila footage/skrip/SRT/blueprint/versi vision berubah.
  */
-export const LOCAL_PLANNER_VERSION = 13;
+export const LOCAL_PLANNER_VERSION = 14; // Gelombang 14 saklar mesin perencana
 export const LOCAL_VISION_FIELD_VERSION = 3;
 
 export interface StempelVersiRencanaLokal {
@@ -204,6 +204,8 @@ export function hashInputRencanaLokal(input: {
   blueprint?: Record<string, any> | null;
   namaProduk?: string | null;
   versiVisionBersama?: number | null;
+  /** Saklar mesin perencana: ganti saklar = hash beda = susun ulang. */
+  mesinPerencana?: 'lama' | 'baru' | null;
 }): string {
   const footage = (input.footage || [])
     .map((e) =>
@@ -237,6 +239,7 @@ export function hashInputRencanaLokal(input: {
     `visionLokal:${LOCAL_VISION_FIELD_VERSION}`,
     `visionBersama:${input.versiVisionBersama ?? ''}`,
     `produk:${input.namaProduk || ''}`,
+    `mesin:${input.mesinPerencana === 'baru' ? 'baru' : 'lama'}`,
     `footage:${footage}`,
     `skrip:${input.scriptText || ''}`,
     `srt:${input.srtText || ''}`,
@@ -247,7 +250,7 @@ export function hashInputRencanaLokal(input: {
     h ^= bahan.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
-  return `g13-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
+  return `g14-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
 }
 
 /** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */

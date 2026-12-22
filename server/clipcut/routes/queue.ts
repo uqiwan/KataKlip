@@ -18,12 +18,14 @@ import type { QueueMode } from "../types.ts";
 import { asyncHandler, kirimJson, parseWithSchema } from "../utils/http.ts";
 
 const qualityOverrideSchema = z.enum(["cepat_720p", "standar_1080p", "tinggi_1080p"]).optional();
+const mesinPerencanaSchema = z.enum(["lama", "baru"]).optional();
 
 const enqueueSchema = z.object({
   mode: z.enum(["full_auto", "auto_draft", "render_only", "reroll_auto"]).optional(),
   auto_start: z.boolean().optional(),
   prioritize: z.boolean().optional(),
   quality_override: qualityOverrideSchema,
+  mesin_perencana: mesinPerencanaSchema,
   campaign_id: z.string().optional(),
   video_ids: z.array(z.string()).nullable().optional(),
   allow_preflight_override: z.boolean().optional(),
@@ -37,6 +39,7 @@ const enqueueSchema = z.object({
         video_title: z.string().optional(),
         mode: z.enum(["full_auto", "auto_draft", "render_only", "reroll_auto"]).optional(),
         quality_override: qualityOverrideSchema,
+        mesin_perencana: mesinPerencanaSchema,
       })
     )
     .optional(),
@@ -100,7 +103,8 @@ export function createQueueRouter(): Router {
             autoStart,
             prioritize,
             body.quality_override ?? null,
-            Boolean(body.allow_preflight_override)
+            Boolean(body.allow_preflight_override),
+            body.mesin_perencana ?? null
           );
           kirimJson(res, 202, r);
         } catch (err: any) {
@@ -119,6 +123,7 @@ export function createQueueRouter(): Router {
           video_title: x.video_title,
           mode: x.mode || mode,
           quality_override: x.quality_override ?? body.quality_override ?? null,
+          mesin_perencana: x.mesin_perencana ?? body.mesin_perencana ?? null,
         })),
         autoStart,
         prioritize

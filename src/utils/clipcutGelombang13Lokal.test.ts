@@ -321,8 +321,8 @@ function slotDengan(rencana: any, pola: RegExp): any {
   return rencana.slot.find((s: any) => pola.test(String(s.teks_asli || '')));
 }
 
-test('G13 versi: planner 13, vision field 3, vision bersama 9, hash g13', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 13);
+test('G13/G14 versi: planner 14, vision field 3, vision bersama 9, hash g14', () => {
+  assert.equal(LOCAL_PLANNER_VERSION, 14);
   assert.equal(LOCAL_VISION_FIELD_VERSION, 3);
   assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 9);
   const hash = hashInputRencanaLokal({
@@ -332,7 +332,7 @@ test('G13 versi: planner 13, vision field 3, vision bersama 9, hash g13', () => 
     namaProduk: 'Celana Riliza',
     versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
   });
-  assert.match(hash, /^g13-/);
+  assert.match(hash, /^g14-/);
 });
 
 test('G13 label_bukti_visual: normalisasi + petakan vision, kosong dibuang', () => {

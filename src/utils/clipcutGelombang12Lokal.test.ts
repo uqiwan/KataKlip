@@ -511,7 +511,7 @@ test('G12 pass akhir: nametag demo di-upgrade ke sealed detail', () => {
 });
 
 test('G12 cache: versi lama dan hash input berubah wajib rebuild', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 13); // Gelombang 13
+  assert.equal(LOCAL_PLANNER_VERSION, 14); // Gelombang 14 saklar mesin
   assert.ok(LOCAL_VISION_FIELD_VERSION >= 3);
   const hashA = hashInputRencanaLokal({
     footage: [{ id: 'e_detail', sha256: 'a', bucket: 'detail', vision_local_version: 2 }],

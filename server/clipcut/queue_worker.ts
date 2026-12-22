@@ -220,6 +220,7 @@ export function enqueueQueueJobs(
     video_title?: string;
     mode?: QueueMode;
     quality_override?: RenderQualityPreset | null;
+    mesin_perencana?: "lama" | "baru" | null;
   }>,
   autoStart = true,
   prioritize = false
@@ -245,6 +246,9 @@ export function enqueueQueueJobs(
       }
       if (item.quality_override && alreadyActive.status === "queued") {
         alreadyActive.quality_override = item.quality_override;
+      }
+      if (item.mesin_perencana && alreadyActive.status === "queued") {
+        alreadyActive.mesin_perencana = item.mesin_perencana;
       }
       skippedDuplicates.push(key);
       continue;
@@ -304,6 +308,7 @@ export function enqueueQueueJobs(
       finished_at: null,
       duration_sec: null,
       ...(item.quality_override ? { quality_override: item.quality_override } : {}),
+      ...(item.mesin_perencana ? { mesin_perencana: item.mesin_perencana } : {}),
       ...campProjectMeta,
       ...(scriptCodeMatch?.[1] ? { script_code: scriptCodeMatch[1].toUpperCase() } : {}),
     };
@@ -333,7 +338,8 @@ export function enqueueCampaignVideos(
   autoStart = true,
   prioritize = false,
   qualityOverride?: RenderQualityPreset | null,
-  allowPreflightOverride = false
+  allowPreflightOverride = false,
+  mesinPerencana?: "lama" | "baru" | null
 ): { added: QueueJob[]; skipped_duplicates: string[]; state: QueueState } {
   const campCfg = loadCampaignConfig(campaignId, wsRootGlobal);
   const allVideos = listCampaignVideos(campaignId, wsRootGlobal, outDirGlobal);
@@ -455,6 +461,7 @@ export function enqueueCampaignVideos(
       video_title: v.title,
       mode,
       quality_override: qualityOverride ?? null,
+      mesin_perencana: mesinPerencana ?? null,
     })),
     autoStart,
     prioritize
@@ -689,6 +696,9 @@ async function processQueueJob(
     );
     const outTarget = resolveVideoOutputPath(nextJob.proyek_key, wsRootGlobal, outDirGlobal);
     const cliOv: Record<string, any> = {
+      ...(nextJob.mesin_perencana
+        ? { mesin_perencana: nextJob.mesin_perencana }
+        : {}),
       workspace_proyek: wsRootGlobal,
       folder_output: outDirGlobal,
       render_quality_preset: effectiveQuality,
@@ -786,7 +796,10 @@ async function processQueueJob(
             Array.isArray(candidate.slot) &&
             candidate.slot.length > 0 &&
             candidate.slot.every((sl) => Boolean(sl.video_path && fs.existsSync(sl.video_path)));
-          const keputusan = keputusanRenderOnly(candidate);
+          const keputusan = keputusanRenderOnly(
+            candidate,
+            nextJob.mesin_perencana ?? null
+          );
           if (audioExists && allClipsExist && keputusan.aksi === "render_only") {
             loadedRencana = candidate;
           } else if (audioExists && allClipsExist) {

@@ -526,6 +526,7 @@ export interface QueueJob {
   proyek_key: string;
   mode: QueueMode;
   quality_override?: RenderQualityPreset | null;
+  mesin_perencana?: 'lama' | 'baru';
   status: QueueJobStatus;
   step: string;
   progress_pct: number;
@@ -740,6 +741,18 @@ export interface SlotRencana {
   kata_kunci_saran_shot?: string | null;
   /** Label bukti visual adegan terpilih (vision/heuristik metadata). */
   label_bukti_visual?: string[];
+  /** Gelombang 14: jendela mesin baru terkunci, tidak diperpanjang. */
+  jendela_terkunci?: boolean;
+  mesin_perencana?: 'lama' | 'baru';
+  perencana_baru?: {
+    peran: string;
+    adegan_id: string | null;
+    footage_id: string | null;
+    sumber: string | null;
+    puncak_di_timeline: number | null;
+    kata_kunci: unknown[];
+    flag: string[];
+  };
 }
 
 export interface OverlayInfo {

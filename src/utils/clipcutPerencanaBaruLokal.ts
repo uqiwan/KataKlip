@@ -1,0 +1,382 @@
+/**
+ * Adapter lokal perencana generasi baru (Gelombang 14).
+ *
+ * Satu otak yang sama dengan server: unit visual lokal
+ * (visual_events per entry, atau entry utuh bila belum ada event)
+ * diterjemahkan ke inventaris prototipe bersama, klausa dari slot
+ * templat segmentasi lokal, keputusan sekali oleh rencanakanBaru,
+ * lalu slot rencana lokal dibangun dari keluarannya. Tidak ada
+ * mutasi pasca-pemilihan: flag/status bukti diteruskan apa adanya.
+ */
+
+import {
+  rencanakanBaru,
+  type AdeganInventaris,
+  type HasilPerencanaBaru,
+  type PenandaTerlarang,
+  type SumberFootageBaru,
+} from '../../shared/clipcutPerencanaBaru';
+import {
+  bangunInventarisBaru,
+  bangunKlausaBaru,
+  normalisasiSkorKualitas,
+  normalisasiSkorMenarik,
+  type UnitMentahInventaris,
+} from '../../shared/clipcutPerencanaBaruAdapter';
+import type { LabelBuktiAdegan } from '../../shared/clipcutKataKunci';
+import type {
+  LocalLedgerRecord,
+  LocalVisualEvent,
+} from '../services/clipcutLocalDb';
+import type { SlotRencana } from '../types/clipcut';
+
+export interface VideoSumberLokalBaru {
+  id: number;
+  file: string;
+  path: string;
+  durasi: number;
+  role: string;
+}
+
+export interface HasilAdapterPerencanaBaruLokal {
+  slots: SlotRencana[];
+  hasil: HasilPerencanaBaru;
+  inventaris: AdeganInventaris[];
+  ringkasanMesinBaru: Record<string, any>;
+}
+
+type LabelBuktiUnitLokalFn = (params: {
+  entry?: LocalLedgerRecord | null;
+  ev?: LocalVisualEvent | null;
+  merek?: string | null;
+  kategori?: string | null;
+}) => LabelBuktiAdegan[];
+
+type MetaKeadaanLokalFn = (
+  entry: LocalLedgerRecord | undefined | null,
+  ev: LocalVisualEvent | undefined | null
+) => Record<string, any>;
+
+function penandaTerlarangLokal(
+  entry: LocalLedgerRecord,
+  ev: LocalVisualEvent | null
+): PenandaTerlarang[] {
+  const terlarang = new Set<PenandaTerlarang>();
+  const alasan = [
+    ev?.unusable_reason || '',
+    entry.unusable_reason || '',
+    ev?.empty_moment_type || entry.empty_moment_type || '',
+    ev?.activity_phase || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (entry.usable === false || ev?.usable === false) {
+    terlarang.add(/blur|buram|black|hitam/.test(alasan) ? 'buram' : 'kosong');
+  }
+  if (ev?.is_blurry || ev?.is_black) terlarang.add('buram');
+  const kosongTipe = ev?.empty_moment_type || entry.empty_moment_type;
+  if (kosongTipe && kosongTipe !== 'none') {
+    terlarang.add(kosongTipe === 'blur_black_blocked' ? 'buram' : 'kosong');
+  }
+  if ((ev?.has_product_visible ?? entry.has_product_visible) === false) {
+    terlarang.add('kosong');
+  }
+  if ((ev?.has_meaningful_activity ?? entry.has_meaningful_activity) === false) {
+    terlarang.add('kosong');
+  }
+  if (ev?.activity_phase === 'exit_winddown' && ev?.has_meaningful_activity === false) {
+    terlarang.add('ekor');
+  }
+  return [...terlarang];
+}
+
+export function bangunSlotMesinBaruLokal(params: {
+  slotTemplat: SlotRencana[];
+  sourceEntries: LocalLedgerRecord[];
+  videoSumber: VideoSumberLokalBaru[];
+  durAudio: number;
+  merek?: string | null;
+  kategori?: string | null;
+  labelBuktiUnit: LabelBuktiUnitLokalFn;
+  metaKeadaan: MetaKeadaanLokalFn;
+}): HasilAdapterPerencanaBaruLokal {
+  const { slotTemplat, sourceEntries, videoSumber, merek, kategori } = params;
+  const entryByVideoId = new Map<number, LocalLedgerRecord>();
+  videoSumber.forEach((v, idx) => {
+    if (sourceEntries[idx]) entryByVideoId.set(v.id, sourceEntries[idx]);
+  });
+
+  // Inventaris: satu unit per visual_event; entry tanpa event jadi
+  // satu unit utuh dari metadata klipnya.
+  const unitMentah: UnitMentahInventaris[] = [];
+  const asalUnit = new Map<
+    string,
+    { entry: LocalLedgerRecord; ev: LocalVisualEvent | null; videoId: number }
+  >();
+  videoSumber.forEach((src, idx) => {
+    const entry = sourceEntries[idx];
+    if (!entry) return;
+    const dur = Math.max(0.5, Number(src.durasi || entry.durasi || 6));
+    const sumber: SumberFootageBaru =
+      videoSumber.length <= 1
+        ? 'tunggal'
+        : src.role === 'demo' || src.role === 'detail'
+          ? src.role
+          : 'tunggal';
+    const events =
+      Array.isArray(entry.visual_events) && entry.visual_events.length
+        ? entry.visual_events
+        : [null];
+    events.forEach((ev, evIdx) => {
+      const mulai = ev ? Math.max(0, Number(ev.start_frac || 0) * dur) : 0;
+      const selesai = ev
+        ? Math.min(dur, Math.max(mulai + 0.3, Number(ev.end_frac || 1) * dur))
+        : dur;
+      const meta = params.metaKeadaan(entry, ev);
+      const id = `v${src.id}e${evIdx}`;
+      asalUnit.set(id, { entry, ev, videoId: src.id });
+      unitMentah.push({
+        id,
+        footageId: `v${src.id}`,
+        sumber,
+        mulai,
+        selesai,
+        puncak:
+          ev?.apex_start_frac != null && ev?.apex_end_frac != null
+            ? ((Number(ev.apex_start_frac) + Number(ev.apex_end_frac)) / 2) * dur
+            : null,
+        labelBukti: params.labelBuktiUnit({ entry, ev, merek, kategori }),
+        keadaanProduk: meta.keadaan_produk || null,
+        merekTerbaca:
+          ev?.merek_terbaca ||
+          (Array.isArray(meta.visible_text_ocr) && meta.visible_text_ocr.length
+            ? String(meta.visible_text_ocr[0])
+            : null),
+        unboxingStage: meta.unboxing_stage || null,
+        isProductInUse: meta.is_product_in_use ?? null,
+        isPackagingHero: meta.is_packaging_hero ?? null,
+        hasColorVariants: meta.has_color_variants ?? null,
+        humanPresence: meta.human_presence || ev?.human_presence || null,
+        terlarang: penandaTerlarangLokal(entry, ev),
+        skorMenarik: normalisasiSkorMenarik(
+          ev?.scroll_stop_score ?? entry.scroll_stop_score ?? null,
+          ev?.is_scroll_stopper ?? entry.is_scroll_stopper ?? null
+        ),
+        skorKualitas: normalisasiSkorKualitas(
+          ev?.quality_score != null
+            ? Number(ev.quality_score) <= 1
+              ? Number(ev.quality_score) * 100
+              : Number(ev.quality_score)
+            : entry.quality_score != null
+              ? Number(entry.quality_score) <= 1
+                ? Number(entry.quality_score) * 100
+                : Number(entry.quality_score)
+              : ev?.sharpness_score != null
+                ? Number(ev.sharpness_score) * 100
+                : null
+        ),
+        deskripsi: ev?.event_label || entry.visual_summary || undefined,
+        teksBukti: [
+          ev?.event_label || '',
+          ev ? '' : entry.visual_summary || '',
+          ev?.content_category || entry.content_category || '',
+          ...(ev?.visible_actions || entry.visible_actions || []),
+          ...(ev?.visible_objects || entry.visible_objects || []),
+          ...(ev?.visible_parts || entry.visible_parts || []),
+          ...(ev?.visual_tags || entry.visual_tags || []),
+        ].join(' '),
+      });
+    });
+  });
+
+  const inventaris = bangunInventarisBaru(unitMentah);
+  const klausaTerpetakan = bangunKlausaBaru(
+    slotTemplat.map((s) => ({
+      teks: String(s.teks_asli || ''),
+      mulai: Number(s.mulai || 0),
+      akhir: Number(s.akhir || 0),
+      kata: Array.isArray(s.kata) ? s.kata : null,
+      segmen: s.segmen_nama || s.struktur_asli?.nama_segmen || null,
+      peran: s.peran_alur || null,
+      panduanVisual: s.arahan_visual || null,
+    })),
+    params.durAudio
+  );
+  const hasil = rencanakanBaru({
+    klausa: klausaTerpetakan.map((k) => k.klausa),
+    inventaris,
+    kategori,
+    merek,
+  });
+
+  const adeganById = new Map(inventaris.map((a) => [a.id, a]));
+  const klausaById = new Map(klausaTerpetakan.map((k) => [k.klausa.id, k]));
+  const slowmoCap = 1.35;
+
+  const slots: SlotRencana[] = hasil.slot.map((slot, i) => {
+    const terpetakan = klausaById.get(slot.klausaId);
+    const induk = slotTemplat[terpetakan?.indeksSlotInduk[0] ?? i] || slotTemplat[0];
+    const kataInduk = (terpetakan?.indeksSlotInduk || []).flatMap(
+      (idx) => slotTemplat[idx]?.kata || []
+    );
+    const kataTeriris = kataInduk.filter((k) => {
+      const tengah = (Number(k.mulai || 0) + Number(k.akhir || 0)) / 2;
+      return tengah >= slot.mulai - 0.01 && tengah < slot.selesai + 0.01;
+    });
+    const adegan = slot.adeganId ? adeganById.get(slot.adeganId) : null;
+    const asal = adegan ? asalUnit.get(adegan.id) : undefined;
+    const fallbackEksplisit = !adegan || !asal;
+    const srcFallback = videoSumber[0];
+    const src = asal
+      ? videoSumber.find((v) => v.id === asal.videoId) || srcFallback
+      : srcFallback;
+    const entry = asal?.entry || entryByVideoId.get(src?.id) || sourceEntries[0];
+    const ev = asal?.ev || null;
+    const durasiSlot = Math.max(0.25, slot.selesai - slot.mulai);
+    const sumberMulai = fallbackEksplisit
+      ? 0
+      : Number((slot.jendelaMulai ?? adegan!.mulai).toFixed(6));
+    const sumberDurasi = fallbackEksplisit
+      ? Math.min(durasiSlot, Math.max(0.25, Number(src?.durasi || durasiSlot)))
+      : Math.max(
+          0.25,
+          Number(((slot.jendelaSelesai ?? sumberMulai + durasiSlot) - sumberMulai).toFixed(6))
+        );
+    const faktor = Number(
+      Math.min(slowmoCap, Math.max(1.0, durasiSlot / sumberDurasi)).toFixed(6)
+    );
+    const keras = slot.kataKunci.filter((k) => k.kekuatan === 'keras');
+    const utama = keras[0] || slot.kataKunci[0] || null;
+    const gapKeras =
+      slot.peran !== 'hook' && keras.some((k) => k.status !== 'terbukti');
+    const teks = kataTeriris.length
+      ? kataTeriris.map((k) => k.kata).join(' ')
+      : induk?.teks_asli || '';
+
+    return {
+      ...induk,
+      indeks: i,
+      mulai: Number(slot.mulai.toFixed(6)),
+      akhir: Number(slot.selesai.toFixed(6)),
+      durasi: Number(durasiSlot.toFixed(6)),
+      teks_asli: teks,
+      kata: kataTeriris,
+      video_id: src?.id ?? induk?.video_id ?? 1,
+      video_file: src?.file || induk?.video_file || '',
+      video_path: src?.path || induk?.video_path || '',
+      sumber_mulai: sumberMulai,
+      sumber_durasi: sumberDurasi,
+      faktor_slowmo: faktor,
+      boomerang: sumberDurasi * faktor < durasiSlot - 0.05 ? true : undefined,
+      kategori_media: src?.role || induk?.kategori_media,
+      jenis_bidikan: ev?.shot_type || entry?.shot_type || induk?.jenis_bidikan || null,
+      event_label: ev?.event_label || entry?.visual_summary || undefined,
+      unit: adegan?.id ?? null,
+      event_mulai: adegan ? adegan.mulai : null,
+      event_akhir: adegan ? adegan.selesai : null,
+      visual_hold_group_id: null,
+      hold_with_prev: false,
+      alasan: `Mesin baru (${slot.peran}): ${adegan?.deskripsi || ev?.event_label || entry?.filename || 'klip cadangan terflag'}`,
+      label_bukti_visual: adegan ? [...adegan.labelBukti] : [],
+      kata_kunci: slot.kataKunci.map((k) => ({
+        id: k.id,
+        label: k.label,
+        teks: k.label,
+        kekuatan: k.kekuatan,
+        detik_jangkar: k.detikJangkar,
+        sumber: 'vo' as const,
+        visual_wajib: '',
+        saran_shot: k.saranShot,
+        status: k.status,
+      })),
+      kata_kunci_utama: utama
+        ? {
+            id: utama.id,
+            label: utama.label,
+            teks: utama.label,
+            kekuatan: utama.kekuatan,
+            detik_jangkar: utama.detikJangkar,
+            sumber: 'vo' as const,
+            visual_wajib: '',
+            saran_shot: utama.saranShot,
+            status: utama.status,
+          }
+        : null,
+      kata_kunci_jangkar_detik: utama?.detikJangkar ?? null,
+      // Timing kata lokal adalah estimasi akustik/proporsional.
+      kata_kunci_jangkar_estimasi: utama?.detikJangkar != null,
+      kata_kunci_status: utama?.status ?? null,
+      kata_kunci_flag: gapKeras
+        ? keras
+            .filter((k) => k.status !== 'terbukti')
+            .map((k) =>
+              k.status === 'pendukung'
+                ? `kata_kunci_baru_pendukung:${k.id}`
+                : `kata_kunci_belum_ada_visual:${k.id}`
+            )
+            .join(',')
+        : null,
+      kata_kunci_saran_shot:
+        utama && utama.status !== 'terbukti' ? utama.saranShot : null,
+      pengenalan_peran:
+        slot.peran === 'reveal_merek'
+          ? 'pengenalan_utama'
+          : slot.peran === 'reveal_lanjutan'
+            ? 'pengenalan_lanjutan'
+            : 'bukan_pengenalan',
+      jendela_terkunci: true,
+      mesin_perencana: 'baru',
+      perencana_baru: {
+        peran: slot.peran,
+        adegan_id: slot.adeganId,
+        footage_id: slot.footageId,
+        sumber: slot.sumber,
+        puncak_di_timeline: slot.puncakDiTimeline,
+        kata_kunci: slot.kataKunci,
+        flag: slot.flag,
+      },
+      ...(slot.flag.length
+        ? {
+            catatan_bukti: slot.flag.join(' '),
+            status_bukti: (gapKeras || fallbackEksplisit
+              ? 'perlu_cek'
+              : 'cukup') as SlotRencana['status_bukti'],
+            missing_reason: slot.flag[0],
+            suggested_shot_to_record: utama?.saranShot || slot.flag[0],
+            unmatched_visual_gap: gapKeras || fallbackEksplisit,
+            gap_hint: slot.flag[0],
+            ...(gapKeras || fallbackEksplisit ? { footage_kurang: true } : {}),
+          }
+        : {}),
+      ...(fallbackEksplisit
+        ? {
+            footage_kurang: true,
+            availability_status: 'footage_kurang' as const,
+            missing_reason:
+              'Mesin baru: tidak ada adegan layak tersisa untuk slot ini; klip cadangan terflag dipakai.',
+          }
+        : { availability_status: 'tersedia' as const }),
+    } as SlotRencana;
+  });
+
+  return {
+    slots,
+    hasil,
+    inventaris,
+    ringkasanMesinBaru: {
+      mesin_perencana: 'baru',
+      slot_total: hasil.ringkasan.slotTotal,
+      kata_kunci_keras_terbukti: hasil.ringkasan.kerasTerbukti,
+      kata_kunci_keras_pendukung: hasil.ringkasan.kerasPendukung,
+      kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
+      flag_total: hasil.ringkasan.flagTotal,
+      pelanggaran: hasil.pelanggaran,
+      flag_per_slot: hasil.slot.map((s, i) => ({
+        slot: i,
+        peran: s.peran,
+        adegan_id: s.adeganId,
+        flag: s.flag,
+      })),
+    },
+  };
+}

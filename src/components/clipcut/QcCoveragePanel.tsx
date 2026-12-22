@@ -102,6 +102,11 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
     [rencana?.slot, rencana?.video_sumber]
   );
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const mesinPerencana =
+    (rencana?.pengaturan as any)?.mesin_perencana ||
+    (rencana?.ringkasan as any)?.mesin_perencana ||
+    'lama';
+  const ringkasanMesinBaru = (rencana?.ringkasan as any)?.perencana_baru;
 
   if (
     !summary &&
@@ -129,6 +134,12 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
         <span className="flex items-center gap-1.5 min-w-0 font-bold text-white">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
           <span className="truncate">Kesesuaian visual</span>
+          <span
+            data-testid="clipcut-mesin-dipakai"
+            className="inline-flex items-center px-1.5 py-0.5 rounded-full border border-white/20 bg-white/10 text-[10px] font-extrabold shrink-0 text-zinc-200"
+          >
+            {mesinPerencana === 'baru' ? 'Mesin baru (uji)' : 'Mesin lama'}
+          </span>
           {summary && (
             <span
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold shrink-0 ${TONE_BADGE[summary.tone]}`}
@@ -161,6 +172,18 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
           !/render tetap bisa/i.test(bannerPeringatan.teks)
             ? '. Render tetap bisa dilanjutkan.'
             : ''}
+        </p>
+      )}
+
+      {mesinPerencana === 'baru' && ringkasanMesinBaru && (
+        <p data-testid="clipcut-mesin-baru-ringkasan" className="px-3 pb-2 text-zinc-300">
+          Kata kunci keras mesin baru: {ringkasanMesinBaru.kata_kunci_keras_terbukti ?? 0}{' '}
+          terbukti · {ringkasanMesinBaru.kata_kunci_keras_pendukung ?? 0} pendukung ·{' '}
+          {ringkasanMesinBaru.kata_kunci_keras_belum_ada ?? 0} belum ada visualnya
+          {ringkasanMesinBaru.flag_total
+            ? ` · ${ringkasanMesinBaru.flag_total} flag jujur di storyboard`
+            : ''}
+          .
         </p>
       )}
 

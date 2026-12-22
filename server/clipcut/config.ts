@@ -434,6 +434,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     bgm_dynamic_envelope: true,
     director_critique_aktif: true,
     temporal_video_ai: true,
+    mesin_perencana: "lama",
   };
 
   if (overrides) {
@@ -537,6 +538,8 @@ export function terapkanOverride(
         ) {
           cfg.motion_preset = mv;
         }
+      } else if (kn === "mesin_perencana") {
+        cfg.mesin_perencana = v === "baru" ? "baru" : "lama";
       } else if (kn === "retention_micro_cuts") {
         cfg.retention_micro_cuts = false;
       } else {

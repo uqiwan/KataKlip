@@ -4,6 +4,7 @@
  */
 
 import { apiUrl, fetchApiWithFallback, isMobileApp } from '../utils/api';
+import { bacaMesinPerencana, type MesinPerencana } from '../utils/clipcutMesinPerencana';
 import { androidBackground } from '../utils/androidBackground';
 import { buildSafeApiKeyHeader } from '../utils/apiKeys';
 import {
@@ -1469,14 +1470,19 @@ export const clipcutApi = {
           segmen: Array<{ mulai: number; akhir: number; teks: string; peran_alur?: string }>;
         }>('/api/clipcut/vo/transkrip', { proyek: proyekKey }),
 
-  runAnalisis: async (proyekKey: string, eksporOtomatis: boolean) =>
+  runAnalisis: async (
+    proyekKey: string,
+    eksporOtomatis: boolean,
+    mesinPerencana: MesinPerencana = 'lama'
+  ) =>
     isLocalClipcutMode()
-      ? (await getLocalEngine()).runAnalisis(proyekKey, eksporOtomatis)
+      ? (await getLocalEngine()).runAnalisis(proyekKey, eksporOtomatis, mesinPerencana)
       : postJson<{ ok: boolean; waktu_detik: number; output_file: string | null }>(
           '/api/clipcut/analisis',
           {
             proyek: proyekKey,
             ekspor_otomatis: eksporOtomatis,
+            mesin_perencana: mesinPerencana,
           }
         ),
 
@@ -1852,9 +1858,13 @@ export const clipcutApi = {
     autoStart = true,
     prioritize = false,
     qualityOverride?: RenderQualityPreset | null,
-    allowPreflightOverride = false
-  ) =>
-    isLocalClipcutMode()
+    allowPreflightOverride = false,
+    mesinPerencana?: MesinPerencana
+  ) => {
+    // Tanpa argumen eksplisit, baca saklar tersimpan proyek ini agar
+    // jalur generate mana pun tidak diam-diam memakai mesin lama.
+    const mesin = mesinPerencana || bacaMesinPerencana(campaignId);
+    return isLocalClipcutMode()
       ? (await getLocalEngine()).enqueueCampaign(
           campaignId,
           mode,
@@ -1862,7 +1872,8 @@ export const clipcutApi = {
           autoStart,
           prioritize,
           qualityOverride,
-          allowPreflightOverride
+          allowPreflightOverride,
+          mesin
         )
       : postJson<{ added: any[]; skipped_duplicates: string[]; state: QueueState }>(
           '/api/clipcut/queue/enqueue',
@@ -1872,10 +1883,12 @@ export const clipcutApi = {
             video_ids: videoIds ?? null,
             auto_start: autoStart,
             prioritize,
+            mesin_perencana: mesin,
             ...(qualityOverride ? { quality_override: qualityOverride } : {}),
             ...(allowPreflightOverride ? { allow_preflight_override: true } : {}),
           }
-        ),
+        );
+  },
 
   enqueueSingle: async (
     proyekKey: string,
@@ -1887,20 +1900,26 @@ export const clipcutApi = {
       video_title: string;
       prioritize: boolean;
       quality_override: RenderQualityPreset | null;
+      mesin_perencana: MesinPerencana;
     }>
-  ) =>
-    isLocalClipcutMode()
-      ? (await getLocalEngine()).enqueueSingle(proyekKey, mode, meta)
+  ) => {
+    const mesin =
+      meta?.mesin_perencana || bacaMesinPerencana(meta?.campaign_id);
+    const metaMesin = { ...meta, mesin_perencana: mesin };
+    return isLocalClipcutMode()
+      ? (await getLocalEngine()).enqueueSingle(proyekKey, mode, metaMesin)
       : postJson<{ added: any[]; skipped_duplicates: string[]; state: QueueState }>(
           '/api/clipcut/queue/enqueue',
           {
             mode,
             auto_start: true,
             prioritize: Boolean(meta?.prioritize),
+            mesin_perencana: mesin,
             ...(meta?.quality_override ? { quality_override: meta.quality_override } : {}),
-            items: [{ proyek_key: proyekKey, ...meta, mode }],
+            items: [{ proyek_key: proyekKey, ...metaMesin, mode }],
           }
-        ),
+        );
+  },
 
   startQueue: async () =>
     isLocalClipcutMode()

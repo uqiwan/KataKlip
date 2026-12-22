@@ -2329,7 +2329,8 @@ async function ensureRencanaForLocalVideo(
       sumberMulai: number;
       arahZoom?: 'in' | 'out';
     }>;
-  } | null
+  } | null,
+  mesinPerencanaDiminta?: 'lama' | 'baru' | null
 ): Promise<{ rencana: Rencana; validasi: ValidasiResult }> {
   const byId = new Map(ledger.map((l) => [l.id, l]));
   const voEntry = video.vo_entry_id ? byId.get(video.vo_entry_id) || null : null;
@@ -2344,6 +2345,17 @@ async function ensureRencanaForLocalVideo(
   // hash input (footage+skrip/SRT+blueprint+versi vision) sama, dan
   // tidak ada footage yang masih perlu vision. Generate berulang
   // proyek sama sesudah footage/skrip berubah membangun ulang.
+  const existingAwal = await getLocalRencanaRecord(video.proyek_key);
+  const mesinTersimpan =
+    (existingAwal?.rencana?.pengaturan as any)?.mesin_perencana ||
+    (existingAwal?.rencana?.ringkasan as any)?.mesin_perencana;
+  const mesinPerencana: 'lama' | 'baru' =
+    mesinPerencanaDiminta === 'baru' || mesinPerencanaDiminta === 'lama'
+      ? mesinPerencanaDiminta
+      : mesinTersimpan === 'baru'
+        ? 'baru'
+        : 'lama';
+  const mesinBaru = mesinPerencana === 'baru';
   const hashInputSaatIni = hashInputRencanaLokal({
     footage: sourceEntries as any[],
     scriptText: video.script_text || voEntry?.script_text || '',
@@ -2351,13 +2363,14 @@ async function ensureRencanaForLocalVideo(
     blueprint: (video.blueprint || voEntry?.blueprint || null) as any,
     namaProduk: campaign.nama_produk || campaign.title,
     versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
+    mesinPerencana,
   });
   const adaPerluVision =
     resolveDirectApiKeys().length > 0 &&
     sourceEntries.some((e) =>
       entryPerluVisionLokal(e, CURRENT_EDITORIAL_VISION_VERSION)
     );
-  const existing = await getLocalRencanaRecord(video.proyek_key);
+  const existing = existingAwal;
   if (
     existing?.rencana &&
     !rerollOpts &&
@@ -2453,7 +2466,7 @@ async function ensureRencanaForLocalVideo(
           )
           .catch(() => null)
       : Promise.resolve(null),
-    hasGeminiKey && !rerollOpts && (parsedCuesForEmb.length > 0 || segsForEmb.length > 0)
+    hasGeminiKey && !mesinBaru && !rerollOpts && (parsedCuesForEmb.length > 0 || segsForEmb.length > 0)
       ? generateLocalStoryBeatSheetWithGemini({
           cues: parsedCuesForEmb,
           segments: segsForEmb,
@@ -2480,7 +2493,7 @@ async function ensureRencanaForLocalVideo(
   let segmentSemanticSimMatrix: number[][] | null = null;
   let cueSemanticSimByKey: Array<Record<string, number>> | null = null;
   let segmentSemanticSimByKey: Array<Record<string, number>> | null = null;
-  if (hasGeminiKey && sourceEntries.length >= 1) {
+  if (hasGeminiKey && !mesinBaru && sourceEntries.length >= 1) {
     const semMatrices = await computeLocalSemanticMatrices({
       cues: parsedCuesForEmb,
       segments: segsForEmb,
@@ -2514,10 +2527,12 @@ async function ensureRencanaForLocalVideo(
     bgmBeats,
     storyBeats: storyBeatSheet.beats,
     narrativeGenre: storyBeatSheet.genre,
+    mesinPerencana,
   });
 
   if (
     hasGeminiKey &&
+    !mesinBaru &&
     !rerollOpts &&
     built.rencana.slot.length >= 2 &&
     !(built.rencana.ringkasan as any)?.director_qa_done
@@ -2568,7 +2583,8 @@ async function renderProjectLocally(
   mode: 'preview' | 'final',
   onProgress?: (pct: number, stepText: string) => void,
   qualityOverride?: RenderQualityPreset | null,
-  versionMeta?: { seed?: string | null; summary?: string | null } | null
+  versionMeta?: { seed?: string | null; summary?: string | null } | null,
+  mesinPerencana?: 'lama' | 'baru' | null
 ): Promise<{ ok: boolean; output_path: string; blob: Blob }> {
   const headroom = await checkLocalStorageHeadroom();
   const availableMb =
@@ -2589,7 +2605,7 @@ async function renderProjectLocally(
     throw new Error('Campaign proyek tidak ditemukan.');
   }
   const ledger = await listLocalLedgerByCampaign(campaign.id);
-  const { rencana, validasi } = await ensureRencanaForLocalVideo(campaign, video, ledger);
+  const { rencana, validasi } = await ensureRencanaForLocalVideo(campaign, video, ledger, null, mesinPerencana);
   const meta = await getLocalMetaState();
 
   // Archive existing final output as v1 before overwriting when no version history exists yet
@@ -3024,10 +3040,13 @@ async function processLocalQueueLoop(): Promise<void> {
                 sl.arah_zoom === 'in' || sl.arah_zoom === 'out' ? sl.arah_zoom : undefined,
             }));
             rerollSeedForVersion = `reroll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-            const rebuilt = await ensureRencanaForLocalVideo(campaign, video, ledger, {
-              seed: rerollSeedForVersion,
-              priorSignatures,
-            });
+            const rebuilt = await ensureRencanaForLocalVideo(
+              campaign,
+              video,
+              ledger,
+              { seed: rerollSeedForVersion, priorSignatures },
+              nextJob.mesin_perencana || null
+            );
             rerollSummaryForVersion = rebuilt.rencana?.slot?.[0]?.video_file
               ? `Variasi · Opening ${rebuilt.rencana.slot[0].video_file}`
               : 'Render ulang variasi';
@@ -3037,12 +3056,13 @@ async function processLocalQueueLoop(): Promise<void> {
             if (needVisionQ.length > 0 && existingRec) {
               await deleteLocalRencanaRecord(video.proyek_key);
             }
-            const ensured = await ensureRencanaForLocalVideo(campaign, video, ledger);
+            const ensured = await ensureRencanaForLocalVideo(campaign, video, ledger, null, nextJob.mesin_perencana || null);
             const preAuditScore = Number(ensured.validasi?.qc_audit?.skor ?? 0);
             const isFastPreset = nextJob.quality_override === 'cepat_720p';
             const remainingQueuedCount = q.jobs.filter((j) => j.status === 'queued').length;
             const isMultiBatchRun = remainingQueuedCount > 0;
             const shouldRunDirectorQa =
+              nextJob.mesin_perencana !== 'baru' &&
               hasGeminiKey &&
               ensured.rencana.slot.length >= 2 &&
               !(ensured.rencana.ringkasan as any)?.director_qa_done &&
@@ -3129,7 +3149,8 @@ async function processLocalQueueLoop(): Promise<void> {
                 nextJob.quality_override,
                 rerollSeedForVersion
                   ? { seed: rerollSeedForVersion, summary: rerollSummaryForVersion }
-                  : null
+                  : null,
+                nextJob.mesin_perencana || null
               ),
               stallGuard,
             ]);
@@ -5941,7 +5962,7 @@ Kembalikan JSON valid:
     };
   },
 
-  async runAnalisis(proyekKey: string, eksporOtomatis: boolean) {
+  async runAnalisis(proyekKey: string, eksporOtomatis: boolean, mesinPerencana?: 'lama' | 'baru') {
     const started = Date.now();
     const setProg = (active: boolean, step: string, pct: number, canonical?: string) => {
       const payload = { active, step, pct };
@@ -6026,9 +6047,10 @@ Kembalikan JSON valid:
 
     setProg(true, 'Menyusun timeline & memilih Hook/Solusi...', 60, canonicalKey);
     await deleteLocalRencanaRecord(canonicalKey);
-    const built = await ensureRencanaForLocalVideo(campaign, video, ledger);
+    const built = await ensureRencanaForLocalVideo(campaign, video, ledger, null, mesinPerencana || 'lama');
 
     if (
+      mesinPerencana !== 'baru' &&
       hasGeminiKey &&
       built.rencana.slot.length >= 2 &&
       !(built.rencana.ringkasan as any)?.director_qa_done
@@ -6069,9 +6091,16 @@ Kembalikan JSON valid:
     let outFile: string | null = null;
     if (eksporOtomatis) {
       setProg(true, 'Merender video MP4 lokal...', 80, canonicalKey);
-      const res = await renderProjectLocally(canonicalKey, 'final', (pct, step) => {
-        setProg(true, step, pct, canonicalKey);
-      });
+      const res = await renderProjectLocally(
+        canonicalKey,
+        'final',
+        (pct, step) => {
+          setProg(true, step, pct, canonicalKey);
+        },
+        null,
+        null,
+        mesinPerencana || 'lama'
+      );
       outFile = res.output_path;
     }
 
@@ -6811,7 +6840,8 @@ Kembalikan JSON valid:
     autoStart = true,
     prioritize = false,
     qualityOverride?: RenderQualityPreset | null,
-    allowPreflightOverride = false
+    allowPreflightOverride = false,
+    mesinPerencana?: 'lama' | 'baru'
   ) {
     const [campaign, videos, ledger, q] = await Promise.all([
       getLocalCampaign(campaignId),
@@ -6924,6 +6954,9 @@ Kembalikan JSON valid:
         if (qualityOverride && existingQueued.status === 'queued') {
           existingQueued.quality_override = qualityOverride;
         }
+        if (mesinPerencana && existingQueued.status === 'queued') {
+          existingQueued.mesin_perencana = mesinPerencana;
+        }
         skipped.push(v.proyek_key);
         continue;
       }
@@ -6936,6 +6969,7 @@ Kembalikan JSON valid:
         proyek_key: v.proyek_key,
         mode,
         quality_override: qualityOverride ?? null,
+        mesin_perencana: mesinPerencana || 'lama',
         status: 'queued',
         step:
           qualityOverride === 'standar_1080p' || qualityOverride === 'tinggi_1080p'
@@ -6975,6 +7009,7 @@ Kembalikan JSON valid:
       video_title: string;
       prioritize: boolean;
       quality_override: RenderQualityPreset | null;
+      mesin_perencana: 'lama' | 'baru';
     }>
   ) {
     const [video, q] = await Promise.all([
@@ -7000,6 +7035,7 @@ Kembalikan JSON valid:
       proyek_key: canonicalKey,
       mode,
       quality_override: meta?.quality_override ?? null,
+      mesin_perencana: meta?.mesin_perencana || 'lama',
       status: 'queued',
       step:
         meta?.quality_override === 'standar_1080p' || meta?.quality_override === 'tinggi_1080p'

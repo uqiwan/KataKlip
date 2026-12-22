@@ -76,6 +76,8 @@ import {
   pecahSlotPerJedaDanInformasi,
 } from '../../shared/clipcutBreathSlots';
 import { recomputeSlotTimings } from './clipcutTimelineHelpers';
+import { bangunSlotMesinBaruLokal } from './clipcutPerencanaBaruLokal';
+import { normalisasiMesinPerencana } from '../../shared/clipcutPerencanaBaruAdapter';
 import {
   auditAndAutoFixLocalRencana,
   classifyNarrativeRoleDetailed,
@@ -3573,6 +3575,8 @@ export function buildLocalRencanaForVideo(params: {
    * Default true; false = grouping/merge perilaku lama persis.
    */
   breathCutsEnabled?: boolean;
+  /** Saklar mesin perencana Gelombang 14; default lama. */
+  mesinPerencana?: 'lama' | 'baru';
 }): { rencana: Rencana; validasi: ValidasiResult } {
   const {
     campaign,
@@ -3594,6 +3598,8 @@ export function buildLocalRencanaForVideo(params: {
     narrativeGenre: overrideNarrativeGenre = null,
     breathCutsEnabled = true,
   } = params;
+  const mesinPerencana = normalisasiMesinPerencana(params.mesinPerencana);
+  const mesinBaru = mesinPerencana === 'baru';
   const rerollPriorMap = new Map<
     number,
     { videoId: number; sumberMulai: number; arahZoom?: 'in' | 'out' }
@@ -6689,6 +6695,26 @@ export function buildLocalRencanaForVideo(params: {
   }
 
   let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.35) : [];
+  let ringkasanMesinBaruLokal: Record<string, any> | null = null;
+  if (mesinBaru && normalizedSlots.length > 0 && sourceEntries.length > 0) {
+    // Mesin baru: slot lama hanya templat segmentasi klausa (teks,
+    // timing, segmen tahap 4); pemilihan adegan sekali oleh
+    // prototipe bersama dari inventaris event lokal.
+    const adaptasi = bangunSlotMesinBaruLokal({
+      slotTemplat: normalizedSlots,
+      sourceEntries,
+      videoSumber,
+      durAudio,
+      merek:
+        merekDisebutLokal(scriptText, null, extractBrandProperTokens(campaign.nama_produk || campaign.title || '')) ||
+        null,
+      kategori: blueprint?.product_category || campaign.nama_produk || campaign.title || null,
+      labelBuktiUnit: labelBuktiUnitLokal,
+      metaKeadaan: metaKeadaanLokal as any,
+    });
+    normalizedSlots = adaptasi.slots;
+    ringkasanMesinBaruLokal = adaptasi.ringkasanMesinBaru;
+  }
   const narrativeGenre =
     overrideNarrativeGenre ||
     inferLocalNarrativeGenre(
@@ -6697,7 +6723,7 @@ export function buildLocalRencanaForVideo(params: {
       blueprint
     );
   const vidDurLookup = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
-  for (let i = 0; i < normalizedSlots.length; i++) {
+  for (let i = 0; !mesinBaru && i < normalizedSlots.length; i++) {
     const s = normalizedSlots[i];
     s.narrative_genre = narrativeGenre;
     const fullVidDur = vidDurLookup.get(Number(s.video_id)) || 0;
@@ -6826,7 +6852,9 @@ export function buildLocalRencanaForVideo(params: {
       }
     }
   }
-  normalizedSlots = recomputeSlotTimings(normalizedSlots, durAudio, 1.35);
+  if (!mesinBaru) {
+    normalizedSlots = recomputeSlotTimings(normalizedSlots, durAudio, 1.35);
+  }
   normalizedSlots = assignCameraMotionToSlots(
     normalizedSlots,
     campaign.motion_preset || 'dynamic',
@@ -6921,7 +6949,7 @@ export function buildLocalRencanaForVideo(params: {
   };
   const usableDemoSrcs = demoSrcListLoc.filter(isSrcUsableForDual);
   const usableDetailSrcs = detailSrcListLoc.filter(isSrcUsableForDual);
-  if (normalizedSlots.length >= 2 && usableDemoSrcs.length > 0 && usableDetailSrcs.length > 0) {
+  if (!mesinBaru && normalizedSlots.length >= 2 && usableDemoSrcs.length > 0 && usableDetailSrcs.length > 0) {
     const ensureLocalRole = (missingRole: 'demo' | 'detail', pool: typeof videoSumber) => {
       if (normalizedSlots.some((s) => s.kategori_media === missingRole)) return;
       const slotPriority = (s: SlotRencana, idx: number): number => {
@@ -7006,7 +7034,7 @@ export function buildLocalRencanaForVideo(params: {
   }
 
   // Multi-sentence continuous visual hold pass (keeps relevant Demo/Detail rolling across consecutive same-pillar sentences)
-  if (normalizedSlots.length >= 2) {
+  if (!mesinBaru && normalizedSlots.length >= 2) {
     const durByVidId = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
     assignVisualHoldGroups(normalizedSlots, {
       sourceDurationsByVideoId: durByVidId,
@@ -7056,6 +7084,7 @@ export function buildLocalRencanaForVideo(params: {
       transisi_gaya: overlay.transisi_gaya,
       motion_preset: overlay.motion_preset,
       efek_vignette: overlay.efek_vignette,
+      mesin_perencana: mesinPerencana,
     },
     video_sumber: videoSumber,
     slot: normalizedSlots,
@@ -7070,8 +7099,11 @@ export function buildLocalRencanaForVideo(params: {
           blueprint: (blueprint as any) || null,
           namaProduk: campaign.nama_produk || campaign.title,
           versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
+          mesinPerencana,
         })
       ),
+      mesin_perencana: mesinPerencana,
+      ...(ringkasanMesinBaruLokal ? { perencana_baru: ringkasanMesinBaruLokal } : {}),
       jumlah_slot: normalizedSlots.length,
       durasi_total: Number(durAudio.toFixed(3)),
       wajib_dua_kategori: isStrictDualLocal,
@@ -7114,12 +7146,12 @@ export function buildLocalRencanaForVideo(params: {
 
   // Alternatif dibuat sesudah repair/audit/pass pengenalan agar tidak
   // basi; repair awal tetap berjalan untuk menormalkan rencana.
-  repairLocalRencanaQC(rencana);
+  if (!mesinBaru) repairLocalRencanaQC(rencana);
   const audited = auditAndAutoFixLocalRencana({
     rencana,
     sourceEntries,
     voDuration: durAudio,
-    applyFix: true,
+    applyFix: !mesinBaru,
   });
 
   const contAdj = computeSlotColorContinuityAdjustments(audited.rencana.slot);
@@ -7240,7 +7272,7 @@ export function buildLocalRencanaForVideo(params: {
   // Pengenalan produk (Gelombang 8) pada slot final: metadata
   // keadaan/merek, flag belum ada shot, jendela mikro, kesinambungan
   // warna. Hint-nya masuk missing_clip_hints ringkasan di bawah.
-  const pengenalanHintsLocal = terapkanPengenalanProdukLokal({
+  const pengenalanHintsLocal = mesinBaru ? [] : terapkanPengenalanProdukLokal({
     slots: audited.rencana.slot,
     sourceEntries,
     videoSumber,
@@ -7260,7 +7292,7 @@ export function buildLocalRencanaForVideo(params: {
 
   // Kata kunci (Gelombang 13) sesudah pengenalan: status jujur,
   // tukar ke pembukti bebas, jangkar detik kata (estimasi lokal).
-  const kataKunciHintsLocal = terapkanKataKunciLokal({
+  const kataKunciHintsLocal = mesinBaru ? [] : terapkanKataKunciLokal({
     slots: audited.rencana.slot,
     sourceEntries,
     videoSumber,
@@ -7288,7 +7320,24 @@ export function buildLocalRencanaForVideo(params: {
       sourceEntries
     ).alternatif;
   });
-  tegakkanAntiUlangRencanaLokal(audited.rencana);
+  if (mesinBaru) {
+    const auditUlang = auditAntiUlangLokal(audited.rencana);
+    if (auditUlang.ada && audited.rencana.ringkasan) {
+      audited.rencana.ringkasan.kekurangan_adegan_unik = auditUlang;
+      for (const pas of auditUlang.pasangan) {
+        for (const idx of [pas.slotA, pas.slotB]) {
+          const sl: any = audited.rencana.slot[idx];
+          if (!sl) continue;
+          sl.pakai_ulang_slot = true;
+          sl.adegan_berulang_dengan = Array.from(
+            new Set([...(sl.adegan_berulang_dengan || []), idx === pas.slotA ? pas.slotB : pas.slotA])
+          );
+        }
+      }
+    }
+  } else {
+    tegakkanAntiUlangRencanaLokal(audited.rencana);
+  }
   saringKandidatAlternatifLokal(audited.rencana);
   // Flag kekurangan durasi dihitung ulang dari jendela final sesudah
   // gerbang: irisan bersih satu footage panjang bukan kekurangan.

@@ -33,6 +33,7 @@ import {
 import { planShotReframe } from "../../shared/clipcutCaptionReframe.ts";
 import {
   antiUlangAktif,
+  auditJendelaFinal,
   bentrokDenganTerpakai,
   cariJendelaBebas,
   hitungFlagPakaiUlang,
@@ -354,6 +355,60 @@ export function perbaikiRencanaOtomatisQC(
 ): string[] {
   const slots = rencana.slot || [];
   if (!slots.length) return [];
+  // Gelombang 14: rencana mesin baru hanya diaudit, tidak dimutasi.
+  // Keputusan prototipe adalah satu-satunya keputusan; bentrok
+  // anti-ulang menjadi flag jujur, bukan penggantian/geser diam-diam.
+  if (
+    rencana.pengaturan?.mesin_perencana === "baru" ||
+    (rencana.ringkasan as any)?.mesin_perencana === "baru"
+  ) {
+    const jendela = slots.map((sl, idx) => ({
+      videoId: sl.video_id,
+      kunciSumber: (sl as any)?.source_sha256 || null,
+      mulai: Number(sl.sumber_mulai || 0),
+      durasi: Math.max(0.3, Number(sl.sumber_durasi || sl.durasi || 0.8)),
+      unitId: sl.unit ?? null,
+      sceneKey: (sl as any)?.sceneKey || null,
+      slotIndeks: idx,
+      terkunci: Boolean(sl.terkunci),
+      holdGroupId: sl.visual_hold_group_id || null,
+    }));
+    const logAudit: string[] = [];
+    for (const flag of hitungFlagPakaiUlang(jendela)) {
+      const sl = slots[flag.slotIndeks];
+      if (!sl) continue;
+      sl.pakai_ulang_slot = flag.pakaiUlang;
+      if (flag.berulangDengan.length) {
+        sl.adegan_berulang_dengan = flag.berulangDengan;
+      }
+      if (flag.pakaiUlang) {
+        sl.footage_kurang = true;
+        sl.missing_reason =
+          sl.missing_reason ||
+          "Mesin baru: adegan yang sama masih dipakai di bagian lain (audit, tidak diganti otomatis).";
+        logAudit.push(
+          `Audit mesin baru: adegan #${flag.slotIndeks + 1} berulang dengan slot ${flag.berulangDengan.map((x) => x + 1).join(", ")}; tidak diganti otomatis.`
+        );
+      }
+    }
+    const pasangan = auditJendelaFinal(jendela);
+    rencana.ringkasan = rencana.ringkasan || {};
+    (rencana.ringkasan as any).kekurangan_adegan_unik = {
+      ada: pasangan.length > 0,
+      pasangan: pasangan.map((x) => ({
+        slotA: x.slotA,
+        slotB: x.slotB,
+        overlapDetik: x.overlapDetik,
+        sebab: x.terkunciA || x.terkunciB ? "terkunci" : "stok_habis",
+        pesan: x.pesan,
+      })),
+      saran:
+        pasangan.length > 0
+          ? "Tambahkan footage adegan lain atau longgarkan kunci slot yang berulang."
+          : null,
+    };
+    return logAudit;
+  }
   const cfgAktif = cfgDariRencana(rencana, cfgOverride);
   const videoList = rencana.video_sumber || [];
   const videoMap = new Map<number, VideoSumber>(
@@ -6391,7 +6446,12 @@ export async function eksporFinal(
     skipFullFrameScan: Boolean(isFast720p || options?.skipFullFrameScan),
   });
 
-  const maxRepairAttempts = isFast720p || options?.skipAutoQcRepair ? 0 : 1;
+  // Gelombang 14: post-render repair tidak memutasi rencana mesin baru.
+  const mesinBaruRender =
+    rencana.pengaturan?.mesin_perencana === "baru" ||
+    (rencana.ringkasan as any)?.mesin_perencana === "baru";
+  const maxRepairAttempts =
+    isFast720p || options?.skipAutoQcRepair || mesinBaruRender ? 0 : 1;
   if (attempt < maxRepairAttempts && postQc.criticalSlotIndices.length > 0) {
     const repaired = repairImpactedSlotsForPostQc(rencana, postQc.criticalSlotIndices);
     if (repaired.length > 0) {

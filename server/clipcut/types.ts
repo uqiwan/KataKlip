@@ -383,6 +383,9 @@ export interface KonfigurasiData {
   director_critique_aktif?: boolean;
   temporal_video_ai?: boolean;
   bisukan_audio_footage?: boolean;
+  /** Gelombang 14: saklar perencana. Default 'lama'; 'baru' = prototipe
+   * perencana generasi baru (uji), perilaku mesin lama tidak berubah. */
+  mesin_perencana?: "lama" | "baru";
 }
 
 export interface InfoProyek {
@@ -811,6 +814,10 @@ export interface SlotRencana {
   /** Alias bentuk klien lokal. */
   kata_kunci_saran_shot?: string | null;
   label_bukti_visual?: string[];
+  /** Gelombang 14: jendela mesin baru terkunci (tidak diperpanjang QC). */
+  jendela_terkunci?: boolean;
+  mesin_perencana?: "lama" | "baru";
+  perencana_baru?: Record<string, any>;
 }
 
 export interface OverlayInfo {
@@ -1567,6 +1574,8 @@ export interface QueueJob {
   finished_at: string | null;
   duration_sec: number | null;
   quality_override?: RenderQualityPreset | null;
+  /** Gelombang 14: mesin perencana pilihan saat enqueue (default lama). */
+  mesin_perencana?: "lama" | "baru";
   project_id?: string;
   project_name?: string;
   product_id?: string;

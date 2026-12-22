@@ -11,6 +11,7 @@ import {
   terapkanPresetRitme,
 } from "./config.ts";
 import { eksporFinal, perbaikiRencanaOtomatisQC } from "./edl.ts";
+import { rencanakanBaruServer } from "./perencana_baru_adapter.ts";
 import {
   StageBenchmarkTracker,
   computeFileContentSha256,
@@ -4679,6 +4680,10 @@ async function jalankanPipelineInternal(params: {
     const w = Number(params.cliOverrides.jumlah_worker_render);
     if (Number.isFinite(w)) cfg.jumlah_worker_render = Math.max(1, Math.min(4, Math.round(w)));
   }
+  // Gelombang 14: saklar perencana. Default lama; 'baru' hanya dari
+  // pengaturan proyek / override enqueue-analisis eksplisit.
+  cfg.mesin_perencana = cfg.mesin_perencana === "baru" ? "baru" : "lama";
+  const mesinBaru = cfg.mesin_perencana === "baru";
 
   report("Memeriksa suara narasi & memulihkan video bahan...", 8);
   await pulihkanMediaFolderVideo(folderAbs, cfg.workspace_proyek);
@@ -5365,8 +5370,10 @@ async function jalankanPipelineInternal(params: {
               : "Demonstrasi penggunaan produk";
     }
   }
-  const gatedSlots = applyActionFirstHookGate(slots, analyzedUnits);
-  slots.splice(0, slots.length, ...gatedSlots);
+  if (!mesinBaru) {
+    const gatedSlots = applyActionFirstHookGate(slots, analyzedUnits);
+    slots.splice(0, slots.length, ...gatedSlots);
+  }
   // Gelombang 7: maksud klausa per slot (deterministik, tanpa panggilan AI).
   const maksudPerSlot = slots.map((s: any) =>
     klasifikasiMaksudKlausa({
@@ -5403,7 +5410,7 @@ async function jalankanPipelineInternal(params: {
   // 3.5 Semantic Embedding Matching (gemini-embedding-2) + 1x Holistic Director Storyboard Rerank
   let semanticSimMatrix: number[][] | null = null;
   markPhase("vision");
-  if (isGeminiConfigured() && analyzedUnits.length > 0 && slots.length > 0) {
+  if (!mesinBaru && isGeminiConfigured() && analyzedUnits.length > 0 && slots.length > 0) {
     report("Menyelaraskan makna narasi & visual dengan AI...", 54);
     const slotQueries = slots.map((s) => {
       const vc = s.visual_contract;
@@ -5472,28 +5479,53 @@ async function jalankanPipelineInternal(params: {
   // 4. Global optimization pemilihan klip + holistic director rerank + Layer-5 Director Critique
   markPhase("embedding");
   report("Memilih klip terbaik untuk setiap adegan...", 58);
-  let { chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots, visualEvidenceGapSlots } = pilihKlipGlobalOptimal({
-    slots,
-    analyzedUnits,
-    durasiVideo,
-    cfg,
-    videoRoles,
-    videoFilenameTokens,
-    strictNoReuse: Boolean(infoProyek.larang_pakai_ulang_ketat),
-    strategiHook: strategiHookAktif,
-    sliceIndex,
-    sliceTotal,
-    virtualPunchInEnabled,
-    semanticSimMatrix,
-    manualFeedbackRules,
-    swapLearning: swapLearningState,
-    videoFiles: videoSah,
-    productName: infoProyek.nama_produk,
-    productCategory: infoProyek.kategori_produk || infoProyek.preset,
-    durAudio,
-    hookLedgerUsed,
-    currentVideoId,
-  });
+  let ringkasanMesinBaru: Record<string, any> | null = null;
+  let { chosenPerSlot, scoredMatrix, footageShortageReuse, unusableFallbackSlots, visualEvidenceGapSlots } =
+    mesinBaru
+      ? (() => {
+          const adaptasi = rencanakanBaruServer({
+            slots,
+            analyzedUnits,
+            durasiVideo,
+            cfg,
+            videoRoles,
+            videoFilenameTokens,
+            strategiHook: strategiHookAktif,
+            sliceIndex,
+            sliceTotal,
+            productName: infoProyek.nama_produk,
+            productCategory: infoProyek.kategori_produk || infoProyek.preset,
+            merek: ekstrakMerekDariNamaProduk(infoProyek.nama_produk),
+            durAudio,
+            skorUnitDasar,
+            labelBuktiUnit: labelBuktiUnitServer,
+          });
+          slots.splice(0, slots.length, ...adaptasi.slotsBaru);
+          ringkasanMesinBaru = adaptasi.ringkasanMesinBaru;
+          return adaptasi;
+        })()
+      : pilihKlipGlobalOptimal({
+          slots,
+          analyzedUnits,
+          durasiVideo,
+          cfg,
+          videoRoles,
+          videoFilenameTokens,
+          strictNoReuse: Boolean(infoProyek.larang_pakai_ulang_ketat),
+          strategiHook: strategiHookAktif,
+          sliceIndex,
+          sliceTotal,
+          virtualPunchInEnabled,
+          semanticSimMatrix,
+          manualFeedbackRules,
+          swapLearning: swapLearningState,
+          videoFiles: videoSah,
+          productName: infoProyek.nama_produk,
+          productCategory: infoProyek.kategori_produk || infoProyek.preset,
+          durAudio,
+          hookLedgerUsed,
+          currentVideoId,
+        });
 
   if (chosenPerSlot[0] && videoSah[chosenPerSlot[0].video]) {
     recordCrossScriptHookLedger(
@@ -5536,7 +5568,7 @@ async function jalankanPipelineInternal(params: {
   };
 
   let rerankChanged = false;
-  if (isGeminiConfigured() && slots.length >= 2 && analyzedUnits.length >= 2) {
+  if (!mesinBaru && isGeminiConfigured() && slots.length >= 2 && analyzedUnits.length >= 2) {
     const rerankStrip = await ensureChosenContactStrip("rerank");
     const directorBonuses = await rerankStoryboardWithGemini({
       slots: slots.map((s, slotIdx) => ({
@@ -5617,6 +5649,7 @@ async function jalankanPipelineInternal(params: {
   // Closes false-confidence gaps where local heuristic score looks high (>=74) yet visual contradicts narration.
   let directorCritique: DirectorCritiqueResult | null = null;
   if (
+    !mesinBaru &&
     cfg.director_critique_aktif !== false &&
     isGeminiConfigured() &&
     chosenPerSlot.length >= 2 &&
@@ -5730,7 +5763,8 @@ async function jalankanPipelineInternal(params: {
   }
 
   // Deterministic Pro-Editor Rescue: if any slot remains "perlu_cek", rescue with a stronger non-adjacent candidate if available
-  for (let i = 0; i < chosenPerSlot.length; i++) {
+  // Gelombang 14: mesin baru melewati rescue (keputusan sekali, flag jujur).
+  for (let i = 0; !mesinBaru && i < chosenPerSlot.length; i++) {
     const cur = chosenPerSlot[i];
     if (!cur || cur.status_bukti !== "perlu_cek") continue;
     const prevSlot = i > 0 ? chosenPerSlot[i - 1] : null;
@@ -5757,13 +5791,13 @@ async function jalankanPipelineInternal(params: {
   }
 
   // Post-selection Hook Anti-Repeat Gate: auto-merge repeated/non-contrasting opening Hook sub-slots
-  enforceHookAntiRepeatGate(slots, chosenPerSlot, scoredMatrix);
+  if (!mesinBaru) enforceHookAntiRepeatGate(slots, chosenPerSlot, scoredMatrix);
 
   // Pillar 3 1-Pass Post-Visual-Match Feedback Loop:
   // If a matched visual contains complex detail (packaging hero, >=2 OCR tokens, or macro close-up),
   // guarantee minimum cognitive hold >= 2.3s by gently extending into a compatible neighbor boundary
   // without dropping neighbor duration below 1.05s or slicing mid-word.
-  for (let i = 0; i < slots.length && i < chosenPerSlot.length; i++) {
+  for (let i = 0; !mesinBaru && i < slots.length && i < chosenPerSlot.length; i++) {
     const s = slots[i];
     const picked = chosenPerSlot[i];
     if (!s || !picked) continue;
@@ -6103,7 +6137,7 @@ async function jalankanPipelineInternal(params: {
   // pada jendela final. Geser jendela sumber dalam batas unit/shot, tidak
   // masuk ekor (scene_trimmed_end), subtitle tetap sinkron VO karena yang
   // digeser hanya jendela sumber, bukan timing slot.
-  if (process.env.KATAKLIP_HUMAN_EDIT !== "0") {
+  if (!mesinBaru && process.env.KATAKLIP_HUMAN_EDIT !== "0") {
     pilihan.forEach((picked: any, i: number) => {
       const slotInfo: any = slots[i] || {};
       const unit = analyzedUnits.find((u) => u.unit === picked.unit);
@@ -6453,7 +6487,7 @@ async function jalankanPipelineInternal(params: {
     // tidak terkunci diganti kandidat lain terbaik dari matriks skor yang
     // sama — lolos syarat keras, bukan kontradiksi, tidak dipakai slot lain,
     // alignment tidak turun jauh. Gagal → pilihan awal + tandai QC.
-    if (process.env.KATAKLIP_VERIFIER_REPICK !== "0") {
+    if (!mesinBaru && process.env.KATAKLIP_VERIFIER_REPICK !== "0") {
       for (const result of qcVerifierSlot.slot) {
         if (result.status !== "tidak_cocok") continue;
         const i = result.slot_index;
@@ -6539,12 +6573,43 @@ async function jalankanPipelineInternal(params: {
 
   // Gerbang final anti-ulang sesudah semua mutasi (swap/rescue/
   // re-pick/hold/jangkar) sebelum rencana disimpan/dirender.
-  const kekuranganAdeganUnikFinal = tegakkanAntiUlangPilihanServer({
-    pilihan,
-    scoredMatrix,
-    slots,
-    analyzedUnits,
-  });
+  const kekuranganAdeganUnikFinal = mesinBaru
+    ? (() => {
+        // Audit saja: flag bentrok tanpa mengganti/menggeser pilihan.
+        const jendelaAudit = pilihan.map((c: any, i: number) =>
+          jendelaSumberDariKandidat(c, i, slots[i])
+        );
+        for (const flag of hitungFlagPakaiUlang(jendelaAudit)) {
+          const c = pilihan[flag.slotIndeks];
+          if (!c) continue;
+          c.pakai_ulang_slot = flag.pakaiUlang;
+          c.adegan_berulang_dengan = flag.berulangDengan;
+          if (flag.pakaiUlang) c.footage_kurang = true;
+        }
+        const pasanganAudit = auditJendelaFinal(jendelaAudit);
+        return {
+          ada: pasanganAudit.length > 0,
+          pasangan: pasanganAudit.map((x) => ({
+            slotA: x.slotA,
+            slotB: x.slotB,
+            overlapDetik: x.overlapDetik,
+            sebab: (x.terkunciA || x.terkunciB ? "terkunci" : "stok_habis") as
+              | "terkunci"
+              | "stok_habis",
+            pesan: x.pesan,
+          })),
+          saran:
+            pasanganAudit.length > 0
+              ? "Tambahkan footage adegan lain atau longgarkan kunci slot yang berulang."
+              : null,
+        };
+      })()
+    : tegakkanAntiUlangPilihanServer({
+        pilihan,
+        scoredMatrix,
+        slots,
+        analyzedUnits,
+      });
   pakaiUlang = pilihan.filter((p: any) => p?.pakai_ulang_slot).length;
   qcCoverageInputs.forEach((input, i) => {
     const picked: any = pilihan[i] || {};
@@ -6569,6 +6634,8 @@ async function jalankanPipelineInternal(params: {
     pilihan,
     pakaiUlang,
     catatanTambahan: {
+      mesin_perencana: cfg.mesin_perencana,
+      ...(ringkasanMesinBaru ? { perencana_baru: ringkasanMesinBaru } : {}),
       vo_di_trim: voTrim.diTrim,
       vo_detik_dibuang: voTrim.detikDibuang,
       beat_sync_aktif: beatsBgm.length > 0,
@@ -6827,7 +6894,19 @@ async function jalankanPipelineInternal(params: {
   // Option A Anti-Freeze: If a long slot exceeds (rawClip * 1.35) and another Bank Bahan video exists,
   // split the long slot cleanly into 2 consecutive sub-clips so neither half ever starves/freezes.
   const slowmoHardCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
-  for (let i = 0; i < rencana.slot.length; i++) {
+  if (mesinBaru) {
+    // Slot mesin baru yang jendelanya pendek memakai boomerang,
+    // bukan dipecah ke adegan lain (keputusan prototipe utuh).
+    for (const cur of rencana.slot) {
+      if (
+        Number(cur.sumber_durasi || 0) * slowmoHardCap <
+        Number(cur.durasi || 0) - 0.05
+      ) {
+        cur.boomerang = true;
+      }
+    }
+  }
+  for (let i = 0; !mesinBaru && i < rencana.slot.length; i++) {
     const cur = rencana.slot[i];
     if (cur.terkunci) continue;
     const vidDur = sourceDurMap.get(Number(cur.video_id)) || 0;
@@ -7025,10 +7104,12 @@ async function jalankanPipelineInternal(params: {
     sl.indeks = idx;
   });
 
-  assignVisualHoldGroups(rencana.slot, {
-    sourceDurationsByVideoId: sourceDurMap,
-    productName: infoProyek.nama_produk,
-  });
+  if (!mesinBaru) {
+    assignVisualHoldGroups(rencana.slot, {
+      sourceDurationsByVideoId: sourceDurMap,
+      productName: infoProyek.nama_produk,
+    });
+  }
 
   const qcRepairs = perbaikiRencanaOtomatisQC(rencana, cfg);
   if (qcRepairs.length > 0) {

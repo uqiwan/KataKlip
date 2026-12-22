@@ -551,9 +551,9 @@ test("G12 allocator ledger membawa metadata intro + write-back ledger", () => {
   }
 });
 
-test("G12/G13 versi logika 13 + render cache g13: rencana v12 replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 13);
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 12 }).aksi, "replanning");
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 13 }).aksi, "render_only");
+test("G12/G13/G14 versi logika 14 + render cache g13: rencana v13 replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 14);
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 13 }).aksi, "replanning");
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 14 }).aksi, "render_only");
   assert.match(VERSI_RENDER_CACHE_FINAL, /g13/);
 });
