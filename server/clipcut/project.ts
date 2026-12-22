@@ -804,6 +804,12 @@ export function susunRencana(params: {
       overlay: slotOverlay,
       terkunci: false,
       pakai_ulang_slot: Boolean(p.pakai_ulang_slot),
+      ...(Array.isArray(p.adegan_berulang_dengan) && p.adegan_berulang_dengan.length
+        ? { adegan_berulang_dengan: p.adegan_berulang_dengan }
+        : {}),
+      ...(p.pengenalan_peran && !p.slot_pengenalan_produk
+        ? { pengenalan_peran: p.pengenalan_peran }
+        : {}),
       ...(p.focus_x != null ? { focus_x: Number(p.focus_x) } : {}),
       ...(p.focus_y != null ? { focus_y: Number(p.focus_y) } : {}),
       ...(p.kecemerlangan != null ? { kecemerlangan: Number(p.kecemerlangan) } : {}),
@@ -839,6 +845,10 @@ export function susunRencana(params: {
             pengenalan_skor: p.pengenalan_skor ?? null,
             pengenalan_alasan: p.pengenalan_alasan || null,
             ...(p.pengenalan_fallback ? { pengenalan_fallback: true } : {}),
+            ...(p.pengenalan_peran ? { pengenalan_peran: p.pengenalan_peran } : {}),
+            ...(p.pengenalan_tingkat ? { pengenalan_tingkat: p.pengenalan_tingkat } : {}),
+            ...(p.reveal_qc_flag ? { reveal_qc_flag: p.reveal_qc_flag } : {}),
+            ...(p.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
             ...(p.jangkar_kata ? { jangkar_kata: p.jangkar_kata } : {}),
             ...(p.jangkar_merek ? { jangkar_merek: p.jangkar_merek } : {}),
             ...(typeof p.jangkar_tercapai === "boolean"

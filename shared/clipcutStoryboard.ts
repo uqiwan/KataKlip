@@ -55,6 +55,9 @@ export const LABEL_STATUS_MEREK: Record<StatusMerekStoryboard, string> = {
 };
 
 export interface PengenalanProdukStoryboard {
+  /** Gelombang 10: peran reveal slot ini. */
+  peran?: string;
+  rangkaianLengkap?: boolean;
   keadaan?: KeadaanProduk | string;
   keadaanLabel?: string;
   statusMerek: StatusMerekStoryboard;
@@ -166,6 +169,13 @@ export interface KlausaQcStoryboardInput {
   merek_disebut?: string | null;
   belumAdaShotPengenalan?: boolean | null;
   belum_ada_shot_pengenalan?: boolean | null;
+  pengenalan_peran?: string | null;
+  pengenalanPeran?: string | null;
+  rangkaian_lengkap?: boolean | null;
+  rangkaianLengkap?: boolean | null;
+  ada_full_bermerek?: boolean | null;
+  adaFullBermerek?: boolean | null;
+  adegan_berulang_dengan?: number[] | null;
   pengenalanProduk?: {
     slot_pengenalan?: boolean | null;
     slotPengenalan?: boolean | null;
@@ -210,6 +220,13 @@ export interface RingkasanStoryboard {
   siapRender: boolean;
   /** Slot pengenalan bermasalah (beda/belum ada shot/bukan pengenalan). */
   pengenalanBermasalah?: number;
+  /** Gelombang 10: status segmen reveal sebagai kesatuan. */
+  segmenReveal?: {
+    utamaIndeks: number | null;
+    lanjutanIndeks: number[];
+    status: 'lolos' | 'gagal' | 'tidak_ada';
+    pesan: string;
+  };
 }
 
 export interface Storyboard {
@@ -505,11 +522,21 @@ function pengenalanDariKlausa(
   const keadaanLabel = keadaan
     ? LABEL_KEADAAN_PRODUK[keadaan] || keadaan.replace(/_/g, ' ')
     : undefined;
+  const peran = teksBersih(k.pengenalan_peran, k.pengenalanPeran) || undefined;
+  const rangkaianLengkap = k.rangkaian_lengkap === true || k.rangkaianLengkap === true;
+  const awalan =
+    peran === 'pengenalan_utama'
+      ? 'Reveal awal'
+      : peran === 'pengenalan_lanjutan'
+        ? 'Reveal lanjutan'
+        : 'Pengenalan';
   const label =
     statusMerek === 'belum_ada_shot'
-      ? `Pengenalan: ${LABEL_STATUS_MEREK.belum_ada_shot}`
-      : `Pengenalan: ${keadaanLabel ? `${keadaanLabel} · ` : ''}${LABEL_STATUS_MEREK[statusMerek]}`;
+      ? `${awalan}: ${LABEL_STATUS_MEREK.belum_ada_shot}`
+      : `${awalan}: ${keadaanLabel ? `${keadaanLabel} · ` : ''}${LABEL_STATUS_MEREK[statusMerek]}${rangkaianLengkap ? ' · rangkaian unboxing lengkap' : ''}`;
   return {
+    ...(peran ? { peran } : {}),
+    ...(rangkaianLengkap ? { rangkaianLengkap: true } : {}),
     ...(keadaan ? { keadaan, keadaanLabel } : {}),
     statusMerek,
     statusMerekLabel: LABEL_STATUS_MEREK[statusMerek],
@@ -661,6 +688,28 @@ export function bangunStoryboard(
   ).length;
   if (pengenalanBermasalah > 0) {
     ringkasan.pengenalanBermasalah = pengenalanBermasalah;
+  }
+  // Gelombang 10: segmen reveal dinilai sebagai kesatuan.
+  const utama = baris.find((b) => b.pengenalanProduk?.peran === 'pengenalan_utama');
+  const lanjutan = baris.filter((b) => b.pengenalanProduk?.peran === 'pengenalan_lanjutan');
+  const adaFullBermerek = daftar.some(
+    (k) => k?.ada_full_bermerek === true || k?.adaFullBermerek === true
+  );
+  const fullDiLanjutan = lanjutan.some((b) => b.pengenalanProduk?.rangkaianLengkap);
+  if (utama || lanjutan.length) {
+    const utamaGagal = Boolean(utama?.pengenalanProduk?.saranShot);
+    const gagal = utamaGagal || (fullDiLanjutan && adaFullBermerek && !utama?.pengenalanProduk?.rangkaianLengkap);
+    ringkasan.segmenReveal = {
+      utamaIndeks: utama ? utama.indeks : null,
+      lanjutanIndeks: lanjutan.map((b) => b.indeks),
+      status: gagal ? 'gagal' : 'lolos',
+      pesan: utamaGagal
+        ? 'Awal reveal belum memperlihatkan kemasan utuh/unboxing/merek terbaca.'
+        : fullDiLanjutan && adaFullBermerek && !utama?.pengenalanProduk?.rangkaianLengkap
+          ? 'Rangkaian unboxing lengkap tampil di lanjutan reveal, bukan di awalnya.'
+          : 'Reveal awal dan lanjutannya selaras.',
+    };
+    if (gagal) ringkasan.siapRender = false;
   }
   return { baris, ringkasan };
 }

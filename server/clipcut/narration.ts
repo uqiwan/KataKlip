@@ -25,6 +25,10 @@ import {
 } from "../../src/utils/clipcutProEditorRules.ts";
 import { deriveSegmentSubtype } from "../../shared/clipcutBlueprintSync.ts";
 import {
+  revealAwalAktif,
+  tandaiPeranPengenalanSlot,
+} from "../../shared/clipcutProductIntro.ts";
+import {
   adaJedaNapasDiBatas,
   pecahSlotPerJedaDanInformasi,
 } from "../../shared/clipcutBreathSlots.ts";
@@ -2463,6 +2467,36 @@ export async function analisisNarasi(params: {
       }
     }
   });
+
+  // Gelombang 10: peran reveal dari segmen_indeks + nama/subtype +
+  // sub_indeks per segmen (bukan indeks global; hook boleh multi-slot).
+  {
+    const hitungSub = new Map<string, number>();
+    const subPerSlot = slots.map((s: any, i: number) => {
+      if (typeof s.sub_indeks === "number") return s.sub_indeks;
+      const kunci = String(s.segmen_indeks ?? s.segmen_nama ?? s.peran_alur ?? i);
+      const sub = hitungSub.get(kunci) || 0;
+      hitungSub.set(kunci, sub + 1);
+      return sub;
+    });
+    const peran = tandaiPeranPengenalanSlot(
+      slots.map((s: any, i: number) => ({
+        segmen_indeks: typeof s.segmen_indeks === "number" ? s.segmen_indeks : null,
+        segmen_nama: s.segmen_nama || s.struktur_asli?.nama_segmen || s.peran_alur || null,
+        segmen_subtype: s.segmen_subtype || s.struktur_asli?.subtype || null,
+        pillar: s.affiliate_pillar || null,
+        sub_indeks: subPerSlot[i],
+        indeks: i,
+        teks: String(s.teks_asli || ""),
+        visualDirection: String(s.arahan_visual || s.visual_cue || ""),
+      })),
+      { aktif: revealAwalAktif() }
+    );
+    slots.forEach((s: any, i: number) => {
+      s.pengenalan_peran = peran[i].peran;
+      if (typeof s.sub_indeks !== "number") s.sub_indeks = subPerSlot[i];
+    });
+  }
 
   try {
     onTranskripInfo?.(transkripMeta);

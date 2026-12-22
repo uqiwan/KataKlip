@@ -708,6 +708,12 @@ export interface SlotRencana {
   pengenalan_skor?: number | null;
   pengenalan_alasan?: string | null;
   pengenalan_fallback?: boolean;
+  /** Gelombang 10: peran reveal + QC anti-ulang/reveal awal. */
+  pengenalan_peran?: string | null;
+  pengenalan_tingkat?: string | null;
+  reveal_qc_flag?: string | null;
+  adegan_berulang_dengan?: number[];
+  rangkaian_lengkap?: boolean;
   jangkar_kata?: string | null;
   jangkar_merek?: string | null;
   jangkar_tercapai?: boolean;

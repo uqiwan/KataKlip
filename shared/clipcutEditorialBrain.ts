@@ -25,8 +25,12 @@ import {
 import {
   antiUlangAktif,
   bentrok as bentrokJendela,
+  pesanKekuranganAdeganUnik,
   type JendelaSumber,
+  type KekuranganAdeganUnik,
 } from './clipcutAntiUlangAdegan.ts';
+
+export type { KekuranganAdeganUnik };
 
 export type { PeranPengenalanSlot };
 
@@ -4988,6 +4992,12 @@ export interface CoverageQcSlotInput {
   pengenalanSaran?: string | null;
   /** Ada kandidat lolos pengenalan di matriks slot ini. */
   adaKandidatPengenalanLolos?: boolean | null;
+  /** Gelombang 10: peran reveal, rangkaian lengkap, adegan berulang. */
+  pengenalanPeran?: PeranPengenalanSlot | string | null;
+  rangkaianLengkap?: boolean | null;
+  adaFullBermerek?: boolean | null;
+  adeganBerulangDengan?: number[] | null;
+  kekuranganSebab?: string | null;
 }
 
 export interface CoverageQcKlausa {
@@ -5035,6 +5045,10 @@ export interface CoverageQcSegment {
   slot_verifier_ragu?: number[];
   /** Slot pengenalan terpilih gagal keadaan/merek. */
   slot_pengenalan_gagal?: number[];
+  /** Gelombang 10: status segmen reveal sebagai kesatuan. */
+  reveal_utama_slot?: number | null;
+  reveal_lanjutan_slot?: number[];
+  slot_adegan_berulang?: number[];
   alignment_terendah?: number | null;
   pesan: string;
   shot_disarankan: string | null;
@@ -5051,6 +5065,9 @@ export interface CoverageQcReport {
   slot_bermasalah: number[];
   pesan: string[];
   klausa?: CoverageQcKlausa[];
+  /** Gelombang 10: kekurangan adegan unik + pesan satu baris kreator. */
+  kekurangan_adegan_unik?: KekuranganAdeganUnik;
+  pesan_satu_baris?: string | null;
 }
 
 /**
@@ -5136,6 +5153,17 @@ export function evaluateCoverageQc(
     const pengenalanTanpaKandidat = pengenalanGagal.filter(
       (s) => s.adaKandidatPengenalanLolos === false
     );
+    // Gelombang 10: segmen reveal dinilai sebagai kesatuan utama +
+    // lanjutan; adegan berulang adalah dimensi keunikan tersendiri.
+    const revealUtama = group.find((s) => s.pengenalanPeran === 'pengenalan_utama');
+    const revealLanjutan = group.filter((s) => s.pengenalanPeran === 'pengenalan_lanjutan');
+    const utamaBukanPengenalan = Boolean(
+      revealUtama && revealUtama.pengenalanLolos === false
+    );
+    const fullDiLanjutan = revealLanjutan.filter((s) => s.rangkaianLengkap);
+    const adeganBerulang = group.filter(
+      (s) => Array.isArray(s.adeganBerulangDengan) && s.adeganBerulangDengan.length > 0
+    );
     const alignments = group
       .map(alignmentOf)
       .filter((a): a is number => a != null);
@@ -5174,6 +5202,15 @@ export function evaluateCoverageQc(
     } else if (buktiBelumAda.length > 0 && eligibleDistinct === 0) {
       status = 'perlu_footage';
       pesan = `${label}: bukti maksud klausa belum ada — ${uncertaintyText}. Perlu footage pembuktian baru (${coverageText}).`;
+    } else if (adeganBerulang.length > 0) {
+      status = 'perlu_footage';
+      pesan = `${label}: adegan yang sama masih dipakai di bagian ${adeganBerulang.map((s) => s.slotIndex + 1).join(', ')} — tambah footage adegan lain agar tiap bagian berbeda (${coverageText}).`;
+    } else if (utamaBukanPengenalan && revealUtama?.adaKandidatPengenalanLolos === false) {
+      status = 'perlu_footage';
+      pesan = `${label}: awal reveal belum memperlihatkan kemasan utuh/unboxing/merek — ${uncertaintyText}. ${revealUtama.pengenalanSaran || saranShotPengenalanProduk(null)} (${coverageText}).`;
+    } else if (fullDiLanjutan.length > 0 && group.some((s) => s.adaFullBermerek)) {
+      status = 'perlu_swap';
+      pesan = `${label}: rangkaian unboxing lengkap tampil di slot lanjutan reveal, bukan di awalnya — pindahkan ke slot pertama reveal (${coverageText}).`;
     } else if (pengenalanTanpaKandidat.length > 0) {
       status = 'perlu_footage';
       pesan = `${label}: belum ada shot unboxing/merek untuk slot pengenalan — ${uncertaintyText}. ${pengenalanTanpaKandidat.map((x) => x.pengenalanSaran).find(Boolean) || saranShotPengenalanProduk(null)} (${coverageText}).`;
@@ -5221,6 +5258,9 @@ export function evaluateCoverageQc(
         ...buktiBelumAda.map((s) => s.slotIndex),
       ])),
       slot_pengenalan_gagal: pengenalanGagal.map((s) => s.slotIndex),
+      reveal_utama_slot: revealUtama ? revealUtama.slotIndex : null,
+      reveal_lanjutan_slot: revealLanjutan.map((s) => s.slotIndex),
+      slot_adegan_berulang: adeganBerulang.map((s) => s.slotIndex),
       alignment_terendah:
         alignmentTerendah == null
           ? null
@@ -5273,6 +5313,7 @@ export function evaluateCoverageQc(
             ...(s.slot_alignment_rendah || []),
             ...(s.slot_verifier_ragu || []),
             ...(s.slot_pengenalan_gagal || []),
+            ...(s.slot_adegan_berulang || []),
           ];
           return spesifik.length > 0 ? spesifik : s.slot_indices;
         }),
@@ -5285,11 +5326,35 @@ export function evaluateCoverageQc(
         ]),
     ])
   ).sort((a, b) => a - b);
-  const pesan = segmen
-    .filter((s) => s.status !== 'lolos')
-    .map((s) =>
-      s.shot_disarankan ? `${s.pesan} ${s.shot_disarankan}` : s.pesan
-    );
+  const pasanganBerulang = new Map<string, { slotA: number; slotB: number; overlapDetik: number; sebab: 'stok_habis' | 'pool_gate' | 'terkunci' | 'post_qc'; pesan: string }>();
+  for (const s of slots) {
+    for (const lawan of s.adeganBerulangDengan || []) {
+      const a = Math.min(s.slotIndex, lawan);
+      const b = Math.max(s.slotIndex, lawan);
+      const sebabRaw = String(s.kekuranganSebab || 'stok_habis');
+      pasanganBerulang.set(`${a}:${b}`, {
+        slotA: a, slotB: b, overlapDetik: 0,
+        sebab: (['stok_habis', 'pool_gate', 'terkunci', 'post_qc'].includes(sebabRaw) ? sebabRaw : 'stok_habis') as never,
+        pesan: 'adegan yang sama dipakai dua bagian',
+      });
+    }
+  }
+  const kekuranganAdeganUnik: KekuranganAdeganUnik = {
+    ada: pasanganBerulang.size > 0,
+    pasangan: [...pasanganBerulang.values()],
+    saran: pasanganBerulang.size > 0
+      ? 'Tambahkan footage adegan lain agar tiap bagian video memakai adegan berbeda.'
+      : null,
+  };
+  const pesanSatuBaris = pesanKekuranganAdeganUnik(kekuranganAdeganUnik);
+  const pesan = [
+    ...segmen
+      .filter((s) => s.status !== 'lolos')
+      .map((s) =>
+        s.shot_disarankan ? `${s.pesan} ${s.shot_disarankan}` : s.pesan
+      ),
+    ...(pesanSatuBaris ? [pesanSatuBaris] : []),
+  ];
   return {
     status: worst,
     skor,
@@ -5302,6 +5367,8 @@ export function evaluateCoverageQc(
     segmen,
     slot_bermasalah: slotBermasalah,
     pesan,
+    kekurangan_adegan_unik: kekuranganAdeganUnik,
+    pesan_satu_baris: pesanSatuBaris,
     klausa: slots.map((s) => ({
       slot_index: s.slotIndex,
       teks_klausa: s.teksKlausa || null,

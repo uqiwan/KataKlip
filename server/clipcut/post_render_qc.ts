@@ -2,6 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { jalankanPerintah, verifikasiTigaTitikKlip } from "./ffmpeg.ts";
 import type { Rencana, SlotRencana, ValidasiResult } from "./types.ts";
+import {
+  antiUlangAktif,
+  bentrokDenganTerpakai,
+  type JendelaSumber,
+} from "../../shared/clipcutAntiUlangAdegan.ts";
 
 export interface PostQcSegment {
   start: number;
@@ -187,14 +192,51 @@ export function repairImpactedSlotsForPostQc(
       Number(c.video_id) !== Number(s.video_id) ||
       Math.abs(Number(c.sumber_mulai || 0) - Number(s.sumber_mulai || 0)) >= 0.8;
 
+    // Guard anti-ulang: alternatif repair tidak boleh menimpa adegan
+    // slot lain mana pun (bukan hanya tetangga/unit sama).
+    const bebasAntiUlang = (c: (typeof alts)[number]) => {
+      if (!antiUlangAktif()) return true;
+      const terpakai = slots
+        .map((lain, j): JendelaSumber | null =>
+          j === idx
+            ? null
+            : {
+                videoId: lain.video_id,
+                kunciSumber: lain.source_sha256 || null,
+                mulai: Number(lain.sumber_mulai || 0),
+                durasi: Math.max(0.3, Number(lain.sumber_durasi || lain.durasi || 0.8)),
+                sceneKey: lain.scene_id || null,
+                slotIndeks: j,
+                terkunci: Boolean(lain.terkunci),
+                holdGroupId: lain.visual_hold_group_id || null,
+              }
+        )
+        .filter(Boolean) as JendelaSumber[];
+      return !bentrokDenganTerpakai(
+        {
+          videoId: c.video_id,
+          mulai: Number(c.sumber_mulai || 0),
+          durasi: Math.max(0.3, Number(c.sumber_durasi || s.durasi || 1)),
+          sceneKey: (c as any).scene_id || null,
+          slotIndeks: idx,
+        },
+        terpakai
+      );
+    };
     const alt =
       alts.find(
         (c) =>
           isDifferentAlt(c) &&
+          bebasAntiUlang(c) &&
           (allowAbsent || c.has_product_visible !== false) &&
           c.status_bukti !== "perlu_cek"
       ) ||
-      alts.find((c) => isDifferentAlt(c) && (allowAbsent || c.has_product_visible !== false));
+      alts.find(
+        (c) =>
+          isDifferentAlt(c) &&
+          bebasAntiUlang(c) &&
+          (allowAbsent || c.has_product_visible !== false)
+      );
 
     if (!alt) continue;
 
