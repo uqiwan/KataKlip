@@ -1270,6 +1270,66 @@ export interface ThreePointCheckResult {
   reason: string | null;
 }
 
+/** Statistik luma/kontras satu frame gray 48x48 pada offset buffer. */
+export function statistikFrameGray48(
+  buf: Buffer,
+  offset = 0
+): { luma: number; contrast: number } | null {
+  if (buf.length - offset < 48 * 48) return null;
+  let sum = 0;
+  let sq = 0;
+  const n = 48 * 48;
+  for (let i = 0; i < n; i++) {
+    const v = buf[offset + i] / 255;
+    sum += v;
+    sq += v * v;
+  }
+  const mean = sum / n;
+  const variance = Math.max(0, sq / n - mean * mean);
+  return { luma: mean, contrast: Math.sqrt(variance) };
+}
+
+function hasilTigaTitik(
+  startSec: number,
+  endSec: number,
+  dur: number,
+  sStat: { luma: number; contrast: number } | null,
+  mStat: { luma: number; contrast: number } | null,
+  eStat: { luma: number; contrast: number } | null
+): ThreePointCheckResult {
+  const isPointBad = (pt: { luma: number; contrast: number } | null) =>
+    pt != null && (pt.luma < 0.08 || pt.luma > 0.94 || pt.contrast < 0.035);
+  const startBad = isPointBad(sStat);
+  const midBad = isPointBad(mStat);
+  const endBad = isPointBad(eStat);
+  if (!startBad && !midBad && !endBad) {
+    return {
+      passed: true,
+      startBad: false,
+      midBad: false,
+      endBad: false,
+      trimStartSec: startSec,
+      trimEndSec: endSec,
+      reason: null,
+    };
+  }
+  const trimStartSec = startBad && !midBad ? Number(Math.min(endSec - 0.5, startSec + dur * 0.18).toFixed(3)) : startSec;
+  const trimEndSec = endBad && !midBad ? Number(Math.max(trimStartSec + 0.5, endSec - dur * 0.18).toFixed(3)) : endSec;
+  const reasons: string[] = [];
+  if (startBad) reasons.push("awal gelap/kosong");
+  if (midBad) reasons.push("tengah gelap/kosong");
+  if (endBad) reasons.push("akhir gelap/kosong");
+  return {
+    passed: !midBad && (!startBad || !endBad),
+    startBad,
+    midBad,
+    endBad,
+    trimStartSec,
+    trimEndSec,
+    reason: reasons.join(", "),
+  };
+}
+
 /**
  * Fast 3-point edge verification (12%, 50%, 88%) over a candidate slice using raw gray frames
  * to detect black frames, blown-out flashes, or sudden blank/empty-wall dips at slice edges.
@@ -1312,18 +1372,7 @@ export async function verifikasiTigaTitikKlip(
         ],
         6_000
       );
-      if (buf.length < 48 * 48) return null;
-      let sum = 0;
-      let sq = 0;
-      const n = 48 * 48;
-      for (let i = 0; i < n; i++) {
-        const v = buf[i] / 255;
-        sum += v;
-        sq += v * v;
-      }
-      const mean = sum / n;
-      const variance = Math.max(0, sq / n - mean * mean);
-      return { luma: mean, contrast: Math.sqrt(variance) };
+      return statistikFrameGray48(buf);
     } catch {
       return null;
     }
@@ -1338,32 +1387,108 @@ export async function verifikasiTigaTitikKlip(
     sampleAt(tEnd),
   ]);
 
-  const isPointBad = (p: { luma: number; contrast: number } | null) =>
-    p != null && (p.luma < 0.08 || p.luma > 0.94 || p.contrast < 0.035);
+  return hasilTigaTitik(startSec, endSec, dur, sStat, mStat, eStat);
+}
 
-  const startBad = isPointBad(sStat);
-  const midBad = isPointBad(mStat);
-  const endBad = isPointBad(eStat);
+/**
+ * Gelombang 17: verifikasi tiga titik untuk banyak jendela pada file
+ * yang sama dalam SATU pass decode.
+ *
+ * Cara lama memanggil verifikasiTigaTitikKlip per slot: 10 slot = 30
+ * proses ffmpeg yang masing-masing seek+decode dari keyframe terdekat,
+ * dan itu mendominasi Auto-QC sesudah render 1080p. Di sini frame yang
+ * sama persis (indeks frame dari waktu titik yang sama: awal+10%,
+ * tengah, akhir-10%) dipilih dengan filter select dalam satu decode,
+ * diskala 48x48 gray yang sama, dan dinilai dengan ambang yang sama.
+ * Melempar error bila jumlah frame hasil tidak persis sejumlah titik
+ * unik yang diminta, agar pemanggil jatuh ke cara per slot lama.
+ */
+export async function verifikasiTigaTitikBatch(
+  videoPath: string,
+  windows: Array<{ startSec: number; endSec: number }>,
+  fps: number
+): Promise<ThreePointCheckResult[]> {
+  const fpsAman = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const hasil: ThreePointCheckResult[] = windows.map((w) => ({
+    passed: true,
+    startBad: false,
+    midBad: false,
+    endBad: false,
+    trimStartSec: w.startSec,
+    trimEndSec: w.endSec,
+    reason: null,
+  }));
+  if (!videoPath || !fs.existsSync(videoPath) || !windows.length) return hasil;
 
-  if (!startBad && !midBad && !endBad) return defaultOk;
+  const titikPerJendela: Array<[number, number, number] | null> = windows.map((w) => {
+    const dur = Math.max(0.25, w.endSec - w.startSec);
+    if (dur < 0.45) return null;
+    const idx = (t: number) => Math.max(0, Math.round(t * fpsAman));
+    return [
+      idx(w.startSec + dur * 0.1),
+      idx(w.startSec + dur * 0.5),
+      idx(w.startSec + dur * 0.9),
+    ];
+  });
+  const indeksUnik = [...new Set(titikPerJendela.flatMap((t) => t || []))].sort(
+    (a, b) => a - b
+  );
+  if (!indeksUnik.length) return hasil;
 
-  const trimStartSec = startBad && !midBad ? Number(Math.min(endSec - 0.5, startSec + dur * 0.18).toFixed(3)) : startSec;
-  const trimEndSec = endBad && !midBad ? Number(Math.max(trimStartSec + 0.5, endSec - dur * 0.18).toFixed(3)) : endSec;
-
-  const reasons: string[] = [];
-  if (startBad) reasons.push("awal gelap/kosong");
-  if (midBad) reasons.push("tengah gelap/kosong");
-  if (endBad) reasons.push("akhir gelap/kosong");
-
-  return {
-    passed: !midBad && (!startBad || !endBad),
-    startBad,
-    midBad,
-    endBad,
-    trimStartSec,
-    trimEndSec,
-    reason: reasons.join(", "),
-  };
+  const exprSelect = indeksUnik.map((n) => `eq(n\\,${n})`).join("+");
+  const jalan = (inputArgs: string[]) =>
+    jalankanPerintahBuffer(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        ...inputArgs,
+        "-i",
+        videoPath,
+        "-an",
+        "-vf",
+        `select='${exprSelect}',scale=48:48:flags=area,format=gray`,
+        "-fps_mode",
+        "vfr",
+        "-f",
+        "rawvideo",
+        "-",
+      ],
+      60_000
+    );
+  const hwArgs = await argumenDecodeAnalisisHwaccel();
+  let buf: Buffer;
+  try {
+    buf = await jalan(hwArgs);
+  } catch (hwErr) {
+    if (!hwArgs.length) throw hwErr;
+    tandaiDecodeAnalisisHwaccelGagal();
+    buf = await jalan([]);
+  }
+  const ukuranFrame = 48 * 48;
+  if (buf.length !== indeksUnik.length * ukuranFrame) {
+    throw new Error(
+      `Batch tiga titik: ${buf.length / ukuranFrame} frame diterima, ${indeksUnik.length} diminta.`
+    );
+  }
+  const statPerIndeks = new Map<number, { luma: number; contrast: number } | null>();
+  indeksUnik.forEach((n, i) => {
+    statPerIndeks.set(n, statistikFrameGray48(buf, i * ukuranFrame));
+  });
+  windows.forEach((w, i) => {
+    const titik = titikPerJendela[i];
+    if (!titik) return;
+    const dur = Math.max(0.25, w.endSec - w.startSec);
+    hasil[i] = hasilTigaTitik(
+      w.startSec,
+      w.endSec,
+      dur,
+      statPerIndeks.get(titik[0]) ?? null,
+      statPerIndeks.get(titik[1]) ?? null,
+      statPerIndeks.get(titik[2]) ?? null
+    );
+  });
+  return hasil;
 }
 
 function computeFastContentCacheKey(filePath: string, suffix: string): string {
@@ -1443,23 +1568,36 @@ async function deteksiAdeganVideoInternal(
 
   const hardCuts: number[] = [trimStart];
   try {
-    const { stderr } = await jalankanPerintah(
-      "ffmpeg",
-      [
-        "-v",
-        "info",
-        "-i",
-        videoPath,
-        "-an",
-        "-vf",
-        "scale=320:-2,select='gt(scene,0.20)',showinfo",
-        "-f",
-        "null",
-        "-",
-      ],
-      undefined,
-      { timeoutMs: Math.max(90000, Math.round(durasi * 4500)) }
-    );
+    // Gelombang 17: decode VideoToolbox di macOS (hasil eksak, filter
+    // analisis CPU sama); kegagalan jatuh ke retry decode CPU sekali.
+    const jalankanDeteksi = (inputArgs: string[]) =>
+      jalankanPerintah(
+        "ffmpeg",
+        [
+          "-v",
+          "info",
+          ...inputArgs,
+          "-i",
+          videoPath,
+          "-an",
+          "-vf",
+          "scale=320:-2,select='gt(scene,0.20)',showinfo",
+          "-f",
+          "null",
+          "-",
+        ],
+        undefined,
+        { timeoutMs: Math.max(90000, Math.round(durasi * 4500)) }
+      );
+    const hwArgs = await argumenDecodeAnalisisHwaccel();
+    let stderr = "";
+    try {
+      ({ stderr } = await jalankanDeteksi(hwArgs));
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      ({ stderr } = await jalankanDeteksi([]));
+    }
     const reTime = /pts_time:([0-9.]+)/g;
     let m: RegExpExecArray | null;
     while ((m = reTime.exec(stderr || "")) !== null) {
@@ -2573,6 +2711,112 @@ export function putuskanHwaccelPotongan(params: {
   };
 }
 
+/**
+ * Gelombang 17: decode hardware SAJA (tanpa scale GPU) untuk graf kompleks.
+ *
+ * Jalur satu-encode membakar overlay/crop animasi/eq warna di potongan,
+ * sehingga putuskanHwaccelPotongan menolak decode GPU dan sumber
+ * 1080p/4K HEVC/H.264 di-decode CPU penuh sebelum filter CPU + encode
+ * VideoToolbox. Padahal decode adalah pekerjaan media engine yang
+ * hasilnya eksak: tanpa -hwaccel_output_format, FFmpeg mengunduh frame
+ * hasil decode hardware ke memori sistem, lalu seluruh graf filter CPU
+ * dan encoder/bitrate/preset final berjalan persis seperti sebelumnya.
+ * Kualitas final tidak berubah; yang berpindah hanya siapa yang decode.
+ *
+ * VAAPI dikecualikan: frame-nya tetap surface VAAPI dan butuh
+ * hwdownload eksplisit di awal tiap graf filter_complex, jadi graf
+ * kompleks VAAPI tetap CPU seperti sebelumnya. Kegagalan proses decode
+ * hardware jatuh ke retry CPU per potongan (runEncodeWithFallback di
+ * edl.ts) dan mematikan decode hardware untuk sisa proses.
+ */
+export function bangunArgumenDecodeSajaHwaccel(
+  codec: HwCodec | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  if (!codec || codec === "vaapi" || hwaccelDinonaktifkanDariEnv(env)) return [];
+  return codec === "videotoolbox"
+    ? ["-hwaccel", "videotoolbox"]
+    : ["-hwaccel", "cuda"];
+}
+
+export interface KeputusanDecodeSajaHwaccel {
+  pakai: boolean;
+  alasan: string;
+  inputArgs: string[];
+}
+
+/**
+ * Keputusan murni decode-saja: overlay/graf kompleks BOLEH (filter tetap
+ * CPU), tetapi sumber harus cukup besar agar biaya transfer frame
+ * sepadan, 8-bit, dan codec yang didukung media engine. HDR/10-bit
+ * tetap CPU agar jalur tonemap tidak berubah sama sekali.
+ */
+export function putuskanDecodeSajaHwaccel(params: {
+  hwCodec: HwCodec | null | undefined;
+  isHardware: boolean;
+  env?: Record<string, string | undefined>;
+  hdr: boolean;
+  codecSumber: string;
+  bitDepth: number;
+  pixFmt: string;
+  lebarSumber: number;
+  tinggiSumber: number;
+  decodePernahGagal?: boolean;
+}): KeputusanDecodeSajaHwaccel {
+  const cpu = (alasan: string): KeputusanDecodeSajaHwaccel => ({
+    pakai: false,
+    alasan,
+    inputArgs: [],
+  });
+  if (!params.isHardware || !params.hwCodec) return cpu("encoder_cpu");
+  if (params.hwCodec === "vaapi") return cpu("vaapi_perlu_hwdownload");
+  if (hwaccelDinonaktifkanDariEnv(params.env ?? process.env)) return cpu("kill_switch_env");
+  if (params.decodePernahGagal ?? isHwaccelDecodeUnavailable(params.hwCodec)) {
+    return cpu("decode_gpu_pernah_gagal");
+  }
+  if (params.hdr) return cpu("hdr_tonemap_cpu");
+  const codec = String(params.codecSumber || "").toLowerCase();
+  if (codec !== "h264" && codec !== "hevc") return cpu(`codec_sumber_${codec || "tak_dikenal"}`);
+  if (params.bitDepth > 8) return cpu("bit_depth_di_atas_8");
+  const pix = String(params.pixFmt || "").toLowerCase();
+  if (pix && pix !== "yuv420p" && pix !== "yuvj420p" && pix !== "nv12") {
+    return cpu(`pix_fmt_${pix}`);
+  }
+  const sisiPanjang = Math.max(Number(params.lebarSumber || 0), Number(params.tinggiSumber || 0));
+  if (sisiPanjang < 1280) return cpu("sumber_kecil_transfer_tidak_sepadan");
+  return {
+    pakai: true,
+    alasan: "decode_hardware_filter_cpu",
+    inputArgs: bangunArgumenDecodeSajaHwaccel(params.hwCodec, params.env ?? process.env),
+  };
+}
+
+/**
+ * Argumen decode VideoToolbox untuk pass analisis/QC (deteksi adegan,
+ * frame metrics, freeze/black scan): decode eksak di media engine,
+ * filter analisis CPU sesudahnya tidak berubah. Hanya darwin dengan
+ * VideoToolbox terbukti jalan (probe kapabilitas yang sama dengan
+ * encoder); platform lain dan kill-switch KATAKLIP_HWACCEL=0 kembali
+ * ke decode CPU persis seperti sebelumnya. Pemanggil wajib retry CPU
+ * bila proses dengan argumen ini gagal, lalu memanggil
+ * tandaiDecodeAnalisisHwaccelGagal() agar pass berikutnya tidak
+ * mencoba lagi dalam proses yang sama.
+ */
+export async function argumenDecodeAnalisisHwaccel(
+  env: Record<string, string | undefined> = process.env
+): Promise<string[]> {
+  if (process.platform !== "darwin") return [];
+  if (hwaccelDinonaktifkanDariEnv(env)) return [];
+  if (isHwaccelDecodeUnavailable("videotoolbox")) return [];
+  const caps = await deteksiKapabilitasFfmpeg().catch(() => null);
+  if (!caps?.hasVideoToolbox) return [];
+  return ["-hwaccel", "videotoolbox"];
+}
+
+export function tandaiDecodeAnalisisHwaccelGagal(): void {
+  markHwaccelDecodeUnavailable("videotoolbox");
+}
+
 export function jalankanPerintahBuffer(
   cmd: string,
   args: string[],
@@ -2749,42 +2993,49 @@ async function ekstrakFrameMetricsVideoInternal(
   const H = 284;
   const FPS = 6;
   const frameSize = W * H;
-  let buf: Buffer;
 
-  try {
-    buf = await jalankanPerintahBuffer("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      videoPath,
-      "-an",
-      "-vf",
-      `fps=${FPS},scale=${W}:${H}:flags=bilinear,format=gray`,
-      "-f",
-      "rawvideo",
-      "-",
-    ]);
-  } catch {
-    buf = Buffer.alloc(0);
-  }
+  // Gelombang 17: pass gray 6fps dan warmth RGB 3fps sama-sama decode
+  // penuh sumber yang sama; jalankan paralel (dulu berurutan) dengan
+  // decode VideoToolbox di macOS dan retry CPU per pass bila gagal.
+  // Nilai metrik tidak berubah: filter dan urutan frame persis sama.
+  const hwArgs = await argumenDecodeAnalisisHwaccel();
+  const ambilBufferAnalisis = async (vf: string): Promise<Buffer> => {
+    const jalan = (inputArgs: string[]) =>
+      jalankanPerintahBuffer("ffmpeg", [
+        "-v",
+        "error",
+        ...inputArgs,
+        "-i",
+        videoPath,
+        "-an",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-",
+      ]);
+    try {
+      return await jalan(hwArgs);
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      return jalan([]);
+    }
+  };
+  const rw = 24;
+  const rh = 24;
+  const [buf, rgbBuf] = await Promise.all([
+    ambilBufferAnalisis(`fps=${FPS},scale=${W}:${H}:flags=bilinear,format=gray`).catch(
+      () => Buffer.alloc(0)
+    ),
+    ambilBufferAnalisis(`fps=3,scale=${rw}:${rh}:flags=area,format=rgb24`).catch(() =>
+      Buffer.alloc(0)
+    ),
+  ]);
 
   // Lightweight 3fps 24x24 RGB warmth pass (-1 cool to +1 warm)
   const warmthByRgbFrame: number[] = [];
   try {
-    const rw = 24;
-    const rh = 24;
-    const rgbBuf = await jalankanPerintahBuffer("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      videoPath,
-      "-an",
-      "-vf",
-      `fps=3,scale=${rw}:${rh}:flags=area,format=rgb24`,
-      "-f",
-      "rawvideo",
-      "-",
-    ]);
     const rgbFrameBytes = rw * rh * 3;
     const totalRgbFrames = Math.floor(rgbBuf.length / rgbFrameBytes);
     for (let rf = 0; rf < totalRgbFrames; rf++) {
@@ -4852,6 +5103,22 @@ export async function ukurLoudnessTwoPass(
 
 const activeProxyJobs = new Map<string, Promise<string>>();
 
+/**
+ * Gelombang 17: folder cache proxy bersama. Struktur campaign
+ * `<campaign>/videos/<video>` memakai `<campaign>/_cache/web_proxies`
+ * (pola yang sama dengan normalized_sources), sehingga footage yang
+ * sama tidak di-encode proxy ulang untuk tiap folder video dalam batch
+ * 20-30. Kunci file tetap hash konten, jadi berbagi folder aman.
+ * Proyek tunggal di luar struktur videos tetap memakai _cache lokal.
+ */
+export function resolveSourceProxyCacheDir(folderProyek: string): string {
+  const resolved = path.resolve(folderProyek);
+  const parent = path.dirname(resolved);
+  const cacheRoot =
+    path.basename(parent) === "videos" ? path.dirname(parent) : resolved;
+  return path.join(cacheRoot, "_cache", "web_proxies");
+}
+
 function computeSourceProxyCachePath(videoPath: string, folderProyek: string): {
   cacheDir: string;
   proxyPath: string;
@@ -4861,7 +5128,7 @@ function computeSourceProxyCachePath(videoPath: string, folderProyek: string): {
     if (!videoPath || !folderProyek || !fs.existsSync(videoPath)) return null;
     const st = fs.statSync(videoPath);
     if (!st.isFile() || st.size < 256) return null;
-    const cacheDir = path.join(path.resolve(folderProyek), "_cache", "web_proxies");
+    const cacheDir = resolveSourceProxyCacheDir(folderProyek);
     const contentHash = computeFileContentSha256(videoPath, cacheDir);
     const key = crypto
       .createHash("sha256")

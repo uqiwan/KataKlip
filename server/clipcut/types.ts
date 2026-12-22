@@ -347,7 +347,21 @@ export interface KonfigurasiData {
   variasi_anti_duplikat: boolean;
   anti_duplikat_seed?: string;
   reroll_seed?: string;
-  prior_slot_signatures?: Array<{ slot_idx: number; video_id: number; sumber_mulai: number; arah_zoom?: "in" | "out" }>;
+  /** Indeks variasi berikutnya (2 = varian kedua); state UI/versi. */
+  variasi_indeks?: number;
+  prior_slot_signatures?: Array<{
+    slot_idx: number;
+    video_id: number;
+    sumber_mulai: number;
+    arah_zoom?: "in" | "out";
+    /** Tanda variasi G17 dari slot rencana versi sebelumnya. */
+    peran?: string | null;
+    mulai_timeline?: number | null;
+    adegan_id?: string | null;
+    footage_id?: string | null;
+    jendela_mulai?: number | null;
+    jendela_selesai?: number | null;
+  }>;
   auto_trim_edge_blur: boolean;
   seamless_loop: boolean;
   efek_layout_bukti: EfekLayoutBukti;

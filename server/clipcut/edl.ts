@@ -62,6 +62,7 @@ import {
   markHardwareEncoderUnavailable,
   markHwaccelDecodeUnavailable,
   pilihEncoderVideo,
+  putuskanDecodeSajaHwaccel,
   putuskanHwaccelPotongan,
   siapkanSfxOverlay,
   siapkanSfxStorytelling,
@@ -2962,6 +2963,22 @@ async function renderPotongan(params: {
         videoCodecArgs: buildIntermediateEncoderArgs(baseEnc, cfg, activeWorkers),
       }
     : baseEnc;
+  // Gelombang 17: decode hardware saja untuk graf kompleks/overlay
+  // (filter CPU + encoder final tidak berubah). Graf sederhana tetap
+  // memakai decode+scale GPU dari putuskanHwaccelPotongan di bawah.
+  const keputusanDecodeSaja = putuskanDecodeSajaHwaccel({
+    hwCodec: enc.hwCodec ?? null,
+    isHardware: Boolean(enc.isHardware),
+    hdr: Boolean(infoVideo.is_hdr),
+    codecSumber: String(
+      (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+    ),
+    bitDepth: Number(infoVideo.bit_depth || 8),
+    pixFmt: String(infoVideo.pix_fmt || ""),
+    lebarSumber: Number(infoVideo.lebar || 0),
+    tinggiSumber: Number(infoVideo.tinggi || 0),
+  });
+  const codecDecodeSaja = keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null;
   const jumlahFrame = Math.max(1, jumlahFrameOverride ?? Math.round(butuhDetik * cfg.fps));
   const durVideoNum = Number(params.durasiVideoSumber || 0);
   let effMulaiSumber = Math.max(0, Number.isFinite(mulaiSumber) ? mulaiSumber : 0);
@@ -3239,9 +3256,9 @@ async function renderPotongan(params: {
         `drawbox=x=0:y=${halfH - 2}:w=${cfg.lebar}:h=4:color=white@0.92:t=fill${transFilter},` +
         `setsar=1,format=yuv420p[vout]`;
 
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
         "-y",
-        ...e.hwaccelInputArgs,
+        ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
         "-ss",
         effMulaiSumber.toFixed(3),
         "-i",
@@ -3260,7 +3277,7 @@ async function renderPotongan(params: {
         String(jumlahFrame),
         ...e.videoCodecArgs,
         outPath,
-      ]);
+      ], codecDecodeSaja);
       return;
     }
 
@@ -3279,9 +3296,9 @@ async function renderPotongan(params: {
       `[main_v][pip_v]overlay=x=W-w-${marginR}:y=${topY}:shortest=1${transFilter},` +
       `setsar=1,format=yuv420p[vout]`;
 
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
       "-i",
@@ -3300,7 +3317,7 @@ async function renderPotongan(params: {
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
@@ -3429,9 +3446,9 @@ async function renderPotongan(params: {
       fgChain +
       `[bg][fg]overlay=${overlayPos}:shortest=1${transFilter},setsar=1,format=yuv420p[vout]`;
 
-    await runEncodeWithFallback((e) => [
+    await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
       "-i",
@@ -3446,7 +3463,7 @@ async function renderPotongan(params: {
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
@@ -3475,9 +3492,9 @@ async function renderPotongan(params: {
         `[vbg]scale=${blurProxyW}:${blurProxyH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${blurProxyW}:${blurProxyH},boxblur=6:1,scale=${cfg.lebar}:${cfg.tinggi}:flags=fast_bilinear,eq=brightness=-0.06[bg];` +
         `[vfg]scale=${dw}:${dh}:flags=bilinear${colorFilter}[fg];` +
         `[bg][fg]overlay=x=${dx}:y=${dy}:shortest=1${transFilter},setsar=1,format=yuv420p[vout]`;
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
         "-y",
-        ...e.hwaccelInputArgs,
+        ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
         "-ss",
         effMulaiSumber.toFixed(3),
         "-i",
@@ -3492,7 +3509,7 @@ async function renderPotongan(params: {
         String(jumlahFrame),
         ...e.videoCodecArgs,
         outPath,
-      ]);
+      ], codecDecodeSaja);
       return;
     }
   }
@@ -3632,9 +3649,9 @@ async function renderPotongan(params: {
     const filterBoomCrop =
       `${buildPrimaryInputGraph("v_base")};` +
       `[v_base]${cropChainParts.join(",")}[vout]`;
-    await runEncodeWithFallback((e) => [
+    await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
       "-i",
@@ -3649,7 +3666,7 @@ async function renderPotongan(params: {
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
@@ -3712,7 +3729,7 @@ async function renderPotongan(params: {
       overlaySeg
         ? [
             "-y",
-            ...e.hwaccelInputArgs,
+            ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
             "-ss",
             effMulaiSumber.toFixed(3),
             "-i",
@@ -3730,20 +3747,27 @@ async function renderPotongan(params: {
           ]
         : [
             "-y",
-            ...(pakaiHwaccel ? keputusanHw.inputArgs : e.hwaccelInputArgs),
+            ...(pakaiHwaccel
+              ? keputusanHw.pakai
+                ? keputusanHw.inputArgs
+                : keputusanDecodeSaja.inputArgs
+              : e.hwaccelInputArgs),
             "-ss",
             effMulaiSumber.toFixed(3),
             "-i",
             fileVideo,
             "-an",
             "-vf",
-            adaptFilterForEncoder(pakaiHwaccel ? bangunVfGpu() : vf, e),
+            adaptFilterForEncoder(
+              pakaiHwaccel && keputusanHw.pakai ? bangunVfGpu() : vf,
+              e
+            ),
             "-frames:v",
             String(jumlahFrame),
             ...e.videoCodecArgs,
             outPath,
           ],
-    keputusanHw.pakai ? enc.hwCodec ?? null : null
+    keputusanHw.pakai || keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null
   );
   } catch (segErr: any) {
     // Pada jalur satu-encode, kegagalan tidak boleh ditelan filter aman
@@ -4530,7 +4554,14 @@ async function rakitDariRencanaInternal(params: {
     const sourceResolvedMap = new Map<string, { path: string; info: InfoVideo }>();
     let inspectedCount = 0;
     const inspectConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
-    await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
+    // Gelombang 17: aset CTA (SVG->PNG) bebas dari inspeksi sumber;
+    // mulai sekarang, hasilnya ditunggu sesudah inspeksi selesai.
+    const janjiCtaAssets = overlayInfo.cta_aktif
+      ? renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
+      : Promise.resolve(null);
+    janjiCtaAssets.catch(() => {});
+    try {
+      await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
       const rawInfo = await deteksiInfoVideo(vp);
       const norm = await ensureNormalizedSourceForRender(
         vp,
@@ -4547,10 +4578,13 @@ async function rakitDariRencanaInternal(params: {
       );
     });
 
+    } catch (inspErr) {
+      await janjiCtaAssets.catch(() => {});
+      throw inspErr;
+    }
+
     markPhase("normalisasi_sumber");
-    const ctaAssets = overlayInfo.cta_aktif
-      ? await renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
-      : null;
+    const ctaAssets = await janjiCtaAssets;
 
     let assFilename: string | null = null;
     const hasProofAss = Boolean(
@@ -4777,8 +4811,470 @@ async function rakitDariRencanaInternal(params: {
     let cacheHit = 0;
     let completedSegs = 0;
 
+    // Gelombang 17: mix audio (VO+BGM+SFX -> audio_final.m4a) tidak
+    // bergantung pada hasil potongan video, jadi dimulai sekarang dan
+    // berjalan tumpang tindih dengan render potongan di bawah, bukan
+    // serial sesudahnya. Graf, filter, dan bitrate audio persis sama;
+    // semaphore FFmpeg tetap membatasi total proses yang berjalan.
+    // phaseTimingsMs.audio_mix mencatat durasi kerja mix itu sendiri,
+    // audio_mix_tunggu mencatat sisa tunggu sesudah potongan selesai.
+    let durasiAudioMixMs = 0;
+    const janjiAudioMix = (async () => {
+      const tAudio0 = Date.now();
+      try {
+        const sfxAktif = cfg.sfx_aktif !== false;
+        // Kill-switch sfx_aktif=false melewati semua persiapan SFX (tidak ada
+        // file SFX yang dibuat/dikumpulkan). Saat aktif, persiapan independen
+        // berjalan paralel, bukan empat await berurutan.
+        const sfxOverlayKosong = {
+          sfxKetik: "",
+          sfxTing: "",
+          sfxHookPop: "",
+          sfxCtaWhoosh: "",
+          sfxCtaClick: "",
+          sfxCtaSparkle: "",
+        };
+        const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = sfxAktif
+          ? await Promise.all([
+              buatSfx(folderProyek, FOLDER_UTAMA),
+              kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
+              siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
+              siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA),
+            ])
+          : [
+              { sfxAwal: "" },
+              [] as string[],
+              sfxOverlayKosong,
+              { sfxRiser: "", sfxSubDrop: "" },
+            ];
+        const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } = sfxOverlay;
+        const { sfxRiser, sfxSubDrop } = sfxStory;
+
+        let bgmPath =
+          cfg.bgm_aktif === false
+            ? null
+            : bgmOverride ||
+              overlayInfo.bgm_file ||
+              cariBgm(folderProyek, cfg, null, {
+                seed: cfg.anti_duplikat_seed || namaProyek,
+              });
+        if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
+
+        const titik = sfxAktif ? pilihTitikSfxTransisi(slots, sfxTransAll.length, cfg) : [];
+        const titikKataKunci = pilihTitikSfxKataKunci({
+          proofCallouts:
+            overlayInfo.proof_callout_aktif === false ? [] : overlayInfo.proof_callouts || [],
+          slots,
+          durTotalVideo,
+          sfxAktif,
+          retentionFx: !retentionFxDinonaktifkanDariEnv(),
+        });
+        const ketikTimings =
+          sfxAktif && overlayInfo.hook_aktif && (overlayInfo.hook_ketik_timings || []).length
+            ? overlayInfo.hook_ketik_timings.slice(0, 12)
+            : [];
+        const ctaSfxPreset = overlayInfo.cta_sfx_preset || cfg.cta_sfx_preset || "whoosh_click";
+        const ctaTingWaktu =
+          sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
+            ? Number(overlayInfo.cta_mulai || 0)
+            : null;
+        const ctaTapWaktu =
+          sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
+            ? Number(overlayInfo.cta_tap_timing ?? Number(overlayInfo.cta_mulai || 0) + 0.38)
+            : null;
+
+        // Audio-only mix graph (zero video inputs for maximum speed & zero loudnorm re-demuxing overhead)
+        const audioCmd: string[] = ["-y", "-i", fileAudio];
+        if (sfxAktif) {
+          audioCmd.push("-i", path.resolve(sfxAwal));
+        }
+
+        const audioParts: string[] = [];
+        const tailPadSec = Math.max(0.2, durTotalVideo - durAudio + outroDetik + 0.15);
+        const apad = `,apad=pad_dur=${tailPadSec.toFixed(3)}`;
+        const voMasterChain = cfg.vo_mastering
+          ? `,highpass=f=85${caps.hasAfftdn ? ",afftdn=nf=-25" : ""},acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2,equalizer=f=3000:width_type=h:width=1200:g=2.0`
+          : "";
+
+        audioParts.push(
+          `[0:a]aformat=sample_rates=44100:channel_layouts=stereo${voMasterChain}${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS[voice_base]`
+        );
+        if (bgmPath) {
+          audioParts.push("[voice_base]asplit=2[voice][voice_sc]");
+        } else {
+          audioParts.push("[voice_base]anull[voice]");
+        }
+        const labelMix = ["[voice]"];
+        let nextAudioInp = 1;
+
+        if (sfxAktif) {
+          nextAudioInp = 2;
+          audioParts.push(
+            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volumeSfxAwalEfektif(cfg.volume_sfx_awal)}[sa]`
+          );
+          labelMix.push("[sa]");
+
+          const perSfxIdx = new Map<number, Array<{ ti: number; waktu: number; volume: number }>>();
+          titik.forEach((item, ti) => {
+            const list = perSfxIdx.get(item.sfxIdx) || [];
+            list.push({ ti, waktu: item.waktu, volume: item.volume });
+            perSfxIdx.set(item.sfxIdx, list);
+          });
+          for (const [sfxI, list] of perSfxIdx.entries()) {
+            const inpIdx = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxTransAll[sfxI]));
+            if (list.length > 1) {
+              const splitLbls = list.map((_, k) => `[ts_${sfxI}_${k}]`).join("");
+              audioParts.push(
+                `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${list.length}${splitLbls}`
+              );
+              list.forEach((it, k) => {
+                const ms = Math.max(0, Math.round(it.waktu * 1000));
+                audioParts.push(`[ts_${sfxI}_${k}]volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`);
+                labelMix.push(`[dt_${it.ti}]`);
+              });
+            } else {
+              const it = list[0];
+              const ms = Math.max(0, Math.round(it.waktu * 1000));
+              audioParts.push(
+                `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`
+              );
+              labelMix.push(`[dt_${it.ti}]`);
+            }
+          }
+
+          const hookAnimMode = overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop";
+          if (hookAnimMode === "instant_pop" && ketikTimings.length && fs.existsSync(sfxHookPop)) {
+            const popInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxHookPop));
+            const msPop = Math.max(0, Math.round(ketikTimings[0] * 1000));
+            const volPop = Math.max(cfg.volume_sfx_ketik, 0.42);
+            audioParts.push(
+              `[${popInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volPop},adelay=${msPop}|${msPop}[d_hpop]`
+            );
+            labelMix.push("[d_hpop]");
+          } else if (ketikTimings.length && fs.existsSync(sfxKetik)) {
+            const ketikInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxKetik));
+            if (ketikTimings.length > 1) {
+              const splitK = ketikTimings.map((_, i) => `[sk_${i}]`).join("");
+              audioParts.push(
+                `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},asplit=${ketikTimings.length}${splitK}`
+              );
+              ketikTimings.forEach((tk, i) => {
+                const ms = Math.max(0, Math.round(tk * 1000));
+                audioParts.push(`[sk_${i}]adelay=${ms}|${ms}[dk_${i}]`);
+                labelMix.push(`[dk_${i}]`);
+              });
+            } else {
+              const ms = Math.max(0, Math.round(ketikTimings[0] * 1000));
+              audioParts.push(
+                `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},adelay=${ms}|${ms}[dk_0]`
+              );
+              labelMix.push("[dk_0]");
+            }
+          }
+
+          if (ctaTingWaktu !== null) {
+            const entrySfx =
+              ctaSfxPreset === "promo_sparkle"
+                ? { file: sfxCtaSparkle, vol: Math.min(0.45, cfg.volume_sfx_ting * 1.05), lead: 0.05 }
+                : ctaSfxPreset === "ting_pop"
+                  ? { file: sfxTing, vol: cfg.volume_sfx_ting, lead: 0.04 }
+                  : { file: sfxCtaWhoosh, vol: Math.min(0.48, cfg.volume_sfx_ting * 1.12), lead: 0.08 };
+            if (fs.existsSync(entrySfx.file)) {
+              const ctaEntryInp = nextAudioInp++;
+              audioCmd.push("-i", path.resolve(entrySfx.file));
+              const msEntry = Math.max(0, Math.round((ctaTingWaktu - entrySfx.lead) * 1000));
+              audioParts.push(
+                `[${ctaEntryInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${entrySfx.vol.toFixed(3)},adelay=${msEntry}|${msEntry}[d_cta_in]`
+              );
+              labelMix.push("[d_cta_in]");
+            }
+            if (ctaTapWaktu !== null && fs.existsSync(sfxCtaClick)) {
+              const ctaTapInp = nextAudioInp++;
+              audioCmd.push("-i", path.resolve(sfxCtaClick));
+              const msTap = Math.max(0, Math.round(ctaTapWaktu * 1000));
+              const volTap =
+                ctaSfxPreset === "whoosh_click"
+                  ? Math.min(0.42, cfg.volume_sfx_ting * 0.96)
+                  : Math.min(0.35, cfg.volume_sfx_ting * 0.78);
+              audioParts.push(
+                `[${ctaTapInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volTap.toFixed(3)},adelay=${msTap}|${msTap}[d_cta_tap]`
+              );
+              labelMix.push("[d_cta_tap]");
+            }
+          }
+
+          if (titikKataKunci.length > 0 && sfxTing && fs.existsSync(sfxTing)) {
+            const kataInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxTing));
+            if (titikKataKunci.length > 1) {
+              const splitKata = titikKataKunci.map((_, i) => `[skk_${i}]`).join("");
+              audioParts.push(
+                `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${titikKataKunci.length}${splitKata}`
+              );
+              titikKataKunci.forEach((tk, i) => {
+                const ms = Math.max(0, Math.round(tk.waktu * 1000));
+                audioParts.push(
+                  `[skk_${i}]volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_${i}]`
+                );
+                labelMix.push(`[d_kata_${i}]`);
+              });
+            } else {
+              const tk = titikKataKunci[0];
+              const ms = Math.max(0, Math.round(tk.waktu * 1000));
+              audioParts.push(
+                `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_0]`
+              );
+              labelMix.push("[d_kata_0]");
+            }
+          }
+
+          const storyRisers = Array.isArray(overlayInfo.story_risers) ? overlayInfo.story_risers : [];
+          if (storyRisers.length > 0 && sfxRiser && fs.existsSync(sfxRiser)) {
+            const riserTime = storyRisers[0];
+            if (riserTime >= 0.35 && riserTime < durTotalVideo) {
+              const durRiser = await durasiFile(sfxRiser).catch(() => 0.65);
+              const jadwalRiser = hitungJadwalRiser(riserTime, durRiser);
+              const riserInp = nextAudioInp++;
+              if (jadwalRiser.trimMulai > 0.01) {
+                audioCmd.push("-ss", jadwalRiser.trimMulai.toFixed(3));
+              }
+              audioCmd.push("-i", path.resolve(sfxRiser));
+              const msRiser = Math.max(0, Math.round(jadwalRiser.mulai * 1000));
+              audioParts.push(
+                `[${riserInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.22,adelay=${msRiser}|${msRiser}[d_riser]`
+              );
+              labelMix.push("[d_riser]");
+              if (sfxSubDrop && fs.existsSync(sfxSubDrop)) {
+                const dropInp = nextAudioInp++;
+                audioCmd.push("-i", path.resolve(sfxSubDrop));
+                const msDrop = Math.max(0, Math.round(riserTime * 1000));
+                audioParts.push(
+                  `[${dropInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.26,adelay=${msDrop}|${msDrop}[d_drop]`
+                );
+                labelMix.push("[d_drop]");
+              }
+            }
+          }
+        }
+
+        // Selective Diegetic Ambient Audio (ASMR swells inside apex windows during VO silence valleys)
+        const diegeticSchedule = bangunJadwalAudioJL(slots, cfg, durTotalVideo);
+        diegeticSchedule.forEach((dj, dIdx) => {
+          const rawVp = path.resolve(dj.videoPath);
+          if (!fs.existsSync(rawVp)) return;
+          const dInp = nextAudioInp++;
+          audioCmd.push("-ss", dj.srcStart.toFixed(3), "-t", dj.srcDur.toFixed(3), "-i", rawVp);
+          const msDelay = Math.max(0, Math.round(dj.outStart * 1000));
+          const fadeOutSt = Math.max(0.05, dj.srcDur - dj.fadeOut).toFixed(3);
+          const asmrWins = (dj.asmrWindows || []).filter((w) => w.kind === "asmr_apex");
+          let volFilter = `volume=${dj.gain}`;
+          if (asmrWins.length > 0) {
+            const duckVols = [
+              `volume=0.032`,
+              ...asmrWins.map((w) => {
+                const relA = Math.max(0, w.start - dj.outStart);
+                const relB = Math.min(dj.srcDur, w.end - dj.outStart);
+                if (relB <= relA + 0.05) return "";
+                const boostMult = Math.max(1.5, w.gain / 0.032);
+                return `volume=${boostMult.toFixed(2)}:enable='between(t,${relA.toFixed(3)},${relB.toFixed(3)})'`;
+              }).filter(Boolean),
+            ];
+            volFilter = duckVols.join(",");
+          }
+          audioParts.push(
+            `[${dInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${dj.srcDur.toFixed(3)},asetpts=PTS-STARTPTS,${volFilter},afade=t=in:st=0:d=${dj.fadeIn.toFixed(3)},afade=t=out:st=${fadeOutSt}:d=${dj.fadeOut.toFixed(3)},adelay=${msDelay}|${msDelay}[d_amb_${dIdx}]`
+          );
+          labelMix.push(`[d_amb_${dIdx}]`);
+        });
+
+        if (bgmPath) {
+          const bgmInp = nextAudioInp++;
+          const bgmOffset = Math.max(0, Number(overlayInfo.bgm_start_offset || 0));
+          if (cfg.bgm_auto_energy_start && bgmOffset > 0.2) {
+            audioCmd.push("-ss", bgmOffset.toFixed(2), "-stream_loop", "-1", "-i", path.resolve(bgmPath));
+          } else {
+            audioCmd.push("-stream_loop", "-1", "-i", path.resolve(bgmPath));
+          }
+          const fadeIn = Math.min(cfg.bgm_fade_in, durTotalVideo * 0.25);
+          const fadeOutCap = overlayInfo.cta_aktif ? 0.45 : cfg.bgm_fade_out;
+          const fadeOut = Math.min(fadeOutCap, cfg.bgm_fade_out, durTotalVideo * 0.35);
+          const stOut = Math.max(0, durTotalVideo - fadeOut);
+          let bgmVolChain = `volume=${cfg.bgm_volume}`;
+          if (cfg.bgm_dynamic_envelope !== false) {
+            bgmVolChain = bangunKurvaEnvelopeBgm(
+              slots,
+              durTotalVideo,
+              cfg.bgm_volume,
+              overlayInfo.cta_mulai,
+              overlayInfo.cta_aktif
+            );
+          } else if (overlayInfo.cta_aktif) {
+            const dipStart = Math.max(0, Number(overlayInfo.cta_mulai || 0) - 0.18);
+            const dipEnd = Math.min(durTotalVideo, Number(overlayInfo.cta_mulai || 0) + 0.08);
+            if (dipEnd > dipStart + 0.05 && dipStart > 0.2) {
+              bgmVolChain += `,volume=0.55:enable='between(t,${dipStart.toFixed(3)},${dipEnd.toFixed(3)})'`;
+            }
+          }
+          bgmVolChain += bangunDuckBgmSfxKataKunci(titikKataKunci);
+          audioParts.push(
+            `[${bgmInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${bgmVolChain},afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${stOut.toFixed(3)}:d=${fadeOut.toFixed(3)}[bgm_prep]`
+          );
+          audioParts.push(
+            "[bgm_prep][voice_sc]sidechaincompress=threshold=0.015:ratio=6.5:attack=20:release=320:makeup=1[bgm_duck]"
+          );
+          labelMix.push("[bgm_duck]");
+        }
+
+        const mixPrefix = `${audioParts.join(";")};${labelMix.join("")}amix=inputs=${labelMix.length}:duration=first:dropout_transition=0:normalize=0`;
+        const audioLoopFade = isSeamlessLoop
+          ? `,afade=t=in:st=0:d=0.06,afade=t=out:st=${Math.max(0.2, durTotalVideo - 0.12).toFixed(3)}:d=0.12`
+          : "";
+        const audioFinalPath = path.join(folderTemp, "audio_final.m4a");
+
+        try {
+          let loudnormStage = `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11`;
+          const useTwoPassLoudnorm =
+            Boolean(cfg.loudnorm_two_pass) &&
+            cfg.lebar >= 720 &&
+            cfg.render_quality_preset !== "cepat_720p" &&
+            !params.skipTwoPassLoudnorm;
+          if (useTwoPassLoudnorm) {
+            const audioMixWav = path.join(folderTemp, "audio_mix.wav");
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                ...audioCmd,
+                "-vn",
+                "-filter_complex",
+                `${mixPrefix}[amix_raw]`,
+                "-map",
+                "[amix_raw]",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioMixWav,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+            const measured = await ukurLoudnessTwoPass(
+              ["-i", "audio_mix.wav"],
+              "[0:a]anull",
+              cfg.target_lufs,
+              folderTemp
+            );
+            if (measured) {
+              loudnormStage =
+                `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11:` +
+                `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:` +
+                `measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:` +
+                `offset=${measured.offset}:linear=true`;
+            }
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                "-y",
+                "-i",
+                "audio_mix.wav",
+                "-af",
+                `${loudnormStage}${audioLoopFade},alimiter=limit=0.95`,
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "192k",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioFinalPath,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+          } else {
+            const fastAudioFilter = buildFastBatchAudioFilter({
+              isSeamlessLoop,
+              durTotalVideo,
+            });
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                ...audioCmd,
+                "-vn",
+                "-filter_complex",
+                `${mixPrefix},${fastAudioFilter}[aout]`,
+                "-map",
+                "[aout]",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "192k",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioFinalPath,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+          }
+        } catch (audioErr: any) {
+          console.warn(
+            `[edl] Mix audio kompleks gagal (${audioErr?.message || audioErr}), memakai VO bersih...`
+          );
+          const fallbackNorm =
+            cfg.render_quality_preset === "cepat_720p" || params.skipTwoPassLoudnorm || !cfg.loudnorm_two_pass
+              ? buildFastBatchAudioFilter({ isSeamlessLoop, durTotalVideo })
+              : `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11,alimiter=limit=0.95`;
+          await jalankanPerintah(
+            "ffmpeg",
+            [
+              "-y",
+              "-i",
+              fileAudio,
+              "-af",
+              `aformat=sample_rates=44100:channel_layouts=stereo${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${fallbackNorm}`,
+              "-c:a",
+              "aac",
+              "-ar",
+              "44100",
+              "-ac",
+              "2",
+              "-b:a",
+              "192k",
+              "-t",
+              durTotalVideo.toFixed(3),
+              audioFinalPath,
+            ],
+            folderTemp,
+            { timeoutMs: 45_000 }
+          );
+        }
+
+      } finally {
+        durasiAudioMixMs = Math.max(0, Date.now() - tAudio0);
+      }
+    })();
+    // Cegah unhandled rejection bila render potongan gagal lebih dulu;
+    // await janjiAudioMix sesudah potongan tetap melempar error aslinya.
+    janjiAudioMix.catch(() => {});
+
     const segmentConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
-    await jalankanParalelTerbatas(
+    try {
+      await jalankanParalelTerbatas(
       editorialShots,
       segmentConcurrency,
       async (shot, shotPos) => {
@@ -5038,6 +5534,13 @@ async function rakitDariRencanaInternal(params: {
       }
     );
 
+    } catch (segErr) {
+      // Tunggu mix audio selesai agar tidak ada proses yatim yang
+      // menulis folderTemp saat fallback membersihkannya.
+      await janjiAudioMix.catch(() => {});
+      throw segErr;
+    }
+
     markPhase("render_potongan");
     const fileDaftar = path.join(folderTemp, "daftar.txt");
     fs.writeFileSync(
@@ -5046,451 +5549,13 @@ async function rakitDariRencanaInternal(params: {
       "utf8"
     );
 
-    emitProg(0.49, "Menyelaraskan audio narasi, musik & efek suara...");
-    const sfxAktif = cfg.sfx_aktif !== false;
-    // Kill-switch sfx_aktif=false melewati semua persiapan SFX (tidak ada
-    // file SFX yang dibuat/dikumpulkan). Saat aktif, persiapan independen
-    // berjalan paralel, bukan empat await berurutan.
-    const sfxOverlayKosong = {
-      sfxKetik: "",
-      sfxTing: "",
-      sfxHookPop: "",
-      sfxCtaWhoosh: "",
-      sfxCtaClick: "",
-      sfxCtaSparkle: "",
-    };
-    const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = sfxAktif
-      ? await Promise.all([
-          buatSfx(folderProyek, FOLDER_UTAMA),
-          kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
-          siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
-          siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA),
-        ])
-      : [
-          { sfxAwal: "" },
-          [] as string[],
-          sfxOverlayKosong,
-          { sfxRiser: "", sfxSubDrop: "" },
-        ];
-    const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } = sfxOverlay;
-    const { sfxRiser, sfxSubDrop } = sfxStory;
-
-    let bgmPath =
-      cfg.bgm_aktif === false
-        ? null
-        : bgmOverride ||
-          overlayInfo.bgm_file ||
-          cariBgm(folderProyek, cfg, null, {
-            seed: cfg.anti_duplikat_seed || namaProyek,
-          });
-    if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
-
-    const titik = sfxAktif ? pilihTitikSfxTransisi(slots, sfxTransAll.length, cfg) : [];
-    const titikKataKunci = pilihTitikSfxKataKunci({
-      proofCallouts:
-        overlayInfo.proof_callout_aktif === false ? [] : overlayInfo.proof_callouts || [],
-      slots,
-      durTotalVideo,
-      sfxAktif,
-      retentionFx: !retentionFxDinonaktifkanDariEnv(),
-    });
-    const ketikTimings =
-      sfxAktif && overlayInfo.hook_aktif && (overlayInfo.hook_ketik_timings || []).length
-        ? overlayInfo.hook_ketik_timings.slice(0, 12)
-        : [];
-    const ctaSfxPreset = overlayInfo.cta_sfx_preset || cfg.cta_sfx_preset || "whoosh_click";
-    const ctaTingWaktu =
-      sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
-        ? Number(overlayInfo.cta_mulai || 0)
-        : null;
-    const ctaTapWaktu =
-      sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
-        ? Number(overlayInfo.cta_tap_timing ?? Number(overlayInfo.cta_mulai || 0) + 0.38)
-        : null;
-
-    // Audio-only mix graph (zero video inputs for maximum speed & zero loudnorm re-demuxing overhead)
-    const audioCmd: string[] = ["-y", "-i", fileAudio];
-    if (sfxAktif) {
-      audioCmd.push("-i", path.resolve(sfxAwal));
-    }
-
-    const audioParts: string[] = [];
-    const tailPadSec = Math.max(0.2, durTotalVideo - durAudio + outroDetik + 0.15);
-    const apad = `,apad=pad_dur=${tailPadSec.toFixed(3)}`;
-    const voMasterChain = cfg.vo_mastering
-      ? `,highpass=f=85${caps.hasAfftdn ? ",afftdn=nf=-25" : ""},acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2,equalizer=f=3000:width_type=h:width=1200:g=2.0`
-      : "";
-
-    audioParts.push(
-      `[0:a]aformat=sample_rates=44100:channel_layouts=stereo${voMasterChain}${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS[voice_base]`
-    );
-    if (bgmPath) {
-      audioParts.push("[voice_base]asplit=2[voice][voice_sc]");
-    } else {
-      audioParts.push("[voice_base]anull[voice]");
-    }
-    const labelMix = ["[voice]"];
-    let nextAudioInp = 1;
-
-    if (sfxAktif) {
-      nextAudioInp = 2;
-      audioParts.push(
-        `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volumeSfxAwalEfektif(cfg.volume_sfx_awal)}[sa]`
-      );
-      labelMix.push("[sa]");
-
-      const perSfxIdx = new Map<number, Array<{ ti: number; waktu: number; volume: number }>>();
-      titik.forEach((item, ti) => {
-        const list = perSfxIdx.get(item.sfxIdx) || [];
-        list.push({ ti, waktu: item.waktu, volume: item.volume });
-        perSfxIdx.set(item.sfxIdx, list);
-      });
-      for (const [sfxI, list] of perSfxIdx.entries()) {
-        const inpIdx = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxTransAll[sfxI]));
-        if (list.length > 1) {
-          const splitLbls = list.map((_, k) => `[ts_${sfxI}_${k}]`).join("");
-          audioParts.push(
-            `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${list.length}${splitLbls}`
-          );
-          list.forEach((it, k) => {
-            const ms = Math.max(0, Math.round(it.waktu * 1000));
-            audioParts.push(`[ts_${sfxI}_${k}]volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`);
-            labelMix.push(`[dt_${it.ti}]`);
-          });
-        } else {
-          const it = list[0];
-          const ms = Math.max(0, Math.round(it.waktu * 1000));
-          audioParts.push(
-            `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`
-          );
-          labelMix.push(`[dt_${it.ti}]`);
-        }
-      }
-
-      const hookAnimMode = overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop";
-      if (hookAnimMode === "instant_pop" && ketikTimings.length && fs.existsSync(sfxHookPop)) {
-        const popInp = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxHookPop));
-        const msPop = Math.max(0, Math.round(ketikTimings[0] * 1000));
-        const volPop = Math.max(cfg.volume_sfx_ketik, 0.42);
-        audioParts.push(
-          `[${popInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volPop},adelay=${msPop}|${msPop}[d_hpop]`
-        );
-        labelMix.push("[d_hpop]");
-      } else if (ketikTimings.length && fs.existsSync(sfxKetik)) {
-        const ketikInp = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxKetik));
-        if (ketikTimings.length > 1) {
-          const splitK = ketikTimings.map((_, i) => `[sk_${i}]`).join("");
-          audioParts.push(
-            `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},asplit=${ketikTimings.length}${splitK}`
-          );
-          ketikTimings.forEach((tk, i) => {
-            const ms = Math.max(0, Math.round(tk * 1000));
-            audioParts.push(`[sk_${i}]adelay=${ms}|${ms}[dk_${i}]`);
-            labelMix.push(`[dk_${i}]`);
-          });
-        } else {
-          const ms = Math.max(0, Math.round(ketikTimings[0] * 1000));
-          audioParts.push(
-            `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},adelay=${ms}|${ms}[dk_0]`
-          );
-          labelMix.push("[dk_0]");
-        }
-      }
-
-      if (ctaTingWaktu !== null) {
-        const entrySfx =
-          ctaSfxPreset === "promo_sparkle"
-            ? { file: sfxCtaSparkle, vol: Math.min(0.45, cfg.volume_sfx_ting * 1.05), lead: 0.05 }
-            : ctaSfxPreset === "ting_pop"
-              ? { file: sfxTing, vol: cfg.volume_sfx_ting, lead: 0.04 }
-              : { file: sfxCtaWhoosh, vol: Math.min(0.48, cfg.volume_sfx_ting * 1.12), lead: 0.08 };
-        if (fs.existsSync(entrySfx.file)) {
-          const ctaEntryInp = nextAudioInp++;
-          audioCmd.push("-i", path.resolve(entrySfx.file));
-          const msEntry = Math.max(0, Math.round((ctaTingWaktu - entrySfx.lead) * 1000));
-          audioParts.push(
-            `[${ctaEntryInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${entrySfx.vol.toFixed(3)},adelay=${msEntry}|${msEntry}[d_cta_in]`
-          );
-          labelMix.push("[d_cta_in]");
-        }
-        if (ctaTapWaktu !== null && fs.existsSync(sfxCtaClick)) {
-          const ctaTapInp = nextAudioInp++;
-          audioCmd.push("-i", path.resolve(sfxCtaClick));
-          const msTap = Math.max(0, Math.round(ctaTapWaktu * 1000));
-          const volTap =
-            ctaSfxPreset === "whoosh_click"
-              ? Math.min(0.42, cfg.volume_sfx_ting * 0.96)
-              : Math.min(0.35, cfg.volume_sfx_ting * 0.78);
-          audioParts.push(
-            `[${ctaTapInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volTap.toFixed(3)},adelay=${msTap}|${msTap}[d_cta_tap]`
-          );
-          labelMix.push("[d_cta_tap]");
-        }
-      }
-
-      if (titikKataKunci.length > 0 && sfxTing && fs.existsSync(sfxTing)) {
-        const kataInp = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxTing));
-        if (titikKataKunci.length > 1) {
-          const splitKata = titikKataKunci.map((_, i) => `[skk_${i}]`).join("");
-          audioParts.push(
-            `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${titikKataKunci.length}${splitKata}`
-          );
-          titikKataKunci.forEach((tk, i) => {
-            const ms = Math.max(0, Math.round(tk.waktu * 1000));
-            audioParts.push(
-              `[skk_${i}]volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_${i}]`
-            );
-            labelMix.push(`[d_kata_${i}]`);
-          });
-        } else {
-          const tk = titikKataKunci[0];
-          const ms = Math.max(0, Math.round(tk.waktu * 1000));
-          audioParts.push(
-            `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_0]`
-          );
-          labelMix.push("[d_kata_0]");
-        }
-      }
-
-      const storyRisers = Array.isArray(overlayInfo.story_risers) ? overlayInfo.story_risers : [];
-      if (storyRisers.length > 0 && sfxRiser && fs.existsSync(sfxRiser)) {
-        const riserTime = storyRisers[0];
-        if (riserTime >= 0.35 && riserTime < durTotalVideo) {
-          const durRiser = await durasiFile(sfxRiser).catch(() => 0.65);
-          const jadwalRiser = hitungJadwalRiser(riserTime, durRiser);
-          const riserInp = nextAudioInp++;
-          if (jadwalRiser.trimMulai > 0.01) {
-            audioCmd.push("-ss", jadwalRiser.trimMulai.toFixed(3));
-          }
-          audioCmd.push("-i", path.resolve(sfxRiser));
-          const msRiser = Math.max(0, Math.round(jadwalRiser.mulai * 1000));
-          audioParts.push(
-            `[${riserInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.22,adelay=${msRiser}|${msRiser}[d_riser]`
-          );
-          labelMix.push("[d_riser]");
-          if (sfxSubDrop && fs.existsSync(sfxSubDrop)) {
-            const dropInp = nextAudioInp++;
-            audioCmd.push("-i", path.resolve(sfxSubDrop));
-            const msDrop = Math.max(0, Math.round(riserTime * 1000));
-            audioParts.push(
-              `[${dropInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.26,adelay=${msDrop}|${msDrop}[d_drop]`
-            );
-            labelMix.push("[d_drop]");
-          }
-        }
-      }
-    }
-
-    // Selective Diegetic Ambient Audio (ASMR swells inside apex windows during VO silence valleys)
-    const diegeticSchedule = bangunJadwalAudioJL(slots, cfg, durTotalVideo);
-    diegeticSchedule.forEach((dj, dIdx) => {
-      const rawVp = path.resolve(dj.videoPath);
-      if (!fs.existsSync(rawVp)) return;
-      const dInp = nextAudioInp++;
-      audioCmd.push("-ss", dj.srcStart.toFixed(3), "-t", dj.srcDur.toFixed(3), "-i", rawVp);
-      const msDelay = Math.max(0, Math.round(dj.outStart * 1000));
-      const fadeOutSt = Math.max(0.05, dj.srcDur - dj.fadeOut).toFixed(3);
-      const asmrWins = (dj.asmrWindows || []).filter((w) => w.kind === "asmr_apex");
-      let volFilter = `volume=${dj.gain}`;
-      if (asmrWins.length > 0) {
-        const duckVols = [
-          `volume=0.032`,
-          ...asmrWins.map((w) => {
-            const relA = Math.max(0, w.start - dj.outStart);
-            const relB = Math.min(dj.srcDur, w.end - dj.outStart);
-            if (relB <= relA + 0.05) return "";
-            const boostMult = Math.max(1.5, w.gain / 0.032);
-            return `volume=${boostMult.toFixed(2)}:enable='between(t,${relA.toFixed(3)},${relB.toFixed(3)})'`;
-          }).filter(Boolean),
-        ];
-        volFilter = duckVols.join(",");
-      }
-      audioParts.push(
-        `[${dInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${dj.srcDur.toFixed(3)},asetpts=PTS-STARTPTS,${volFilter},afade=t=in:st=0:d=${dj.fadeIn.toFixed(3)},afade=t=out:st=${fadeOutSt}:d=${dj.fadeOut.toFixed(3)},adelay=${msDelay}|${msDelay}[d_amb_${dIdx}]`
-      );
-      labelMix.push(`[d_amb_${dIdx}]`);
-    });
-
-    if (bgmPath) {
-      const bgmInp = nextAudioInp++;
-      const bgmOffset = Math.max(0, Number(overlayInfo.bgm_start_offset || 0));
-      if (cfg.bgm_auto_energy_start && bgmOffset > 0.2) {
-        audioCmd.push("-ss", bgmOffset.toFixed(2), "-stream_loop", "-1", "-i", path.resolve(bgmPath));
-      } else {
-        audioCmd.push("-stream_loop", "-1", "-i", path.resolve(bgmPath));
-      }
-      const fadeIn = Math.min(cfg.bgm_fade_in, durTotalVideo * 0.25);
-      const fadeOutCap = overlayInfo.cta_aktif ? 0.45 : cfg.bgm_fade_out;
-      const fadeOut = Math.min(fadeOutCap, cfg.bgm_fade_out, durTotalVideo * 0.35);
-      const stOut = Math.max(0, durTotalVideo - fadeOut);
-      let bgmVolChain = `volume=${cfg.bgm_volume}`;
-      if (cfg.bgm_dynamic_envelope !== false) {
-        bgmVolChain = bangunKurvaEnvelopeBgm(
-          slots,
-          durTotalVideo,
-          cfg.bgm_volume,
-          overlayInfo.cta_mulai,
-          overlayInfo.cta_aktif
-        );
-      } else if (overlayInfo.cta_aktif) {
-        const dipStart = Math.max(0, Number(overlayInfo.cta_mulai || 0) - 0.18);
-        const dipEnd = Math.min(durTotalVideo, Number(overlayInfo.cta_mulai || 0) + 0.08);
-        if (dipEnd > dipStart + 0.05 && dipStart > 0.2) {
-          bgmVolChain += `,volume=0.55:enable='between(t,${dipStart.toFixed(3)},${dipEnd.toFixed(3)})'`;
-        }
-      }
-      bgmVolChain += bangunDuckBgmSfxKataKunci(titikKataKunci);
-      audioParts.push(
-        `[${bgmInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${bgmVolChain},afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${stOut.toFixed(3)}:d=${fadeOut.toFixed(3)}[bgm_prep]`
-      );
-      audioParts.push(
-        "[bgm_prep][voice_sc]sidechaincompress=threshold=0.015:ratio=6.5:attack=20:release=320:makeup=1[bgm_duck]"
-      );
-      labelMix.push("[bgm_duck]");
-    }
-
-    const mixPrefix = `${audioParts.join(";")};${labelMix.join("")}amix=inputs=${labelMix.length}:duration=first:dropout_transition=0:normalize=0`;
-    const audioLoopFade = isSeamlessLoop
-      ? `,afade=t=in:st=0:d=0.06,afade=t=out:st=${Math.max(0.2, durTotalVideo - 0.12).toFixed(3)}:d=0.12`
-      : "";
-    const audioFinalPath = path.join(folderTemp, "audio_final.m4a");
-
-    try {
-      let loudnormStage = `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11`;
-      const useTwoPassLoudnorm =
-        Boolean(cfg.loudnorm_two_pass) &&
-        cfg.lebar >= 720 &&
-        cfg.render_quality_preset !== "cepat_720p" &&
-        !params.skipTwoPassLoudnorm;
-      if (useTwoPassLoudnorm) {
-        const audioMixWav = path.join(folderTemp, "audio_mix.wav");
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            ...audioCmd,
-            "-vn",
-            "-filter_complex",
-            `${mixPrefix}[amix_raw]`,
-            "-map",
-            "[amix_raw]",
-            "-c:a",
-            "pcm_s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioMixWav,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-        emitProg(0.53, "Mengukur standar kekerasan audio...");
-        const measured = await ukurLoudnessTwoPass(
-          ["-i", "audio_mix.wav"],
-          "[0:a]anull",
-          cfg.target_lufs,
-          folderTemp
-        );
-        if (measured) {
-          loudnormStage =
-            `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11:` +
-            `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:` +
-            `measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:` +
-            `offset=${measured.offset}:linear=true`;
-        }
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            "-y",
-            "-i",
-            "audio_mix.wav",
-            "-af",
-            `${loudnormStage}${audioLoopFade},alimiter=limit=0.95`,
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-b:a",
-            "192k",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioFinalPath,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-      } else {
-        const fastAudioFilter = buildFastBatchAudioFilter({
-          isSeamlessLoop,
-          durTotalVideo,
-        });
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            ...audioCmd,
-            "-vn",
-            "-filter_complex",
-            `${mixPrefix},${fastAudioFilter}[aout]`,
-            "-map",
-            "[aout]",
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-b:a",
-            "192k",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioFinalPath,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-      }
-    } catch (audioErr: any) {
-      console.warn(
-        `[edl] Mix audio kompleks gagal (${audioErr?.message || audioErr}), memakai VO bersih...`
-      );
-      const fallbackNorm =
-        cfg.render_quality_preset === "cepat_720p" || params.skipTwoPassLoudnorm || !cfg.loudnorm_two_pass
-          ? buildFastBatchAudioFilter({ isSeamlessLoop, durTotalVideo })
-          : `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11,alimiter=limit=0.95`;
-      await jalankanPerintah(
-        "ffmpeg",
-        [
-          "-y",
-          "-i",
-          fileAudio,
-          "-af",
-          `aformat=sample_rates=44100:channel_layouts=stereo${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${fallbackNorm}`,
-          "-c:a",
-          "aac",
-          "-ar",
-          "44100",
-          "-ac",
-          "2",
-          "-b:a",
-          "192k",
-          "-t",
-          durTotalVideo.toFixed(3),
-          audioFinalPath,
-        ],
-        folderTemp,
-        { timeoutMs: 45_000 }
-      );
-    }
-
-    markPhase("audio_mix");
+    // Audio mix berjalan tumpang tindih dengan render potongan di
+    // atas; di sini tinggal menunggu sisanya (biasanya nol).
+    const tTungguAudio0 = Date.now();
+    await janjiAudioMix;
+    phaseTimingsMs.audio_mix = durasiAudioMixMs;
+    phaseTimingsMs.audio_mix_tunggu = Math.max(0, Date.now() - tTungguAudio0);
+    phaseMarkMs = Date.now();
     emitProg(0.56, "Merender video akhir...");
     const cmd: string[] = [
       "-y",
@@ -5996,6 +6061,16 @@ export async function eksporFinal(
   const tQc0 = Date.now();
   const preRenderVal = validasiSinkronDanAlur(rencana);
   const isFast720p = cfgFinal.render_quality_preset === "cepat_720p";
+  // Gelombang 17: audit loudness (decode audio) bebas dari Auto-QC
+  // (decode video); jalankan sejajar, bukan serial sesudah QC.
+  const shouldAuditLoudness =
+    rencana.algoritma !== "lama" &&
+    !options?.skipLoudnessAudit &&
+    cfgFinal.render_quality_preset !== "cepat_720p";
+  const janjiLoudness = shouldAuditLoudness
+    ? ukurLoudnessEbur128(res.outputPath)
+    : Promise.resolve(null);
+  janjiLoudness.catch(() => {});
   onProgress?.(96, "Memeriksa kualitas video hasil render (Auto-QC)...");
   const postQc = await inspectRenderedVideoQuality({
     outputPath: res.outputPath,
@@ -6034,14 +6109,10 @@ export async function eksporFinal(
     }
   }
 
-  const shouldAuditLoudness =
-    rencana.algoritma !== "lama" &&
-    !options?.skipLoudnessAudit &&
-    cfgFinal.render_quality_preset !== "cepat_720p";
   if (shouldAuditLoudness) {
     onProgress?.(98, "Memeriksa kualitas audio akhir...");
   }
-  const loudness = shouldAuditLoudness ? await ukurLoudnessEbur128(res.outputPath) : null;
+  const loudness = await janjiLoudness;
   onProgress?.(100, "Selesai");
 
   return {

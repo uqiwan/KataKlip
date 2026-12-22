@@ -22,6 +22,10 @@ test('konfigurasi Tauri: drop HTML5 aktif, tanpa akses file bebas',()=>{
 });
 test('zona demo/detail terbuka tanpa tombol lanjutan',()=>{
   const src=readFileSync(new URL('../components/clipcut/ClipCutExpressWorkspace.tsx',import.meta.url),'utf8');
-  assert.match(src,/useState\(true\); \/\/ G9: zona seret demo\/detail terbuka langsung/);
+  // G17: tidak ada toggle sama sekali; kotak demo/detail selalu terbuka,
+  // unggah campuran hanya di cabang satu sumber.
+  assert.doesNotMatch(src,/clipcut-toggle-buckets-advanced/);
+  assert.doesNotMatch(src,/clipcut-toggle-mixed-ai-btn/);
+  assert.match(src,/uploadBoxesForFootageMode\(shootingMode\)\.includes\('campuran'\)/);
   assert.doesNotMatch(src,/Lanjutan: ember Demo\/Detail/);
 });

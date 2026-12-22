@@ -6098,6 +6098,7 @@ export default function App() {
                   embedded={true}
                   modeAccent="affiliate"
                   initialTarget={affiliateClipCutInitialTarget}
+                  hideDuplicateProductTitle={true}
                   onBackToScripts={handleAffiliateBackFromClipCut}
                   onCloseSuite={handleAffiliateBackFromClipCut}
                   onOpenProjectHub={() => setIsHistoryDrawerOpen(true)}

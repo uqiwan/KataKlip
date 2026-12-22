@@ -27,6 +27,7 @@ import {
 import type { InfoVideo, OverlayInfo } from './types.ts';
 import {
   enqueueQueueJobs,
+  hitungWorkerAntreanDibutuhkan,
   initQueueWorker,
   resolveSafeQueueMaxWorkers,
 } from './queue_worker.ts';
@@ -400,4 +401,16 @@ test('putuskanNormalisasiSumber: HDR/10-bit/codec bermasalah tetap dinormalisasi
     true
   );
   assert.equal(putuskanNormalisasiSumber(infoContoh(), cfg).normalisasi, false);
+});
+
+test('Gelombang 17 worker antrean bertambah saat batch masuk di tengah jalan', () => {
+  // Skenario arufi: 1 video berjalan, lalu batch 20-30 ditambahkan.
+  // Worker yang dibutuhkan naik sampai batas aman, bukan terkunci 1.
+  assert.equal(hitungWorkerAntreanDibutuhkan(29, 1, 3), 3);
+  assert.equal(hitungWorkerAntreanDibutuhkan(1, 1, 3), 2);
+  assert.equal(hitungWorkerAntreanDibutuhkan(0, 1, 3), 1);
+  assert.equal(hitungWorkerAntreanDibutuhkan(0, 0, 3), 0);
+  // Batas aman memori/CPU tetap dihormati.
+  assert.equal(hitungWorkerAntreanDibutuhkan(30, 0, 1), 1);
+  assert.equal(hitungWorkerAntreanDibutuhkan(30, 0, 2), 2);
 });

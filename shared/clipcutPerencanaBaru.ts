@@ -35,6 +35,15 @@
  * - Reveal lanjutan sesudah merek: urutan unboxing (membuka ->
  *   produk utuh) didahulukan dari bukti generik kata kunci segmen itu.
  * - Deterministik: masukan sama, keluaran sama persis.
+ * - Variasi terkendali berbenih (Gelombang 17): benih/indeks +
+ *   tanda pilihan variasi sebelumnya masuk perencanaan. Kandidat
+ *   alternatif hanya dari kelas setara-pakem (tingkat bukti, jumlah
+ *   kata kunci keras terbukti/pendukung, dan bukti persis momen
+ *   kunci tidak turun dari pilihan terbaik; skor dalam delta peran),
+ *   pilihan sebelumnya per slot dihindari sejauh pembukti setara
+ *   tersedia, dan bila adegan terpaksa sama jendelanya digeser di
+ *   dalam rentang bersih. Gerbang keras tidak pernah dilanggar demi
+ *   beda: alternatif yang tidak ada diflag jujur, bukan dipaksa.
  *
  * Sejak Gelombang 16 modul ini satu-satunya perencana server+lokal.
  */
@@ -123,6 +132,56 @@ export interface InputPerencanaBaru {
   inventaris: AdeganInventaris[];
   kategori?: string | null;
   merek?: string | null;
+  /** Variasi terkendali berbenih (Gelombang 17); kosong = kanonis. */
+  variasi?: OpsiVariasiPerencana | null;
+}
+
+/**
+ * Tanda satu slot pilihan variasi sebelumnya (dari rencana versi
+ * terdahulu server/lokal). Adegan/jendela inilah yang dihindari
+ * variasi berikutnya sejauh pembukti setara-pakem tersedia.
+ */
+export interface TandaVariasiSebelumnya {
+  klausaId?: string | null;
+  peran?: string | null;
+  /** Detik mulai slot di timeline VO (penanda slot yang sama). */
+  mulaiTimeline?: number | null;
+  adeganId?: string | null;
+  footageId?: string | null;
+  /** Jendela footage asal yang dipakai variasi sebelumnya. */
+  jendelaMulai?: number | null;
+  jendelaSelesai?: number | null;
+}
+
+export interface OpsiVariasiPerencana {
+  /** Benih variasi (mis. reroll_seed antrean); sama = hasil sama. */
+  benih?: string | number | null;
+  /** Indeks variasi (2 = varian kedua, dst.) untuk state UI/versi. */
+  indeks?: number | null;
+  /** Pilihan semua variasi sebelumnya yang harus dihindari per slot. */
+  sebelumnya?: TandaVariasiSebelumnya[];
+}
+
+export interface InfoVariasiSlot {
+  berbedaAdegan: boolean | null;
+  berbedaJendela: boolean | null;
+  /** Ada kandidat pembukti setara selain pilihan sebelumnya. */
+  alternatifTersedia: boolean;
+  catatan: string;
+}
+
+export interface RingkasanVariasi {
+  aktif: boolean;
+  benih: string | null;
+  indeks: number;
+  slotDibandingkan: number;
+  adeganBerbeda: number;
+  jendelaBerbeda: number;
+  persenAdeganBerbeda: number | null;
+  persenJendelaBerbeda: number | null;
+  /** Indeks slot yang adegan+jendelanya terpaksa sama (flag jujur). */
+  slotTanpaAlternatif: number[];
+  catatan: string[];
 }
 
 export interface StatusKataKunciSlot {
@@ -151,10 +210,14 @@ export interface SlotRencanaBaru {
   kataKunci: StatusKataKunciSlot[];
   /** Flag jujur: celah footage, durasi kurang, belum ada visualnya. */
   flag: string[];
+  /** Perbandingan terhadap variasi sebelumnya (Gelombang 17). */
+  variasi: InfoVariasiSlot;
 }
 
 export interface HasilPerencanaBaru {
   slot: SlotRencanaBaru[];
+  /** Ringkasan variasi berbenih vs pilihan sebelumnya (G17). */
+  variasi: RingkasanVariasi;
   /** Pelanggaran hasil verifikasi akhir (seharusnya selalu kosong). */
   pelanggaran: string[];
   ringkasan: {
@@ -327,6 +390,8 @@ interface SlotKerja {
   /** Fase alokasi: kecil dialokasikan lebih dulu (reservasi pembukti). */
   fase: number;
   adegan: AdeganInventaris | null;
+  /** G17: ada kandidat setara-pakem selain pilihan sebelumnya. */
+  variasiAlternatifTersedia?: boolean;
 }
 
 function segmenNormal(segmen: string | null | undefined): string {
@@ -1129,12 +1194,247 @@ function layakUntukSlot(
   return true;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Variasi terkendali berbenih (Gelombang 17)                          */
+/* ------------------------------------------------------------------ */
+
+interface KonteksVariasi {
+  aktif: boolean;
+  benih: string;
+  indeks: number;
+  sebelumnya: TandaVariasiSebelumnya[];
+}
+
+function normalisasiVariasi(
+  opsi: OpsiVariasiPerencana | null | undefined
+): KonteksVariasi {
+  const benih = opsi?.benih != null ? String(opsi.benih) : '';
+  const indeks = Math.max(0, Math.floor(Number(opsi?.indeks || 0)));
+  const sebelumnya = (opsi?.sebelumnya ?? []).filter(
+    (t) => t && (t.adeganId || t.footageId)
+  );
+  return {
+    // Tanpa benih/indeks/tanda sebelumnya hasil kanonis persis
+    // seperti sebelum G17 (regresi varian pertama tidak berubah).
+    aktif: benih !== '' || indeks > 0 || sebelumnya.length > 0,
+    benih: benih || (indeks > 0 ? `variasi-${indeks}` : ''),
+    indeks,
+    sebelumnya,
+  };
+}
+
+/** Hash deterministik 0..1 dari benih variasi (FNV-1a). */
+function hashVariasi(teks: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < teks.length; i++) {
+    h ^= teks.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
+/**
+ * Tanda variasi dari satu slot rencana server/lokal yang sudah jadi.
+ * Membaca metadata perencana_baru bila ada (adegan_id/footage_id/
+ * peran persis inventaris), selain itu video_id + jendela sumber.
+ * Dipakai antrean server+lokal mengumpulkan pilihan versi terdahulu.
+ */
+export function tandaVariasiDariSlotRencana(
+  slot: Record<string, any>
+): TandaVariasiSebelumnya {
+  const pb = (slot?.perencana_baru ?? {}) as Record<string, any>;
+  const mulai = Number(slot?.sumber_mulai);
+  const durasi = Number(slot?.sumber_durasi);
+  return {
+    peran: pb.peran ?? null,
+    mulaiTimeline:
+      slot?.mulai != null && Number.isFinite(Number(slot.mulai))
+        ? Number(slot.mulai)
+        : null,
+    adeganId: pb.adegan_id ?? null,
+    footageId:
+      pb.footage_id ??
+      (slot?.video_id != null ? `v${slot.video_id}` : null),
+    jendelaMulai: Number.isFinite(mulai) ? mulai : null,
+    jendelaSelesai:
+      Number.isFinite(mulai) && Number.isFinite(durasi)
+        ? mulai + durasi
+        : null,
+  };
+}
+
+function tandaCocokSlot(
+  tanda: TandaVariasiSebelumnya,
+  slot: { klausaId: string; peran: string; mulai: number }
+): boolean {
+  if (tanda.peran && tanda.peran !== slot.peran) return false;
+  if (tanda.klausaId && tanda.klausaId !== slot.klausaId) return false;
+  if (tanda.mulaiTimeline != null) {
+    // Struktur slot tempo napas deterministik antar-variasi, jadi
+    // detik mulai timeline + peran menandai slot yang sama — juga
+    // membedakan sub-slot satu klausa (dua potongan hook).
+    return Math.abs(tanda.mulaiTimeline - slot.mulai) < 0.6;
+  }
+  return Boolean(tanda.peran || tanda.klausaId);
+}
+
+/** Adegan ini adalah pilihan tanda sebelumnya (id sama, atau
+ *  jendela sebelumnya utuh di dalam adegan ini di footage sama —
+ *  unit carve berubah sesudah analisis ulang tetap dikenali). */
+function adeganAdalahTanda(
+  adegan: AdeganInventaris,
+  tanda: TandaVariasiSebelumnya
+): boolean {
+  if (tanda.adeganId && tanda.adeganId === adegan.id) return true;
+  if (
+    tanda.footageId === adegan.footageId &&
+    tanda.jendelaMulai != null &&
+    tanda.jendelaSelesai != null &&
+    tanda.jendelaSelesai > tanda.jendelaMulai
+  ) {
+    const tumpang =
+      Math.min(adegan.selesai, tanda.jendelaSelesai) -
+      Math.max(adegan.mulai, tanda.jendelaMulai);
+    return tumpang >= 0.6 * (tanda.jendelaSelesai - tanda.jendelaMulai);
+  }
+  return false;
+}
+
+interface KandidatVariasi {
+  adegan: AdeganInventaris;
+  tingkat: number;
+  skor: number;
+  terbuktiKeras: number;
+  pendukungKeras: number;
+  statusKeras: StatusBuktiKataKunci[];
+}
+
+/**
+ * Kelas setara-pakem: kandidat yang boleh menggantikan pilihan
+ * terbaik demi variasi TANPA menurunkan bukti. Tingkat slot, jumlah
+ * kata kunci keras terbukti lalu pendukung, bukti persis momen
+ * kunci (kucek/pilihan warna/gestur/kemasan utuh) dan label bukti
+ * pertama tuntutan keras yang terbukti tidak boleh turun; skor
+ * keseluruhan hanya boleh di bawah terbaik sejauh delta peran
+ * (kualitas/durasi/durasi adegan tetap wajar). Reveal lanjutan
+ * deltanya dalam detik urutan unboxing (skornya kronologis),
+ * sehingga rangkaian membuka -> produk utuh tidak diloncat jauh.
+ */
+function kelasSetaraPakem(
+  slot: SlotKerja,
+  kandidat: KandidatVariasi[],
+  kategori: string | null
+): KandidatVariasi[] {
+  if (kandidat.length === 0) return kandidat;
+  const terbaik = kandidat[0];
+  const keras = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
+  const idTuntutan = keras.map((t) => t.id);
+  const labelPersisWajib: string[] = [];
+  if (
+    terbaik.adegan.labelBukti.includes('uji_kucek') &&
+    idTuntutan.some((id) => TUNTUTAN_BAHAN.includes(id))
+  ) {
+    labelPersisWajib.push('uji_kucek');
+  }
+  if (
+    terbaik.adegan.labelBukti.includes('pilihan_warna') &&
+    idTuntutan.some((id) =>
+      ['pilihan_warna', 'warna_disebut', 'gestur_keranjang'].includes(id)
+    )
+  ) {
+    labelPersisWajib.push('pilihan_warna');
+  }
+  if (
+    terbaik.adegan.labelBukti.includes('gestur_keranjang') &&
+    idTuntutan.includes('gestur_keranjang')
+  ) {
+    labelPersisWajib.push('gestur_keranjang');
+  }
+  if (slot.peran === 'reveal_merek') {
+    labelPersisWajib.push(LABEL_KEMASAN_UTUH);
+  }
+  const labelPertamaWajib = keras
+    .filter(
+      (t, i) =>
+        terbaik.statusKeras[i] === 'terbukti' &&
+        t.labelBukti[0] &&
+        terbaik.adegan.labelBukti.includes(t.labelBukti[0])
+    )
+    .map((t) => t.labelBukti[0]);
+  const deltaSkor =
+    slot.peran === 'hook'
+      ? 40
+      : slot.peran === 'reveal_merek'
+        ? 35
+        : slot.peran === 'reveal_lanjutan'
+          ? 80
+          : keras.length === 0
+            ? // Slot lunak/pendukung: urutan pendukung memang yang
+              // divariasikan; tingkat pendukungnya tetap dijaga,
+              // delta lebih longgar dari slot kata kunci keras.
+              70
+            : 45;
+  void kategori;
+  return kandidat.filter((k) => {
+    if (k.tingkat !== terbaik.tingkat) return false;
+    // Hook pakemnya presentasi menarik penghenti scroll (dijaga
+    // skorMenarik/sumber di bawah), bukan hitungan kata kunci
+    // masalah yang kebetulan terbukti di satu adegan hook.
+    if (slot.peran !== 'hook') {
+      if (k.terbuktiKeras < terbaik.terbuktiKeras) return false;
+      if (
+        k.terbuktiKeras === terbaik.terbuktiKeras &&
+        k.pendukungKeras < terbaik.pendukungKeras
+      ) {
+        return false;
+      }
+    }
+    if (k.skor < terbaik.skor - deltaSkor) return false;
+    // Alternatif tidak boleh jauh lebih pendek dari slot bila
+    // pilihan terbaik durasinya cukup (slow-mo pengisi seperlunya,
+    // bukan pengganti adegan yang memang cukup panjang).
+    const durasiSlot = slot.selesai - slot.mulai;
+    if (
+      terbaik.adegan.selesai - terbaik.adegan.mulai >= durasiSlot &&
+      k.adegan.selesai - k.adegan.mulai < durasiSlot - 0.75
+    ) {
+      return false;
+    }
+    if (!labelPersisWajib.every((l) => k.adegan.labelBukti.includes(l))) {
+      return false;
+    }
+    if (
+      slot.peran !== 'hook' &&
+      !labelPertamaWajib.every((l) => k.adegan.labelBukti.includes(l))
+    ) {
+      return false;
+    }
+    if (slot.peran === 'hook') {
+      // Bahasa hook arufi tetap: presentasi demo menarik penghenti
+      // scroll, bukan close-up detail yang kebetulan setara skor.
+      if (
+        (terbaik.adegan.skorMenarik ?? 0) >= 6 &&
+        (k.adegan.skorMenarik ?? 0) <
+          Math.max(6, (terbaik.adegan.skorMenarik ?? 0) - 2)
+      ) {
+        return false;
+      }
+      if (terbaik.adegan.sumber === 'demo' && k.adegan.sumber === 'detail') {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Perencana utama                                                     */
 /* ------------------------------------------------------------------ */
 
 export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const kategori = input.kategori ?? 'celana';
+  const variasi = normalisasiVariasi(input.variasi);
   const inventaris = [...(input.inventaris ?? [])].sort(
     (a, b) => a.footageId.localeCompare(b.footageId) || a.mulai - b.mulai || a.id.localeCompare(b.id)
   );
@@ -1266,15 +1566,66 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       );
       if (unboxing.length > 0) pool = unboxing;
     }
-    const kandidat = pool
-      .map((a) => ({ adegan: a, ...skorKandidat(slot, a, kategori) }))
+    const kerasSlot = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
+    const kandidat: KandidatVariasi[] = pool
+      .map((a) => {
+        const statusKeras = kerasSlot.map((t) =>
+          nilaiTuntutan(t, a, kategori, slot.klausa.segmen ?? null)
+        );
+        return {
+          adegan: a,
+          ...skorKandidat(slot, a, kategori),
+          terbuktiKeras: statusKeras.filter((x) => x === 'terbukti').length,
+          pendukungKeras: statusKeras.filter((x) => x === 'pendukung').length,
+          statusKeras,
+        };
+      })
       .sort(
         (x, y) =>
           y.skor - x.skor ||
           x.adegan.mulai - y.adegan.mulai ||
           x.adegan.id.localeCompare(y.adegan.id)
       );
-    const terpilih = kandidat[0]?.adegan ?? null;
+    let terpilih = kandidat[0]?.adegan ?? null;
+    slot.variasiAlternatifTersedia = false;
+    if (variasi.aktif && kandidat.length > 0) {
+      // Variasi hanya memilih di dalam kelas setara-pakem: bukti
+      // kata kunci tidak pernah turun demi beda. Di dalam kelas,
+      // pilihan variasi sebelumnya untuk slot ini dihindari,
+      // pilihan sebelumnya di slot lain dikenai penalti ringan
+      // (susunan keseluruhan ikut berubah), dan benih memberi
+      // jitter deterministik kecil di antara kandidat setara.
+      const kelas = kelasSetaraPakem(slot, kandidat, kategori);
+      const tandaSlot = variasi.sebelumnya.filter((t) =>
+        tandaCocokSlot(t, {
+          klausaId: slot.klausa.id,
+          peran: slot.peran,
+          mulai: slot.mulai,
+        })
+      );
+      const adalahPilihanSlotSebelumnya = (a: AdeganInventaris): boolean =>
+        tandaSlot.some((t) => adeganAdalahTanda(a, t));
+      const adalahPilihanSebelumnya = (a: AdeganInventaris): boolean =>
+        variasi.sebelumnya.some((t) => adeganAdalahTanda(a, t));
+      slot.variasiAlternatifTersedia = kelas.some(
+        (k) => !adalahPilihanSlotSebelumnya(k.adegan)
+      );
+      const skorVariasi = (k: KandidatVariasi): number =>
+        k.skor +
+        hashVariasi(
+          `${variasi.benih}:${variasi.indeks}:${slot.klausa.id}:${slot.peran}:${slot.mulai.toFixed(2)}:${k.adegan.id}`
+        ) *
+          10 -
+        (adalahPilihanSlotSebelumnya(k.adegan) ? 1000 : 0) -
+        (adalahPilihanSebelumnya(k.adegan) ? 30 : 0);
+      const terurut = [...kelas].sort(
+        (x, y) =>
+          skorVariasi(y) - skorVariasi(x) ||
+          x.adegan.mulai - y.adegan.mulai ||
+          x.adegan.id.localeCompare(y.adegan.id)
+      );
+      terpilih = terurut[0]?.adegan ?? terpilih;
+    }
     slot.adegan = terpilih;
     if (terpilih) {
       terpakai.add(terpilih.id);
@@ -1283,9 +1634,8 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   }
 
   // Susun keluaran urut timeline + status bukti + flag jujur.
-  const slot: SlotRencanaBaru[] = [...slotKerja]
-    .sort((a, b) => a.mulai - b.mulai)
-    .map((s) => {
+  const slotKerjaUrut = [...slotKerja].sort((a, b) => a.mulai - b.mulai);
+  const slot: SlotRencanaBaru[] = slotKerjaUrut.map((s) => {
       const durasiSlot = s.selesai - s.mulai;
       const flag: string[] = [];
       let jendelaMulai: number | null = null;
@@ -1370,8 +1720,183 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         puncakDiTimeline,
         kataKunci,
         flag,
+        variasi: {
+          berbedaAdegan: null,
+          berbedaJendela: null,
+          alternatifTersedia: Boolean(s.variasiAlternatifTersedia),
+          catatan: '',
+        },
       };
-    });
+  });
+
+
+  // Gelombang 17: bila adegan terpaksa sama dengan variasi
+  // sebelumnya (pembukti setara tidak ada/habis), jendelanya
+  // digeser di dalam rentang bersih adegan yang sama — puncak
+  // bukti tetap di dalam jendela dan timeline slot, jendela tidak
+  // masuk kosong/ekor dan tidak menimpa slot lain. Bila geser pun
+  // tidak bisa (adegan sependek slot, mis. satu-satunya kemasan
+  // utuh bermerek), kesamaan itu diflag jujur, bukan dilanggar
+  // dengan adegan yang tidak membuktikan.
+  const catatanVariasi: string[] = [];
+  const slotTanpaAlternatif: number[] = [];
+  let slotDibandingkan = 0;
+  let adeganBerbeda = 0;
+  let jendelaBerbeda = 0;
+  slot.forEach((s, i) => {
+    const kerja = slotKerjaUrut[i];
+    const tandaSlot = variasi.aktif
+      ? variasi.sebelumnya.filter((t) =>
+          tandaCocokSlot(t, {
+            klausaId: s.klausaId,
+            peran: s.peran,
+            mulai: s.mulai,
+          })
+        )
+      : [];
+    const adegan = kerja?.adegan ?? null;
+    const samaAdegan = Boolean(
+      adegan && tandaSlot.some((t) => adeganAdalahTanda(adegan, t))
+    );
+    if (
+      variasi.aktif &&
+      samaAdegan &&
+      adegan &&
+      s.jendelaMulai !== null &&
+      s.jendelaSelesai !== null
+    ) {
+      const awalJendela = s.jendelaMulai;
+      const panjang = s.jendelaSelesai - s.jendelaMulai;
+      const arah =
+        hashVariasi(
+          `${variasi.benih}:${variasi.indeks}:jendela:${s.klausaId}:${s.peran}:${s.mulai.toFixed(2)}`
+        ) < 0.5
+          ? -1
+          : 1;
+      const offsets = [0.6, 0.5, 0.75, 0.45, 0.9, 1.1, 1.4].flatMap((o) => [
+        arah * o,
+        -arah * o,
+      ]);
+      const bersih = rentangBersihAdegan(adegan, inventaris);
+      const jangkarMerek =
+        kerja.tuntutan.find((t) => t.dinamisMerek)?.detikJangkar ?? null;
+      const marginPuncak = Math.min(0.3, panjang * 0.2);
+      for (const offset of offsets) {
+        const mulaiBaru = awalJendela + offset;
+        const selesaiBaru = mulaiBaru + panjang;
+        if (
+          !bersih.some(
+            (r) => mulaiBaru >= r.mulai - 0.001 && selesaiBaru <= r.selesai + 0.001
+          )
+        ) {
+          continue;
+        }
+        if (
+          adegan.puncak < mulaiBaru + marginPuncak ||
+          adegan.puncak > selesaiBaru - marginPuncak
+        ) {
+          continue;
+        }
+        const puncakTimeline = s.mulai + (adegan.puncak - mulaiBaru);
+        if (puncakTimeline < s.mulai || puncakTimeline > s.selesai) continue;
+        // Reveal merek pakem mutlak: puncak kemasan tetap mendarat
+        // saat nama merek diucapkan, geser tidak boleh menjauhkan.
+        if (
+          jangkarMerek !== null &&
+          Math.abs(puncakTimeline - jangkarMerek) > 0.6
+        ) {
+          continue;
+        }
+        if (
+          tandaSlot.some(
+            (t) =>
+              t.footageId === s.footageId &&
+              t.jendelaMulai != null &&
+              Math.abs(mulaiBaru - t.jendelaMulai) < 0.4
+          )
+        ) {
+          continue;
+        }
+        const menimpaSlotLain = slot.some(
+          (lain, j) =>
+            j !== i &&
+            lain.footageId === s.footageId &&
+            lain.jendelaMulai !== null &&
+            lain.jendelaSelesai !== null &&
+            Math.min(lain.jendelaSelesai, selesaiBaru) -
+              Math.max(lain.jendelaMulai, mulaiBaru) >
+              0.12
+        );
+        if (menimpaSlotLain) continue;
+        s.jendelaMulai = mulaiBaru;
+        s.jendelaSelesai = selesaiBaru;
+        s.puncakDiTimeline = puncakTimeline;
+        break;
+      }
+    }
+    if (tandaSlot.length === 0) {
+      s.variasi = {
+        berbedaAdegan: null,
+        berbedaJendela: null,
+        alternatifTersedia: Boolean(kerja?.variasiAlternatifTersedia),
+        catatan: variasi.aktif
+          ? 'Tidak ada tanda variasi sebelumnya untuk slot ini; benih memilih di antara kandidat setara-pakem.'
+          : 'Variasi tidak aktif (rencana kanonis).',
+      };
+      return;
+    }
+    slotDibandingkan++;
+    const bedaAdegan = !samaAdegan;
+    const bedaJendela =
+      bedaAdegan ||
+      tandaSlot.every(
+        (t) =>
+          t.footageId !== s.footageId ||
+          t.jendelaMulai == null ||
+          s.jendelaMulai === null ||
+          Math.abs(s.jendelaMulai - t.jendelaMulai) >= 0.4
+      );
+    if (bedaAdegan) adeganBerbeda++;
+    if (bedaJendela) jendelaBerbeda++;
+    let catatan: string;
+    if (bedaAdegan) {
+      catatan = 'Adegan pembukti alternatif setara-pakem dipilih.';
+    } else if (bedaJendela) {
+      catatan =
+        'Adegan sama terpaksa dipertahankan (alternatif setara tidak ada/habis); jendela digeser di rentang bersih.';
+      catatanVariasi.push(`Slot ${i} (${s.peran}): ${catatan}`);
+    } else {
+      catatan =
+        'Alternatif pembukti setara tidak tersedia dan jendela tidak bisa digeser; adegan sama dipertahankan agar kata kunci tetap terbukti.';
+      slotTanpaAlternatif.push(i);
+      catatanVariasi.push(`Slot ${i} (${s.peran}): ${catatan}`);
+      s.flag.push(`Variasi: ${catatan}`);
+    }
+    s.variasi = {
+      berbedaAdegan: bedaAdegan,
+      berbedaJendela: bedaJendela,
+      alternatifTersedia: Boolean(kerja?.variasiAlternatifTersedia),
+      catatan,
+    };
+  });
+  const ringkasanVariasi: RingkasanVariasi = {
+    aktif: variasi.aktif,
+    benih: variasi.aktif ? variasi.benih : null,
+    indeks: variasi.indeks,
+    slotDibandingkan,
+    adeganBerbeda,
+    jendelaBerbeda,
+    persenAdeganBerbeda:
+      slotDibandingkan > 0
+        ? Math.round((adeganBerbeda / slotDibandingkan) * 1000) / 10
+        : null,
+    persenJendelaBerbeda:
+      slotDibandingkan > 0
+        ? Math.round((jendelaBerbeda / slotDibandingkan) * 1000) / 10
+        : null,
+    slotTanpaAlternatif,
+    catatan: catatanVariasi,
+  };
 
   // Verifikasi akhir: pelanggaran menjadi flag laporan, bukan tambalan.
   const pelanggaran: string[] = [];
@@ -1449,6 +1974,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
 
   return {
     slot,
+    variasi: ringkasanVariasi,
     pelanggaran,
     ringkasan: {
       slotTotal: slot.length,

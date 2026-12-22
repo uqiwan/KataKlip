@@ -17,6 +17,7 @@ import {
   rencanakanBaru,
   type AdeganInventaris,
   type HasilPerencanaBaru,
+  type OpsiVariasiPerencana,
   type PenandaTerlarang,
   type SlotRencanaBaru,
   type SumberFootageBaru,
@@ -200,6 +201,8 @@ export function rencanakanBaruServer(params: {
   durAudio?: number;
   skorUnitDasar: SkorUnitDasarFn;
   labelBuktiUnit: LabelBuktiUnitFn;
+  /** Variasi berbenih G17 dari antrean reroll (benih+indeks+tanda). */
+  variasi?: OpsiVariasiPerencana | null;
 }): HasilAdapterPerencanaBaruServer {
   const {
     slots,
@@ -241,6 +244,7 @@ export function rencanakanBaruServer(params: {
     inventaris,
     kategori: productCategory,
     merek,
+    variasi: params.variasi ?? null,
   });
 
   const unitById = new Map(analyzedUnits.map((u) => [u.unit, u]));
@@ -326,6 +330,7 @@ export function rencanakanBaruServer(params: {
         puncak_di_timeline: slot.puncakDiTimeline,
         kata_kunci: slot.kataKunci,
         flag: slot.flag,
+        variasi: slot.variasi,
       },
     };
     slotsBaru.push(slotBaru);
@@ -535,6 +540,7 @@ export function rencanakanBaruServer(params: {
       kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
       flag_total: hasil.ringkasan.flagTotal,
       pelanggaran: hasil.pelanggaran,
+      variasi: hasil.variasi,
       flag_per_slot: hasil.slot.map((s, i) => ({
         slot: i,
         peran: s.peran,

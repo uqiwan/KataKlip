@@ -24,9 +24,12 @@ import {
 } from './utils/content_cache.ts';
 import {
   bangunArgumenDecodeHwaccel,
+  bangunArgumenDecodeSajaHwaccel,
   hwaccelDinonaktifkanDariEnv,
   namaFilterScaleGpu,
+  putuskanDecodeSajaHwaccel,
   putuskanHwaccelPotongan,
+  resolveSourceProxyCacheDir,
 } from './ffmpeg.ts';
 
 function paramsDasar(patch: Partial<KunciCacheFinalParams> = {}): KunciCacheFinalParams {
@@ -269,4 +272,80 @@ test('hwaccel hanya untuk graf sederhana dengan encoder hardware', () => {
   // Kill-switch dan kegagalan decode sebelumnya.
   assert.equal(keputusanDasar({ env: { KATAKLIP_HWACCEL: '0' } }).pakai, false);
   assert.equal(keputusanDasar({ decodePernahGagal: true }).pakai, false);
+});
+
+// --- Gelombang 17: decode hardware saja untuk graf kompleks/overlay ---
+
+function keputusanDecodeSajaDasar(patch: Record<string, unknown> = {}) {
+  return putuskanDecodeSajaHwaccel({
+    hwCodec: 'videotoolbox',
+    isHardware: true,
+    env: {},
+    hdr: false,
+    codecSumber: 'hevc',
+    bitDepth: 8,
+    pixFmt: 'yuv420p',
+    lebarSumber: 1080,
+    tinggiSumber: 1920,
+    decodePernahGagal: false,
+    ...patch,
+  } as Parameters<typeof putuskanDecodeSajaHwaccel>[0]);
+}
+
+test('Gelombang 17 decode-saja: VideoToolbox tanpa output_format agar filter CPU tetap jalan', () => {
+  // Tanpa -hwaccel_output_format frame hasil decode hardware diunduh
+  // ke memori sistem: overlay/crop animasi/eq CPU tidak berubah.
+  assert.deepEqual(bangunArgumenDecodeSajaHwaccel('videotoolbox', {}), [
+    '-hwaccel',
+    'videotoolbox',
+  ]);
+  assert.deepEqual(bangunArgumenDecodeSajaHwaccel('nvenc', {}), ['-hwaccel', 'cuda']);
+  // VAAPI butuh hwdownload eksplisit di graf: tetap CPU untuk graf kompleks.
+  assert.deepEqual(bangunArgumenDecodeSajaHwaccel('vaapi', {}), []);
+  assert.deepEqual(bangunArgumenDecodeSajaHwaccel('videotoolbox', { KATAKLIP_HWACCEL: '0' }), []);
+  assert.deepEqual(bangunArgumenDecodeSajaHwaccel(null, {}), []);
+
+  const pakai = keputusanDecodeSajaDasar();
+  assert.equal(pakai.pakai, true);
+  assert.deepEqual(pakai.inputArgs, ['-hwaccel', 'videotoolbox']);
+  assert.equal(keputusanDecodeSajaDasar({ hwCodec: 'nvenc', codecSumber: 'h264' }).pakai, true);
+});
+
+test('Gelombang 17 decode-saja menolak sumber yang tidak aman/sepadan', () => {
+  for (const patch of [
+    { isHardware: false, hwCodec: null },
+    { hwCodec: 'vaapi' },
+    { env: { KATAKLIP_HWACCEL: '0' } },
+    { decodePernahGagal: true },
+    { hdr: true },
+    { codecSumber: 'av1' },
+    { bitDepth: 10, pixFmt: 'yuv420p10le' },
+    { pixFmt: 'yuv422p' },
+    // Sumber kecil: biaya transfer frame tidak sepadan.
+    { lebarSumber: 540, tinggiSumber: 960 },
+    { lebarSumber: 640, tinggiSumber: 480 },
+  ]) {
+    const k = keputusanDecodeSajaDasar(patch);
+    assert.equal(k.pakai, false, JSON.stringify(patch));
+    assert.deepEqual(k.inputArgs, []);
+  }
+  // Batas 1280 sisi panjang (720p landscape) sudah sepadan.
+  assert.equal(keputusanDecodeSajaDasar({ lebarSumber: 1280, tinggiSumber: 720 }).pakai, true);
+});
+
+test('Gelombang 17 cache proxy bersama antar folder video batch', () => {
+  // Struktur campaign: semua video berbagi satu folder proxy.
+  assert.equal(
+    resolveSourceProxyCacheDir('/ws/campaign/videos/video-01'),
+    path.join('/ws/campaign', '_cache', 'web_proxies')
+  );
+  assert.equal(
+    resolveSourceProxyCacheDir('/ws/campaign/videos/video-30'),
+    resolveSourceProxyCacheDir('/ws/campaign/videos/video-01')
+  );
+  // Proyek tunggal di luar struktur videos tetap lokal.
+  assert.equal(
+    resolveSourceProxyCacheDir('/ws/proyek-tunggal'),
+    path.join('/ws/proyek-tunggal', '_cache', 'web_proxies')
+  );
 });

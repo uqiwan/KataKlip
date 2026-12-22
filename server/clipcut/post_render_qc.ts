@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { jalankanPerintah, verifikasiTigaTitikKlip } from "./ffmpeg.ts";
+import {
+  argumenDecodeAnalisisHwaccel,
+  jalankanPerintah,
+  tandaiDecodeAnalisisHwaccelGagal,
+  verifikasiTigaTitikBatch,
+  verifikasiTigaTitikKlip,
+} from "./ffmpeg.ts";
 import type { Rencana, SlotRencana, ValidasiResult } from "./types.ts";
 import {
 } from "../../shared/clipcutAntiUlangAdegan.ts";
@@ -192,6 +198,9 @@ export async function inspectRenderedVideoQuality(params: {
 
   let durVideo = expectedAudioDur;
   let durAudio = expectedAudioDur;
+  let fpsVideo = Number(
+    (rencana.pengaturan as Record<string, unknown> | undefined)?.fps || 30
+  );
 
   if (fs.existsSync(outputPath)) {
     try {
@@ -201,7 +210,7 @@ export async function inspectRenderedVideoQuality(params: {
           "-v",
           "error",
           "-show_entries",
-          "stream=codec_type,duration:format=duration",
+          "stream=codec_type,duration,r_frame_rate:format=duration",
           "-of",
           "json",
           path.resolve(outputPath),
@@ -216,6 +225,14 @@ export async function inspectRenderedVideoQuality(params: {
         : [];
       const vStream = streams.find((st) => st.codec_type === "video");
       const aStream = streams.find((st) => st.codec_type === "audio");
+      const fpsProbe = (() => {
+        const raw = String(
+          (vStream as { r_frame_rate?: string } | undefined)?.r_frame_rate || ""
+        );
+        const [num, den] = raw.split("/").map(Number);
+        return den > 0 && num > 0 ? num / den : 0;
+      })();
+      if (fpsProbe > 0) fpsVideo = fpsProbe;
       const vDur = Number(vStream?.duration || fmtDur || expectedAudioDur);
       const aDur = Number(aStream?.duration || fmtDur || expectedAudioDur);
       if (Number.isFinite(vDur) && vDur > 0.1) durVideo = Number(vDur.toFixed(3));
@@ -230,21 +247,36 @@ export async function inspectRenderedVideoQuality(params: {
 
   if (!skipFullFrameScan && fs.existsSync(outputPath)) {
     try {
-      const detect = await jalankanPerintah(
-        "ffmpeg",
-        [
-          "-i",
-          path.resolve(outputPath),
-          "-vf",
-          "freezedetect=n=0.002:d=0.45,blackdetect=d=0.1:pix_th=0.08",
-          "-an",
-          "-f",
-          "null",
-          "-",
-        ],
-        undefined,
-        { timeoutMs: 20_000 }
-      );
+      // Gelombang 17: decode VideoToolbox di macOS (hasil eksak),
+      // retry CPU bila gagal. Resolusi deteksi tidak diturunkan:
+      // pengukuran menunjukkan decode mendominasi dan scale tambahan
+      // justru memperlambat. Output video tidak disentuh.
+      const jalankanScan = (inputArgs: string[]) =>
+        jalankanPerintah(
+          "ffmpeg",
+          [
+            ...inputArgs,
+            "-i",
+            path.resolve(outputPath),
+            "-vf",
+            "freezedetect=n=0.002:d=0.45,blackdetect=d=0.1:pix_th=0.08",
+            "-an",
+            "-f",
+            "null",
+            "-",
+          ],
+          undefined,
+          { timeoutMs: 20_000 }
+        );
+      const hwArgs = await argumenDecodeAnalisisHwaccel();
+      let detect;
+      try {
+        detect = await jalankanScan(hwArgs);
+      } catch (hwErr) {
+        if (!hwArgs.length) throw hwErr;
+        tandaiDecodeAnalisisHwaccelGagal();
+        detect = await jalankanScan([]);
+      }
       const parsed = parseFfmpegFreezeBlackOutput(detect.stderr || detect.stdout, durVideo);
       freezeSegments = parsed.freezeSegments;
       blackSegments = parsed.blackSegments;
@@ -269,15 +301,40 @@ export async function inspectRenderedVideoQuality(params: {
   const edgeDefectSlots: number[] = [];
 
   if (!skipFullFrameScan && fs.existsSync(outputPath) && slots.length > 0 && slots.length <= 24) {
-    for (let i = 0; i < slots.length; i++) {
-      const sl = slots[i];
+    // Gelombang 17: cek tiga titik semua slot dalam satu pass decode
+    // (frame dan ambang yang sama persis); dulu 3 spawn ffmpeg per
+    // slot. Kegagalan batch jatuh ke cara per slot lama.
+    const windows = slots.map((sl) => {
       const sa = Number(sl.mulai || 0);
       const sb = Math.min(durVideo, Number(sl.akhir || sa + Number(sl.durasi || 0.5)));
-      if (sb - sa < 0.45) continue;
-      const check = await verifikasiTigaTitikKlip(outputPath, sa, sb).catch(() => null);
+      return { startSec: sa, endSec: sb };
+    });
+    let hasilCek: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>> | null> =
+      new Array(slots.length).fill(null);
+    try {
+      hasilCek = await verifikasiTigaTitikBatch(outputPath, windows, fpsVideo);
+    } catch {
+      let kursorCek = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(3, slots.length) }, async () => {
+          while (kursorCek < slots.length) {
+            const i = kursorCek++;
+            const w = windows[i];
+            if (w.endSec - w.startSec < 0.45) continue;
+            hasilCek[i] = await verifikasiTigaTitikKlip(
+              outputPath,
+              w.startSec,
+              w.endSec
+            ).catch(() => null);
+          }
+        })
+      );
+    }
+    for (let i = 0; i < slots.length; i++) {
+      const check = hasilCek[i];
       if (check && (check.startBad || check.midBad || check.endBad)) {
         edgeDefectSlots.push(i);
-        if (!sl.terkunci && check.midBad) criticalSlotSet.add(i);
+        if (!slots[i].terkunci && check.midBad) criticalSlotSet.add(i);
       }
     }
   }

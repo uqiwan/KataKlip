@@ -965,11 +965,20 @@ function localRerollHash(input: string): number {
 
 export interface LocalRerollOptions {
   seed: string;
+  /** Indeks variasi berikutnya (2 = varian kedua); state UI/versi. */
+  indeksVariasi?: number;
   priorSignatures: Array<{
     slotIdx: number;
     videoId: number;
     sumberMulai: number;
     arahZoom?: 'in' | 'out';
+    /** Tanda variasi G17 dari slot rencana versi sebelumnya. */
+    peran?: string | null;
+    mulaiTimeline?: number | null;
+    adeganId?: string | null;
+    footageId?: string | null;
+    jendelaMulai?: number | null;
+    jendelaSelesai?: number | null;
   }>;
 }
 
@@ -5643,6 +5652,23 @@ export function buildLocalRencanaForVideo(params: {
       kategori: blueprint?.product_category || campaign.nama_produk || campaign.title || null,
       labelBuktiUnit: labelBuktiUnitLokal,
       metaKeadaan: metaKeadaanLokal as any,
+      // G17: benih/indeks/tanda reroll benar-benar masuk
+      // perencana baru (sebelumnya hanya memengaruhi templat lama
+      // yang keputusannya ditimpa adapter, jadi varian ≈ sama).
+      variasi: rerollOptions
+        ? {
+            benih: rerollOptions.seed,
+            indeks: rerollOptions.indeksVariasi ?? 2,
+            sebelumnya: (rerollOptions.priorSignatures || []).map((sig) => ({
+              peran: sig.peran ?? null,
+              mulaiTimeline: sig.mulaiTimeline ?? null,
+              adeganId: sig.adeganId ?? null,
+              footageId: sig.footageId ?? `v${sig.videoId}`,
+              jendelaMulai: sig.jendelaMulai ?? sig.sumberMulai,
+              jendelaSelesai: sig.jendelaSelesai ?? null,
+            })),
+          }
+        : null,
     });
     normalizedSlots = adaptasi.slots;
     ringkasanMesinBaruLokal = adaptasi.ringkasanMesinBaru;

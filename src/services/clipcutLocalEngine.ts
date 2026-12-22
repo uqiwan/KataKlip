@@ -97,6 +97,7 @@ import {
   normalizeEmptyMomentType,
   normalizeUnboxingStage,
 } from '../../shared/clipcutEditorialBrain';
+import { tandaVariasiDariSlotRencana } from '../../shared/clipcutPerencanaBaru';
 import { resolveDirectApiKeys } from './directVoiceOverService';
 import { recordSwapLearning } from './swapLearningStore';
 import {
@@ -1466,11 +1467,18 @@ async function ensureRencanaForLocalVideo(
   ledger: LocalLedgerRecord[],
   rerollOpts?: {
     seed: string;
+    indeksVariasi?: number;
     priorSignatures: Array<{
       slotIdx: number;
       videoId: number;
       sumberMulai: number;
       arahZoom?: 'in' | 'out';
+      peran?: string | null;
+      mulaiTimeline?: number | null;
+      adeganId?: string | null;
+      footageId?: string | null;
+      jendelaMulai?: number | null;
+      jendelaSelesai?: number | null;
     }>;
   } | null,
   mesinPerencanaDiminta?: 'lama' | 'baru' | null
@@ -2087,25 +2095,67 @@ async function processLocalQueueLoop(): Promise<void> {
           }
 
           if (nextJob.mode === 'reroll_auto') {
-            const prevRencana = await getLocalRencanaRecord(video.proyek_key);
-            const priorSignatures = (prevRencana?.rencana?.slot || []).map((sl, idx) => ({
-              slotIdx: idx,
-              videoId: Number(sl.video_id),
-              sumberMulai: Number(sl.sumber_mulai || 0),
-              arahZoom:
-                sl.arah_zoom === 'in' || sl.arah_zoom === 'out' ? sl.arah_zoom : undefined,
-            }));
+            // G17: tanda pilihan SEMUA versi sebelumnya (snapshot
+            // rencana per versi + rencana aktif) masuk perencana,
+            // jadi varian ke-3 juga menghindari varian 1-2.
+            const versiSebelumnya = Array.isArray(video.output_versions)
+              ? [...video.output_versions]
+              : [];
+            const indeksVariasi =
+              versiSebelumnya.reduce(
+                (m, item) => Math.max(m, Number(item.version || 0)),
+                1
+              ) + 1;
+            const kunciSnapshot = [
+              ...versiSebelumnya
+                .map((v) => v.rencana_snapshot_file)
+                .filter((k): k is string => Boolean(k)),
+              video.proyek_key,
+            ];
+            const priorSignatures: Array<Record<string, any>> = [];
+            for (const kunci of kunciSnapshot) {
+              const rekaman = await getLocalRencanaRecord(kunci).catch(
+                () => null
+              );
+              (rekaman?.rencana?.slot || []).forEach((sl: any, idx: number) => {
+                const tanda = tandaVariasiDariSlotRencana(sl);
+                priorSignatures.push({
+                  slotIdx: idx,
+                  videoId: Number(sl.video_id),
+                  sumberMulai: Number(sl.sumber_mulai || 0),
+                  arahZoom:
+                    sl.arah_zoom === 'in' || sl.arah_zoom === 'out'
+                      ? sl.arah_zoom
+                      : undefined,
+                  peran: tanda.peran,
+                  mulaiTimeline: tanda.mulaiTimeline,
+                  adeganId: tanda.adeganId,
+                  footageId: tanda.footageId,
+                  jendelaMulai: tanda.jendelaMulai,
+                  jendelaSelesai: tanda.jendelaSelesai,
+                });
+              });
+            }
             rerollSeedForVersion = `reroll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
             const rebuilt = await ensureRencanaForLocalVideo(
               campaign,
               video,
               ledger,
-              { seed: rerollSeedForVersion, priorSignatures },
+              {
+                seed: rerollSeedForVersion,
+                indeksVariasi,
+                priorSignatures: priorSignatures as any,
+              },
               'baru'
             );
-            rerollSummaryForVersion = rebuilt.rencana?.slot?.[0]?.video_file
-              ? `Variasi · Opening ${rebuilt.rencana.slot[0].video_file}`
-              : 'Render ulang variasi';
+            const ringkasanVariasi = (rebuilt.rencana as any)?.ringkasan
+              ?.perencana_baru?.variasi;
+            rerollSummaryForVersion =
+              ringkasanVariasi?.persenJendelaBerbeda != null
+                ? `Variasi ${indeksVariasi} · ${ringkasanVariasi.persenAdeganBerbeda}% adegan / ${ringkasanVariasi.persenJendelaBerbeda}% jendela berbeda`
+                : rebuilt.rencana?.slot?.[0]?.video_file
+                  ? `Variasi · Opening ${rebuilt.rencana.slot[0].video_file}`
+                  : 'Render ulang variasi';
           } else {
             // Rebuild only when vision enrichment just updated ledger entries
             const existingRec = await getLocalRencanaRecord(video.proyek_key);

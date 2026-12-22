@@ -313,8 +313,9 @@ function slotTemplat(): any[] {
   });
 }
 
-function adaptasiPasangan() {
+function adaptasiPasangan(variasi?: any) {
   return bangunSlotMesinBaruLokal({
+    variasi: variasi ?? null,
     slotTemplat: slotTemplat(),
     sourceEntries: [entryDemo(), entryDetail()],
     videoSumber: [
@@ -573,4 +574,32 @@ test('G16 lokal cache: versi 16, rencana mesin lama wajib susun ulang', () => {
     },
   };
   assert.equal(rencanaLokalPerluDibangunUlang(rencanaKini, 9, hashKini), false);
+});
+
+
+test('G17 lokal: variasi berbenih masuk adapter, reveal tetap kemasan', () => {
+  const v1 = adaptasiPasangan();
+  const sebelumnya = v1.slots.map((s: any) => ({
+    peran: s.perencana_baru?.peran,
+    mulaiTimeline: s.mulai,
+    adeganId: s.perencana_baru?.adegan_id,
+    footageId: s.perencana_baru?.footage_id,
+    jendelaMulai: s.sumber_mulai,
+    jendelaSelesai: s.sumber_mulai + s.sumber_durasi,
+  }));
+  const v2 = adaptasiPasangan({ benih: 'lokal-2', indeks: 2, sebelumnya });
+  assert.equal(v2.hasil.variasi.aktif, true);
+  assert.ok((v2.hasil.variasi.persenJendelaBerbeda ?? 0) >= 50,
+    JSON.stringify(v2.hasil.variasi));
+  assert.equal(
+    (v2.ringkasanMesinBaru as any).variasi.persenJendelaBerbeda,
+    v2.hasil.variasi.persenJendelaBerbeda
+  );
+  const reveal = v2.slots.find(
+    (s: any) => s.perencana_baru?.peran === 'reveal_merek'
+  ) as any;
+  assert.equal(reveal?.unit, 'v2e1');
+  assert.equal(reveal?.perencana_baru?.variasi?.berbedaAdegan, false);
+  assert.deepEqual(v2.hasil.pelanggaran, []);
+  assert.equal(v2.hasil.ringkasan.kerasTerbukti, v1.hasil.ringkasan.kerasTerbukti);
 });

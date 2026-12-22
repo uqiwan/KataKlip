@@ -3261,6 +3261,9 @@ async function jalankanPipelineInternal(params: {
   if (Array.isArray(params.cliOverrides?.prior_slot_signatures)) {
     cfg.prior_slot_signatures = params.cliOverrides.prior_slot_signatures;
   }
+  if (params.cliOverrides?.variasi_indeks != null) {
+    cfg.variasi_indeks = Number(params.cliOverrides.variasi_indeks) || undefined;
+  }
   if (!cfg.anti_duplikat_seed) {
     cfg.anti_duplikat_seed =
       infoProyek.pengaturan?.anti_duplikat_seed || path.basename(folderAbs);
@@ -4018,6 +4021,23 @@ async function jalankanPipelineInternal(params: {
         durAudio,
         skorUnitDasar,
         labelBuktiUnit: labelBuktiUnitServer,
+        // G17: benih/indeks/tanda reroll masuk perencana baru
+        // (sebelumnya hanya membalik arah zoom pasca-pemilihan,
+        // jadi varian 1 dan 2 hampir sama).
+        variasi: cfg.reroll_seed
+          ? {
+              benih: cfg.reroll_seed,
+              indeks: cfg.variasi_indeks ?? 2,
+              sebelumnya: (cfg.prior_slot_signatures || []).map((sig) => ({
+                peran: sig.peran ?? null,
+                mulaiTimeline: sig.mulai_timeline ?? null,
+                adeganId: sig.adegan_id ?? null,
+                footageId: sig.footage_id ?? `v${sig.video_id}`,
+                jendelaMulai: sig.jendela_mulai ?? sig.sumber_mulai,
+                jendelaSelesai: sig.jendela_selesai ?? null,
+              })),
+            }
+          : null,
       });
       slots.splice(0, slots.length, ...adaptasi.slotsBaru);
       ringkasanMesinBaru = adaptasi.ringkasanMesinBaru;

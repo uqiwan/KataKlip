@@ -15,6 +15,7 @@ import {
   memoriTersediaGb,
 } from "./ffmpeg.ts";
 import { jalankanPipeline } from "./pipeline.ts";
+import { tandaVariasiDariSlotRencana } from "../../shared/clipcutPerencanaBaru.ts";
 import { keputusanRenderOnly, muatRencana } from "./project.ts";
 import {
   ensureInitialVersionArchived,
@@ -39,6 +40,11 @@ let wsRootGlobal = path.resolve(resolusiWorkspaceDefault());
 let outDirGlobal = path.resolve(resolusiOutputDefault());
 let stateCache: QueueState | null = null;
 let workerActive = false;
+// Gelombang 17: worker antrean dapat bertambah saat batch baru masuk
+// ketika antrean sudah berjalan (lihat sesuaikanJumlahWorkerAntrean).
+let queueWorkersAktif = 0;
+let queueActiveJobIds: Set<string> | null = null;
+let queueWorkerBudget = 1;
 let caffeinateProc: ChildProcess | null = null;
 const listeners = new Set<QueueListener>();
 let lastDiskFlushMs = 0;
@@ -475,9 +481,9 @@ export function startOrResumeQueue(): QueueState {
     st.status = "running";
     persistQueueState();
     startAntiSleepIfNeeded();
-    if (!workerActive) {
-      void runQueueLoop();
-    }
+    // Bila antrean sudah berjalan, runQueueLoop menambah worker sampai
+    // batas aman alih-alih membiarkan batch baru menunggu satu worker.
+    void runQueueLoop();
   } else {
     st.status = "idle";
     persistQueueState();
@@ -727,24 +733,51 @@ async function processQueueJob(
     }
 
     if (nextJob.mode === "reroll_auto") {
-      const rencanaPath = path.join(info.folder, "rencana.json");
-      let priorSlotSignatures: Array<{
-        slot_idx: number;
-        video_id: number;
-        sumber_mulai: number;
-        arah_zoom?: "in" | "out";
-      }> = [];
-      if (fs.existsSync(rencanaPath)) {
+      // G17: tanda pilihan SEMUA versi sebelumnya (snapshot
+      // _versions/rencana_v*.json + rencana aktif) masuk
+      // perencana, jadi varian ke-3 juga menghindari varian 1-2,
+      // bukan hanya versi terakhir.
+      const berkasRencanaSebelumnya: string[] = [];
+      const folderVersi = path.join(info.folder, "_versions");
+      let indeksVariasi = 2;
+      try {
+        if (fs.existsSync(folderVersi)) {
+          for (const nama of fs.readdirSync(folderVersi).sort()) {
+            const cocok = nama.match(/^rencana_v(\d+)\.json$/);
+            if (!cocok) continue;
+            berkasRencanaSebelumnya.push(path.join(folderVersi, nama));
+            indeksVariasi = Math.max(indeksVariasi, Number(cocok[1]) + 1);
+          }
+        }
+      } catch {
+        // snapshot tidak terbaca: rencana aktif tetap dipakai
+      }
+      berkasRencanaSebelumnya.push(path.join(info.folder, "rencana.json"));
+      const priorSlotSignatures: Array<Record<string, any>> = [];
+      for (const berkas of berkasRencanaSebelumnya) {
+        if (!fs.existsSync(berkas)) continue;
         try {
-          const prevR = muatRencana(rencanaPath);
-          priorSlotSignatures = (prevR.slot || []).map((sl, idx) => ({
-            slot_idx: idx,
-            video_id: Number(sl.video_id),
-            sumber_mulai: Number(sl.sumber_mulai || 0),
-            arah_zoom: sl.arah_zoom === "in" || sl.arah_zoom === "out" ? sl.arah_zoom : undefined,
-          }));
+          const prevR = muatRencana(berkas);
+          (prevR.slot || []).forEach((sl: any, idx: number) => {
+            const tanda = tandaVariasiDariSlotRencana(sl);
+            priorSlotSignatures.push({
+              slot_idx: idx,
+              video_id: Number(sl.video_id),
+              sumber_mulai: Number(sl.sumber_mulai || 0),
+              arah_zoom:
+                sl.arah_zoom === "in" || sl.arah_zoom === "out"
+                  ? sl.arah_zoom
+                  : undefined,
+              peran: tanda.peran,
+              mulai_timeline: tanda.mulaiTimeline,
+              adegan_id: tanda.adeganId,
+              footage_id: tanda.footageId,
+              jendela_mulai: tanda.jendelaMulai,
+              jendela_selesai: tanda.jendelaSelesai,
+            });
+          });
         } catch {
-          priorSlotSignatures = [];
+          // satu snapshot rusak tidak menggagalkan variasi
         }
       }
       const rerollSeed = `reroll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -758,6 +791,7 @@ async function processQueueJob(
         cliOverrides: {
           ...cliOv,
           reroll_seed: rerollSeed,
+          variasi_indeks: indeksVariasi,
           prior_slot_signatures: priorSlotSignatures,
         },
         hanyaRencana: false,
@@ -775,9 +809,14 @@ async function processQueueJob(
         markProyekKeyConsumed(nextJob.proyek_key, res.output_path, wsRootGlobal);
         registerVideoOutputVersion(nextJob.proyek_key, res.output_path, {
           seed: rerollSeed,
-          summary: res.rencana?.slot?.[0]?.video_file
-            ? `Variasi · Opening ${res.rencana.slot[0].video_file}`
-            : "Render ulang variasi",
+          summary: (() => {
+            const v = (res.rencana as any)?.ringkasan?.perencana_baru?.variasi;
+            return v?.persenJendelaBerbeda != null
+              ? `Variasi ${indeksVariasi} · ${v.persenAdeganBerbeda}% adegan / ${v.persenJendelaBerbeda}% jendela berbeda`
+              : res.rencana?.slot?.[0]?.video_file
+                ? `Variasi · Opening ${res.rencana.slot[0].video_file}`
+                : "Render ulang variasi";
+          })(),
           wsRoot: wsRootGlobal,
           outputDir: outDirGlobal,
         });
@@ -961,61 +1000,127 @@ async function processQueueJob(
   }
 }
 
-async function runQueueLoop(): Promise<void> {
-  if (workerActive) return;
-  workerActive = true;
-  const activeJobIds = new Set<string>();
-  try {
-    const studioCfg = getStudioSettings(wsRootGlobal);
-    const maxWorkers = resolveSafeQueueMaxWorkers(studioCfg.jumlah_worker_render || 2);
+/**
+ * Jumlah worker antrean yang dibutuhkan untuk pekerjaan saat ini:
+ * sebanyak job yang menunggu+berjalan, dibatasi batas aman memori/CPU.
+ */
+export function hitungWorkerAntreanDibutuhkan(
+  jumlahQueued: number,
+  jumlahRunning: number,
+  maxWorkers: number
+): number {
+  const maks = Math.max(1, Math.round(maxWorkers || 1));
+  const total = Math.max(0, Math.round(jumlahQueued || 0)) + Math.max(0, Math.round(jumlahRunning || 0));
+  return Math.min(maks, total);
+}
 
-    const initialQueuedCount = getQueueState().jobs.filter((j) => j.status === "queued").length;
-    const workerCount = Math.min(maxWorkers, Math.max(1, initialQueuedCount));
-    applyAdaptiveFfmpegSemaphoreLimit(workerCount);
+async function runSingleQueueWorker(): Promise<void> {
+  const activeJobIds = queueActiveJobIds;
+  if (!activeJobIds) return;
+  while (true) {
+    const st = getQueueState();
+    if (st.pause_after_current || st.status === "paused") {
+      break;
+    }
 
-    const runSingleWorker = async () => {
-      while (true) {
-        const st = getQueueState();
-        if (st.pause_after_current || st.status === "paused") {
-          break;
-        }
+    const queuedList = st.jobs
+      .filter((j) => j.status === "queued")
+      .sort((a, b) => a.order - b.order);
+    const nextJob = queuedList[0];
+    if (!nextJob) break;
 
-        const queuedList = st.jobs
-          .filter((j) => j.status === "queued")
-          .sort((a, b) => a.order - b.order);
-        const nextJob = queuedList[0];
-        if (!nextJob) break;
-
-        const isMultiBatch = queuedList.length + activeJobIds.size > 1;
-        activeJobIds.add(nextJob.id);
-        st.status = "running";
-        st.active_job_id = st.active_job_id || nextJob.id;
-        nextJob.status = "running";
-        nextJob.step = "Memulai pemrosesan...";
-        nextJob.progress_pct = 3;
-        nextJob.started_at = nowIso();
-        nextJob.error = null;
-        persistQueueState();
-
-        await processQueueJob(nextJob, isMultiBatch, activeJobIds, workerCount);
-      }
-    };
-
-    await Promise.all(Array.from({ length: workerCount }, () => runSingleWorker()));
-
-    const finalSt = getQueueState();
-    const hasRemainingQueued = finalSt.jobs.some((j) => j.status === "queued");
-    finalSt.status =
-      (finalSt.pause_after_current || finalSt.status === "paused") && hasRemainingQueued
-        ? "paused"
-        : hasRemainingQueued
-          ? "paused"
-          : "idle";
-    finalSt.pause_after_current = false;
-    finalSt.active_job_id = null;
+    const isMultiBatch = queuedList.length + activeJobIds.size > 1;
+    activeJobIds.add(nextJob.id);
+    st.status = "running";
+    st.active_job_id = st.active_job_id || nextJob.id;
+    nextJob.status = "running";
+    nextJob.step = "Memulai pemrosesan...";
+    nextJob.progress_pct = 3;
+    nextJob.started_at = nowIso();
+    nextJob.error = null;
     persistQueueState();
-  } finally {
-    workerActive = false;
-    stopAntiSleep();
+
+    await processQueueJob(nextJob, isMultiBatch, activeJobIds, queueWorkerBudget);
+  }
+}
+
+function spawnQueueWorker(): void {
+  queueWorkersAktif++;
+  void runSingleQueueWorker()
+    .catch((err) => {
+      console.error("[queue_worker] Worker antrean berhenti karena error:", err);
+    })
+    .finally(() => {
+      queueWorkersAktif = Math.max(0, queueWorkersAktif - 1);
+      if (queueWorkersAktif > 0) return;
+      // Worker terakhir keluar. Job yang masuk tepat pada momen ini
+      // tidak boleh tertinggal tanpa worker selama status masih running.
+      const finalSt = getQueueState();
+      const hasRemainingQueued = finalSt.jobs.some((j) => j.status === "queued");
+      if (
+        hasRemainingQueued &&
+        finalSt.status === "running" &&
+        !finalSt.pause_after_current
+      ) {
+        sesuaikanJumlahWorkerAntrean();
+        if (queueWorkersAktif > 0) return;
+      }
+      finalSt.status = hasRemainingQueued ? "paused" : "idle";
+      finalSt.pause_after_current = false;
+      finalSt.active_job_id = null;
+      persistQueueState();
+      workerActive = false;
+      queueActiveJobIds = null;
+      stopAntiSleep();
+    });
+}
+
+/**
+ * Gelombang 17: sesuaikan jumlah worker dengan antrean saat ini.
+ *
+ * Dulu jumlah worker dikunci dari jumlah job saat loop pertama mulai:
+ * generate 1 video lalu menambahkan batch 20-30 saat video pertama
+ * masih berjalan membuat seluruh batch dikerjakan 1 worker dengan
+ * semaphore FFmpeg untuk 1 worker. Kini worker ditambah sampai batas
+ * aman yang sama (resolveSafeQueueMaxWorkers: memori/CPU) dan batas
+ * semaphore FFmpeg dinaikkan mengikuti. Worker tidak pernah dikurangi
+ * paksa; worker berlebih keluar sendiri saat antrean kosong.
+ */
+function sesuaikanJumlahWorkerAntrean(): void {
+  if (!workerActive || !queueActiveJobIds) return;
+  const st = getQueueState();
+  if (st.pause_after_current || st.status === "paused") return;
+  const studioCfg = getStudioSettings(wsRootGlobal);
+  const maxWorkers = resolveSafeQueueMaxWorkers(studioCfg.jumlah_worker_render || 2);
+  const jumlahQueued = st.jobs.filter((j) => j.status === "queued").length;
+  const dibutuhkan = hitungWorkerAntreanDibutuhkan(
+    jumlahQueued,
+    queueActiveJobIds.size,
+    maxWorkers
+  );
+  if (dibutuhkan > queueWorkerBudget) {
+    queueWorkerBudget = dibutuhkan;
+    applyAdaptiveFfmpegSemaphoreLimit(dibutuhkan);
+  }
+  while (queueWorkersAktif < dibutuhkan) {
+    spawnQueueWorker();
+  }
+}
+
+async function runQueueLoop(): Promise<void> {
+  if (workerActive) {
+    sesuaikanJumlahWorkerAntrean();
+    return;
+  }
+  workerActive = true;
+  queueActiveJobIds = new Set<string>();
+  const studioCfg = getStudioSettings(wsRootGlobal);
+  const maxWorkers = resolveSafeQueueMaxWorkers(studioCfg.jumlah_worker_render || 2);
+  const initialQueuedCount = getQueueState().jobs.filter((j) => j.status === "queued").length;
+  const workerCount = Math.min(maxWorkers, Math.max(1, initialQueuedCount));
+  queueWorkerBudget = workerCount;
+  applyAdaptiveFfmpegSemaphoreLimit(workerCount);
+  for (let i = 0; i < workerCount; i++) {
+    spawnQueueWorker();
   }
 }

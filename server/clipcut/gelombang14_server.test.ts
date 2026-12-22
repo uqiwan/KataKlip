@@ -111,9 +111,10 @@ function unitsDemoDetail(): VisualUnitAnalysis[] {
   ];
 }
 
-function adaptasiPasangan() {
+function adaptasiPasangan(variasi?: any) {
   const cfg: any = buatKonfigurasiDefault({ mesin_perencana: "baru" });
   return rencanakanBaruServer({
+    variasi: variasi ?? null,
     slots: slotsProyek01(),
     analyzedUnits: unitsDemoDetail(),
     durasiVideo: [87.73, 199.83],
@@ -350,4 +351,42 @@ test("G16 QC audit saja: jendela bentrok terflag, tidak diganti", () => {
   assert.equal(rencana.slot[1].sumber_mulai, 1);
   assert.equal(rencana.slot[1].pakai_ulang_slot, true);
   assert.ok(log.some((l) => l.includes("Audit perencana")));
+});
+
+
+test("G17 server: variasi berbenih masuk adapter, reveal tetap kemasan", () => {
+  const v1 = adaptasiPasangan();
+  const sebelumnya = v1.slotsBaru.map((s: any, i: number) => ({
+    peran: s.perencana_baru?.peran,
+    mulaiTimeline: s.mulai,
+    adeganId: s.perencana_baru?.adegan_id,
+    footageId: s.perencana_baru?.footage_id,
+    jendelaMulai: v1.chosenPerSlot[i]?.mulai,
+    jendelaSelesai:
+      Number(v1.chosenPerSlot[i]?.mulai || 0) +
+      Number(v1.chosenPerSlot[i]?.panjang || 0),
+  }));
+  const v2 = adaptasiPasangan({ benih: "server-2", indeks: 2, sebelumnya });
+  assert.equal(v2.hasil.variasi.aktif, true);
+  assert.ok(
+    (v2.hasil.variasi.persenJendelaBerbeda ?? 0) >= 50,
+    JSON.stringify(v2.hasil.variasi)
+  );
+  assert.equal(
+    (v2.ringkasanMesinBaru as any).variasi.persenJendelaBerbeda,
+    v2.hasil.variasi.persenJendelaBerbeda
+  );
+  const revealIdx = v2.slotsBaru.findIndex(
+    (s: any) => s.perencana_baru?.peran === "reveal_merek"
+  );
+  assert.equal(v2.chosenPerSlot[revealIdx]?.unit, 11);
+  assert.equal(
+    v2.slotsBaru[revealIdx]?.perencana_baru?.variasi?.berbedaAdegan,
+    false
+  );
+  assert.deepEqual(v2.hasil.pelanggaran, []);
+  assert.equal(
+    v2.hasil.ringkasan.kerasTerbukti,
+    v1.hasil.ringkasan.kerasTerbukti
+  );
 });

@@ -27,7 +27,6 @@ import {
   CalendarClock,
   SlidersHorizontal,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   FileAudio,
   FileText,
@@ -94,6 +93,7 @@ import {
 import { cleanConceptTitle } from '../../shared/scriptNaming';
 import { GLOBAL_THEME_SURFACES } from '../utils/globalDesignTokens';
 import { useRegisterProcessOverlay } from '../contexts/ProcessOverlayContext';
+import { variationTabs } from '../utils/simpleFlowUi';
 
 export type InlineEditMode = 'segments' | 'full';
 
@@ -1233,76 +1233,61 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
 
   return (
     <div className="flex-1 flex flex-col gap-2.5 sm:gap-3.5">
-      {/* 1. TOP PAGE-5 STYLE HEADER BAR: Bright White Active Title + Left/Right Switcher */}
-      <div
-        data-testid="script-card-header-bar"
-        className="p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1"
-      >
-        <div
-          className={`flex-1 min-w-0 min-h-[38px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs ring-1 flex items-center ${
-            isCreatorMode
-              ? 'ring-violet-300/80 dark:ring-violet-700/80'
-              : 'ring-blue-300/80 dark:ring-sky-700/80'
-          }`}
+      {/* 1. Tab variasi: SEMUA variasi terlihat (aktif biru solid, tidak
+          aktif abu-abu) agar bisa dibandingkan & dipilih langsung.
+          Satu skrip saja: cukup judulnya, tanpa tab. */}
+      {totalScriptCount > 1 && onSelectScriptIndex ? (
+        <nav
+          data-testid="script-variation-tabs"
+          role="tablist"
+          aria-label="Variasi skrip"
+          className="flex flex-wrap items-center gap-1.5"
         >
-          <h4
-            data-testid={isCreatorMode ? 'creator-prompter-script-title' : 'affiliate-card-title'}
-            className="min-w-0 flex-1 text-xs sm:text-sm font-extrabold tracking-tight leading-snug line-clamp-2"
-          >
-            {headerDisplayTitle}
-          </h4>
-        </div>
-
-        {totalScriptCount > 1 && onSelectScriptIndex && (
+          {variationTabs(totalScriptCount, index, scriptTitles).map((tab) => (
+            <button
+              key={tab.index}
+              type="button"
+              role="tab"
+              aria-selected={tab.active}
+              data-testid={`script-variation-tab-${tab.index + 1}`}
+              title={tab.title ? `${tab.label} · ${tab.title}` : tab.label}
+              onClick={() => onSelectScriptIndex(tab.index)}
+              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                tab.active
+                  ? 'bg-blue-600 text-white shadow-xs'
+                  : 'bg-slate-200 text-slate-600 hover:bg-slate-300 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700'
+              }`}
+            >
+              <span className="font-extrabold whitespace-nowrap">{tab.label}</span>
+              {tab.title && (
+                <span className="font-medium truncate max-w-[150px] opacity-90">
+                  · {tab.title}
+                </span>
+              )}
+            </button>
+          ))}
+        </nav>
+      ) : (
+        <div
+          data-testid="script-card-header-bar"
+          className="p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1"
+        >
           <div
-            data-testid="script-card-switcher"
-            className="flex items-center gap-0.5 shrink-0 px-0.5"
+            className={`flex-1 min-w-0 min-h-[38px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs ring-1 flex items-center ${
+              isCreatorMode
+                ? 'ring-violet-300/80 dark:ring-violet-700/80'
+                : 'ring-blue-300/80 dark:ring-sky-700/80'
+            }`}
           >
-            <button
-              type="button"
-              aria-label="Skrip sebelumnya"
-              title="Skrip sebelumnya"
-              disabled={index <= 0}
-              onClick={() => onSelectScriptIndex(Math.max(0, index - 1))}
-              className="w-8 h-8 rounded-lg text-slate-700 dark:text-zinc-200 hover:bg-white/80 dark:hover:bg-zinc-800/80 disabled:opacity-35 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed transition-colors"
+            <h4
+              data-testid={isCreatorMode ? 'creator-prompter-script-title' : 'affiliate-card-title'}
+              className="min-w-0 flex-1 text-xs sm:text-sm font-extrabold tracking-tight leading-snug line-clamp-2"
             >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-
-            <div className="relative inline-flex items-center justify-center min-w-[38px] h-8 px-1.5 rounded-lg hover:bg-white/80 dark:hover:bg-zinc-800/80 text-[11px] font-bold text-slate-700 dark:text-zinc-200 tabular-nums transition-colors">
-              <span>
-                {index + 1}/{totalScriptCount}
-              </span>
-              <select
-                aria-label="Pilih variasi skrip"
-                title="Loncat ke variasi skrip"
-                value={index}
-                onChange={(e) => onSelectScriptIndex(Number(e.target.value))}
-                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-              >
-                {Array.from({ length: totalScriptCount }).map((_, i) => (
-                  <option key={i} value={i}>
-                    Skrip {String(i + 1).padStart(2, '0')}
-                    {scriptTitles?.[i] ? ` · ${scriptTitles[i]}` : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <button
-              type="button"
-              aria-label="Skrip berikutnya"
-              title="Skrip berikutnya"
-              disabled={index >= totalScriptCount - 1}
-              onClick={() => onSelectScriptIndex(Math.min(totalScriptCount - 1, index + 1))}
-              className="w-8 h-8 rounded-lg text-slate-700 dark:text-zinc-200 hover:bg-white/80 dark:hover:bg-zinc-800/80 disabled:opacity-35 flex items-center justify-center cursor-pointer disabled:cursor-not-allowed transition-colors"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
+              {headerDisplayTitle}
+            </h4>
           </div>
-        )}
-
-      </div>
+        </div>
+      )}
 
       {/* 2. SEPARATE WHITE SCRIPT CONTENT CARD BELOW */}
       <div

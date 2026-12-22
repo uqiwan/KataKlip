@@ -10,6 +10,7 @@
  *   npm run benchmark:render -- --runs 3
  *   npm run benchmark:render -- --runs 3 --keep   (jangan hapus fixture)
  *   npm run benchmark:render -- --dir /path/proyek-nyata --runs 2
+ *   npm run benchmark:render -- --runs 1 --preset standar_1080p
  *
  * Catatan: run pertama biasanya lebih lambat (cache dingin); bandingkan
  * median run berikutnya untuk melihat efek perubahan performa. Run identik
@@ -30,6 +31,7 @@ function argValue(name: string): string | null {
 const runs = Math.max(1, Math.min(10, Number(argValue("--runs") || 3) || 3));
 const keep = process.argv.includes("--keep");
 const providedDir = argValue("--dir");
+const preset = argValue("--preset");
 
 async function buatFixture(projDir: string): Promise<void> {
   fs.mkdirSync(projDir, { recursive: true });
@@ -95,7 +97,11 @@ async function main(): Promise<void> {
         `kataklip-benchmark-out-${process.pid}-${run}.mp4`
       );
       const t0 = Date.now();
-      const res = await jalankanPipeline({ folderProyek: projDir, output: outPath });
+      const res = await jalankanPipeline({
+        folderProyek: projDir,
+        output: outPath,
+        ...(preset ? { cliOverrides: { render_quality_preset: preset } } : {}),
+      });
       const wallMs = Date.now() - t0;
       totals.push(wallMs);
       const benchPath = path.join(projDir, "_laporan", "benchmark.json");
@@ -115,6 +121,14 @@ async function main(): Promise<void> {
             ? ` (fallback: ${String(ringkasan.render_fallback_alasan)})`
             : "")
       );
+      // Fase run ini apa adanya: run pertama (cache dingin) adalah
+      // angka yang dirasakan pengguna, median saja menyembunyikannya.
+      console.log(
+        "  fase: " +
+          report.stages.map((st) => `${st.stage}=${st.duration_ms}ms`).join(" ")
+      );
+      const metaRender = report.stages.find((st) => st.stage === "render_export_final")?.meta;
+      if (metaRender) console.log("  meta render:", JSON.stringify(metaRender));
       for (const st of report.stages) {
         const arr = stageRuns.get(st.stage) || [];
         arr.push(st.duration_ms);

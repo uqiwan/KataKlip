@@ -71,6 +71,12 @@ interface ClipCutSuiteProps {
   onOpenProjectHub?: () => void;
   onSwitchCampaign?: (campaignId: string) => void;
   expressSyncInfo?: ClipCutExpressSyncInfo;
+  /**
+   * G17: breadcrumb explorer di atas tahap 5 sudah menampilkan judul produk
+   * dan tombol Pusat Proyek; sembunyikan duplikatnya di kartu bawahnya.
+   * Pemilih proyek, progres, dan menu opsi tetap tampil.
+   */
+  hideDuplicateProductTitle?: boolean;
   onStepStateChange?: (info: {
     isDeepEditor: boolean;
     title?: string;
@@ -88,6 +94,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   onOpenProjectHub,
   onSwitchCampaign,
   expressSyncInfo,
+  hideDuplicateProductTitle = false,
   onStepStateChange,
   onRegisterBackHandler,
 }) => {
@@ -811,7 +818,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         unlocked: true,
         completed: stageAvailability.results && effectiveStep !== 'setup',
         active: effectiveStep === 'setup',
-        hint: 'Unggah footage campuran; gaya & ember di Lanjutan',
+        hint: 'Unggah footage; gaya & opsi lanjutan di bawah',
       },
       {
         id: 'results' as const,
@@ -1134,11 +1141,13 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
           >
             <div className="min-w-0 flex-1 flex items-center gap-2">
               <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                <span className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white truncate max-w-[200px] sm:max-w-xs">
-                  {activeCamp.nama_produk || activeCamp.title}
-                </span>
+                {!hideDuplicateProductTitle && (
+                  <span className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white truncate max-w-[200px] sm:max-w-xs">
+                    {activeCamp.nama_produk || activeCamp.title}
+                  </span>
+                )}
                 <span className="text-[11px] font-medium text-slate-400 dark:text-zinc-500 shrink-0 tabular-nums">
-                  · {readyLabel}
+                  {hideDuplicateProductTitle ? readyLabel : `· ${readyLabel}`}
                 </span>
               </div>
 
@@ -1165,7 +1174,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
             </div>
 
             <div className="relative flex items-center gap-1.5 shrink-0" ref={projectMenuRef}>
-              {onOpenProjectHub && (
+              {onOpenProjectHub && !hideDuplicateProductTitle && (
                 <button
                   type="button"
                   data-testid="clipcut-switcher-hub-btn"

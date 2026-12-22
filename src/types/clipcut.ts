@@ -759,6 +759,13 @@ export interface SlotRencana {
     puncak_di_timeline: number | null;
     kata_kunci: unknown[];
     flag: string[];
+    /** G17: perbandingan slot vs variasi sebelumnya. */
+    variasi?: {
+      berbedaAdegan: boolean | null;
+      berbedaJendela: boolean | null;
+      alternatifTersedia: boolean;
+      catatan: string;
+    };
   };
 }
 
