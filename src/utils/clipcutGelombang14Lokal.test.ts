@@ -346,30 +346,32 @@ test('G14 lokal pasangan proyek 01: momen kunci, kosong terlarang, anti-ulang', 
 
   const cari = (pola: RegExp) =>
     slots.find((s: any) => pola.test(String(s.teks_asli || '')));
-  // Bahan pecah dua subslot: bahan (kucek/kibas jatuhnya bahan)
-  // lalu kusut wajib kucek.
+  // Tempo napas G15: kalimat bahan satu potongan utuh dari adegan
+  // kucek yang membuktikan bahan + anti kusut sekaligus.
   assert.ok(
-    ['v2e6', 'v2e10', 'v2e12'].includes(String(cari(/Bahannya/)?.unit)),
-    'bahan dari detail bahan'
+    ['v2e6', 'v2e12'].includes(String(cari(/Bahannya/)?.unit)),
+    'bahan satu potongan dari kucek'
   );
-  assert.ok(
-    ['v2e6', 'v2e12'].includes(String(cari(/wool yang tebal/)?.unit)),
-    'kusut dari kucek'
-  );
+  assert.equal(cari(/Bahannya/), cari(/wool yang tebal/));
   assert.equal(cari(/jongkok/)?.unit, 'v1e4');
   assert.equal(cari(/pengait/)?.unit, 'v2e9');
   const jahitan = slots.find(
     (s: any) => /Jahitannya/.test(String(s.teks_asli || '')) && s.unit !== 'v2e9'
   );
   assert.ok(jahitan, 'jahitan terpisah dari pengait');
-  // Label heuristik kaki_jenjang diberikan ke shot demo full-body;
-  // subslot slimfit mengambil shot kaki penuh terbaik, subslot
-  // jenjang tetap terbukti dari shot dipakai berkaki terlihat.
+  // Tempo napas G15: slimfit + kaki jenjang satu kalimat satu
+  // potongan demo dipakai; status kaki jenjang per kata kunci
+  // terbukti (status utama slot mengikuti slimfit pendukung).
   assert.ok(
     ['v1e2', 'v1e3', 'v1e5'].includes(String(cari(/jenjang/)?.unit)),
     'kaki jenjang dari demo dipakai'
   );
-  assert.equal(cari(/jenjang/)?.kata_kunci_status, 'terbukti');
+  assert.equal(
+    (cari(/jenjang/)?.perencana_baru?.kata_kunci as any[])?.find(
+      (k: any) => k.id === 'model_kaki_jenjang'
+    )?.status,
+    'terbukti'
+  );
   assert.equal(cari(/dan warna di keranjang/)?.unit, 'v2e13');
 
   for (const s of slots as any[]) {

@@ -159,28 +159,176 @@ function adalahSlotHook(slot: SlotMentahKlausa, indeks: number): boolean {
 }
 
 /**
- * Slot narasi -> klausa prototipe. Sub-slot hook berurutan digabung
- * jadi satu klausa (prototipe sendiri yang membaginya 2-3 detik
- * bergantian); selesai klausa diperpanjang sampai awal klausa
- * berikutnya / durasi audio agar timeline hasil tidak berlubang di
- * jeda antar-klausa.
+ * Prinsip tempo isi (klarifikasi arufi Gelombang 15): batas potongan
+ * mengikuti jeda napas dan kalimat/isi voice over dari sumbernya
+ * (SRT/transkrip/timing kata), BUKAN angka detik. Detik hanya alat
+ * ukur hasil; tidak ada durasi minimum/maksimum klausa yang kaku.
+ * Kalimat pendek satu tarikan napas utuh tetap klausa sendiri walau
+ * ±1 detik, dan kalimat panjang satu napas tidak dipotong hanya
+ * karena melewati angka tertentu.
+ *
+ * Celah waktu antar-slot/kata dari sumber adalah penanda jeda napas.
+ * Ambang di bawah hanya membedakan jeda napas menonjol (setara jeda
+ * antar-kalimat, di atas jeda_klausa_min 0,22 dtk untuk jeda napas
+ * biasa) dari jeda mikro di dalam satu tarikan napas: jeda mikro
+ * tidak memecah kalimat, jeda menonjol adalah batas klausa.
+ */
+const AMBANG_JEDA_NAPAS_MENONJOL_DTK = 0.35;
+
+/**
+ * Pengaman terakhir saja: kalimat sangat panjang tanpa akhir kalimat
+ * dan tanpa jeda napas menonjol. Melewati angka ini klausa dipotong
+ * di batas frasa/slot pertama yang tidak menggantung sesudahnya —
+ * bukan tepat di angka ini, dan angka ini tidak pernah memotong
+ * kalimat yang masih wajar satu tarikan napas.
+ */
+const PENGAMAN_KALIMAT_SANGAT_PANJANG_DTK = 9;
+
+/**
+ * Kata yang membuat akhir teks menggantung: jeda sesudah kata ini
+ * adalah jeda di tengah frasa, bukan batas klausa (mis. "solusi
+ * dari" + jeda + "Riliza" tetap satu klausa).
+ */
+const KATA_GANTUNG = new Set([
+  'yang', 'dan', 'atau', 'untuk', 'dengan', 'karena', 'tapi', 'tetapi',
+  'namun', 'di', 'ke', 'dari', 'pada', 'dalam', 'buat', 'sama', 'seperti',
+  'oleh', 'tentang', 'agar', 'supaya', 'kalau', 'jika', 'bila', 'saat',
+  'ketika', 'sebab', 'serta', 'sebagai', 'tanpa',
+]);
+
+/**
+ * Dua slot satu segmen bila segmen dan peran yang sama-sama terisi
+ * tidak berubah; field kosong berarti tidak diketahui, bukan batas.
+ */
+function segmenSama(a: SlotMentahKlausa, b: SlotMentahKlausa): boolean {
+  const norm = (v?: string | null) => String(v || '').trim().toLowerCase();
+  const segA = norm(a.segmen);
+  const segB = norm(b.segmen);
+  const peranA = norm(a.peran);
+  const peranB = norm(b.peran);
+  return (!segA || !segB || segA === segB) && (!peranA || !peranB || peranA === peranB);
+}
+
+function teksGabungan(slots: SlotMentahKlausa[]): string {
+  return slots
+    .map((s) => String(s.teks || '').trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
+ * Teks berakhir tanda akhir kalimat (. ? !), boleh diikuti tanda
+ * kutip/kurung penutup. Elipsis ("...") adalah jeda menggantung,
+ * bukan akhir kalimat.
+ */
+function berakhirKalimat(teks: string): boolean {
+  const t = String(teks || '').trim();
+  if (/\.\.["'\u201d\u2019)\]]*$/.test(t)) return false;
+  return /[.!?]["'\u201d\u2019)\]]*$/.test(t);
+}
+
+function berakhirMenggantung(teks: string): boolean {
+  const kata = String(teks || '')
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const terakhir = (kata[kata.length - 1] || '').replace(/[^a-z\u00e0-\u00ff-]/g, '');
+  return KATA_GANTUNG.has(terakhir);
+}
+
+/**
+ * Jeda napas nyata sebelum slot berikutnya, dari celah waktu
+ * sumbernya: celah antar-slot, atau celah antar-kata (kata terakhir
+ * slot sebelumnya ke kata pertama slot berikutnya) bila timing kata
+ * tersedia — celah kata menangkap jeda yang tertutup batas slot
+ * yang rapat.
+ */
+function jedaNapasSebelum(
+  sebelum: SlotMentahKlausa,
+  slot: SlotMentahKlausa
+): number {
+  let jeda = Number(slot.mulai || 0) - Number(sebelum.akhir || 0);
+  const kataSebelum = sebelum.kata || [];
+  const kataSlot = slot.kata || [];
+  if (kataSebelum.length && kataSlot.length) {
+    const celahKata =
+      Number(kataSlot[0].mulai) -
+      Number(kataSebelum[kataSebelum.length - 1].akhir);
+    if (Number.isFinite(celahKata)) jeda = Math.max(jeda, celahKata);
+  }
+  return Math.max(0, jeda);
+}
+
+interface KelompokKlausa {
+  slots: SlotMentahKlausa[];
+  indeks: number[];
+  hook: boolean;
+}
+
+function durasiKelompok(g: KelompokKlausa): number {
+  const mulai = Number(g.slots[0].mulai || 0);
+  const akhir = Number(g.slots[g.slots.length - 1].akhir || mulai);
+  return Math.max(0, akhir - mulai);
+}
+
+/**
+ * Slot narasi -> klausa prototipe (Gelombang 15: tempo jeda napas).
+ *
+ * Hook boleh cepat: sub-slot hook berurutan digabung jadi satu
+ * klausa (prototipe sendiri yang membaginya 2-3 detik bergantian).
+ *
+ * Isi mengikuti kalimat/jeda napas voice over, bukan slot ±1 detik
+ * mesin lama dan bukan angka detik: fragmen slot dalam satu
+ * kalimat/satu tarikan napas digabung menjadi satu klausa. Batas
+ * klausa hanya di (a) akhir kalimat (. ? !), (b) jeda napas nyata
+ * yang menonjol pada celah antar-slot/kata dari sumbernya, atau
+ * (c) perubahan isi/segmen — penggabungan tidak pernah melewati
+ * batas Hook→isi atau segmen besar (reveal→feature→CTA), dan jeda
+ * sesudah kata gantung ("solusi dari" + jeda + "Riliza") adalah
+ * jeda tengah frasa, bukan batas. Kalimat merek ("Aku baru nemu
+ * solusi dari Riliza.") berakhir di titiknya dan tidak menelan
+ * kalimat berikutnya; kalimat pendek satu napas utuh tetap klausa
+ * sendiri walau ±1 detik. Satu-satunya peran angka detik adalah
+ * pengaman kalimat sangat panjang tanpa jeda (lihat
+ * PENGAMAN_KALIMAT_SANGAT_PANJANG_DTK).
+ *
+ * Selesai klausa diperpanjang sampai awal klausa berikutnya /
+ * durasi audio agar timeline hasil tidak berlubang di jeda
+ * antar-klausa. Deterministik: hanya bergantung urutan slot masuk.
  */
 export function bangunKlausaBaru(
   slots: SlotMentahKlausa[],
   durAudio?: number | null
 ): KlausaTerpetakan[] {
-  const kelompok: Array<{ slots: SlotMentahKlausa[]; indeks: number[] }> = [];
+  const kelompok: KelompokKlausa[] = [];
   slots.forEach((slot, i) => {
+    const hook = adalahSlotHook(slot, i);
     const terakhir = kelompok[kelompok.length - 1];
-    if (
-      terakhir &&
-      adalahSlotHook(slot, i) &&
-      adalahSlotHook(terakhir.slots[0], terakhir.indeks[0])
-    ) {
+    let gabung = false;
+    if (terakhir && hook && terakhir.hook) {
+      gabung = true;
+    } else if (terakhir && !hook && !terakhir.hook) {
+      const slotTerakhir = terakhir.slots[terakhir.slots.length - 1];
+      const teksKini = teksGabungan(terakhir.slots);
+      const menggantung = berakhirMenggantung(teksKini);
+      gabung =
+        segmenSama(slotTerakhir, slot) &&
+        !berakhirKalimat(teksKini) &&
+        // Jeda napas menonjol = batas klausa, kecuali tengah frasa.
+        (menggantung ||
+          jedaNapasSebelum(slotTerakhir, slot) <
+            AMBANG_JEDA_NAPAS_MENONJOL_DTK) &&
+        // Pengaman terakhir kalimat sangat panjang tanpa jeda:
+        // potong di batas frasa pertama yang tidak menggantung.
+        (menggantung ||
+          durasiKelompok(terakhir) < PENGAMAN_KALIMAT_SANGAT_PANJANG_DTK);
+    }
+    if (gabung && terakhir) {
       terakhir.slots.push(slot);
       terakhir.indeks.push(i);
     } else {
-      kelompok.push({ slots: [slot], indeks: [i] });
+      kelompok.push({ slots: [slot], indeks: [i], hook });
     }
   });
 

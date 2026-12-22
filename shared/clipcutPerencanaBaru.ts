@@ -21,8 +21,17 @@
  * - Anti-ulang mutlak: satu adegan inventaris dipakai paling banyak
  *   sekali, termasuk mode satu footage; jendela tidak tumpang tindih.
  * - Adegan terlarang (kosong/ekor/buram) tidak pernah terpilih.
- * - Hook: adegan menarik bergantian 2-3 detik, kemasan reveal tidak
- *   dibocorkan di hook.
+ * - Hook: adegan menarik bergantian cepat (target acuan 1-2,5 dtk),
+ *   kemasan reveal tidak dibocorkan di hook.
+ * - Tempo napas (Gelombang 15): batas potongan isi mengikuti jeda
+ *   napas, kalimat, dan frasa voice over dari sumbernya
+ *   (SRT/transkrip/timing kata), BUKAN durasi minimum detik yang
+ *   kaku. Angka detik di bawah hanya acuan ukur kewajaran hasil:
+ *   kalimat tanya jembatan dalam rangkaian reveal yang sama boleh
+ *   bergabung dengan kalimat sebelumnya, sub-slot multi-info
+ *   beralih saat frasa info berikutnya mulai diucapkan, dan
+ *   potongan sekitar 1 dtk yang memang satu kalimat/frasa utuh
+ *   adalah sah mengikuti VO, bukan pelanggaran.
  * - Reveal lanjutan sesudah merek: urutan unboxing (membuka ->
  *   produk utuh) didahulukan dari bukti generik kata kunci segmen itu.
  * - Deterministik: masukan sama, keluaran sama persis.
@@ -37,6 +46,21 @@ import {
   type KataTimingKataKunci,
   type StatusBuktiKataKunci,
 } from './clipcutKataKunci';
+
+/**
+ * Acuan ukur tempo (Gelombang 15) — BUKAN gerbang durasi kaku.
+ * Penentu batas potongan adalah struktur kalimat/jeda napas/frasa
+ * VO; angka ini hanya sinyal kewajaran pendamping dan alat ukur
+ * hasil sebelum/sesudah. Hook memang cepat menghentikan scroll;
+ * isi mengikuti napas kalimatnya, jadi potongan isi di bawah acuan
+ * tetap sah bila memang satu kalimat/frasa utuh (mis. slot merek
+ * satu kalimat, atau frasa jahitan sebelum frasa pengait mulai).
+ */
+const TEMPO_HOOK_TARGET_MIN_DTK = 1;
+const TEMPO_HOOK_TARGET_MAKS_DTK = 2.5;
+const TEMPO_ACUAN_POTONGAN_ISI_DTK = 2.2;
+const TEMPO_ACUAN_MULTI_INFO_DTK = 1.4;
+const TEMPO_ACUAN_REVEAL_GABUNGAN_DTK = 5.2;
 
 export type SumberFootageBaru = 'demo' | 'detail' | 'tunggal';
 export type PenandaTerlarang = 'kosong' | 'ekor' | 'buram';
@@ -152,6 +176,8 @@ interface Tuntutan {
   kekuatan: 'keras' | 'lunak';
   prioritas: number;
   detikJangkar: number | null;
+  /** Posisi karakter kata jangkar dalam teks klausa asalnya. */
+  posisiJangkar: number | null;
   labelBukti: string[];
   labelPendukung: string[];
   saranShot: string;
@@ -163,13 +189,45 @@ interface Tuntutan {
 function jangkarDariKata(
   klausa: KlausaBaru,
   kata: string | undefined
-): number | null {
+): { detik: number; posisi: number } | null {
   if (!kata) return null;
   const teks = klausa.teks.toLowerCase();
   const pos = teks.indexOf(kata.toLowerCase());
   if (pos < 0) return null;
   const durasi = Math.max(0.01, klausa.selesai - klausa.mulai);
-  return klausa.mulai + (pos / Math.max(1, klausa.teks.length)) * durasi;
+  return {
+    detik: klausa.mulai + (pos / Math.max(1, klausa.teks.length)) * durasi,
+    posisi: pos,
+  };
+}
+
+/**
+ * Detik satu posisi karakter dalam teks klausa: timing kata sumber
+ * (SRT/transkrip) bila jumlah katanya selaras dengan teks, selain
+ * itu interpolasi proporsional yang sama dengan jangkar kata kunci.
+ * Inilah cara batas frasa/kalimat diterjemahkan ke detik — dari
+ * struktur VO-nya, bukan dari target durasi.
+ */
+function detikDariPosisi(klausa: KlausaBaru, posisi: number): number {
+  const timing = klausa.kataTiming ?? [];
+  if (timing.length > 0) {
+    const token = [...klausa.teks.matchAll(/\S+/g)];
+    if (Math.abs(token.length - timing.length) <= 2) {
+      const indeks = token.findIndex(
+        (t) => (t.index ?? 0) + t[0].length > posisi
+      );
+      const kata = timing[indeks >= 0 ? indeks : timing.length - 1];
+      if (kata) {
+        return Math.min(Math.max(kata.mulai, klausa.mulai), klausa.selesai);
+      }
+    }
+  }
+  const durasi = Math.max(0.01, klausa.selesai - klausa.mulai);
+  const fraksi = Math.min(
+    Math.max(posisi / Math.max(1, klausa.teks.length), 0),
+    1
+  );
+  return klausa.mulai + fraksi * durasi;
 }
 
 function tuntutanKlausa(
@@ -197,6 +255,7 @@ function tuntutanKlausa(
     kekuatan: k.kekuatan,
     prioritas: k.prioritas,
     detikJangkar: k.detikJangkar,
+    posisiJangkar: k.posisiMulai,
     labelBukti: [...k.labelBukti],
     labelPendukung: [...k.labelPendukung],
     saranShot: k.saranShot,
@@ -205,12 +264,14 @@ function tuntutanKlausa(
     }));
   for (const t of klausa.tuntutanEksplisit ?? []) {
     if (hasil.some((h) => h.id === t.id)) continue;
+    const jangkar = jangkarDariKata(klausa, t.kataJangkar);
     hasil.push({
       id: t.id,
       label: t.label,
       kekuatan: t.kekuatan,
       prioritas: t.kekuatan === 'keras' ? 85 : 40,
-      detikJangkar: jangkarDariKata(klausa, t.kataJangkar),
+      detikJangkar: jangkar?.detik ?? null,
+      posisiJangkar: jangkar?.posisi ?? null,
       labelBukti: [...t.labelBukti],
       labelPendukung: [...(t.labelPendukung ?? [])],
       saranShot: t.saranShot ?? '',
@@ -282,8 +343,263 @@ function adalahReveal(klausa: KlausaBaru): boolean {
   return s.includes('reveal') || s.includes('solusi') || s.includes('curiosity');
 }
 
+interface PotonganAsalKlausa {
+  teks: string;
+  mulai: number;
+  selesai: number;
+}
+
+/** Klausa sesudah penggabungan tempo napas (bisa >1 kalimat asal). */
+interface KlausaEfektif {
+  klausa: KlausaBaru;
+  tuntutan: Tuntutan[];
+  indeks: number;
+  gabungan: boolean;
+  potonganAsal: PotonganAsalKlausa[];
+}
+
 /**
- * Pecah klausa menjadi slot. Aturan pecah yang disengaja sederhana:
+ * Kalimat jembatan/penasaran atau fragmen lanjutan: isinya mengantar
+ * kalimat berikutnya, bukan info visual baru yang berdiri sendiri.
+ */
+function adalahJembatan(teks: string): boolean {
+  const t = teks.trim();
+  return (
+    /\?\s*$/.test(t) ||
+    /\b(penasaran|kenapa|mengapa|gimana|bagaimana|kok bisa|apa bedanya)\b/i.test(t) ||
+    (!/[.!?]\s*$/.test(t) &&
+      /^\s*(dan|lalu|kemudian|terus|plus|apalagi)\b/i.test(t))
+  );
+}
+
+/**
+ * Gabung klausa ke klausa sebelumnya beralasan jeda napas/kalimat/isi,
+ * bukan semata durasi: segmen sama (atau sama-sama reveal), kalimat
+ * jembatan/fragmen atau ketukan pendek satu tarikan isi segmen itu,
+ * dan tidak ada info keras berpembukti yang akan kehilangan momen
+ * visualnya. Slot merek tidak pernah menjadi tujuan gabungan dan
+ * klausa bermerek tidak pernah digabung. Contoh dataset: "Penasaran
+ * nggak kenapa ini beda?" adalah kalimat tanya jembatan dalam
+ * rangkaian reveal yang sama tanpa tuntutan keras, jadi ia satu
+ * tarikan isi dengan kalimat jumbo-size sebelumnya; sebaliknya
+ * kalimat pendek berisi jahitan berpembukti tetap potongannya
+ * sendiri mengikuti kalimatnya.
+ */
+function gabungKlausaTempo(
+  klausaList: KlausaBaru[],
+  tuntutanPerKlausa: Tuntutan[][],
+  inventarisLayak: AdeganInventaris[],
+  kategori: string | null
+): KlausaEfektif[] {
+  const efektif: KlausaEfektif[] = [];
+  klausaList.forEach((klausa, i) => {
+    const tuntutan = tuntutanPerKlausa[i];
+    const prev = efektif[efektif.length - 1];
+    const segmenSama =
+      segmenNormal(klausa.segmen) !== '' &&
+      segmenNormal(klausa.segmen) === segmenNormal(prev?.klausa.segmen);
+    const adaKerasBerpembukti = tuntutan.some(
+      (t) =>
+        t.kekuatan === 'keras' &&
+        inventarisLayak.some(
+          (a) =>
+            nilaiTuntutan(t, a, kategori, klausa.segmen ?? null) ===
+            'terbukti'
+        )
+    );
+    const bisaGabung =
+      prev !== undefined &&
+      !adalahHook(klausa, i) &&
+      !adalahHook(prev.klausa, prev.indeks) &&
+      !tuntutan.some((t) => t.dinamisMerek) &&
+      !prev.tuntutan.some((t) => t.dinamisMerek) &&
+      (segmenSama || (adalahReveal(klausa) && adalahReveal(prev.klausa))) &&
+      !adaKerasBerpembukti &&
+      (adalahJembatan(klausa.teks) ||
+        klausa.selesai - klausa.mulai < TEMPO_ACUAN_POTONGAN_ISI_DTK);
+    if (bisaGabung && prev) {
+      const timingPrev = prev.klausa.kataTiming ?? [];
+      const timingKini = klausa.kataTiming ?? [];
+      prev.klausa = {
+        ...prev.klausa,
+        teks: `${prev.klausa.teks.trim()} ${klausa.teks.trim()}`,
+        selesai: klausa.selesai,
+        kataTiming:
+          timingPrev.length > 0 && timingKini.length > 0
+            ? [...timingPrev, ...timingKini]
+            : null,
+        tuntutanEksplisit: [
+          ...(prev.klausa.tuntutanEksplisit ?? []),
+          ...(klausa.tuntutanEksplisit ?? []),
+        ],
+      };
+      const terlihat = new Set<string>();
+      prev.tuntutan = [...prev.tuntutan, ...tuntutan].filter((t) => {
+        if (terlihat.has(t.id)) return false;
+        terlihat.add(t.id);
+        return true;
+      });
+      prev.gabungan = true;
+      prev.potonganAsal.push({
+        teks: klausa.teks,
+        mulai: klausa.mulai,
+        selesai: klausa.selesai,
+      });
+    } else {
+      efektif.push({
+        klausa,
+        tuntutan,
+        indeks: i,
+        gabungan: false,
+        potonganAsal: [
+          { teks: klausa.teks, mulai: klausa.mulai, selesai: klausa.selesai },
+        ],
+      });
+    }
+  });
+  return efektif;
+}
+
+/** Detik posisi karakter teks gabungan, dipetakan ke klausa asalnya. */
+function detikDariPosisiGabungan(
+  klausa: KlausaBaru,
+  potonganAsal: PotonganAsalKlausa[],
+  posisi: number
+): number {
+  if ((klausa.kataTiming ?? []).length > 0) {
+    return detikDariPosisi(klausa, posisi);
+  }
+  let offset = 0;
+  for (const asal of potonganAsal) {
+    if (posisi <= offset + asal.teks.length) {
+      return detikDariPosisi(
+        {
+          id: klausa.id,
+          teks: asal.teks,
+          mulai: asal.mulai,
+          selesai: asal.selesai,
+        },
+        Math.min(Math.max(posisi - offset, 0), asal.teks.length)
+      );
+    }
+    offset += asal.teks.length + 1;
+  }
+  return klausa.selesai;
+}
+
+/**
+ * Batas dua potongan reveal gabungan: batas frasa/kalimat VO yang
+ * paling seimbang untuk urutan unboxing (membuka, lalu produk utuh).
+ * Kandidatnya koma/frasa dan awal kalimat berikutnya dari teks
+ * sumber; acuan detik hanya penalti kewajaran agar satu sisi tidak
+ * menjadi ketukan sesaat, bukan penentu batasnya. Tanpa kandidat
+ * frasa, titik tengah dipakai sebagai transisi aksi unboxing.
+ */
+function batasRevealGabungan(
+  klausa: KlausaBaru,
+  potonganAsal: PotonganAsalKlausa[]
+): number {
+  const tengah = (klausa.mulai + klausa.selesai) / 2;
+  const kandidat: number[] = [];
+  for (const cocok of klausa.teks.matchAll(/[,;:]/g)) {
+    let pos = (cocok.index ?? 0) + 1;
+    while (klausa.teks[pos] === ' ') pos++;
+    kandidat.push(detikDariPosisiGabungan(klausa, potonganAsal, pos));
+  }
+  for (const cocok of klausa.teks.matchAll(/[.!?](?=\s+\S)/g)) {
+    let pos = (cocok.index ?? 0) + 1;
+    while (klausa.teks[pos] === ' ') pos++;
+    kandidat.push(detikDariPosisiGabungan(klausa, potonganAsal, pos));
+  }
+  const layak = kandidat.filter(
+    (b) => b > klausa.mulai + 0.3 && b < klausa.selesai - 0.3
+  );
+  if (layak.length === 0) return tengah;
+  const nilai = (b: number): number => {
+    const kiri = b - klausa.mulai;
+    const kanan = klausa.selesai - b;
+    const penalti =
+      Math.max(0, TEMPO_ACUAN_POTONGAN_ISI_DTK - kiri) * 2 +
+      Math.max(0, TEMPO_ACUAN_POTONGAN_ISI_DTK - kanan) * 2 +
+      Math.max(0, TEMPO_ACUAN_MULTI_INFO_DTK - Math.min(kiri, kanan));
+    return Math.abs(b - tengah) + penalti;
+  };
+  return layak.sort((a, b) => nilai(a) - nilai(b) || a - b)[0];
+}
+
+const AWAL_FRASA_INFO =
+  /\b(terutama|lalu|kemudian|selanjutnya|plus|juga|dan|serta|tapi|namun|sedangkan|sementara|apalagi|bahkan)\b/gi;
+
+/**
+ * Batas sub-slot menuju kelompok info berikutnya: saat frasa info
+ * itu mulai diucapkan, bukan penyeimbangan detik. Frasa dikenali
+ * dari koma/frasa pengantar sebelum kata jangkarnya ("..., terutama
+ * di bagian pengait" beralih di "terutama", sebelum kata "pengait"
+ * sendiri terucap); tanpa frasa pengantar, batasnya kata jangkar
+ * info berikutnya. Hasilnya boleh di bawah acuan multi-info bila
+ * frasanya memang begitu — mengikuti VO, bukan pelanggaran.
+ */
+function batasFrasaBerikutnya(
+  klausa: KlausaBaru,
+  kelompokPrev: Tuntutan[],
+  kelompokBerikut: Tuntutan[],
+  batasSebelumnya: number,
+  gabungan: boolean
+): number {
+  const jangkarBerikut = kelompokBerikut
+    .filter((t) => t.detikJangkar !== null)
+    .sort((a, b) => (a.detikJangkar ?? 0) - (b.detikJangkar ?? 0))[0];
+  const jangkarPrev = kelompokPrev
+    .map((t) => t.detikJangkar)
+    .filter((x): x is number => x !== null);
+  const titikTengahJangkar =
+    jangkarBerikut?.detikJangkar != null && jangkarPrev.length > 0
+      ? (Math.max(...jangkarPrev) + jangkarBerikut.detikJangkar) / 2
+      : (batasSebelumnya + klausa.selesai) / 2;
+  // Posisi karakter tuntutan gabungan merujuk klausa asalnya masing-
+  // masing, jadi untuk gabungan batasnya detik jangkar frasa berikut.
+  if (gabungan || jangkarBerikut?.posisiJangkar == null) {
+    return Math.min(
+      Math.max(jangkarBerikut?.detikJangkar ?? titikTengahJangkar, batasSebelumnya + 0.05),
+      klausa.selesai - 0.05
+    );
+  }
+  const posisiJangkar = jangkarBerikut.posisiJangkar;
+  const posisiPrev = Math.max(
+    0,
+    ...kelompokPrev.map((t) => t.posisiJangkar ?? 0)
+  );
+  const awalJendela = Math.max(posisiPrev, posisiJangkar - 48);
+  const sebelumJangkar = klausa.teks.slice(awalJendela, posisiJangkar);
+  let posisiFrasa = posisiJangkar;
+  const komaTerakhir = Math.max(
+    sebelumJangkar.lastIndexOf(','),
+    sebelumJangkar.lastIndexOf(';'),
+    sebelumJangkar.lastIndexOf(':')
+  );
+  if (komaTerakhir >= 0) {
+    posisiFrasa = awalJendela + komaTerakhir + 1;
+    while (klausa.teks[posisiFrasa] === ' ') posisiFrasa++;
+  } else {
+    const pengantar = [...sebelumJangkar.matchAll(AWAL_FRASA_INFO)];
+    const terakhir = pengantar[pengantar.length - 1];
+    if (terakhir && posisiJangkar - (awalJendela + (terakhir.index ?? 0)) <= 48) {
+      posisiFrasa = awalJendela + (terakhir.index ?? 0);
+    }
+  }
+  if (posisiFrasa <= posisiPrev) posisiFrasa = posisiJangkar;
+  const detikFrasa = detikDariPosisi(klausa, posisiFrasa);
+  const batasBawah = Math.max(batasSebelumnya + 0.05, ...jangkarPrev);
+  const batasAtas = Math.min(
+    klausa.selesai - 0.05,
+    jangkarBerikut.detikJangkar ?? klausa.selesai - 0.05
+  );
+  if (batasAtas <= batasBawah) return titikTengahJangkar;
+  return Math.min(Math.max(detikFrasa, batasBawah), batasAtas);
+}
+
+/**
+ * Pecah klausa menjadi slot. Aturan pecah mengikuti kalimat/frasa VO:
  * - Hook: jendela 2-3 detik bergantian.
  * - Kata kunci keras yang masing-masing punya pembukti tersedia:
  *   sub-slot berurutan per kata kunci (jahitan lalu pengait).
@@ -299,11 +615,24 @@ function bentukSlot(
   tuntutan: Tuntutan[],
   inventarisLayak: AdeganInventaris[],
   kategori: string | null,
-  jumlahHook = 2
+  opsi: {
+    jumlahHook?: number;
+    gabungan?: boolean;
+    potonganAsal?: PotonganAsalKlausa[];
+  } = {}
 ): SlotKerja[] {
+  const jumlahHook = opsi.jumlahHook ?? 2;
   const durasi = klausa.selesai - klausa.mulai;
   if (adalahHook(klausa, indeks)) {
-    const jumlah = Math.max(1, Math.min(3, jumlahHook, Math.round(durasi / 2.5)));
+    // Hook pengecualian tempo: potongan cepat target acuan
+    // 1-2,5 dtk menghentikan scroll, dibatasi anggaran adegan.
+    const jumlah =
+      durasi <= TEMPO_HOOK_TARGET_MIN_DTK
+        ? 1
+        : Math.max(
+            1,
+            Math.min(3, jumlahHook, Math.round(durasi / TEMPO_HOOK_TARGET_MAKS_DTK))
+          );
     const slot: SlotKerja[] = [];
     for (let i = 0; i < jumlah; i++) {
       slot.push({
@@ -347,20 +676,68 @@ function bentukSlot(
     ];
   }
 
-  if (reveal && keras.length > 0) {
-    // Segmen reveal lanjutan adalah satu gerakan unboxing berlanjut,
-    // bukan adu kata kunci: satu slot utuh, urutan unboxing menang.
-    return [
-      {
+  if (reveal) {
+    // Segmen reveal lanjutan adalah gerakan unboxing berlanjut,
+    // bukan adu kata kunci. Bila ia hasil gabungan 2-3 kalimat
+    // reveal yang panjang dan adegan unboxingnya tersedia, ia
+    // menjadi urutan dua potongan (membuka, lalu produk utuh)
+    // dengan batas di frasa/kalimat VO; tuntutan mengikuti detik
+    // jangkarnya sehingga tidak ada flag keras duplikat di
+    // potongan kedua. Selain itu satu slot utuh mengikuti
+    // kalimatnya, urutan unboxing menang.
+    const adeganUnboxing = inventarisLayak.filter((a) =>
+      a.labelBukti.some((l) => LABEL_UNBOXING.includes(l))
+    ).length;
+    if (
+      opsi.gabungan &&
+      durasi > TEMPO_ACUAN_REVEAL_GABUNGAN_DTK &&
+      adeganUnboxing >= 2
+    ) {
+      const batas = batasRevealGabungan(
         klausa,
-        mulai: klausa.mulai,
-        selesai: klausa.selesai,
-        peran: 'reveal_lanjutan',
-        tuntutan: [...keras, ...lunak],
-        fase: 1,
-        adegan: null,
-      },
-    ];
+        opsi.potonganAsal ?? [
+          { teks: klausa.teks, mulai: klausa.mulai, selesai: klausa.selesai },
+        ]
+      );
+      const semua = [...keras, ...lunak];
+      return [
+        {
+          klausa,
+          mulai: klausa.mulai,
+          selesai: batas,
+          peran: 'reveal_lanjutan' as const,
+          tuntutan: semua.filter(
+            (t) => t.detikJangkar === null || t.detikJangkar < batas
+          ),
+          fase: 1,
+          adegan: null,
+        },
+        {
+          klausa,
+          mulai: batas,
+          selesai: klausa.selesai,
+          peran: 'reveal_lanjutan' as const,
+          tuntutan: semua.filter(
+            (t) => t.detikJangkar !== null && t.detikJangkar >= batas
+          ),
+          fase: 1,
+          adegan: null,
+        },
+      ];
+    }
+    if (keras.length > 0) {
+      return [
+        {
+          klausa,
+          mulai: klausa.mulai,
+          selesai: klausa.selesai,
+          peran: 'reveal_lanjutan',
+          tuntutan: [...keras, ...lunak],
+          fase: 1,
+          adegan: null,
+        },
+      ];
+    }
   }
 
   if (keras.length === 0) {
@@ -394,8 +771,15 @@ function bentukSlot(
   const satuAdeganMembuktikanSemua = (g: Tuntutan[]): boolean =>
     g.every((t) => t.deteksi) &&
     inventarisLayak.some((a) =>
+      // Info celah footage di tengah kalimat (nama bahan/tebal pada
+      // kalimat bahan) tidak memecah potongan: satu adegan kucek yang
+      // membuktikan semua info berpembukti kalimat itu (bahan +
+      // anti kusut) adalah satu visual kalimat utuh, info celahnya
+      // menempel dan tetap terflag jujur di slot yang sama.
       g.every(
-        (t) => nilaiTuntutan(t, a, kategori, klausa.segmen ?? null) === 'terbukti'
+        (t) =>
+          !adaPembukti(t) ||
+          nilaiTuntutan(t, a, kategori, klausa.segmen ?? null) === 'terbukti'
       )
     );
   for (const t of keras) {
@@ -413,27 +797,58 @@ function bentukSlot(
     }
   }
 
-  // Batas sub-slot: titik tengah antar-jangkar kelompok.
-  const jangkarKelompok = kelompok.map((g) => {
-    const j = g
-      .map((t) => t.detikJangkar)
-      .filter((x): x is number => x !== null);
-    return j.length > 0 ? Math.min(...j) : klausa.mulai;
-  });
+  // Kelompok celah footage tidak berdiri sebagai potongan sendiri
+  // bila kalimat yang sama punya info keras berpembukti: ia menempel
+  // ke kelompok berpembukti terdekat (sebelumnya, atau berikutnya
+  // bila ia di awal kalimat) dan tetap terflag jujur di slot itu.
+  // Satu kalimat CTA "variasi ukuran dan warna di keranjang" dengan
+  // hanya warna berpembukti adalah satu potongan kalimat, bukan
+  // potongan ukuran pendukung lalu potongan warna. Bila tidak ada
+  // kelompok berpembukti sama sekali, kelompok celah yang ada tetap
+  // dilayani adegan pendukung terbaiknya.
+  if (kelompok.some((g) => g.some((t) => adaPembukti(t)))) {
+    const hasil: Tuntutan[][] = [];
+    let tertunda: Tuntutan[] = [];
+    const urutJangkar = (g: Tuntutan[]): Tuntutan[] =>
+      [...g].sort(
+        (a, b) => (a.detikJangkar ?? 0) - (b.detikJangkar ?? 0) || a.id.localeCompare(b.id)
+      );
+    for (const g of kelompok) {
+      if (g.some((t) => adaPembukti(t))) {
+        hasil.push(urutJangkar([...tertunda, ...g]));
+        tertunda = [];
+      } else if (hasil.length > 0) {
+        hasil[hasil.length - 1] = urutJangkar([...hasil[hasil.length - 1], ...g]);
+      } else {
+        tertunda.push(...g);
+      }
+    }
+    kelompok.splice(0, kelompok.length, ...hasil);
+  }
+
+  // Batas sub-slot multi-info mengikuti frasa info berikutnya mulai
+  // diucapkan (jahitan -> "terutama di bagian pengait"), bukan
+  // penyeimbangan detik; bahan multi kata kunci satu adegan kucek
+  // sudah menjadi satu kelompok di atas dan tetap satu potongan.
+  const batas: number[] = [klausa.mulai];
+  for (let i = 1; i < kelompok.length; i++) {
+    batas.push(
+      batasFrasaBerikutnya(
+        klausa,
+        kelompok[i - 1],
+        kelompok[i],
+        batas[i - 1],
+        Boolean(opsi.gabungan)
+      )
+    );
+  }
+  batas.push(klausa.selesai);
   return kelompok.map((g, i) => {
-    const mulai =
-      i === 0
-        ? klausa.mulai
-        : (jangkarKelompok[i - 1] + jangkarKelompok[i]) / 2;
-    const selesai =
-      i === kelompok.length - 1
-        ? klausa.selesai
-        : (jangkarKelompok[i] + jangkarKelompok[i + 1]) / 2;
     const berpembukti = g.some((t) => adaPembukti(t));
     return {
       klausa,
-      mulai,
-      selesai,
+      mulai: batas[i],
+      selesai: batas[i + 1],
       peran: reveal ? ('reveal_lanjutan' as const) : ('isi' as const),
       tuntutan: [...g, ...(i === 0 ? lunak : [])],
       fase: reveal ? 1 : berpembukti ? 2 : 3,
@@ -506,6 +921,7 @@ function skorKandidat(
   if (
     slot.peran !== 'hook' &&
     slot.peran !== 'reveal_merek' &&
+    slot.peran !== 'reveal_lanjutan' &&
     adegan.keadaanProduk !== 'dipakai_model' &&
     (adegan.skorMenarik ?? 0) >= 8
   ) {
@@ -524,9 +940,24 @@ function skorKandidat(
     }
     if (adegan.keadaanProduk === 'dipakai_model') skor += 40;
   }
-  // Sedikit preferensi adegan yang cukup panjang untuk slotnya.
+  // Preferensi kuat adegan yang durasinya cukup untuk slot isi:
+  // adegan 2 dtk tidak dipilih untuk slot kalimat 4,9 dtk bila ada
+  // kandidat setara yang lebih panjang. Ayunan durasi maksimum 56
+  // poin, jauh di bawah gerbang bukti keras (tingkat x 100 plus
+  // nilai per tuntutan), jadi pembukti pendek tetap mengalahkan
+  // pendukung panjang. Reveal lanjutan dikecualikan: urutan
+  // unboxing kronologisnya yang menang, bukan durasi adegan.
   const durasiSlot = slot.selesai - slot.mulai;
-  if (adegan.selesai - adegan.mulai >= durasiSlot) skor += 5;
+  const durasiAdegan = adegan.selesai - adegan.mulai;
+  if (slot.peran === 'hook') {
+    if (durasiAdegan >= durasiSlot) skor += 5;
+  } else if (slot.peran !== 'reveal_lanjutan') {
+    if (durasiAdegan >= durasiSlot) {
+      skor += 20;
+    } else {
+      skor -= Math.min(36, (durasiSlot - durasiAdegan) * 10);
+    }
+  }
   return { tingkat, skor };
 }
 
@@ -558,14 +989,25 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const tuntutanPerKlausa = klausaList.map((klausa) =>
     tuntutanKlausa(klausa, kategori, input.merek ?? null)
   );
-  // Anggaran hook: jendela bergantian 2-3 dtk, tetapi tidak sampai
+  // Tempo napas dulu: kalimat jembatan satu tarikan isi bergabung
+  // dengan kalimat sebelumnya sebelum slot dibentuk.
+  const efektif = gabungKlausaTempo(
+    klausaList,
+    tuntutanPerKlausa,
+    layak,
+    kategori
+  );
+  // Anggaran hook: potongan cepat bergantian, tetapi tidak sampai
   // membuat slot isi kehabisan adegan (mode satu footage sempit).
-  const slotNonHook = klausaList.reduce(
-    (n, klausa, i) =>
+  const slotNonHook = efektif.reduce(
+    (n, e) =>
       n +
-      (adalahHook(klausa, i)
+      (adalahHook(e.klausa, e.indeks)
         ? 0
-        : bentukSlot(klausa, i, tuntutanPerKlausa[i], layak, kategori).length),
+        : bentukSlot(e.klausa, e.indeks, e.tuntutan, layak, kategori, {
+            gabungan: e.gabungan,
+            potonganAsal: e.potonganAsal,
+          }).length),
     0
   );
   const adeganUntukHook = layak.filter(
@@ -576,9 +1018,13 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     Math.min(2, adeganUntukHook - slotNonHook + 1)
   );
   const slotKerja: SlotKerja[] = [];
-  klausaList.forEach((klausa, i) => {
+  efektif.forEach((e) => {
     slotKerja.push(
-      ...bentukSlot(klausa, i, tuntutanPerKlausa[i], layak, kategori, jumlahHook)
+      ...bentukSlot(e.klausa, e.indeks, e.tuntutan, layak, kategori, {
+        jumlahHook,
+        gabungan: e.gabungan,
+        potonganAsal: e.potonganAsal,
+      })
     );
   });
 
@@ -610,6 +1056,10 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const urutAlokasi = [...slotKerja].sort(
     (a, b) =>
       a.fase - b.fase ||
+      // Reveal lanjutan dialokasikan kronologis agar urutan
+      // unboxing membuka -> produk utuh tidak terbalik oleh
+      // kelangkaan pembukti potongan kedua.
+      (a.fase === 1 ? a.mulai - b.mulai : 0) ||
       (pembuktiPerSlot.get(a) ?? 0) - (pembuktiPerSlot.get(b) ?? 0) ||
       // Setara langka: tuntutan berprioritas lebih tinggi dulu
       // (kaki jenjang 85 mengalahkan slim fit 80 memperebutkan
@@ -653,10 +1103,17 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       let jendelaSelesai: number | null = null;
       let puncakDiTimeline: number | null = null;
       if (s.adegan) {
-        const durasiAdegan = s.adegan.selesai - s.adegan.mulai;
+        const adeganTerpilih = s.adegan;
+        const durasiAdegan = adeganTerpilih.selesai - adeganTerpilih.mulai;
         const panjang = Math.min(durasiSlot, durasiAdegan);
         const jangkarUtama =
           s.tuntutan.find((t) => t.dinamisMerek)?.detikJangkar ??
+          s.tuntutan.find(
+            (t) =>
+              t.kekuatan === 'keras' &&
+              nilaiTuntutan(t, adeganTerpilih, kategori, s.klausa.segmen ?? null) ===
+                'terbukti'
+          )?.detikJangkar ??
           s.tuntutan.find((t) => t.kekuatan === 'keras')?.detikJangkar ??
           null;
         const offsetPuncak =

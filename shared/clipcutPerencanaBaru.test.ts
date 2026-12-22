@@ -43,10 +43,14 @@ test('dataset 01 pasangan: kemasan utuh RILIZA terbukti di slot merek', () => {
 
 test('dataset 01 pasangan: reveal lanjutan urutan unboxing, bukan demo', () => {
   const hasil = pasangan();
-  assert.equal(slotKlausa(hasil, 'jumbo-size')[0].adeganId, 'detail-membuka');
-  assert.equal(
-    slotKlausa(hasil, 'penasaran')[0].adeganId,
-    'detail-terlipat-utuh'
+  // "Penasaran nggak kenapa ini beda?" adalah kalimat tanya jembatan
+  // satu tarikan isi rangkaian reveal yang sama, jadi ia bergabung
+  // dengan kalimat jumbo-size; gabungannya menjadi urutan unboxing
+  // dua potongan membuka -> produk terlipat utuh.
+  assert.equal(slotKlausa(hasil, 'penasaran').length, 0);
+  assert.deepEqual(
+    slotKlausa(hasil, 'jumbo-size').map((s) => s.adeganId),
+    ['detail-membuka', 'detail-terlipat-utuh']
   );
 });
 
@@ -201,4 +205,191 @@ test('dataset 01 footage baru: hook presentasi demo, nol pelanggaran', () => {
   assert.equal(new Set(ids).size, ids.length, 'adegan dipakai ulang');
   assert.ok(!ids.some((id) => String(id).includes('kosong')));
   assert.ok(!ids.some((id) => String(id).includes('ekor')));
+});
+
+test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minimum detik', () => {
+  const hasil = pasanganBaru();
+  // Jumlah potongan turun dari 13: penasaran bergabung ke reveal dan
+  // CTA satu kalimat menjadi satu potongan (hanya warna berpembukti,
+  // ukuran/keranjang menempel terflag jujur di slot yang sama).
+  assert.equal(hasil.slot.length, 12);
+  assert.equal(slotKlausa(hasil, 'penasaran').length, 0);
+  const perKlausa = Object.fromEntries(
+    [...new Set(hasil.slot.map((s) => s.klausaId))].map((id) => [
+      id,
+      slotKlausa(hasil, id).length,
+    ])
+  );
+  assert.deepEqual(perKlausa, {
+    hook: 2,
+    riliza: 1,
+    'jumbo-size': 2,
+    bahan: 1,
+    jongkok: 1,
+    'jahitan-pengait': 2,
+    profesional: 1,
+    'kaki-jenjang': 1,
+    cta: 1,
+  });
+
+  // Hook tetap dua potongan cepat penghenti scroll dari demo.
+  const hook = slotKlausa(hasil, 'hook');
+  assert.equal(hook.length, 2);
+  assert.ok(hook.every((s) => s.sumber === 'demo'));
+  assert.ok(hook.every((s) => s.selesai - s.mulai <= 2.75));
+
+  // Reveal gabungan: batas di frasa sesudah koma kalimat jumbo-size
+  // ("...ukuran jumbo, mulai dari size..."), urutan unboxing
+  // membuka lalu terlipat, tuntutan keras hanya di potongan pertama.
+  const reveal = slotKlausa(hasil, 'jumbo-size');
+  assert.deepEqual(
+    reveal.map((s) => s.adeganId),
+    ['detail-baru-membuka', 'detail-baru-terlipat-hangtag']
+  );
+  assert.ok(Math.abs(reveal[0].selesai - 11.43) < 0.2, String(reveal[0].selesai));
+  assert.equal(reveal[1].mulai, reveal[0].selesai);
+  assert.equal(reveal[1].selesai, 15.3);
+  assert.ok(reveal[0].kataKunci.some((k) => k.kekuatan === 'keras'));
+  assert.equal(
+    reveal[1].kataKunci.filter((k) => k.kekuatan === 'keras').length,
+    0
+  );
+
+  // Jahitan -> pengait beralih saat frasa pengait mulai diucapkan
+  // ("terutama di bagian pengait"), sebelum kata "pengait" sendiri;
+  // durasi terukurnya mengikuti frasa itu, bukan penyeimbangan detik.
+  const jahitan = slotKlausa(hasil, 'jahitan-pengait');
+  assert.equal(jahitan.length, 2);
+  assert.ok(Math.abs(jahitan[0].selesai - 24.7) < 0.2, String(jahitan[0].selesai));
+  const jangkarPengait =
+    jahitan[1].kataKunci.find((k) => k.id === 'pengait_pinggang')
+      ?.detikJangkar ?? 0;
+  assert.ok(jahitan[0].selesai < jangkarPengait);
+  assert.deepEqual(
+    jahitan.map((s) => s.adeganId),
+    ['detail-baru-jahitan-ujung', 'detail-baru-furing-pengait']
+  );
+  assert.ok(
+    jahitan.every((s) =>
+      s.kataKunci
+        .filter((k) => k.kekuatan === 'keras')
+        .every((k) => k.status === 'terbukti')
+    )
+  );
+
+  // Momen kunci tetap terbukti sesudah tempo napas.
+  assert.equal(
+    slotKlausa(hasil, 'riliza')[0].adeganId,
+    'detail-baru-kemasan-utuh'
+  );
+  assert.ok(
+    slotKlausa(hasil, 'riliza')[0].kataKunci.every(
+      (k) => k.status === 'terbukti'
+    )
+  );
+  const bahan = slotKlausa(hasil, 'bahan');
+  assert.equal(bahan.length, 1);
+  assert.ok(bahan[0].kataKunci.every((k) => k.status === 'terbukti'));
+  assert.equal(slotKlausa(hasil, 'jongkok')[0].adeganId, 'demo-baru-jongkok');
+  assert.ok(
+    slotKlausa(hasil, 'kaki-jenjang')[0].kataKunci.every(
+      (k) => k.status === 'terbukti'
+    )
+  );
+  const cta = slotKlausa(hasil, 'cta');
+  assert.equal(cta.length, 1);
+  assert.equal(cta[0].adeganId, 'detail-baru-pilihan-warna');
+  assert.equal(
+    cta[0].kataKunci.find((k) => k.id === 'pilihan_warna')?.status,
+    'terbukti'
+  );
+  assert.ok(cta[0].flag.some((f) => f.includes('Keranjang')));
+  assert.deepEqual(hasil.pelanggaran, []);
+});
+
+test('tempo napas: kalimat pendek berisi info keras berpembukti tidak digabung', () => {
+  const hasil = rencanakanBaru({
+    klausa: [
+      {
+        id: 'reveal',
+        teks: 'Ini celana formal khusus ukuran jumbo.',
+        mulai: 0,
+        selesai: 3,
+        segmen: 'PRODUCT REVEAL + CURIOSITY',
+      },
+      {
+        id: 'jahitan-pendek',
+        teks: 'Jahitannya rapi.',
+        mulai: 3.4,
+        selesai: 4.6,
+        segmen: 'PRODUCT REVEAL + CURIOSITY',
+      },
+    ],
+    inventaris: [
+      {
+        id: 'membuka',
+        footageId: 'detail',
+        sumber: 'detail',
+        mulai: 0,
+        selesai: 4,
+        puncak: 2,
+        labelBukti: ['unboxing_dibuka'],
+      },
+      {
+        id: 'jahitan',
+        footageId: 'detail',
+        sumber: 'detail',
+        mulai: 4,
+        selesai: 8,
+        puncak: 6,
+        labelBukti: ['detail_jahitan'],
+      },
+    ],
+    kategori: 'celana',
+  });
+  // Walau pendek dan segmen sama, kalimat jahitan punya momen bukti
+  // sendiri mengikuti kalimatnya.
+  assert.equal(slotKlausa(hasil, 'jahitan-pendek').length, 1);
+  assert.equal(slotKlausa(hasil, 'jahitan-pendek')[0].adeganId, 'jahitan');
+});
+
+test('tempo napas: adegan cukup panjang mengalahkan adegan pendek setara', () => {
+  const hasil = rencanakanBaru({
+    klausa: [
+      {
+        id: 'bahan',
+        teks: 'Bahannya tebal.',
+        mulai: 0,
+        selesai: 4.9,
+        segmen: 'FEATURE DEMONSTRATION',
+      },
+    ],
+    inventaris: [
+      {
+        id: 'kucek-pendek',
+        footageId: 'detail',
+        sumber: 'detail',
+        mulai: 0,
+        selesai: 2,
+        puncak: 1,
+        labelBukti: ['detail_bahan', 'kain_tebal'],
+        skorKualitas: 10,
+      },
+      {
+        id: 'kucek-panjang',
+        footageId: 'detail',
+        sumber: 'detail',
+        mulai: 10,
+        selesai: 16,
+        puncak: 13,
+        labelBukti: ['detail_bahan', 'kain_tebal'],
+        skorKualitas: 8,
+      },
+    ],
+    kategori: 'celana',
+  });
+  assert.equal(hasil.slot[0].adeganId, 'kucek-panjang');
+  assert.ok(
+    hasil.slot[0].kataKunci.every((k) => k.status === 'terbukti')
+  );
 });
