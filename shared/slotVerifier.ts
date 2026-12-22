@@ -88,6 +88,15 @@ export interface SlotVerifierSlotInput {
     variantKey?: string | null;
     label?: string | null;
   }> | null;
+  /** Gelombang 13: kata kunci utama slot yang wajib dibuktikan visual. */
+  kataKunci?: {
+    id?: string | null;
+    label?: string | null;
+    kekuatan?: 'keras' | 'lunak' | null;
+    visualWajib?: string | null;
+    saranShot?: string | null;
+    status?: string | null;
+  } | null;
 }
 
 export type SlotVerifierMode = 'off' | 'selective' | 'all';
@@ -282,7 +291,7 @@ export type SlotVerifierFrameProvider = (
   slot: SlotVerifierSlotInput
 ) => Promise<SlotVerifierFrameImage[] | null>;
 
-const VERIFIER_CACHE_VERSION = 'slot_verifier_v1';
+const VERIFIER_CACHE_VERSION = 'slot_verifier_v2_kata_kunci';
 
 function canonical(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -355,6 +364,13 @@ export function buildSlotVerifierCacheKey(
       structureName: slot.structure?.structureName || null,
       peranAlur: slot.structure?.peranAlur || null,
     },
+    kataKunci: slot.kataKunci
+      ? {
+          id: slot.kataKunci.id || null,
+          kekuatan: slot.kataKunci.kekuatan || null,
+          visualWajib: slot.kataKunci.visualWajib || null,
+        }
+      : null,
     requiredParts: [...(slot.requiredParts || [])].sort(),
     requiredActions: [...(slot.requiredActions || [])].sort(),
     variantKey: normalizeVariantKey(
@@ -400,6 +416,9 @@ export function buildSlotVerifierPrompt(slot: SlotVerifierSlotInput): string {
       ? `Panduan visual tahap 4: "${String(slot.visualDirection).trim()}"\n`
       : '') +
     (struktur ? `Struktur slot: ${struktur}.\n` : '') +
+    (slot.kataKunci?.id
+      ? `Kata kunci slot ini: "${slot.kataKunci.label || slot.kataKunci.id}" (${slot.kataKunci.kekuatan || 'lunak'})${slot.kataKunci.visualWajib ? ` — visual yang wajib membuktikannya: ${slot.kataKunci.visualWajib}` : ''}. ${slot.kataKunci.kekuatan === 'keras' ? 'Kata kunci keras: nilai tidak_cocok bila frame tidak benar-benar memperlihatkan bukti itu (mis. bahan wajib detail bahan, jahitan wajib detail jahitan, merek wajib kemasan bermerek terbaca, kaki jenjang wajib model berkaki penuh terlihat).' : 'Kata kunci lunak: cukup arahkan penilaian, bukan penentu tunggal.'}\n`
+      : '') +
     (parts.length ? `Bagian produk yang wajib tampak: ${parts.join(', ')}.\n` : '') +
     (actions.length ? `Aksi yang wajib tampak: ${actions.join(', ')}.\n` : '') +
     (variantLabel

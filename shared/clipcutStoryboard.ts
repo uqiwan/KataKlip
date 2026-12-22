@@ -68,6 +68,34 @@ export interface PengenalanProdukStoryboard {
   saranShot?: string;
 }
 
+export type StatusBuktiKataKunciStoryboard =
+  | 'terbukti'
+  | 'pendukung'
+  | 'belum_ada';
+
+export const LABEL_STATUS_KATA_KUNCI: Record<
+  StatusBuktiKataKunciStoryboard,
+  string
+> = {
+  terbukti: 'terbukti',
+  pendukung: 'baru pendukung',
+  belum_ada: 'belum ada visualnya',
+};
+
+/** Kata kunci terucap satu klausa + status buktinya (Gelombang 13). */
+export interface KataKunciStoryboard {
+  id?: string;
+  /** Kata/frasa yang diucapkan, mis. "jahitannya". */
+  teks: string;
+  label?: string;
+  kekuatan: 'keras' | 'lunak';
+  status: StatusBuktiKataKunciStoryboard;
+  /** Label siap tampil, mis. "Kata kunci “jahitan” → terbukti". */
+  labelSiap: string;
+  saranShot?: string;
+  jangkarDetik?: number;
+}
+
 export type StatusBuktiStoryboard =
   | 'ada'
   | 'sebagian'
@@ -196,6 +224,22 @@ export interface KlausaQcStoryboardInput {
     saranShot?: string | null;
   } | null;
   pengenalan_produk?: KlausaQcStoryboardInput['pengenalanProduk'];
+  /** Gelombang 13: kata kunci terucap (slot lokal/server/QC, opsional). */
+  kata_kunci?: unknown;
+  kataKunci?: unknown;
+  kata_kunci_utama?: unknown;
+  kataKunciUtama?: unknown;
+  kata_kunci_status?: string | null;
+  kataKunciStatus?: string | null;
+  status_bukti_kata_kunci?: string | null;
+  kata_kunci_flag?: string | null;
+  kata_kunci_saran_shot?: string | null;
+  kataKunciSaranShot?: string | null;
+  kata_kunci_jangkar_detik?: number | null;
+  /** Bentuk datar QC bersama: id/teks/kekuatan/saran kata kunci. */
+  kata_kunci_label?: string | null;
+  kata_kunci_kekuatan?: string | null;
+  kata_kunci_saran?: string | null;
 }
 
 export interface BarisStoryboard {
@@ -214,6 +258,8 @@ export interface BarisStoryboard {
   perluPerhatian: boolean;
   /** Keadaan + status merek, hanya untuk slot pengenalan produk. */
   pengenalanProduk?: PengenalanProdukStoryboard;
+  /** Kata kunci terucap klausa ini + status buktinya (Gelombang 13). */
+  kataKunci?: KataKunciStoryboard;
 }
 
 export interface RingkasanStoryboard {
@@ -226,6 +272,10 @@ export interface RingkasanStoryboard {
   siapRender: boolean;
   /** Slot pengenalan bermasalah (beda/belum ada shot/bukan pengenalan). */
   pengenalanBermasalah?: number;
+  /** Kata kunci keras yang belum ada visualnya (Gelombang 13). */
+  kataKunciBelumAda?: number;
+  /** Satu baris peringatan kata kunci keras belum terbukti, bila ada. */
+  kataKunciPeringatan?: string;
   /** Gelombang 10: status segmen reveal sebagai kesatuan. */
   segmenReveal?: {
     utamaIndeks: number | null;
@@ -554,6 +604,110 @@ function pengenalanDariKlausa(
   };
 }
 
+function normalisasiStatusKataKunci(
+  raw: unknown
+): StatusBuktiKataKunciStoryboard | null {
+  const s = String(raw || '')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (s === 'terbukti' || s === 'ada' || s === 'lolos' || s === 'kuat') {
+    return 'terbukti';
+  }
+  if (s === 'pendukung' || s === 'sebagian' || s === 'cukup') {
+    return 'pendukung';
+  }
+  if (
+    s === 'belum_ada' ||
+    s === 'belum_ada_visual' ||
+    s === 'tidak_ada' ||
+    s === 'perlu_footage'
+  ) {
+    return 'belum_ada';
+  }
+  return null;
+}
+
+/**
+ * Baca kata kunci utama klausa dari bentuk slot/QC yang beragam
+ * (objek kata_kunci_utama, daftar kata_kunci, atau field datar).
+ * Null bila klausa tidak membawa kata kunci: baris lama tidak berubah.
+ */
+function kataKunciDariKlausa(
+  k: KlausaQcStoryboardInput
+): KataKunciStoryboard | null {
+  const objekDari = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? (v as Record<string, unknown>)
+      : null;
+  const daftar = Array.isArray(k.kata_kunci)
+    ? k.kata_kunci
+    : Array.isArray(k.kataKunci)
+      ? k.kataKunci
+      : [];
+  const utama =
+    objekDari(k.kata_kunci_utama) ||
+    objekDari(k.kataKunciUtama) ||
+    objekDari(daftar[0]);
+  const statusDatar = normalisasiStatusKataKunci(
+    k.kata_kunci_status ?? k.kataKunciStatus ?? k.status_bukti_kata_kunci
+  );
+  if (!utama && !statusDatar) return null;
+  const str = (v: unknown) =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+  const teks =
+    str(utama?.teks) ||
+    str(utama?.teksCocok) ||
+    str(k.kata_kunci_label) ||
+    str(utama?.label) ||
+    str(utama?.id)?.replace(/_/g, ' ') ||
+    (typeof k.kata_kunci === 'string'
+      ? k.kata_kunci.replace(/_/g, ' ')
+      : null) ||
+    'kata kunci';
+  const kekuatan =
+    String(utama?.kekuatan || k.kata_kunci_kekuatan || '').toLowerCase() ===
+    'lunak'
+      ? 'lunak'
+      : 'keras';
+  const status =
+    statusDatar ||
+    normalisasiStatusKataKunci(utama?.status) ||
+    (typeof k.kata_kunci_flag === 'string' &&
+    k.kata_kunci_flag.includes('belum_ada')
+      ? 'belum_ada'
+      : typeof k.kata_kunci_flag === 'string' &&
+          k.kata_kunci_flag.includes('pendukung')
+        ? 'pendukung'
+        : 'belum_ada');
+  const saranShot =
+    str(k.kata_kunci_saran_shot) ||
+    str(k.kata_kunci_saran) ||
+    str(k.kataKunciSaranShot) ||
+    str(utama?.saran_shot) ||
+    str(utama?.saranShot) ||
+    undefined;
+  const jangkarRaw =
+    typeof k.kata_kunci_jangkar_detik === 'number'
+      ? k.kata_kunci_jangkar_detik
+      : typeof utama?.detik_jangkar === 'number'
+        ? (utama.detik_jangkar as number)
+        : typeof utama?.detikJangkar === 'number'
+          ? (utama.detikJangkar as number)
+          : null;
+  return {
+    ...(str(utama?.id) ? { id: str(utama?.id) as string } : {}),
+    teks,
+    ...(str(utama?.label) ? { label: str(utama?.label) as string } : {}),
+    kekuatan,
+    status,
+    labelSiap: `Kata kunci “${teks}” → ${LABEL_STATUS_KATA_KUNCI[status]}`,
+    ...(status !== 'terbukti' && saranShot ? { saranShot } : {}),
+    ...(jangkarRaw != null && Number.isFinite(jangkarRaw)
+      ? { jangkarDetik: jangkarRaw }
+      : {}),
+  };
+}
+
 /**
  * Bangun storyboard dari QC per klausa. Baris terurut mengikuti indeks
  * klausa/slot (stabil untuk indeks sama/kosong). Input kosong/rusak
@@ -639,6 +793,26 @@ export function bangunStoryboard(
         statusBukti = 'sebagian';
       }
 
+      // Kata kunci keras (Gelombang 13): belum ada visualnya adalah
+      // bukti belum ada; baru pendukung adalah bukti sebagian. Kata
+      // kunci lunak hanya mengarahkan, tidak menurunkan status.
+      const kataKunci = kataKunciDariKlausa(k);
+      if (kataKunci?.kekuatan === 'keras') {
+        if (kataKunci.status === 'belum_ada') {
+          statusBukti = 'belum_ada';
+        } else if (
+          kataKunci.status === 'pendukung' &&
+          statusBukti === 'ada'
+        ) {
+          statusBukti = 'sebagian';
+        } else if (
+          kataKunci.status === 'terbukti' &&
+          statusBukti === 'tidak_diketahui'
+        ) {
+          statusBukti = 'ada';
+        }
+      }
+
       const saranAda = teksBersih(
         k.saranShot,
         k.saran_shot,
@@ -648,6 +822,10 @@ export function bangunStoryboard(
       );
       const saranShot =
         pengenalan?.saranShot ||
+        (kataKunci?.kekuatan === 'keras' &&
+        kataKunci.status === 'belum_ada'
+          ? kataKunci.saranShot
+          : null) ||
         saranAda ||
         (statusBukti === 'belum_ada'
           ? saranShotUntukKlausa(maksud, teks)
@@ -672,6 +850,7 @@ export function bangunStoryboard(
       if (thumbnail) row.thumbnail = thumbnail;
       if (saranShot) row.saranShot = saranShot;
       if (pengenalan) row.pengenalanProduk = pengenalan;
+      if (kataKunci) row.kataKunci = kataKunci;
       return { row, posisi };
     })
     .sort((a, b) => a.row.indeks - b.row.indeks || a.posisi - b.posisi)
@@ -691,6 +870,24 @@ export function bangunStoryboard(
     ringkasan.belumAda === 0 &&
     ringkasan.sebagian === 0 &&
     ringkasan.tidakDiketahui === 0;
+  const kataKunciBelum = baris.filter(
+    (b) =>
+      b.kataKunci?.kekuatan === 'keras' &&
+      b.kataKunci.status === 'belum_ada'
+  );
+  if (kataKunciBelum.length > 0) {
+    ringkasan.kataKunciBelumAda = kataKunciBelum.length;
+    const pertama = kataKunciBelum[0].kataKunci as KataKunciStoryboard;
+    ringkasan.kataKunciPeringatan =
+      kataKunciBelum.length === 1
+        ? `Kata kunci “${pertama.teks}” belum ada visualnya` +
+          (pertama.saranShot ? ` — ${pertama.saranShot}` : '')
+        : `${kataKunciBelum.length} kata kunci belum ada visualnya: ` +
+          kataKunciBelum
+            .map((b) => `“${b.kataKunci?.teks}”`)
+            .join(', ');
+    ringkasan.siapRender = false;
+  }
   const pengenalanBermasalah = baris.filter(
     (b) => b.pengenalanProduk?.saranShot
   ).length;

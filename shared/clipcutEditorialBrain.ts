@@ -35,7 +35,7 @@ export type { KekuranganAdeganUnik };
 
 export type { PeranPengenalanSlot };
 
-export const CURRENT_EDITORIAL_VISION_VERSION = 8;
+export const CURRENT_EDITORIAL_VISION_VERSION = 9;
 
 /**
  * ─── Gelombang 4: representasi varian warna produk ───
@@ -1227,6 +1227,12 @@ export interface UnifiedBeamCandidate {
   /** Kunci file sumber (duplikat file = kunci sama). */
   kunciSumber?: string | null;
   holdGroupId?: string | null;
+  /** Gelombang 13: label bukti visual kandidat (id kamus kata kunci). */
+  labelBuktiVisual?: string[] | null;
+  /** Status bukti terhadap kata kunci utama slot ini. */
+  kataKunciStatus?: 'terbukti' | 'pendukung' | 'belum_ada' | null;
+  kataKunciSkor?: number | null;
+  kataKunciTingkat?: number | null;
 }
 
 export interface UnifiedBeamSlotMeta {
@@ -1275,6 +1281,11 @@ export interface UnifiedBeamSlotMeta {
   pengenalanSubIndeks?: number | null;
   /** Callback/loop eksplisit panduan: pengulangan diizinkan. */
   callbackEksplisit?: boolean | null;
+  /** Gelombang 13: kata kunci utama slot (keras = gerbang bukti). */
+  kataKunciUtamaId?: string | null;
+  kataKunciLabel?: string | null;
+  kataKunciKekuatan?: 'keras' | 'lunak' | null;
+  kataKunciSaran?: string | null;
 }
 
 export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
@@ -1298,6 +1309,8 @@ export interface UnifiedBeamSelection<T extends UnifiedBeamCandidate> {
   poolGateFallbackSlots?: number[];
   /** Slot terpilih yang adegannya berulang (kekurangan adegan unik). */
   adeganBerulangSlots?: number[];
+  /** Gelombang 13: slot kata kunci keras tanpa bukti penuh terpilih. */
+  kataKunciGapSlots?: number[];
 }
 
 function unboxingStageOrderRank(raw?: UnboxingStage | string | null): number {
@@ -1499,6 +1512,29 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     }
   }
   const adaSurplusTierReservasi = unitTierReservasiUnik.size > 1;
+  // Gelombang 13: tingkat bukti kata kunci kandidat + reservasi bukti
+  // langka. Unit satu-satunya pembukti kata kunci keras slot berikut
+  // tidak boleh dihabiskan slot lain yang tidak membutuhkannya.
+  const tingkatKataKunci = (c: T): number =>
+    c.kataKunciStatus === 'terbukti'
+      ? 2
+      : c.kataKunciStatus === 'pendukung'
+        ? 1
+        : c.kataKunciStatus === 'belum_ada'
+          ? 0
+          : typeof c.kataKunciTingkat === 'number'
+            ? Math.max(0, Math.min(2, Math.round(c.kataKunciTingkat)))
+            : 0;
+  const buktiKerasPerSlot: Array<Set<number>> = slots.map((m, j) => {
+    const set = new Set<number>();
+    if (m.kataKunciKekuatan !== 'keras') return set;
+    for (const c of scoredMatrix[j] || []) {
+      if (!c.isUnusable && !c.sceneForbidden && tingkatKataKunci(c) >= 2) {
+        set.add(c.unitId);
+      }
+    }
+    return set;
+  });
   const nSlots = slots.length;
   if (nSlots === 0) {
     return {
@@ -1511,6 +1547,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       revealUtamaFallbackSlots: [],
       poolGateFallbackSlots: [],
       adeganBerulangSlots: [],
+      kataKunciGapSlots: [],
     };
   }
 
@@ -1812,6 +1849,55 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       );
       if (tanpaReservasi.length > 0) allMatrixCands = tanpaReservasi;
     }
+    // Gelombang 13 gerbang kata kunci keras: pool dibatasi adegan
+    // pembukti (terbukti) selama tersedia; tanpa terbukti, pendukung
+    // terdekat; tanpa keduanya semua kandidat + flag gap jujur.
+    // Kata kunci lunak tidak membatasi pool (bonus skor saja).
+    const kataKeras = slotMeta.kataKunciKekuatan === 'keras';
+    if (kataKeras) {
+      const terbuktiPool = nonUnusableOnly.filter(
+        (c) => tingkatKataKunci(c) >= 2 && !c.hardContradiction
+      );
+      const pendukungPool = nonUnusableOnly.filter(
+        (c) => tingkatKataKunci(c) >= 1 && !c.hardContradiction
+      );
+      if (terbuktiPool.length > 0) {
+        // Irisan dengan pool gerbang lain bila tidak mengosongkan;
+        // bukti kata kunci keras menang atas gerbang lunak lain.
+        const irisan = allMatrixCands.filter((c) => tingkatKataKunci(c) >= 2);
+        allMatrixCands = irisan.length > 0 ? irisan : terbuktiPool;
+      } else if (pendukungPool.length > 0) {
+        const irisan = allMatrixCands.filter((c) => tingkatKataKunci(c) >= 1);
+        allMatrixCands = irisan.length > 0 ? irisan : pendukungPool;
+      }
+      // Reservasi bukti langka slot keras berikutnya.
+      const unitReservasiKata = new Set<number>();
+      for (let j = i + 1; j < nSlots; j++) {
+        if (slots[j].kataKunciKekuatan !== 'keras') continue;
+        if (slots[j].kataKunciUtamaId && slots[j].kataKunciUtamaId === slotMeta.kataKunciUtamaId) continue;
+        if (buktiKerasPerSlot[j].size === 1) {
+          for (const u of buktiKerasPerSlot[j]) unitReservasiKata.add(u);
+        }
+      }
+      if (unitReservasiKata.size > 0) {
+        const tanpa = allMatrixCands.filter((c) => !unitReservasiKata.has(c.unitId));
+        if (tanpa.length > 0) allMatrixCands = tanpa;
+      }
+    } else {
+      // Slot bukan keras tidak menghabiskan satu-satunya pembukti
+      // kata kunci keras slot berikutnya selama ada kandidat lain.
+      const unitReservasiKata = new Set<number>();
+      for (let j = i + 1; j < nSlots; j++) {
+        if (slots[j].kataKunciKekuatan !== 'keras') continue;
+        if (buktiKerasPerSlot[j].size === 1) {
+          for (const u of buktiKerasPerSlot[j]) unitReservasiKata.add(u);
+        }
+      }
+      if (unitReservasiKata.size > 0) {
+        const tanpa = allMatrixCands.filter((c) => !unitReservasiKata.has(c.unitId));
+        if (tanpa.length > 0) allMatrixCands = tanpa;
+      }
+    }
     // Honest shortage policy: NEVER silently hide a missing-class or contradictory slot.
     // Flag it in unusableFallbackSlots whenever no contract-valid candidate exists.
     // Slot anchor ketat tanpa satu pun kandidat lolos syarat keras dinyatakan gap,
@@ -1895,8 +1981,20 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
       if (branchPool.length === 0 && antiUlang && !slotMeta.callbackEksplisit) {
         const lebarPool = [...nonUnusableOnly, ...rawCands.filter((c) => !c.isUnusable && !c.sceneForbidden)]
           .filter((cand, idx, arr) => arr.indexOf(cand) === idx && !bannedUnits.has(cand.unitId));
-        const bersihLebar = lebarPool
-          .filter((cand) => !checkCollision(cand, beam).collides)
+        const bersihSemua = lebarPool.filter(
+          (cand) => !checkCollision(cand, beam).collides
+        );
+        // Gelombang 13: pelebaran anti-ulang tetap menghormati tingkat
+        // bukti kata kunci keras tertinggi yang bersih tersedia.
+        const bersihTingkat =
+          slotMeta.kataKunciKekuatan === 'keras' && bersihSemua.length > 0
+            ? bersihSemua.filter(
+                (cand) =>
+                  tingkatKataKunci(cand) ===
+                  Math.max(...bersihSemua.map((c) => tingkatKataKunci(c)))
+              )
+            : bersihSemua;
+        const bersihLebar = bersihTingkat
           .sort((a, b) => b.score - a.score)
           .slice(0, topBranch);
         if (bersihLebar.length > 0) {
@@ -1964,6 +2062,36 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         // Gelombang 7: bukti maksud klausa menentukan, bukan hiasan skor.
         if (typeof cand.buktiMaksudSkor === 'number') adj += cand.buktiMaksudSkor * 0.35;
         if (cand.buktiMaksudLolos === false) adj -= 0.9;
+        // Gelombang 13: bukti kata kunci menentukan di beam juga
+        // (keras terbukti bonus besar, belum_ada penalti besar;
+        // lunak hanya bonus kecil, tidak pernah menggugurkan).
+        if (slotMeta.kataKunciKekuatan === 'keras') {
+          const tingkat = tingkatKataKunci(cand);
+          if (tingkat >= 2) adj += 0.65 + Math.max(0, Math.min(1, cand.kataKunciSkor ?? 0.85)) * 0.35;
+          else if (tingkat === 1) adj += 0.12;
+          else adj -= 0.95;
+        } else if (slotMeta.kataKunciKekuatan === 'lunak') {
+          const tingkat = tingkatKataKunci(cand);
+          if (tingkat >= 2) adj += 0.22;
+          else if (tingkat === 1) adj += 0.08;
+        }
+        // Reservasi lunak bukti langka (<=2 pembukti) slot keras berikut.
+        if (
+          !(slotMeta.kataKunciKekuatan === 'keras') &&
+          useCnt === 0
+        ) {
+          for (let j = i + 1; j < nSlots; j++) {
+            if (slots[j].kataKunciKekuatan !== 'keras') continue;
+            if (
+              buktiKerasPerSlot[j].size > 0 &&
+              buktiKerasPerSlot[j].size <= 2 &&
+              buktiKerasPerSlot[j].has(cand.unitId)
+            ) {
+              adj -= 0.85;
+              break;
+            }
+          }
+        }
         // Konsistensi varian warna: warna disebut narasi/panduan adalah
         // syarat keras; peralihan varian setelah mapan kena penalti keras
         // (kecuali showcase CTA / teks menyebut varian lain). Ketajaman
@@ -2378,6 +2506,13 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
         })
         .filter((i) => i >= 0)
     : [];
+  const kataKunciGapSlots = slots
+    .map((m, i) => {
+      if (m.kataKunciKekuatan !== 'keras') return -1;
+      const cand = chosenPerSlot[i]?.candidate;
+      return !cand || tingkatKataKunci(cand) < 2 ? i : -1;
+    })
+    .filter((i) => i >= 0);
   return {
     chosenPerSlot,
     overlapReuseCount,
@@ -2388,6 +2523,7 @@ export function runUnifiedEditorialBeamSearch<T extends UnifiedBeamCandidate>(pa
     revealUtamaFallbackSlots,
     poolGateFallbackSlots,
     adeganBerulangSlots,
+    kataKunciGapSlots,
   };
 }
 
@@ -2432,6 +2568,7 @@ Evaluasi visual klip dan SETIAP rentang waktu kronologisnya secara ketat agar ZE
 - keadaan_produk: TEPAT SATU dari 7 golongan keadaan produk yang BENAR-BENAR terlihat: "terbungkus" (produk masih di dalam kemasan/segel/plastik, belum dibuka) | "dikeluarkan" (produk sedang/baru dikeluarkan dari kotak/kemasan, belum dipakai) | "baru_dibuka" (tangan/model sedang/baru membuka kemasan/segel) | "merek_ditunjukkan" (merek/nametag/label ditunjuk/didekatkan sampai terbaca jelas, belum dipakai) | "dipakai_model" (produk sudah dipakai/dikenakan/digunakan model) | "detail_bahan" (close-up bagian/tekstur/jahitan/fitur produk, bukan pengenalan utuh) | "lainnya" (tidak masuk golongan di atas / produk tidak terlihat). Jangan menebak dari nama produk; nilai dari frame.
 - keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.
 - merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag (mis. "Lumina"), atau "" jika merek tidak terbaca jelas. Jangan mengisi dari brief/nama produk bila tidak terbaca.
+- label_bukti_visual: array id snake_case bukti visual yang BENAR-BENAR terlihat di klip ini, hanya dari yang terbukti frame, mis. "detail_bahan" (kain/bahan jarak dekat diraba/ditunjukkan), "detail_jahitan" (jahitan/stitching jarak dekat), "detail_tekstur", "kemasan_utuh_bermerek" (produk masih terbungkus utuh dengan teks merek terbaca), "kemasan_ditunjukkan", "unboxing_dibuka", "model_kaki_jenjang" (model memakai celana, kaki penuh terlihat), "model_memakai_celana", "karet_pinggang", "kantong_ditunjukkan", "resleting_ditunjukkan", "kancing_ditunjukkan", "tali_serut", "pilihan_warna", "gestur_keranjang" (tangan menunjuk kiri bawah/keranjang), "warna_<warna>" (mis. "warna_navy"). Kosongkan [] bila tidak ada yang benar-benar terlihat; JANGAN menebak dari nama produk/brief, dan jangan isi label hanya karena ada close-up/model/kain tanpa bukti spesifiknya.
 - brand_focus_box WAJIB kotak bbox merek/label itu sendiri (bukan seluruh produk/model) bila merek terlihat, atau null.
 
 2. Daftar sub_events kronologis (2-6 event terpisah sesuai contact sheet):
@@ -2471,6 +2608,7 @@ Setiap objek di array sub_events wajib berisi:
 - keadaan_produk (TEPAT SATU: "terbungkus" | "dikeluarkan" | "baru_dibuka" | "merek_ditunjukkan" | "dipakai_model" | "detail_bahan" | "lainnya" — nilai keadaan produk pada event ini saja; produk yang sudah dipakai model WAJIB "dipakai_model" meskipun mereknya terbaca, dan close-up bagian produk WAJIB "detail_bahan")
 - keadaan_produk_keyakinan (0..1)
 - merek_terbaca (string teks merek persis yang terbaca pada event ini, "" jika tidak terbaca; jangan menebak dari brief)
+- label_bukti_visual (array id snake_case bukti yang BENAR-BENAR terlihat pada event ini saja, mis. ["detail_jahitan"], ["detail_bahan"], ["kemasan_utuh_bermerek"], ["model_kaki_jenjang"], ["karet_pinggang"], ["kantong_ditunjukkan"], ["warna_navy"], ["gestur_keranjang"]; [] bila tidak ada bukti spesifik — label klip tidak boleh diwariskan ke event yang tidak memperlihatkannya)
 - brand_visibility_score (0..1), macro_detail_quality (0..1), scroll_stop_score (0..1)
 - visible_parts (daftar 0-6 bagian spesifik produk yang tampak jelas, mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"])
 - visible_text_ocr, visible_actions, visible_objects, visual_tags, anti_match_tags (array string)
@@ -5156,6 +5294,13 @@ export interface CoverageQcSlotInput {
   adaFullBermerek?: boolean | null;
   adeganBerulangDengan?: number[] | null;
   kekuranganSebab?: string | null;
+  /** Gelombang 13: kata kunci utama slot + status bukti terpilih. */
+  kataKunciId?: string | null;
+  kataKunciLabel?: string | null;
+  kataKunciKekuatan?: 'keras' | 'lunak' | null;
+  kataKunciStatus?: 'terbukti' | 'pendukung' | 'belum_ada' | null;
+  kataKunciSaran?: string | null;
+  adaKandidatKataKunciTerbukti?: boolean | null;
 }
 
 export interface CoverageQcKlausa {
@@ -5181,6 +5326,12 @@ export interface CoverageQcKlausa {
   merek_status: string | null;
   pengenalan_lolos: boolean | null;
   pengenalan_alasan: string | null;
+  /** Gelombang 13: kata kunci klausa + status bukti + saran shot. */
+  kata_kunci: string | null;
+  kata_kunci_label: string | null;
+  kata_kunci_kekuatan: string | null;
+  kata_kunci_status: string | null;
+  kata_kunci_saran: string | null;
 }
 
 /** Ambang alignment terpilih di bawahnya QC wajib memberi peringatan. */
@@ -5207,6 +5358,8 @@ export interface CoverageQcSegment {
   reveal_utama_slot?: number | null;
   reveal_lanjutan_slot?: number[];
   slot_adegan_berulang?: number[];
+  /** Gelombang 13: slot kata kunci keras belum terbukti penuh. */
+  slot_kata_kunci_belum_ada?: number[];
   alignment_terendah?: number | null;
   pesan: string;
   shot_disarankan: string | null;
@@ -5311,6 +5464,19 @@ export function evaluateCoverageQc(
     const pengenalanTanpaKandidat = pengenalanGagal.filter(
       (s) => s.adaKandidatPengenalanLolos === false
     );
+    // Gelombang 13: kata kunci keras belum terbukti = flag jujur.
+    const kataKunciBelum = group.filter(
+      (s) =>
+        s.kataKunciKekuatan === 'keras' &&
+        s.kataKunciStatus != null &&
+        s.kataKunciStatus !== 'terbukti'
+    );
+    const kataKunciTanpaKandidat = kataKunciBelum.filter(
+      (s) => s.adaKandidatKataKunciTerbukti === false
+    );
+    const kataKunciAdaKandidat = kataKunciBelum.filter(
+      (s) => s.adaKandidatKataKunciTerbukti === true
+    );
     // Gelombang 10: segmen reveal dinilai sebagai kesatuan utama +
     // lanjutan; adegan berulang adalah dimensi keunikan tersendiri.
     const revealUtama = group.find((s) => s.pengenalanPeran === 'pengenalan_utama');
@@ -5342,6 +5508,10 @@ export function evaluateCoverageQc(
       ...buktiBelumAda.map(
         (s) => `slot ${s.slotIndex + 1} bukti maksud klausa belum ada${s.maksudKlausa ? ` (${s.maksudKlausa})` : ''}`
       ),
+      ...kataKunciBelum.map(
+        (s) =>
+          `slot ${s.slotIndex + 1} kata kunci "${s.kataKunciLabel || s.kataKunciId}" ${s.kataKunciStatus === 'pendukung' ? 'baru pendukung terdekat, bukti penuhnya belum ada' : 'belum ada visual pembuktinya'}${s.kataKunciSaran ? ` — saran: ${s.kataKunciSaran}` : ''}`
+      ),
       ...pengenalanGagal.map(
         (s) =>
           `slot ${s.slotIndex + 1} pengenalan produk gagal${s.pengenalanKeadaan ? ` (keadaan ${s.pengenalanKeadaan})` : ''}${s.pengenalanMerekStatus ? `, merek ${s.pengenalanMerekStatus.replace('_', ' ')}` : ''}${s.pengenalanAlasan ? `: ${s.pengenalanAlasan}` : ''}`
@@ -5372,6 +5542,15 @@ export function evaluateCoverageQc(
     } else if (pengenalanTanpaKandidat.length > 0) {
       status = 'perlu_footage';
       pesan = `${label}: belum ada shot unboxing/merek untuk slot pengenalan — ${uncertaintyText}. ${pengenalanTanpaKandidat.map((x) => x.pengenalanSaran).find(Boolean) || saranShotPengenalanProduk(null)} (${coverageText}).`;
+    } else if (kataKunciTanpaKandidat.some((x) => x.kataKunciStatus === 'belum_ada')) {
+      status = 'perlu_footage';
+      pesan = `${label}: kata kunci keras belum ada visual pembuktinya — ${uncertaintyText}. Render tetap bisa jalan; rekam shot pembukti yang disarankan (${coverageText}).`;
+    } else if (kataKunciAdaKandidat.length > 0) {
+      status = 'perlu_swap';
+      pesan = `${label}: kata kunci keras belum terbukti pada klip terpilih padahal ada kandidat pembukti — ${uncertaintyText}. Tukar ke kandidat pembukti (${coverageText}).`;
+    } else if (kataKunciBelum.length > 0) {
+      status = 'peringatan';
+      pesan = `${label}: kata kunci keras baru pendukung terdekat — ${uncertaintyText}. Render bisa lanjut, tetapi bukti penuhnya belum ada (${coverageText}).`;
     } else if (pengenalanGagal.length > 0) {
       status = 'perlu_swap';
       pesan = `${label}: slot pengenalan belum menampilkan produk terbungkus/dikeluarkan/baru dibuka/merek ditunjukkan — ${uncertaintyText}. Tukar ke kandidat pengenalan yang lolos atau rekam shot unboxing/merek (${coverageText}).`;
@@ -5419,6 +5598,7 @@ export function evaluateCoverageQc(
       reveal_utama_slot: revealUtama ? revealUtama.slotIndex : null,
       reveal_lanjutan_slot: revealLanjutan.map((s) => s.slotIndex),
       slot_adegan_berulang: adeganBerulang.map((s) => s.slotIndex),
+      slot_kata_kunci_belum_ada: kataKunciBelum.map((s) => s.slotIndex),
       alignment_terendah:
         alignmentTerendah == null
           ? null
@@ -5426,7 +5606,8 @@ export function evaluateCoverageQc(
       pesan,
       shot_disarankan:
         status === 'perlu_footage' || status === 'perlu_swap'
-          ? pengenalanGagal.map((x) => x.pengenalanSaran).find(Boolean) ||
+          ? kataKunciBelum.map((x) => x.kataKunciSaran).find(Boolean) ||
+            pengenalanGagal.map((x) => x.pengenalanSaran).find(Boolean) ||
             suggestedShot
           : null,
     });
@@ -5472,6 +5653,7 @@ export function evaluateCoverageQc(
             ...(s.slot_verifier_ragu || []),
             ...(s.slot_pengenalan_gagal || []),
             ...(s.slot_adegan_berulang || []),
+            ...(s.slot_kata_kunci_belum_ada || []),
           ];
           return spesifik.length > 0 ? spesifik : s.slot_indices;
         }),
@@ -5481,6 +5663,7 @@ export function evaluateCoverageQc(
         .flatMap((s) => [
           ...(s.slot_alignment_rendah || []),
           ...(s.slot_verifier_ragu || []),
+          ...(s.slot_kata_kunci_belum_ada || []),
         ]),
     ])
   ).sort((a, b) => a - b);
@@ -5552,6 +5735,14 @@ export function evaluateCoverageQc(
       pengenalan_lolos:
         typeof s.pengenalanLolos === 'boolean' ? s.pengenalanLolos : null,
       pengenalan_alasan: s.pengenalanAlasan || null,
+      kata_kunci: s.kataKunciId || null,
+      kata_kunci_label: s.kataKunciLabel || null,
+      kata_kunci_kekuatan: s.kataKunciKekuatan || null,
+      kata_kunci_status: s.kataKunciStatus || null,
+      kata_kunci_saran:
+        s.kataKunciStatus && s.kataKunciStatus !== 'terbukti'
+          ? s.kataKunciSaran || null
+          : null,
     })),
   };
 }

@@ -32,6 +32,10 @@ import {
   inferCanonicalSceneClassFromLegacy,
   normalizeCanonicalSceneClass,
 } from "../utils/content_cache.ts";
+import {
+  DAFTAR_ENTRI_KATA_KUNCI,
+  DAFTAR_WARNA,
+} from "../../../shared/clipcutKataKunci.ts";
 import type {
   AssetBucket,
   DirectorCritiqueResult,
@@ -136,8 +140,35 @@ export function tentukanPackagingHero(
   return adaBuktiKemasan ? true : undefined;
 }
 
-/** Gelombang 12: versi cache vision (storyboard + peak events). */
-export const VERSI_CACHE_VISION = "v10_kemasan_utuh_bermerek";
+/** Gelombang 13: versi cache vision (storyboard + peak events). */
+export const VERSI_CACHE_VISION = "v11_label_bukti_kata_kunci";
+
+/** Seluruh id label bukti sah dari kamus kata kunci Gelombang 13. */
+export const DAFTAR_LABEL_BUKTI_VISUAL: string[] = Array.from(
+  new Set([
+    ...DAFTAR_ENTRI_KATA_KUNCI.flatMap((e) => [e.id, ...e.labelBukti, ...e.labelPendukung]),
+    ...Object.keys(DAFTAR_WARNA).map((w) => `warna_${w}`),
+  ])
+).sort();
+const SET_LABEL_BUKTI_VISUAL = new Set(DAFTAR_LABEL_BUKTI_VISUAL);
+
+/**
+ * Normalisasi label_bukti_visual vision: hanya id kamus kata kunci
+ * (atau warna_<kanonis>) yang sah, unik, maks 8. Label karangan
+ * vision dibuang, bukan dipercaya sebagai bukti.
+ */
+export function normalisasiLabelBuktiVisual(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const hasil: string[] = [];
+  for (const item of raw) {
+    const label = String(item || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    if (label && SET_LABEL_BUKTI_VISUAL.has(label) && !hasil.includes(label)) {
+      hasil.push(label);
+    }
+    if (hasil.length >= 8) break;
+  }
+  return hasil;
+}
 
 const RE_BUKTI_KEMASAN_CACHE =
   /\b(kemasan|plastik|bungkus|hangtag|hang tag|terbungkus|tersegel|segel kemasan|box utuh|kotak utuh|kemasan utuh|mau dibuka|baru mau dibuka)\b/i;
@@ -160,6 +191,9 @@ const RE_BUKTI_KEMASAN_CACHE =
 export function visionCacheLengkap(rows: unknown): boolean {
   if (!Array.isArray(rows) || !rows.length) return false;
   return rows.every((row: any) => {
+    // Gelombang 13: cache tanpa label_bukti_visual (field baru)
+    // ditolak agar dianalisis ulang dengan prompt v11.
+    if (!Array.isArray(row?.label_bukti_visual)) return false;
     const keadaan = normalizeKeadaanProdukVision(row?.keadaan_produk);
     if (!keadaan) return false;
     const merek = String(row?.merek_terbaca || "").trim();
@@ -221,7 +255,8 @@ export const PROMPT_KEADAAN_PRODUK =
   `- keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.\n` +
   `- merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag, atau "" jika tidak terbaca jelas (jangan mengisi dari brief/nama produk).\n` +
   `- warna_dominan_produk: warna dominan produk yang benar-benar terlihat (mis. "abu-abu", "navy"), atau "" jika tidak terlihat/beberapa warna setara; jangan menebak dari brief.\n` +
-  `- varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "ukuran L"), atau "" jika tidak diketahui.\n`;
+  `- varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "ukuran L"), atau "" jika tidak diketahui.\n` +
+  `- label_bukti_visual: daftar 0-8 id label bukti dari kamus berikut yang BENAR-BENAR terlihat jelas pada adegan ini (kosongkan [] bila tidak ada yang yakin; jangan menebak dari brief/nama produk): ${DAFTAR_LABEL_BUKTI_VISUAL.join(", ")}. Aturan ketat: detail_bahan hanya close-up kain/bahan/tekstur diraba/dilihat dekat; detail_jahitan hanya jahitan/stitching terlihat jelas (bukan kain generik); model_kaki_jenjang hanya model memakai celana dengan kaki penuh terlihat; kemasan_utuh_bermerek hanya kemasan masih utuh dengan teks merek terbaca; warna_<warna> hanya warna dominan produk yang terlihat. Satu adegan boleh membawa beberapa label bila semuanya benar-benar terlihat.\n`;
 
 const clipcutGeminiKeyStorage = new AsyncLocalStorage<string[]>();
 const MAX_CACHED_CLIP_AI_CLIENTS = 32;
@@ -1083,6 +1118,8 @@ export interface UnitStoryboardVerdict {
   visible_actions?: string[];
   visible_parts?: string[];
   visible_objects?: string[];
+  /** Gelombang 13: label bukti visual eksplisit (id kamus kata kunci). */
+  label_bukti_visual?: string[];
 }
 
 export async function analyzeVideoStoryboardWithGemini(params: {
@@ -1264,6 +1301,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     visible_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
                     visible_parts: { type: Type.ARRAY, items: { type: Type.STRING } },
                     visible_objects: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    label_bukti_visual: { type: Type.ARRAY, items: { type: Type.STRING } },
                     has_product_visible: { type: Type.BOOLEAN },
                     has_meaningful_activity: { type: Type.BOOLEAN },
                     empty_moment_type: { type: Type.STRING },
@@ -1291,6 +1329,7 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     "visible_actions",
                     "visible_parts",
                     "visible_objects",
+                    "label_bukti_visual",
                     "has_product_visible",
                     "has_meaningful_activity",
                     "empty_moment_type",
@@ -1450,6 +1489,8 @@ export async function analyzeVideoStoryboardWithGemini(params: {
               ...(visible_actions.length ? { visible_actions } : {}),
               ...(visible_parts.length ? { visible_parts } : {}),
               ...(visible_objects.length ? { visible_objects } : {}),
+              // Selalu ada (boleh kosong) agar cache v11 terbedakan.
+              label_bukti_visual: normalisasiLabelBuktiVisual(row?.label_bukti_visual),
             });
           }
         }
@@ -1771,6 +1812,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 unboxing_stage: { type: Type.STRING },
                 macro_detail_quality: { type: Type.NUMBER },
                 visual_tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                label_bukti_visual: { type: Type.ARRAY, items: { type: Type.STRING } },
                 has_product_visible: { type: Type.BOOLEAN },
                 has_meaningful_activity: { type: Type.BOOLEAN },
                 empty_moment_type: { type: Type.STRING },
@@ -1804,6 +1846,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 "merek_terbaca",
                 "unboxing_stage",
                 "is_unboxing_reveal",
+                "label_bukti_visual",
                 "has_product_visible",
                 "has_meaningful_activity",
                 "empty_moment_type",
@@ -2078,6 +2121,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         visual_tags: Array.isArray(row?.visual_tags)
           ? row.visual_tags.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 10)
           : [],
+        // Selalu ada (boleh kosong) agar cache v11 terbedakan.
+        label_bukti_visual: normalisasiLabelBuktiVisual(row?.label_bukti_visual),
         usable: usabilityVerdict.usable && normalizeCanonicalSceneClass(row?.scene_class) !== "BUANG",
         quality_score: Math.max(1, Math.min(100, Math.round(Number(row?.quality_score ?? 75)))),
         ...(usabilityVerdict.reason ? { unusable_reason: usabilityVerdict.reason.slice(0, 96) } : {}),

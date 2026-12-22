@@ -582,6 +582,23 @@ export interface BestMomentSegment {
   label: string;
 }
 
+export type StatusBuktiKataKunciSlot = 'terbukti' | 'pendukung' | 'belum_ada';
+
+/** Kata kunci terucap satu slot (Gelombang 13, dari kamus bersama). */
+export interface KataKunciSlot {
+  id: string;
+  label: string;
+  /** Potongan ucapan yang cocok, apa adanya. */
+  teks: string;
+  kekuatan: 'keras' | 'lunak';
+  /** Detik kata kunci diucapkan (lokal: estimasi timing kata). */
+  detik_jangkar: number | null;
+  sumber: 'vo' | 'panduan';
+  visual_wajib: string;
+  saran_shot: string;
+  status?: StatusBuktiKataKunciSlot | null;
+}
+
 export interface SlotRencana {
   indeks: number;
   mulai: number;
@@ -711,6 +728,18 @@ export interface SlotRencana {
   callback_eksplisit?: boolean;
   event_mulai?: number | null;
   event_akhir?: number | null;
+  /** Gelombang 13: kata kunci terucap slot ini + kata kunci utama. */
+  kata_kunci?: KataKunciSlot[];
+  kata_kunci_utama?: KataKunciSlot | null;
+  /** Detik jangkar kata kunci utama; lokal selalu estimasi timing. */
+  kata_kunci_jangkar_detik?: number | null;
+  kata_kunci_jangkar_estimasi?: boolean;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  /** Flag jujur mis. kata_kunci_belum_ada_visual:detail_jahitan. */
+  kata_kunci_flag?: string | null;
+  kata_kunci_saran_shot?: string | null;
+  /** Label bukti visual adegan terpilih (vision/heuristik metadata). */
+  label_bukti_visual?: string[];
 }
 
 export interface OverlayInfo {
@@ -961,6 +990,10 @@ export interface KandidatItem {
   bentrok_adegan?: boolean;
   is_unusable?: boolean;
   scene_forbidden?: boolean;
+  /** Gelombang 13: status bukti kata kunci utama slot untuk kandidat ini. */
+  kata_kunci_id?: string | null;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  label_bukti_visual?: string[];
 }
 
 export type SmartMediaKind = 'audio' | 'video' | 'script' | 'unsupported';

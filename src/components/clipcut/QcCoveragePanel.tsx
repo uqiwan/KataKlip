@@ -25,9 +25,9 @@ import {
 } from '../../../shared/clipcutStoryboard';
 import { qcOneLineSummary } from '../../utils/simpleFlowUi';
 import {
+  bannerPeringatanSatuBaris,
   buildSlotAlignmentRows,
   buildStoryboardView,
-  revealDiagnostikSatuBaris,
   summarizeQcCoverage,
   summarizeQcVerifier,
   type QcCoverageTone,
@@ -96,8 +96,9 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
       ),
     [rencana?.ringkasan?.qc_coverage_pra_render, rencana?.slot]
   );
-  const revealDiagnostik = useMemo(
-    () => revealDiagnostikSatuBaris(rencana?.slot, rencana?.video_sumber),
+  // Satu banner gabungan reveal + kata kunci keras (tidak ganda).
+  const bannerPeringatan = useMemo(
+    () => bannerPeringatanSatuBaris(rencana?.slot, rencana?.video_sumber),
     [rencana?.slot, rencana?.video_sumber]
   );
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -107,7 +108,7 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
     slotRows.length === 0 &&
     !verifier &&
     storyboard.baris.length === 0 &&
-    !revealDiagnostik
+    !bannerPeringatan
   ) {
     return null;
   }
@@ -144,18 +145,20 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
         )}
       </button>
 
-      {revealDiagnostik && (
+      {bannerPeringatan && (
         <p
           data-testid="clipcut-reveal-diagnostik"
+          data-kata-kunci-banner="true"
           className={`mx-3 mb-2.5 rounded-lg border px-2.5 py-2 font-bold leading-snug ${
-            revealDiagnostik.peringatan
+            bannerPeringatan.peringatan
               ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
               : 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200'
           }`}
         >
-          {revealDiagnostik.peringatan ? 'Peringatan sebelum render — ' : ''}
-          {revealDiagnostik.teks}
-          {revealDiagnostik.peringatan
+          {bannerPeringatan.peringatan ? 'Peringatan sebelum render — ' : ''}
+          {bannerPeringatan.teks}
+          {bannerPeringatan.peringatan &&
+          !/render tetap bisa/i.test(bannerPeringatan.teks)
             ? '. Render tetap bisa dilanjutkan.'
             : ''}
         </p>
@@ -225,6 +228,20 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                             }`}
                           >
                             {row.pengenalanProduk.label}
+                          </span>
+                        )}
+                        {row.kataKunci && (
+                          <span
+                            data-testid={`clipcut-storyboard-kata-kunci-${row.indeks}`}
+                            className={`block leading-snug mt-0.5 font-bold ${
+                              row.kataKunci.status === 'terbukti'
+                                ? 'text-emerald-300'
+                                : row.kataKunci.status === 'pendukung'
+                                  ? 'text-amber-300'
+                                  : 'text-rose-300'
+                            }`}
+                          >
+                            {row.kataKunci.labelSiap}
                           </span>
                         )}
                         {row.statusBukti === 'belum_ada' && row.saranShot && (
@@ -391,6 +408,19 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
                         {row.pengenalanLabel && (
                           <span className="block text-sky-300 leading-snug mt-0.5 font-bold">
                             {row.pengenalanLabel}
+                          </span>
+                        )}
+                        {row.kataKunciLabel && (
+                          <span
+                            className={`block leading-snug mt-0.5 font-bold ${
+                              /→ terbukti$/.test(row.kataKunciLabel)
+                                ? 'text-emerald-300'
+                                : /baru pendukung$/.test(row.kataKunciLabel)
+                                  ? 'text-amber-300'
+                                  : 'text-rose-300'
+                            }`}
+                          >
+                            {row.kataKunciLabel}
                           </span>
                         )}
                         {row.briefRingkasan && (

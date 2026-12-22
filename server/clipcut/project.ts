@@ -784,8 +784,11 @@ export function muatRencana(rencanaPath: string): Rencana {
  * merender ulang susunan lama yang dibuat logika usang. G12: tier
  * reveal terbungkus-bermerek setara full-bermerek, unit jendela awal
  * terbungkus, guard mutasi/reroll/anti-freeze tier-aware.
+ * G13: kata kunci visual-audio keras (bahan/jahitan/merek/kaki
+ * jenjang) hanya dijawab adegan pembukti selama tersedia, pool
+ * kedua sisi pasangan, guard mutasi bukti kata kunci, QC jujur.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 12;
+export const VERSI_LOGIKA_PEMILIHAN = 13;
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";
@@ -947,18 +950,61 @@ function slotRevealUtama(kini: any, pengganti: any, peranSlot?: string | null): 
   return peran === "pengenalan_utama" || Boolean(kini?.slot_pengenalan_produk);
 }
 
+/** Gelombang 13: tingkat bukti kata kunci kandidat (terbukti 2 > pendukung 1 > belum_ada 0). */
+export function tingkatBuktiKataKunciKandidat(c: any): number {
+  if (!c || typeof c !== "object") return 0;
+  const status = String(
+    c.kata_kunci_status || c.kataKunciStatus || ""
+  ).trim().toLowerCase();
+  if (status === "terbukti") return 2;
+  if (status === "pendukung") return 1;
+  if (status === "belum_ada") return 0;
+  const tingkat = Number(c.kata_kunci_tingkat ?? c.kataKunciTingkat);
+  return Number.isFinite(tingkat) ? Math.max(0, Math.min(2, Math.round(tingkat))) : 0;
+}
+
+function kekuatanKataKunciKandidat(kini: any, pengganti: any): string | null {
+  const dari = (c: any) =>
+    c?.kata_kunci_kekuatan ||
+    c?.kataKunciKekuatan ||
+    c?.kata_kunci_utama?.kekuatan ||
+    c?.kataKunciUtama?.kekuatan ||
+    null;
+  return dari(kini) || dari(pengganti);
+}
+
+/**
+ * Gelombang 13: pengganti slot kata kunci KERAS tidak boleh
+ * menurunkan bukti yang sudah dicapai (terbukti -> pendukung/
+ * belum_ada dilarang). Slot lunak tidak dibatasi (bonus saja).
+ */
+export function penggantiMenurunkanBuktiKataKunci(
+  kini: any,
+  pengganti: any
+): boolean {
+  if (kekuatanKataKunciKandidat(kini, pengganti) !== "keras") return false;
+  return (
+    tingkatBuktiKataKunciKandidat(pengganti) <
+    tingkatBuktiKataKunciKandidat(kini)
+  );
+}
+
 /**
  * Guard mutasi pasca-beam: pengganti slot pengenalan_utama tidak boleh
  * menurunkan tier reveal yang sudah dicapai pilihan kini (mis.
  * terbungkus-bermerek/full-bermerek tier 3 diganti nametag tier 2 atau
  * dikeluarkan tier 1 oleh swap/rescue/re-pick/QC/anti-ulang).
- * Slot bukan utama tidak dibatasi guard ini.
+ * Gelombang 13: guard yang sama juga melindungi bukti kata kunci
+ * keras di slot mana pun, sehingga semua titik mutasi yang sudah
+ * memakai guard ini (critique swap, rescue, re-pick verifier,
+ * anti-ulang final, auto-QC edl, post-render QC) otomatis terlindungi.
  */
 export function penggantiMenurunkanKontrakUtama(
   kini: any,
   pengganti: any,
   peranSlot?: string | null
 ): boolean {
+  if (penggantiMenurunkanBuktiKataKunci(kini, pengganti)) return true;
   if (!slotRevealUtama(kini, pengganti, peranSlot)) return false;
   return tierRevealUtamaServer(pengganti) < tierRevealUtamaServer(kini);
 }
@@ -995,16 +1041,24 @@ export function pilihAlternatifSplitAntiFreezeUtama(
   alternatif: any[] | null | undefined,
   peranSlot?: string | null
 ): any | null {
-  if (!slotRevealUtama(kini, null, peranSlot)) return null;
-  const tierKini = tierRevealUtamaServer(kini);
-  if (tierKini <= 0) return null;
+  const utama = slotRevealUtama(kini, null, peranSlot);
+  const tierKini = utama ? tierRevealUtamaServer(kini) : 0;
+  // Gelombang 13: slot kata kunci keras terbukti juga hanya boleh
+  // di-split ke alternatif berbukti setara/lebih tinggi.
+  const kerasTerbukti =
+    kekuatanKataKunciKandidat(kini, null) === "keras" &&
+    tingkatBuktiKataKunciKandidat(kini) >= 2;
+  if (tierKini <= 0 && !kerasTerbukti) return null;
   const layak = (Array.isArray(alternatif) ? alternatif : []).filter(
-    (alt) => tierRevealUtamaServer(alt) >= tierKini
+    (alt) =>
+      (tierKini <= 0 || tierRevealUtamaServer(alt) >= tierKini) &&
+      !penggantiMenurunkanBuktiKataKunci(kini, alt)
   );
   if (!layak.length) return null;
   return [...layak].sort(
     (a, b) =>
       tierRevealUtamaServer(b) - tierRevealUtamaServer(a) ||
+      tingkatBuktiKataKunciKandidat(b) - tingkatBuktiKataKunciKandidat(a) ||
       Number(b?.skor_bukti_klaim ?? b?.skor?.total ?? 0) -
         Number(a?.skor_bukti_klaim ?? a?.skor?.total ?? 0)
   )[0];
@@ -1267,6 +1321,43 @@ export function susunRencana(params: {
               ? { jangkar_tercapai: p.jangkar_tercapai }
               : {}),
           }
+        : {}),
+      // Gelombang 13: kata kunci slot + status bukti pilihan ikut
+      // rencana agar guard mutasi/QC/storyboard menilai bukti sama.
+      ...(Array.isArray(s.kata_kunci) && s.kata_kunci.length
+        ? { kata_kunci: s.kata_kunci }
+        : {}),
+      ...(s.kata_kunci_utama ? { kata_kunci_utama: s.kata_kunci_utama } : {}),
+      ...(typeof s.kata_kunci_jangkar_detik === "number"
+        ? { kata_kunci_jangkar_detik: s.kata_kunci_jangkar_detik }
+        : {}),
+      ...(s.kata_kunci_flag ? { kata_kunci_flag: s.kata_kunci_flag } : {}),
+      ...(p.kata_kunci_id || s.kata_kunci_utama?.id
+        ? { kata_kunci_id: p.kata_kunci_id || s.kata_kunci_utama.id }
+        : {}),
+      ...(p.kata_kunci_kekuatan || s.kata_kunci_utama?.kekuatan
+        ? {
+            kata_kunci_kekuatan:
+              p.kata_kunci_kekuatan || s.kata_kunci_utama.kekuatan,
+          }
+        : {}),
+      ...(p.kata_kunci_status ? { kata_kunci_status: p.kata_kunci_status } : {}),
+      ...(typeof p.kata_kunci_tingkat === "number"
+        ? { kata_kunci_tingkat: p.kata_kunci_tingkat }
+        : {}),
+      ...(typeof p.kata_kunci_skor === "number"
+        ? { kata_kunci_skor: p.kata_kunci_skor }
+        : {}),
+      ...(p.kata_kunci_alasan ? { kata_kunci_alasan: p.kata_kunci_alasan } : {}),
+      ...(p.kata_kunci_saran
+        ? {
+            kata_kunci_saran: p.kata_kunci_saran,
+            // Alias bentuk klien lokal.
+            kata_kunci_saran_shot: p.kata_kunci_saran,
+          }
+        : {}),
+      ...(Array.isArray(p.label_bukti_visual) && p.label_bukti_visual.length
+        ? { label_bukti_visual: p.label_bukti_visual }
         : {}),
       ...(s.emotion_tone ? { emotion_tone: s.emotion_tone } : {}),
       ...(s.energy_score != null ? { energy_score: Number(s.energy_score) } : {}),

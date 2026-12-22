@@ -127,7 +127,9 @@ import {
   repairLocalRencanaQC,
   slugAman,
   tandaiPeranSlotLokal,
+  statusKataKunciDariMetadataLokal,
   tegakkanAntiUlangRencanaLokal,
+  terapkanKataKunciLokal,
   terapkanPengenalanProdukLokal,
   summarizeLocalCampaign,
   validateLocalRencana,
@@ -208,7 +210,8 @@ CATATAN LOKAL WAJIB (keadaan_produk per klip DAN per sub_event):
 - Box/dus elektronik (mis. kotak HP/gadget/accessories) yang masih utuh/tertutup dengan merek pada box = keadaan_produk "terbungkus", unboxing_stage "sealed_package", is_packaging_hero true.
 - Tangan mulai membuka plastik/box itu = "baru_dibuka" (unboxing_stage "opening_process"); produk dikeluarkan dari plastik/box = "dikeluarkan" (unboxing_stage "product_reveal"); label/nametag/hangtag pada produk yang sudah keluar kemasan didekatkan sampai terbaca = "merek_ditunjukkan".
 - Produk yang sudah dipakai/dikenakan model = "dipakai_model", is_product_in_use true, meskipun mereknya terbaca; jangan labeli kemasan utuh sebagai detail_bahan/dipakai_model.
-- Isi merek_terbaca persis dari teks pada kemasan/box bila terbaca, warna_dominan_produk dan varian_label dari yang terlihat pada event itu saja. Setiap sub_event wajib membawa unboxing_stage, is_unboxing_reveal, is_product_in_use, human_presence, dan visible_parts untuk event tersebut.`;
+- Isi merek_terbaca persis dari teks pada kemasan/box bila terbaca, warna_dominan_produk dan varian_label dari yang terlihat pada event itu saja. Setiap sub_event wajib membawa unboxing_stage, is_unboxing_reveal, is_product_in_use, human_presence, dan visible_parts untuk event tersebut.
+- label_bukti_visual (Gelombang 13) per klip DAN per sub_event: array id snake_case HANYA bukti yang benar-benar terlihat pada klip/event itu, mis. "detail_bahan" (tangan meraba/tekstur kain jarak dekat), "detail_jahitan" (jahitan/stitching jarak dekat), "detail_tekstur", "kemasan_utuh_bermerek" (kemasan utuh + teks merek terbaca), "kemasan_ditunjukkan", "unboxing_dibuka", "model_kaki_jenjang" (model memakai celana, kaki penuh terlihat), "model_memakai_celana", "karet_pinggang", "kantong_ditunjukkan", "resleting_ditunjukkan", "kancing_ditunjukkan", "tali_serut", "pilihan_warna", "gestur_keranjang", "warna_<warna>" mis. "warna_navy". Kosongkan [] bila tidak ada bukti spesifik; jangan menebak dari nama produk/brief; close-up/model/kain saja tidak cukup; label klip tidak boleh diwariskan ke sub_event yang tidak memperlihatkannya.`;
 
 type QueueListener = (state: QueueState) => void;
 const queueListeners = new Set<QueueListener>();
@@ -245,6 +248,7 @@ interface LocalSmartBatchSession {
       unboxing_stage?: string;
       is_unboxing_reveal?: boolean;
       is_product_in_use?: boolean;
+      label_bukti_visual?: string[];
     }
   >;
 }
@@ -1665,6 +1669,14 @@ async function runGeminiDirectorQAForRencana(params: {
       emosi: slot.emotion_tone || 'netral',
       transition_in: slot.transition_in || 'hard_cut',
       narasi: String(slot.teks_asli || '').slice(0, 140),
+      kata_kunci: (slot as any).kata_kunci_utama
+        ? {
+            teks: (slot as any).kata_kunci_utama.teks,
+            kekuatan: (slot as any).kata_kunci_utama.kekuatan,
+            status_bukti: (slot as any).kata_kunci_status || null,
+            visual_wajib: (slot as any).kata_kunci_utama.visual_wajib,
+          }
+        : null,
       ...(slot.unmatched_visual_gap ? { unmatched_visual_gap: true, gap_hint: slot.gap_hint || null } : {}),
       visual_terpilih: {
         video_id: slot.video_id,
@@ -1690,6 +1702,7 @@ async function runGeminiDirectorQAForRencana(params: {
           is_packaging_hero: Boolean((c as any).is_packaging_hero || altEntry?.is_packaging_hero),
           brand_score: (c as any).brand_visibility_score ?? altEntry?.brand_visibility_score ?? 0,
           ocr: ((c as any).visible_text_ocr || altEntry?.visible_text_ocr || []).slice(0, 5),
+          kata_kunci_status: (c as any).kata_kunci_status || null,
         };
       }),
     };
@@ -1729,6 +1742,7 @@ ATURAN WAJIB AUDIT FOUR CRITICAL VISUAL ANCHORS (STANDAR EDITOR PROFESIONAL):
 4. ANCHOR DETAIL_PRODUK (anchor="DETAIL_PRODUK"): Visual WAJIB menampilkan close-up bagian penting produk (tekstur, jahitan, material, spesifikasi, fitur) — boleh dari footage detail maupun demo jika visualnya benar-benar mendukung informasi yang dibahas.
 5. ANCHOR CTA (anchor="CTA"): Visual WAJIB menampilkan produk dalam kondisi terbaik (dipakai model, pemakaian paling menarik, siap dikemas, atau pilihan warna & ukuran yang tersedia).
 6. SLOT PENDUKUNG (anchor="PENDUKUNG"): Boleh lebih fleksibel selama relevan dan menjaga kesinambungan cerita. (Wajib isi "video_id" & "sumber_mulai" PERSIS dari daftar alternatif bila mengganti klip).
+7. KATA KUNCI (kata_kunci.kekuatan="keras"): visual wajib membuktikan kata yang diucapkan (bahan→detail bahan, jahitan→detail jahitan, merek→kemasan utuh bermerek, kaki jenjang→model kaki terlihat). JANGAN ganti slot berstatus_bukti "terbukti" dengan alternatif kata_kunci_status bukan "terbukti".
 
 Kembalikan JSON valid:
 {"director_critique_score": 88, "adjustments": [{"slot_idx": 0, "video_id": 2, "sumber_mulai": 1.2, "transition_in": "hard_cut", "alasan": "Alasan singkat"}]}`,
@@ -1879,6 +1893,24 @@ Kembalikan JSON valid:
         const utamaSlot = (rencana.slot as any[]).find(
           (sl) => sl?.pengenalan_peran === 'pengenalan_utama'
         );
+        const statusKkSebelum = statusKataKunciDariMetadataLokal({
+          teks: slot.teks_asli || '',
+          panduan: slot.arahan_visual || null,
+          segmen: slot.segmen_nama || slot.peran_alur || null,
+          merek: merekDisebut,
+          kategori: campaign.nama_produk || campaign.title,
+          entry: entrySebelum,
+          ev: evSebelum,
+        });
+        const statusKkKandidat = statusKataKunciDariMetadataLokal({
+          teks: slot.teks_asli || '',
+          panduan: slot.arahan_visual || null,
+          segmen: slot.segmen_nama || slot.peran_alur || null,
+          merek: merekDisebut,
+          kategori: campaign.nama_produk || campaign.title,
+          entry: altEntry,
+          ev: matchedEv,
+        });
         if (
           !bolehPenyesuaianDirekturLokal({
             peran: peranSlot,
@@ -1888,6 +1920,16 @@ Kembalikan JSON valid:
               utamaSlot?.rangkaian_lengkap ||
                 Number(utamaSlot?.pengenalan_tier || 0) >= 3
             ),
+            kataKunciKekuatan:
+              statusKkSebelum.utama?.kekuatan ||
+              (slot as any).kata_kunci_utama?.kekuatan ||
+              null,
+            kataKunciStatusSebelum:
+              statusKkSebelum.nilai.status || (slot as any).kata_kunci_status || null,
+            kataKunciStatusKandidat:
+              statusKkKandidat.nilai.status ||
+              (matchedCand as any).kata_kunci_status ||
+              null,
           })
         ) {
           continue;
@@ -1947,6 +1989,12 @@ Kembalikan JSON valid:
       if (ocrList.length > 0) slot.visible_text_ocr = ocrList;
       else delete (slot as any).visible_text_ocr;
       slot.is_packaging_hero = pkgHero;
+      if ((matchedCand as any).kata_kunci_status !== undefined) {
+        (slot as any).kata_kunci_status = (matchedCand as any).kata_kunci_status;
+      }
+      if ((matchedCand as any).label_bukti_visual) {
+        (slot as any).label_bukti_visual = (matchedCand as any).label_bukti_visual;
+      }
       if (brandVis > 0) slot.brand_visibility_score = brandVis;
       else delete (slot as any).brand_visibility_score;
       changed = true;
@@ -2000,6 +2048,36 @@ Kembalikan JSON valid:
         namaProduk: campaign.nama_produk || campaign.title,
       });
       tegakkanAntiUlangRencanaLokal(rencana);
+      // Kata kunci sesudah Director: status/flag jujur + tukar ke
+      // pembukti bebas bila Director menurunkan bukti keras.
+      const hintsKkQa = terapkanKataKunciLokal({
+        slots: rencana.slot,
+        sourceEntries,
+        videoSumber: (rencana.video_sumber || []).map((v) => ({
+          id: Number(v.id),
+          file: v.file,
+          path: v.path,
+          durasi: Number(v.durasi || 6),
+          role: v.role || 'umum',
+        })),
+        namaProduk: campaign.nama_produk || campaign.title,
+        kategori: campaign.nama_produk || campaign.title,
+      });
+      tegakkanAntiUlangRencanaLokal(rencana);
+      if (hintsKkQa.length > 0) {
+        rencana.ringkasan = {
+          ...(rencana.ringkasan || {}),
+          missing_clip_hints: Array.from(
+            new Set([
+              ...((rencana.ringkasan?.missing_clip_hints as string[]) || []),
+              ...hintsKkQa,
+            ])
+          ),
+        };
+      }
+      rencana.slot.forEach((s, idx) => {
+        s.kandidat_alternatif = generateLocalKandidatRanked(rencana, idx, sourceEntries).alternatif;
+      });
     }
     rencana.ringkasan = rencana.ringkasan || {};
     (rencana.ringkasan as any).director_qa_done = true;
@@ -4826,8 +4904,9 @@ Tentukan:
 - brand_visibility_score: angka 0-1 seberapa jelas label merek / kemasan produk terlihat fokus.
 - is_packaging_hero: boolean true jika menampilkan kemasan/botol/name tag merek utuh & jelas.
 - brand_focus_box: kotak koordinat ternormalisasi {x,y,w,h} (0..1) di sekitar kemasan/label/merek jika terlihat, atau null.
-- sub_events: array maks 4 kejadian temporal berurutan [{"start_frac":0.0,"end_frac":0.33,"apex_start_frac":0.08,"apex_end_frac":0.28,"event_label":"...","content_category":"detail_produk|demo_pemakaian|masalah|hasil|kemasan|broll","shot_type":"close-up|medium|action|wide","polarity":"problem|process|payoff|neutral","fit_roles":["opening","before_problem","demo_pemakaian","produk_hero","after_result","closing"],"is_scroll_stopper":false,"is_packaging_hero":false,"brand_visibility_score":0.0,"visible_text_ocr":[],"brand_focus_box":null,"visible_actions":[],"anti_match_tags":[],"usable":true,"quality_score":80,"unboxing_stage":"sealed_package","is_unboxing_reveal":true,"is_product_in_use":false,"human_presence":"hands_or_fingers_only","visible_parts":["kemasan plastik","hangtag","tangan"],"keadaan_produk":"terbungkus","keadaan_produk_keyakinan":0.9,"merek_terbaca":"","warna_dominan_produk":"","varian_label":""}].
+- sub_events: array maks 4 kejadian temporal berurutan [{"start_frac":0.0,"end_frac":0.33,"apex_start_frac":0.08,"apex_end_frac":0.28,"event_label":"...","content_category":"detail_produk|demo_pemakaian|masalah|hasil|kemasan|broll","shot_type":"close-up|medium|action|wide","polarity":"problem|process|payoff|neutral","fit_roles":["opening","before_problem","demo_pemakaian","produk_hero","after_result","closing"],"is_scroll_stopper":false,"is_packaging_hero":false,"brand_visibility_score":0.0,"visible_text_ocr":[],"brand_focus_box":null,"visible_actions":[],"anti_match_tags":[],"usable":true,"quality_score":80,"unboxing_stage":"sealed_package","is_unboxing_reveal":true,"is_product_in_use":false,"human_presence":"hands_or_fingers_only","visible_parts":["kemasan plastik","hangtag","tangan"],"keadaan_produk":"terbungkus","keadaan_produk_keyakinan":0.9,"merek_terbaca":"","warna_dominan_produk":"","varian_label":"","label_bukti_visual":[]}].
 - keadaan_produk: "terbungkus"|"dikeluarkan"|"baru_dibuka"|"merek_ditunjukkan"|"dipakai_model"|"detail_bahan"|"lainnya"; keadaan_produk_keyakinan: 0-1; merek_terbaca: teks merek persis terbaca atau ""; warna_dominan_produk: warna terlihat atau ""; varian_label: label varian terlihat atau "". Juga wajib: unboxing_stage (sealed_package|opening_process|product_reveal|full_unboxing_sequence|none), is_unboxing_reveal/is_product_in_use boolean, human_presence (none|hands_or_fingers_only|half_body|full_body), visible_parts array bagian terlihat. Setiap sub_event juga wajib membawa semua field itu untuk event tersebut.
+- label_bukti_visual: array id snake_case bukti visual yang benar-benar terlihat per klip dan per sub_event (detail_bahan, detail_jahitan, kemasan_utuh_bermerek, model_kaki_jenjang, karet_pinggang, kantong_ditunjukkan, resleting_ditunjukkan, pilihan_warna, warna_<warna>, dst); kosongkan [] bila tidak ada bukti spesifik, jangan menebak.
 - confidence: angka 0.5-0.98.
 Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
           });
@@ -5087,6 +5166,7 @@ Kembalikan JSON valid.` + ADDENDUM_PROMPT_VISION_LOKAL,
         unboxing_stage: fileEntry.unboxing_stage as any,
         is_unboxing_reveal: fileEntry.is_unboxing_reveal,
         is_product_in_use: fileEntry.is_product_in_use,
+        label_bukti_visual: fileEntry.label_bukti_visual,
         added_at: nowIso(),
         usage_render_count: 0,
         last_rendered_video_id: null,

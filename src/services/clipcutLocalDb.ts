@@ -83,6 +83,8 @@ export interface LocalVisualEvent {
   merek_terbaca?: string;
   warna_dominan_produk?: string;
   varian_label?: string;
+  /** Label bukti visual event ini (Gelombang 13, dari vision). */
+  label_bukti_visual?: string[];
 }
 
 export interface LocalLedgerRecord extends LedgerEntry {
@@ -140,6 +142,8 @@ export interface LocalLedgerRecord extends LedgerEntry {
   merek_terbaca?: string;
   warna_dominan_produk?: string;
   varian_label?: string;
+  /** Label bukti visual tingkat klip (Gelombang 13, dari vision). */
+  label_bukti_visual?: string[];
   human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
   emotion_mood?: string;
   visual_tags?: string[];
@@ -169,16 +173,16 @@ export interface LocalRencanaRecord {
 }
 
 /**
- * Versi lokal Gelombang 12 (konstanta src sendiri; versi vision bersama
- * di shared tidak disentuh). Rencana lama tanpa stempel versi ini wajib
- * dibangun ulang sekali agar tier halus reveal (kemasan plastik utuh
- * bermerek menang atas nametag demo) + field vision smart benar-benar
- * terpakai, bukan rencana basi yang dikembalikan apa adanya. Hash input
+ * Versi lokal Gelombang 13 (konstanta src sendiri). Rencana lama tanpa
+ * stempel versi ini wajib dibangun ulang sekali agar kata kunci terucap
+ * (bahan/jahitan/merek/kaki jenjang) + label bukti visual per event
+ * benar-benar terpakai, bukan rencana basi yang dikembalikan apa
+ * adanya. Hash input
  * di bawah membuat generate ulang proyek yang sama membangun ulang
  * bila footage/skrip/SRT/blueprint/versi vision berubah.
  */
-export const LOCAL_PLANNER_VERSION = 12;
-export const LOCAL_VISION_FIELD_VERSION = 2;
+export const LOCAL_PLANNER_VERSION = 13;
+export const LOCAL_VISION_FIELD_VERSION = 3;
 
 export interface StempelVersiRencanaLokal {
   planner_local_version?: number | null;
@@ -243,7 +247,7 @@ export function hashInputRencanaLokal(input: {
     h ^= bahan.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
-  return `g12-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
+  return `g13-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
 }
 
 /** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */
@@ -381,6 +385,35 @@ export interface FieldKeadaanVisionLokal {
   merek_terbaca?: string;
   warna_dominan_produk?: string;
   varian_label?: string;
+  label_bukti_visual?: string[];
+}
+
+/**
+ * Normalisasi label bukti visual dari vision (Gelombang 13): hanya
+ * id snake_case bersih yang dipertahankan, dedupe, maks 8. Label
+ * bebas/ngawur dibuang, bukan ditebak menjadi bukti.
+ */
+export function normalisasiLabelBuktiVisualLokal(
+  raw: unknown
+): string[] | undefined {
+  const daftar = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[;,]/)
+      : [];
+  const bersih = Array.from(
+    new Set(
+      daftar
+        .map((x) =>
+          String(x ?? '')
+            .trim()
+            .toLowerCase()
+            .replace(/[\s-]+/g, '_')
+        )
+        .filter((x) => /^[a-z][a-z0-9_]{2,60}$/.test(x))
+    )
+  ).slice(0, 8);
+  return bersih.length > 0 ? bersih : undefined;
 }
 
 /**
@@ -416,6 +449,10 @@ export function petakanFieldKeadaanVisionLokal(
   if (warna) out.warna_dominan_produk = warna;
   const varian = teks(raw.varian_label ?? raw.varianLabel, 60);
   if (varian) out.varian_label = varian;
+  const labelBukti = normalisasiLabelBuktiVisualLokal(
+    raw.label_bukti_visual ?? raw.labelBuktiVisual
+  );
+  if (labelBukti) out.label_bukti_visual = labelBukti;
   return out;
 }
 

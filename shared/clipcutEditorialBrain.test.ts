@@ -1965,8 +1965,8 @@ test('Gelombang 2: rencana lokal menyimpan struktur asli, audit keselarasan, dan
   assert.ok(Array.isArray(qc.segmen) && qc.segmen.length >= 1);
 });
 
-test('Gelombang 8: prompt vision v8 meminta warna/varian + keadaan produk + merek terbaca', () => {
-  assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 8);
+test('Gelombang 8/13: prompt vision v9 meminta warna/varian + keadaan produk + merek terbaca + label_bukti_visual', () => {
+  assert.equal(CURRENT_EDITORIAL_VISION_VERSION, 9);
   const prompt = buildUnifiedLocalVisionPrompt({
     productName: 'Kemeja Linen',
     filename: 'kemeja.mp4',
@@ -1979,6 +1979,9 @@ test('Gelombang 8: prompt vision v8 meminta warna/varian + keadaan produk + mere
     assert.match(prompt, new RegExp(keadaan));
   }
   assert.match(prompt, /merek_terbaca/);
+  assert.match(prompt, /label_bukti_visual/);
+  assert.match(prompt, /detail_jahitan/);
+  assert.match(prompt, /kemasan_utuh_bermerek/);
   assert.match(prompt, /bbox merek/);
   assert.match(prompt, /has_color_variants HANYA true jika >=2 warna\/varian/);
   assert.deepEqual(ekstrakWarnaDisebut('Warna abu-abu ini adem, bukan navy'), [

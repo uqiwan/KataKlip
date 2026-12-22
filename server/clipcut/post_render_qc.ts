@@ -260,6 +260,15 @@ export function repairImpactedSlotsForPostQc(
     if (typeof alt.rangkaian_lengkap === "boolean") s.rangkaian_lengkap = alt.rangkaian_lengkap;
     if (typeof alt.merek_status === "string") s.merek_status = alt.merek_status;
     if (typeof alt.merek_disebut === "string") s.merek_disebut = alt.merek_disebut;
+    // Gelombang 13: status bukti kata kunci ikut alternatif repair.
+    if (alt.label_bukti_visual?.length) s.label_bukti_visual = alt.label_bukti_visual;
+    if (alt.kata_kunci_id) s.kata_kunci_id = alt.kata_kunci_id;
+    if (alt.kata_kunci_kekuatan) s.kata_kunci_kekuatan = alt.kata_kunci_kekuatan;
+    if (alt.kata_kunci_status) s.kata_kunci_status = alt.kata_kunci_status;
+    if (typeof alt.kata_kunci_tingkat === "number") s.kata_kunci_tingkat = alt.kata_kunci_tingkat;
+    if (typeof alt.kata_kunci_skor === "number") s.kata_kunci_skor = alt.kata_kunci_skor;
+    if (alt.kata_kunci_alasan) s.kata_kunci_alasan = alt.kata_kunci_alasan;
+    if (alt.kata_kunci_saran) s.kata_kunci_saran = alt.kata_kunci_saran;
     s.unusable_fallback = false;
     s.hold_with_prev = false;
     s.visual_hold_group_id = null;

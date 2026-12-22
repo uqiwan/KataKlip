@@ -445,6 +445,32 @@ export interface BlueprintIntent {
   wajib_visual_jelas: boolean;
 }
 
+/** Gelombang 13: kata kunci visual-audio ringkas per slot (kamus bersama). */
+export interface KataKunciSlotRingkas {
+  id: string;
+  kategori: string;
+  kelompok: string;
+  label: string;
+  kekuatan: "keras" | "lunak";
+  prioritas: number;
+  teks_cocok: string;
+  /** Alias bentuk klien lokal. */
+  teks: string;
+  detik_jangkar: number | null;
+  sumber: "vo" | "panduan";
+  diperkuat_panduan?: boolean;
+  dinamis?: "merek" | "warna" | null;
+  merek?: string | null;
+  warna?: string | null;
+  kunci_segmen?: string | null;
+  masalah?: boolean;
+  label_bukti: string[];
+  label_pendukung: string[];
+  visual_wajib: string;
+  saran_shot: string;
+}
+export type StatusBuktiKataKunciSlot = "terbukti" | "pendukung" | "belum_ada";
+
 export interface PeakVisualEvent {
   event_id: number;
   apex_start: number;
@@ -518,6 +544,8 @@ export interface PeakVisualEvent {
   kemasan_utuh_mulai?: number | null;
   kemasan_utuh_akhir?: number | null;
   kategori_produk?: string | null;
+  /** Gelombang 13: label bukti visual eksplisit vision (id kamus kata kunci). */
+  label_bukti_visual?: string[];
 }
 
 export interface KandidatAlternatif {
@@ -585,6 +613,15 @@ export interface KandidatAlternatif {
   kategori_produk?: string | null;
   jendela_awal_terbungkus?: boolean;
   awal_terbungkus?: number;
+  /** Gelombang 13: label bukti + status bukti kata kunci alternatif. */
+  label_bukti_visual?: string[];
+  kata_kunci_id?: string | null;
+  kata_kunci_kekuatan?: "keras" | "lunak" | null;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  kata_kunci_tingkat?: number;
+  kata_kunci_skor?: number;
+  kata_kunci_alasan?: string | null;
+  kata_kunci_saran?: string | null;
 }
 
 export interface SlotOverlay {
@@ -759,6 +796,21 @@ export interface SlotRencana {
   jangkar_kata?: string | null;
   jangkar_merek?: string | null;
   jangkar_tercapai?: boolean;
+  /** Gelombang 13: kata kunci slot + bukti visual terpilih. */
+  kata_kunci?: KataKunciSlotRingkas[];
+  kata_kunci_utama?: KataKunciSlotRingkas | null;
+  kata_kunci_jangkar_detik?: number | null;
+  kata_kunci_flag?: string | null;
+  kata_kunci_id?: string | null;
+  kata_kunci_kekuatan?: "keras" | "lunak" | null;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  kata_kunci_tingkat?: number;
+  kata_kunci_skor?: number;
+  kata_kunci_alasan?: string | null;
+  kata_kunci_saran?: string | null;
+  /** Alias bentuk klien lokal. */
+  kata_kunci_saran_shot?: string | null;
+  label_bukti_visual?: string[];
 }
 
 export interface OverlayInfo {
@@ -1100,6 +1152,8 @@ export interface VisualUnitAnalysis {
   tail_ratio?: number;
   scene_peak_sec?: number | null;
   scene_trimmed_end?: number;
+  /** Gelombang 13: label bukti visual eksplisit vision unit. */
+  label_bukti_visual?: string[];
 }
 
 export interface FrameVisualMetric {

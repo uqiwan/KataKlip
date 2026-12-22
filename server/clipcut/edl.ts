@@ -460,6 +460,15 @@ export function perbaikiRencanaOtomatisQC(
       s.jendela_awal_terbungkus = cand.jendela_awal_terbungkus;
     }
     if (typeof cand.awal_terbungkus === "number") s.awal_terbungkus = cand.awal_terbungkus;
+    // Gelombang 13: status bukti kata kunci ikut kandidat pengganti.
+    if (cand.label_bukti_visual?.length) s.label_bukti_visual = cand.label_bukti_visual;
+    if (cand.kata_kunci_id) s.kata_kunci_id = cand.kata_kunci_id;
+    if (cand.kata_kunci_kekuatan) s.kata_kunci_kekuatan = cand.kata_kunci_kekuatan;
+    if (cand.kata_kunci_status) s.kata_kunci_status = cand.kata_kunci_status;
+    if (typeof cand.kata_kunci_tingkat === "number") s.kata_kunci_tingkat = cand.kata_kunci_tingkat;
+    if (typeof cand.kata_kunci_skor === "number") s.kata_kunci_skor = cand.kata_kunci_skor;
+    if (cand.kata_kunci_alasan) s.kata_kunci_alasan = cand.kata_kunci_alasan;
+    if (cand.kata_kunci_saran) s.kata_kunci_saran = cand.kata_kunci_saran;
     if (cand.scene_class) s.scene_class = cand.scene_class;
     if (cand.brand_focus_box !== undefined) {
       s.brand_focus_box = cand.brand_focus_box;
@@ -4505,7 +4514,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-export const VERSI_RENDER_CACHE_FINAL = "g12-reveal-kemasan-1";
+export const VERSI_RENDER_CACHE_FINAL = "g13-kata-kunci-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null

@@ -296,15 +296,15 @@ test("G11 validasi cache vision: tanpa keadaan/merek kemasan tidak lengkap", () 
   );
   assert.equal(
     visionCacheLengkap([
-      { keadaan_produk: "terbungkus", is_packaging_hero: true, merek_terbaca: "Riliza" },
+      { keadaan_produk: "terbungkus", is_packaging_hero: true, merek_terbaca: "Riliza", label_bukti_visual: ["kemasan_utuh_bermerek"] },
     ]),
     true
   );
   assert.equal(
     visionCacheLengkap([
-      { keadaan_produk: "terbungkus", visible_text_ocr: ["Riliza"] },
-      { keadaan_produk: "detail_bahan" },
-      { keadaan_produk: "dipakai_model", is_packaging_hero: false },
+      { keadaan_produk: "terbungkus", visible_text_ocr: ["Riliza"], label_bukti_visual: ["kemasan_utuh_bermerek"] },
+      { keadaan_produk: "detail_bahan", label_bukti_visual: ["detail_bahan"] },
+      { keadaan_produk: "dipakai_model", is_packaging_hero: false, label_bukti_visual: [] },
     ]),
     true,
     "event non-kemasan tidak wajib merek"

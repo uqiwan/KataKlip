@@ -318,6 +318,8 @@ export interface SlotAlignmentRowView {
   alasanPotong: string | null;
   /** "Pengenalan: Terbungkus · Merek cocok" untuk slot pengenalan. */
   pengenalanLabel: string | null;
+  /** "Kata kunci “jahitannya” → terbukti" bila slot punya kata kunci. */
+  kataKunciLabel: string | null;
 }
 
 const KOMPONEN_LABEL: Record<string, string> = {
@@ -352,7 +354,9 @@ export function buildSlotAlignmentRows(
         s?.syarat_keras ||
         s?.qc_verifier_status ||
         (s as unknown as Record<string, unknown>)?.pengenalan_produk ||
-        (s as unknown as Record<string, unknown>)?.status_merek
+        (s as unknown as Record<string, unknown>)?.status_merek ||
+        (s as unknown as Record<string, unknown>)?.kata_kunci_utama ||
+        (s as unknown as Record<string, unknown>)?.kata_kunci
     )
   ) {
     return [];
@@ -450,6 +454,7 @@ export function buildSlotAlignmentRows(
             : LABEL_STATUS_MEREK.tidak_terbaca;
         return `Pengenalan: ${keadaanLabel ? `${keadaanLabel} · ` : ''}${statusLabel}`;
       })(),
+      kataKunciLabel: labelKataKunciSlot(slot),
     };
   });
 }
@@ -666,6 +671,60 @@ function maksudOpsionalDari(raw: Record<string, unknown> | null | undefined): st
   return null;
 }
 
+/** Field kata kunci (Gelombang 13) dari slot/klausa mentah, toleran
+ * bentuk lokal/server/QC bersama. */
+function kataKunciFieldsDari(
+  raw: Record<string, unknown> | null | undefined
+): Partial<KlausaQcStoryboardInput> {
+  if (!raw) return {};
+  const str = (v: unknown) =>
+    typeof v === 'string' && v.trim() ? v.trim() : null;
+  return {
+    kata_kunci: raw.kata_kunci ?? raw.kataKunci,
+    kata_kunci_utama: raw.kata_kunci_utama ?? raw.kataKunciUtama,
+    kata_kunci_status:
+      str(raw.kata_kunci_status) ||
+      str(raw.kataKunciStatus) ||
+      str(raw.status_bukti_kata_kunci),
+    kata_kunci_flag: str(raw.kata_kunci_flag) || str(raw.kataKunciFlag),
+    kata_kunci_saran_shot:
+      str(raw.kata_kunci_saran_shot) || str(raw.kataKunciSaranShot),
+    kata_kunci_jangkar_detik:
+      typeof raw.kata_kunci_jangkar_detik === 'number'
+        ? raw.kata_kunci_jangkar_detik
+        : typeof raw.kataKunciJangkarDetik === 'number'
+          ? raw.kataKunciJangkarDetik
+          : null,
+  };
+}
+
+const LABEL_STATUS_KK_VIEW: Record<string, string> = {
+  terbukti: 'terbukti',
+  pendukung: 'baru pendukung',
+  belum_ada: 'belum ada visualnya',
+};
+
+/** Label kata kunci siap tampil dari slot, atau null. */
+export function labelKataKunciSlot(
+  slot: SlotRencana | null | undefined
+): string | null {
+  const s = (slot || {}) as unknown as Record<string, any>;
+  const utama =
+    s.kata_kunci_utama && typeof s.kata_kunci_utama === 'object'
+      ? s.kata_kunci_utama
+      : Array.isArray(s.kata_kunci) && s.kata_kunci.length > 0
+        ? s.kata_kunci[0]
+        : null;
+  if (!utama) return null;
+  const teks = String(utama.teks || utama.teksCocok || utama.label || '').trim();
+  if (!teks) return null;
+  const status = String(
+    utama.status || s.kata_kunci_status || 'belum_ada'
+  );
+  const label = LABEL_STATUS_KK_VIEW[status] || 'belum ada visualnya';
+  return `Kata kunci “${teks}” → ${label}`;
+}
+
 export function buildStoryboardView(
   report: CoverageQcReport | null | undefined | unknown,
   slots: SlotRencana[] | null | undefined
@@ -729,6 +788,7 @@ export function buildStoryboardView(
             ? s.gap_hint.trim()
             : null,
       pengenalan: pengenalanFieldsDari(s),
+      kataKunci: kataKunciFieldsDari(s),
     };
   };
 
@@ -763,6 +823,25 @@ export function buildStoryboardView(
         belum_ada_shot_pengenalan:
           pengK.belum_ada_shot_pengenalan ||
           slot.pengenalan.belum_ada_shot_pengenalan,
+        // Kata kunci: field QC klausa yang terisi menang, slot cadangan.
+        ...(() => {
+          const kkK = kataKunciFieldsDari(k);
+          const kkS = slot.kataKunci;
+          return {
+            kata_kunci:
+              (Array.isArray(kkK.kata_kunci) && kkK.kata_kunci.length > 0
+                ? kkK.kata_kunci
+                : kkS.kata_kunci) as KlausaQcStoryboardInput['kata_kunci'],
+            kata_kunci_utama: (kkK.kata_kunci_utama ||
+              kkS.kata_kunci_utama) as KlausaQcStoryboardInput['kata_kunci_utama'],
+            kata_kunci_status: kkK.kata_kunci_status || kkS.kata_kunci_status,
+            kata_kunci_flag: kkK.kata_kunci_flag || kkS.kata_kunci_flag,
+            kata_kunci_saran_shot:
+              kkK.kata_kunci_saran_shot || kkS.kata_kunci_saran_shot,
+            kata_kunci_jangkar_detik:
+              kkK.kata_kunci_jangkar_detik ?? kkS.kata_kunci_jangkar_detik,
+          };
+        })(),
         pillar: pengK.pillar || slot.pengenalan.pillar,
         anchor_type:
           pengK.anchor_type || slot.pengenalan.anchor_type,
@@ -809,7 +888,9 @@ export function buildStoryboardView(
       s?.suggested_shot_to_record ||
       (s as unknown as Record<string, unknown>)?.pengenalan_produk ||
       (s as unknown as Record<string, unknown>)?.keadaan_produk ||
-      (s as unknown as Record<string, unknown>)?.status_merek
+      (s as unknown as Record<string, unknown>)?.status_merek ||
+      (s as unknown as Record<string, unknown>)?.kata_kunci_utama ||
+      (s as unknown as Record<string, unknown>)?.kata_kunci
   );
   if (!adaDataQcSlot) return bangunStoryboard([]);
 
@@ -817,6 +898,7 @@ export function buildStoryboardView(
     const slot = dariSlot(s, idx);
     return {
       ...slot.pengenalan,
+      ...slot.kataKunci,
       slot_index: idx,
       teks: slot.teks,
       maksud: slot.maksud,
@@ -950,5 +1032,63 @@ export function revealDiagnostikSatuBaris(
     sumberRole,
     statusMerek,
     alasanFallback,
+  };
+}
+
+export interface BannerPeringatanView {
+  teks: string;
+  peringatan: boolean;
+  slotIndeks: number | null;
+}
+
+/**
+ * Banner satu baris gabungan (Gelombang 13): diagnostik reveal +
+ * peringatan kata kunci keras yang belum ada visualnya, dalam SATU
+ * elemen agar UI tidak ganda. Kata kunci merek pada slot reveal yang
+ * sudah diperingatkan reveal tidak diulang. Render tetap bisa lanjut.
+ */
+export function bannerPeringatanSatuBaris(
+  slots: SlotRencana[] | null | undefined,
+  videoSumber?: Array<{ id: number; role?: string | null }> | null
+): BannerPeringatanView | null {
+  if (!Array.isArray(slots) || slots.length === 0) return null;
+  const reveal = revealDiagnostikSatuBaris(slots, videoSumber);
+  const belum: string[] = [];
+  slots.forEach((slot, idx) => {
+    const s = slot as unknown as Record<string, any>;
+    const utama =
+      s.kata_kunci_utama && typeof s.kata_kunci_utama === 'object'
+        ? s.kata_kunci_utama
+        : null;
+    if (!utama || utama.kekuatan !== 'keras') return;
+    const status = String(utama.status || s.kata_kunci_status || '');
+    if (status !== 'belum_ada') return;
+    // Jangan gandakan peringatan merek reveal yang sama.
+    if (
+      reveal?.peringatan &&
+      idx === reveal.slotIndeks &&
+      /merek|kemasan|brand/i.test(
+        `${utama.id || ''} ${utama.label || ''}`
+      )
+    ) {
+      return;
+    }
+    const teks = String(utama.teks || utama.teksCocok || utama.label || '').trim();
+    if (teks && !belum.includes(teks)) belum.push(teks);
+  });
+  if (!reveal && belum.length === 0) return null;
+  const bagian: string[] = [];
+  if (reveal) bagian.push(reveal.teks);
+  if (belum.length > 0) {
+    bagian.push(
+      `Kata kunci belum ada visualnya: ${belum
+        .map((t) => `“${t}”`)
+        .join(', ')} — tambahkan shot pembuktinya bila bisa, render tetap bisa dilanjutkan`
+    );
+  }
+  return {
+    teks: bagian.join(' · '),
+    peringatan: Boolean(reveal?.peringatan || belum.length > 0),
+    slotIndeks: reveal?.slotIndeks ?? null,
   };
 }

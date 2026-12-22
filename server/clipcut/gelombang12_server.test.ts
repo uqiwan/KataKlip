@@ -175,13 +175,13 @@ test("G12 carve: jendela awal terbungkus lahir walau pool unit sudah cukup", () 
   assert.ok(Math.abs(awal!.a - 0.5) < 0.01);
 });
 
-test("G12 cache vision v10 menolak label salah detail/dipakai ber-bukti kemasan", () => {
-  assert.match(VERSI_CACHE_VISION, /v10/);
+test("G12/G13 cache vision v11 menolak label salah detail/dipakai ber-bukti kemasan", () => {
+  assert.match(VERSI_CACHE_VISION, /v11_label_bukti_kata_kunci/);
   // Label salah terkunci cache lama: detail_bahan padahal kemasan RILIZA.
   assert.equal(
     visionCacheLengkap([
       {
-        keadaan_produk: "detail_bahan", merek_terbaca: "RILIZA",
+        keadaan_produk: "detail_bahan", merek_terbaca: "RILIZA", label_bukti_visual: [],
         visible_text_ocr: ["RILIZA"],
         visible_objects: ["kemasan_plastik_bening", "hangtag"],
         brand_visibility_score: 0.94,
@@ -193,7 +193,7 @@ test("G12 cache vision v10 menolak label salah detail/dipakai ber-bukti kemasan"
   assert.equal(
     visionCacheLengkap([
       {
-        keadaan_produk: "dipakai_model", visible_text_ocr: ["RILIZA"],
+        keadaan_produk: "dipakai_model", visible_text_ocr: ["RILIZA"], label_bukti_visual: [],
         is_packaging_hero: true, unboxing_stage: "sealed_package",
       },
     ]),
@@ -204,7 +204,7 @@ test("G12 cache vision v10 menolak label salah detail/dipakai ber-bukti kemasan"
   assert.equal(
     visionCacheLengkap([
       {
-        keadaan_produk: "dipakai_model", merek_terbaca: "RILIZA",
+        keadaan_produk: "dipakai_model", merek_terbaca: "RILIZA", label_bukti_visual: ["model_memakai_celana"],
         visible_text_ocr: ["RILIZA"], is_packaging_hero: false,
         visible_parts: ["label_merek"],
       },
@@ -214,7 +214,7 @@ test("G12 cache vision v10 menolak label salah detail/dipakai ber-bukti kemasan"
   );
   assert.equal(
     visionCacheLengkap([
-      { keadaan_produk: "terbungkus", merek_terbaca: "RILIZA", is_packaging_hero: true },
+      { keadaan_produk: "terbungkus", merek_terbaca: "RILIZA", is_packaging_hero: true, label_bukti_visual: ["kemasan_utuh_bermerek"] },
     ]),
     true
   );
@@ -551,9 +551,9 @@ test("G12 allocator ledger membawa metadata intro + write-back ledger", () => {
   }
 });
 
-test("G12 versi logika 12 + render cache g12: rencana v11 replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 12);
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 11 }).aksi, "replanning");
-  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 12 }).aksi, "render_only");
-  assert.match(VERSI_RENDER_CACHE_FINAL, /g12/);
+test("G12/G13 versi logika 13 + render cache g13: rencana v12 replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 13);
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 12 }).aksi, "replanning");
+  assert.equal(keputusanRenderOnly({ versi_logika_pemilihan: 13 }).aksi, "render_only");
+  assert.match(VERSI_RENDER_CACHE_FINAL, /g13/);
 });
