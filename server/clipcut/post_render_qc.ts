@@ -1,7 +1,10 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   argumenDecodeAnalisisHwaccel,
+  bangunExprSelectTigaTitik,
+  hasilTigaTitikDariBuffer,
   jalankanPerintah,
   jalankanPerintahBuffer,
   tandaiDecodeAnalisisHwaccelGagal,
@@ -253,6 +256,120 @@ export function findAffiliateNoProductSlotIndices(slots: SlotRencana[]): {
 }
 
 /**
+ * Gelombang 23: scan QC gabungan satu decode. Sebelumnya output hasil
+ * render di-decode penuh tiga kali sesudah render (freeze/black resolusi
+ * penuh, kosong-terang 3fps, batch tiga titik). Kini satu proses ffmpeg
+ * split menghasilkan ketiganya: filter tiap cabang, ambang, frame titik,
+ * dan buffer kosong persis sama dengan pass terpisah (terverifikasi test
+ * G23), jadi laporan QC tidak berubah. hasilCek null berarti jumlah
+ * frame titik tidak cocok dan pemanggil jatuh ke cek per slot lama;
+ * kegagalan proses melempar agar pemanggil menjalankan jalur lama utuh.
+ * Kill-switch: KATAKLIP_QC_GABUNGAN=0.
+ */
+export function qcGabunganDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_QC_GABUNGAN || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+export async function scanQcGabungan(params: {
+  outputPath: string;
+  durVideo: number;
+  windows: Array<{ startSec: number; endSec: number }>;
+  fpsVideo: number;
+}): Promise<{
+  freezeSegments: PostQcSegment[];
+  blackSegments: PostQcSegment[];
+  blankSegments: PostQcSegment[];
+  hasilCek: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>>> | null;
+}> {
+  const { outputPath, durVideo, windows, fpsVideo } = params;
+  const { exprSelect, indeksUnik } = bangunExprSelectTigaTitik(windows, fpsVideo);
+  const adaTitik = indeksUnik.length > 0;
+  const folderTmp = fs.mkdtempSync(path.join(os.tmpdir(), "kataklip-qc-g23-"));
+  try {
+    const blankPath = path.join(folderTmp, "blank.raw");
+    const ptsPath = path.join(folderTmp, "pts.raw");
+    const graf = adaTitik
+      ? "[0:v]split=3[vf][vb][vp];" +
+        "[vf]freezedetect=n=0.002:d=0.45,blackdetect=d=0.1:pix_th=0.08[vfreeze];" +
+        "[vb]fps=3,scale=72:128:flags=area,format=gray[vblank];" +
+        `[vp]select='${exprSelect}',scale=48:48:flags=area,format=gray[vpts]`
+      : "[0:v]split=2[vf][vb];" +
+        "[vf]freezedetect=n=0.002:d=0.45,blackdetect=d=0.1:pix_th=0.08[vfreeze];" +
+        "[vb]fps=3,scale=72:128:flags=area,format=gray[vblank]";
+    const jalankan = (inputArgs: string[]) =>
+      jalankanPerintah(
+        "ffmpeg",
+        [
+          "-y",
+          ...inputArgs,
+          "-i",
+          path.resolve(outputPath),
+          "-filter_complex",
+          graf,
+          "-map",
+          "[vfreeze]",
+          "-an",
+          "-f",
+          "null",
+          "-",
+          "-map",
+          "[vblank]",
+          "-an",
+          "-f",
+          "rawvideo",
+          blankPath,
+          ...(adaTitik
+            ? ["-map", "[vpts]", "-an", "-fps_mode", "vfr", "-f", "rawvideo", ptsPath]
+            : []),
+        ],
+        undefined,
+        { timeoutMs: 60_000 }
+      );
+    const hwArgs = await argumenDecodeAnalisisHwaccel();
+    let detect;
+    try {
+      detect = await jalankan(hwArgs);
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      detect = await jalankan([]);
+    }
+    const parsed = parseFfmpegFreezeBlackOutput(
+      detect.stderr || detect.stdout,
+      durVideo
+    );
+    const blankBuf = fs.readFileSync(blankPath);
+    const blankSegments = deteksiSegmenKosongTerang(blankBuf, 3, 72, 128);
+    let hasilCek: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>>> | null =
+      null;
+    if (adaTitik) {
+      hasilCek = hasilTigaTitikDariBuffer(
+        fs.readFileSync(ptsPath),
+        windows,
+        fpsVideo
+      );
+    } else if (windows.length) {
+      hasilCek = hasilTigaTitikDariBuffer(Buffer.alloc(0), windows, fpsVideo);
+    }
+    return {
+      freezeSegments: parsed.freezeSegments,
+      blackSegments: parsed.blackSegments,
+      blankSegments,
+      hasilCek,
+    };
+  } finally {
+    try {
+      fs.rmSync(folderTmp, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup failure
+    }
+  }
+}
+
+/**
  * Attempts a single bounded repair on slots hit by post-render freeze/black/no-product defects.
  * Only replaces with verified product-visible alternatives (never blindly shifts into unverified frames).
  */
@@ -263,7 +380,12 @@ export async function inspectRenderedVideoQuality(params: {
   repairedSlots?: number[];
   repairAttempts?: number;
   skipFullFrameScan?: boolean;
-}): Promise<{ report: PostRenderQcReport; criticalSlotIndices: number[] }> {
+}): Promise<{
+  report: PostRenderQcReport;
+  criticalSlotIndices: number[];
+  /** Scan frame benar-benar berjalan (atau memang dilewati preset). */
+  scan_ok: boolean;
+}> {
   const {
     outputPath,
     rencana,
@@ -324,8 +446,51 @@ export async function inspectRenderedVideoQuality(params: {
   let freezeSegments: PostQcSegment[] = [];
   let blackSegments: PostQcSegment[] = [];
   let blankSegments: PostQcSegment[] = [];
+  // Gelombang 23: hasil cek tiga titik dari scan gabungan satu decode
+  // (null + qcGabunganBerhasil = jumlah frame titik tidak cocok, jatuh
+  // ke cek per slot; gabungan gagal total = jalur lama utuh di bawah).
+  let hasilCekGabungan: Array<
+    Awaited<ReturnType<typeof verifikasiTigaTitikKlip>>
+  > | null = null;
+  let qcGabunganBerhasil = false;
+  let scanFrameBerhasil = skipFullFrameScan;
 
   if (!skipFullFrameScan && fs.existsSync(outputPath)) {
+    if (!qcGabunganDinonaktifkanDariEnv()) {
+      try {
+        const windowsQc =
+          slots.length > 0 && slots.length <= 24
+            ? slots.map((sl) => {
+                const sa = Number(sl.mulai || 0);
+                const sb = Math.min(
+                  durVideo,
+                  Number(sl.akhir || sa + Number(sl.durasi || 0.5))
+                );
+                return { startSec: sa, endSec: sb };
+              })
+            : [];
+        const gabungan = await scanQcGabungan({
+          outputPath,
+          durVideo,
+          windows: windowsQc,
+          fpsVideo,
+        });
+        freezeSegments = gabungan.freezeSegments;
+        blackSegments = gabungan.blackSegments;
+        blankSegments = gabungan.blankSegments;
+        hasilCekGabungan = gabungan.hasilCek;
+        qcGabunganBerhasil = true;
+        scanFrameBerhasil = true;
+      } catch (gabunganErr) {
+        console.warn(
+          "[qc] Scan gabungan gagal, fallback jalur terpisah:",
+          (gabunganErr as Error)?.message || gabunganErr
+        );
+      }
+    }
+  }
+
+  if (!skipFullFrameScan && fs.existsSync(outputPath) && !qcGabunganBerhasil) {
     try {
       // Gelombang 17: decode VideoToolbox di macOS (hasil eksak),
       // retry CPU bila gagal. Resolusi deteksi tidak diturunkan:
@@ -392,6 +557,7 @@ export async function inspectRenderedVideoQuality(params: {
         detect = await jalankanScan([]);
       }
       const parsed = parseFfmpegFreezeBlackOutput(detect.stderr || detect.stdout, durVideo);
+      scanFrameBerhasil = true;
       freezeSegments = parsed.freezeSegments;
       blackSegments = parsed.blackSegments;
       blankSegments = await janjiKosong;
@@ -429,9 +595,19 @@ export async function inspectRenderedVideoQuality(params: {
       return { startSec: sa, endSec: sb };
     });
     let hasilCek: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>> | null> =
-      new Array(slots.length).fill(null);
+      hasilCekGabungan && hasilCekGabungan.length === slots.length
+        ? hasilCekGabungan
+        : new Array(slots.length).fill(null);
+    const cekDariGabungan = Boolean(
+      hasilCekGabungan && hasilCekGabungan.length === slots.length
+    );
     try {
-      hasilCek = await verifikasiTigaTitikBatch(outputPath, windows, fpsVideo);
+      if (!cekDariGabungan) {
+        // Scan gabungan sudah berjalan tetapi frame titik tidak cocok:
+        // langsung per slot, jangan decode batch ulang yang sama.
+        if (qcGabunganBerhasil) throw new Error("frame titik gabungan tidak cocok");
+        hasilCek = await verifikasiTigaTitikBatch(outputPath, windows, fpsVideo);
+      }
     } catch {
       let kursorCek = 0;
       await Promise.all(
@@ -563,5 +739,6 @@ export async function inspectRenderedVideoQuality(params: {
       catatan,
     },
     criticalSlotIndices,
+    scan_ok: scanFrameBerhasil,
   };
 }

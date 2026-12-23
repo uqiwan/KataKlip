@@ -24,7 +24,7 @@ import {
   beginRenderActivity,
   analisisStrukturBgm,
   cariBgm,
-  deteksiAdeganVideo,
+  deteksiAdeganDanFrameMetrics,
   deteksiAwalEnergiBgm,
   deteksiBeatBgm,
   durasiFile,
@@ -35,7 +35,9 @@ import {
   jalankanPerintah,
   rapikanAudioVoOtomatis,
   ukurLoudnessEbur128,
+  verifikasiTigaTitikBatchTerCache,
   verifikasiTigaTitikKlip,
+  deteksiInfoVideo,
   infoEncoderTerpilih,
 } from "./ffmpeg.ts";
 import { analisisNarasi, anotasiKataKunciSlot, extractBlueprintIntent, type TranskripMeta } from "./narration.ts";
@@ -3462,10 +3464,17 @@ async function jalankanPipelineInternal(params: {
     Array.from({ length: prepWorkerCount }, async () => {
       while (nextPrepIdx < videoSah.length) {
         const vi = nextPrepIdx++;
-        const [scenes, fms] = await Promise.all([
-          deteksiAdeganVideo(videoSah[vi], durasiVideo[vi], cfg, sharedVideoCache),
-          ekstrakFrameMetricsVideo(videoSah[vi], cfg, sharedVideoCache).catch(() => [] as FrameVisualMetric[]),
-        ]);
+        // Gelombang 23: satu decode untuk adegan + metrik frame
+        // (sebelumnya tiga decode penuh paralel per footage dingin).
+        // Hasil dan file cache sama persis; gagal jatuh ke jalur lama
+        // di dalam fungsi gabungan itu sendiri.
+        const { adegan: scenes, frameMetrics: fms } =
+          await deteksiAdeganDanFrameMetrics(
+            videoSah[vi],
+            durasiVideo[vi],
+            cfg,
+            sharedVideoCache
+          );
         adeganVideo[vi] = scenes;
         if (fms.length > 0) frameMetricsByVideo.set(vi, fms);
       }
@@ -3672,21 +3681,47 @@ async function jalankanPipelineInternal(params: {
             })
             .filter((item) => item.rawEvB - item.rawEvA >= 0.75);
 
-          const threePtResults: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>> | null> = new Array(candidates.length).fill(null);
-          let next3Idx = 0;
-          const threePtWorkers = Math.min(3, Math.max(1, candidates.length));
-          await Promise.all(
-            Array.from({ length: threePtWorkers }, async () => {
-              while (next3Idx < candidates.length) {
-                const idx = next3Idx++;
-                const item = candidates[idx];
-                threePtResults[idx] = await verifikasiTigaTitikKlip(vp, item.rawEvA, item.rawEvB).catch(() => null);
-              }
-            })
-          );
+          // Gelombang 23: semua kandidat satu file diverifikasi dalam
+          // satu decode batch (dulu 3 spawn seek per kandidat) dan
+          // hasilnya di-cache per file+jendela, karena jendela event
+          // yang sama berulang pada generate berikutnya. Frame titik,
+          // ambang, dan trim yang sama persis; batch gagal jatuh ke
+          // cara per klip lama.
+          let threePtResults: Array<Awaited<ReturnType<typeof verifikasiTigaTitikKlip>> | null> =
+            new Array(candidates.length).fill(null);
+          let threePtJalur = "batch";
+          try {
+            const infoSumber = await deteksiInfoVideo(vp).catch(() => null);
+            threePtResults = await verifikasiTigaTitikBatchTerCache(
+              vp,
+              candidates.map((item) => ({
+                startSec: item.rawEvA,
+                endSec: item.rawEvB,
+              })),
+              infoSumber?.fps || 30,
+              sharedVideoCache
+            );
+          } catch {
+            threePtJalur = "per_klip_fallback";
+            let next3Idx = 0;
+            const threePtWorkers = Math.min(3, Math.max(1, candidates.length));
+            await Promise.all(
+              Array.from({ length: threePtWorkers }, async () => {
+                while (next3Idx < candidates.length) {
+                  const idx = next3Idx++;
+                  const item = candidates[idx];
+                  threePtResults[idx] = await verifikasiTigaTitikKlip(
+                    vp,
+                    item.rawEvA,
+                    item.rawEvB
+                  ).catch(() => null);
+                }
+              })
+            );
+          }
           benchmark.recordStage("three_point_verify", Date.now() - t3Start, {
             events: candidates.length,
-            workers: threePtWorkers,
+            jalur: threePtJalur,
           });
 
           const videoShaFallback = (() => {

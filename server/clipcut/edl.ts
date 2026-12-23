@@ -10,6 +10,7 @@ import {
 } from "./config.ts";
 import {
   cacheFinalDinonaktifkanDariEnv,
+  canonicalJsonUntukCache,
   computeFileContentSha256,
   hapusHasilCacheFinal,
   hitungKunciCacheFinal,
@@ -6140,6 +6141,94 @@ export async function eksporPreviewCepat(
   };
 }
 
+/**
+ * Gelombang 23: cache laporan QC + loudness per isi output.
+ * Render identik (termasuk cache final hit) sebelumnya tetap membayar
+ * scan QC decode penuh + audit loudness sesudah render. Laporan QC
+ * deterministik dari isi file output + slot rencana + opsi scan, jadi
+ * kunci cache adalah hash isi output dan kanonik semua masukan laporan.
+ * Hanya hasil scan yang benar-benar berjalan dan loudness yang terbaca
+ * yang disimpan; kegagalan sesaat tidak terkunci. Naikkan
+ * VERSI_CACHE_QC_FINAL bila logika QC berubah. Kill-switch:
+ * KATAKLIP_QC_CACHE=0.
+ */
+export const VERSI_CACHE_QC_FINAL = "g23-qc-1";
+
+export function qcCacheDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_QC_CACHE || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+interface CacheQcFinal {
+  report: ValidasiResult["post_render_qc"];
+  criticalSlotIndices: number[];
+  loudness: LoudnessInfo | null;
+}
+
+function pathCacheQcFinal(params: {
+  outputPath: string;
+  folderProyek: string;
+  rencana: Rencana;
+  dualFootageValidation: unknown;
+  attempt: number;
+  repairedSlots?: number[];
+  skipFullFrameScan: boolean;
+  shouldAuditLoudness: boolean;
+}): string | null {
+  if (qcCacheDinonaktifkanDariEnv()) return null;
+  try {
+    const folderCache = path.join(path.resolve(params.folderProyek), "_cache");
+    const hashOutput = computeFileContentSha256(params.outputPath, folderCache);
+    const payload = [
+      `versi=${VERSI_CACHE_QC_FINAL}`,
+      `output=${hashOutput}`,
+      `durasi_audio=${Number(params.rencana.durasi_audio || 0)}`,
+      `slot=${canonicalJsonUntukCache(params.rencana.slot)}`,
+      `video_sumber=${canonicalJsonUntukCache(
+        (params.rencana.video_sumber || []).map((v) => ({
+          id: v.id,
+          role: (v as unknown as Record<string, unknown>).role ?? null,
+        }))
+      )}`,
+      `fps=${Number(
+        (params.rencana.pengaturan as Record<string, unknown> | undefined)?.fps || 30
+      )}`,
+      `dual=${canonicalJsonUntukCache(params.dualFootageValidation ?? null)}`,
+      `attempt=${params.attempt}`,
+      `repaired=${canonicalJsonUntukCache(params.repairedSlots ?? null)}`,
+      `skip_scan=${params.skipFullFrameScan ? 1 : 0}`,
+      `audit_loudness=${params.shouldAuditLoudness ? 1 : 0}`,
+    ].join("\n");
+    const kunci = crypto.createHash("sha256").update(payload).digest("hex").slice(0, 32);
+    const dir = path.join(folderCache, "qc_final");
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `qc_${kunci}.json`);
+  } catch {
+    return null;
+  }
+}
+
+function bacaCacheQcFinal(cacheFile: string | null): CacheQcFinal | null {
+  if (!cacheFile) return null;
+  try {
+    if (!fs.existsSync(cacheFile)) return null;
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    if (
+      parsed &&
+      parsed.report &&
+      typeof parsed.report.skor === "number" &&
+      Array.isArray(parsed.criticalSlotIndices)
+    ) {
+      return parsed as CacheQcFinal;
+    }
+  } catch {
+    // cache rusak: QC ulang
+  }
+  return null;
+}
+
 export async function eksporFinal(
   rencana: Rencana,
   folderProyek: string,
@@ -6204,19 +6293,41 @@ export async function eksporFinal(
     rencana.algoritma !== "lama" &&
     !options?.skipLoudnessAudit &&
     cfgFinal.render_quality_preset !== "cepat_720p";
-  const janjiLoudness = shouldAuditLoudness
-    ? ukurLoudnessEbur128(res.outputPath)
-    : Promise.resolve(null);
+  const skipFullFrameScanEfektif = Boolean(isFast720p || options?.skipFullFrameScan);
+  const cacheQcFile = cfgFinal.gunakan_cache
+    ? pathCacheQcFinal({
+        outputPath: res.outputPath,
+        folderProyek,
+        rencana,
+        dualFootageValidation: preRenderVal?.dual_footage_validation ?? null,
+        attempt,
+        repairedSlots: options?._repairedSlots,
+        skipFullFrameScan: skipFullFrameScanEfektif,
+        shouldAuditLoudness,
+      })
+    : null;
+  const qcDariCache = bacaCacheQcFinal(cacheQcFile);
+  const janjiLoudness = qcDariCache
+    ? Promise.resolve(qcDariCache.loudness)
+    : shouldAuditLoudness
+      ? ukurLoudnessEbur128(res.outputPath)
+      : Promise.resolve(null);
   janjiLoudness.catch(() => {});
   onProgress?.(96, "Memeriksa kualitas video hasil render (Auto-QC)...");
-  const postQc = await inspectRenderedVideoQuality({
-    outputPath: res.outputPath,
-    rencana,
-    validasiPraRender: preRenderVal,
-    repairedSlots: options?._repairedSlots,
-    repairAttempts: attempt,
-    skipFullFrameScan: Boolean(isFast720p || options?.skipFullFrameScan),
-  });
+  const postQc = qcDariCache
+    ? {
+        report: qcDariCache.report,
+        criticalSlotIndices: qcDariCache.criticalSlotIndices,
+        scan_ok: true,
+      }
+    : await inspectRenderedVideoQuality({
+        outputPath: res.outputPath,
+        rencana,
+        validasiPraRender: preRenderVal,
+        repairedSlots: options?._repairedSlots,
+        repairAttempts: attempt,
+        skipFullFrameScan: skipFullFrameScanEfektif,
+      });
 
   // Gelombang 16: post-render repair tidak memutasi rencana;
   // kekurangan diflag untuk keputusan pengguna/replanning.
@@ -6250,6 +6361,32 @@ export async function eksporFinal(
     onProgress?.(98, "Memeriksa kualitas audio akhir...");
   }
   const loudness = await janjiLoudness;
+  if (
+    !qcDariCache &&
+    cacheQcFile &&
+    postQc.scan_ok &&
+    (!shouldAuditLoudness || loudness?.integrated_lufs != null)
+  ) {
+    try {
+      const tmpQc = `${cacheQcFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(
+        tmpQc,
+        JSON.stringify({
+          report: postQc.report,
+          criticalSlotIndices: postQc.criticalSlotIndices,
+          loudness,
+        } satisfies CacheQcFinal),
+        "utf8"
+      );
+      fs.renameSync(tmpQc, cacheQcFile);
+      pruneCacheDirectoryLru(path.dirname(cacheQcFile), {
+        maxBytes: 16 * 1024 * 1024,
+        extensions: [".json"],
+      });
+    } catch {
+      // ignore QC cache write failure
+    }
+  }
   onProgress?.(100, "Selesai");
 
   return {

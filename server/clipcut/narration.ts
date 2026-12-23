@@ -1754,8 +1754,8 @@ export async function analisisNarasi(params: {
   const audioBersih = await preprosesAudioUntukTranskrip(fileAudio, folderCache);
 
   const [silences, vocalPeaks] = await Promise.all([
-    deteksiJedaMikroDanEnergi(audioBersih, durAudio),
-    deteksiPuncakEnergiVo(audioBersih),
+    deteksiJedaMikroDanEnergi(audioBersih, durAudio, folderCache),
+    deteksiPuncakEnergiVo(audioBersih, folderCache),
   ]);
 
   let rawSlots: Array<{
