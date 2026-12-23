@@ -4304,7 +4304,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-export const VERSI_RENDER_CACHE_FINAL = "g19-tanpa-putar-mundur-1";
+export const VERSI_RENDER_CACHE_FINAL = "g20-tempo-kalimat-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null

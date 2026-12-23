@@ -791,12 +791,13 @@ export function muatRencana(rencanaPath: string): Rencana {
  * G16: perencana baru satu-satunya; rencana mesin lama / versi <16
  * wajib replanning, permintaan "lama" dari klien lama diabaikan.
  * G19: putar-mundur dihapus total, plastik kosong terlarang,
- * anti-ulang berbasis jendela, slot pendek dipecah ke cutaway.
- * Rencana G18 (versi 16, karena G17/G18 tidak menaikkan versi ini)
- * yang jendelanya berputar mundur / masuk plastik kosong wajib
+ * anti-ulang berbasis jendela. G20: tempo kalimat — reveal satu
+ * unboxing berkesinambungan panjang, satu kalimat satu potongan,
+ * pecahan hanya di batas frasa/kalimat VO. Rencana versi <20
+ * (potongan fragmen 1-1,5 dtk, reveal terpisah-pisah) wajib
  * replanning, tidak boleh render_only.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 19;
+export const VERSI_LOGIKA_PEMILIHAN = 20; // G20 tempo kalimat + reveal unboxing berkesinambungan
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";

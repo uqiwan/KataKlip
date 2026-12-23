@@ -219,7 +219,11 @@ test('G19 unit unboxing panjang berekor plastik kosong: reveal lanjutan tidak ma
   assert.ok(cta.some((s) => s.adeganId === 'detail-warna'), 'CTA warna wajib pilihan warna');
 });
 
-test('G19 slot reveal lebih panjang dari kemasan bersih dipecah ke unboxing berikutnya', () => {
+test('G20 slot reveal panjang: satu unboxing berkesinambungan, bukan dipecah', () => {
+  // Aturan G20 menggantikan pemecahan G19: kemasan berisi ->
+  // membuka -> terlipat adalah satu take yang sama, jadi slot
+  // merek 5,2 dtk dilayani satu jendela sumber berkesinambungan
+  // 0,5-5,7, bukan potongan kemasan pendek lalu membuka terpisah.
   const inv: AdeganInventaris[] = [
     { id: 'demo-bentang', footageId: 'demo', sumber: 'demo', mulai: 18, selesai: 26, puncak: 21, labelBukti: ['ukuran_jumbo', 'berdiri_presentasi'], keadaanProduk: 'dipegang_model', skorMenarik: 9, skorKualitas: 8 },
     { id: 'detail-kemasan', footageId: 'detail', sumber: 'detail', mulai: 0.5, selesai: 2.5, puncak: 1.5, labelBukti: ['kemasan_utuh_bermerek', 'merek_terbaca'], keadaanProduk: 'terbungkus', merekTerbaca: 'RILIZA', skorMenarik: 9, skorKualitas: 9 },
@@ -228,28 +232,20 @@ test('G19 slot reveal lebih panjang dari kemasan bersih dipecah ke unboxing beri
   ];
   const klausa: KlausaBaru[] = [
     { id: 'hook', teks: 'Susah cari celana jumbo?', mulai: 0, selesai: 3, segmen: 'HOOK' },
-    // Slot merek 5,2 dtk, kemasan bersih hanya 2 dtk.
     { id: 'merek', teks: 'Untungnya ada solusi celana formal jumbo dari Riliza ini.', mulai: 3.5, selesai: 8.7, segmen: 'PRODUCT REVEAL + CURIOSITY' },
   ];
   const hasil = rencanakanBaru({ klausa, inventaris: inv, kategori: 'celana', merek: 'Riliza' });
   const reveal = hasil.slot.filter((s) => s.klausaId === 'merek');
-  assert.ok(reveal.length >= 2, `slot merek panjang wajib dipecah, dapat ${reveal.length} slot`);
+  assert.equal(reveal.length, 1, `reveal wajib satu adegan panjang, dapat ${reveal.length} slot`);
   assert.equal(reveal[0].adeganId, 'detail-kemasan');
-  assert.ok(
-    reveal.slice(1).every((s) => s.adeganId !== 'detail-kemasan'),
-    'lanjutan reveal bukan pengulangan kemasan'
-  );
-  for (const s of reveal) {
-    const durSlot = s.selesai - s.mulai;
-    const durJendela = (s.jendelaSelesai ?? 0) - (s.jendelaMulai ?? 0);
-    assert.ok(durJendela * 1.12 >= durSlot - 0.05, `sub-slot reveal ${durSlot} vs jendela ${durJendela}`);
-  }
-  // Timeline tertutup penuh tanpa lubang.
   assert.ok(Math.abs(reveal[0].mulai - 3.5) < 0.01);
-  assert.ok(Math.abs(reveal[reveal.length - 1].selesai - 8.7) < 0.01);
-  for (let i = 1; i < reveal.length; i++) {
-    assert.ok(Math.abs(reveal[i].mulai - reveal[i - 1].selesai) < 0.01);
-  }
+  assert.ok(Math.abs(reveal[0].selesai - 8.7) < 0.01);
+  assert.ok(Math.abs((reveal[0].jendelaMulai ?? 0) - 0.5) < 0.05);
+  assert.ok((reveal[0].jendelaSelesai ?? 0) > 5.5, 'jendela menerus sampai tahapan membuka');
+  const durSlot = reveal[0].selesai - reveal[0].mulai;
+  const durJendela = (reveal[0].jendelaSelesai ?? 0) - (reveal[0].jendelaMulai ?? 0);
+  assert.ok(durJendela * 1.12 >= durSlot - 0.05);
+  assert.deepEqual(hasil.pelanggaran, []);
 });
 
 test('G19 QC post-render dikalibrasi output: plastik kosong A/B terdeteksi', async () => {

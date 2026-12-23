@@ -340,7 +340,10 @@ test('G14 lokal pasangan proyek 01: momen kunci, kosong terlarang, anti-ulang', 
   assert.equal(reveal.length, 1);
   assert.equal(reveal[0].unit, 'v2e1');
   assert.equal(reveal[0].kata_kunci_status, 'terbukti');
-  assert.ok(reveal[0].sumber_mulai >= 0 && reveal[0].sumber_mulai + reveal[0].sumber_durasi <= 2.01);
+  // G20: satu unboxing berkesinambungan panjang dari kemasan
+  // berisi melewati membuka sampai produk tampak.
+  assert.ok(reveal[0].sumber_mulai >= 0 && reveal[0].sumber_mulai <= 0.41);
+  assert.ok(reveal[0].sumber_mulai + reveal[0].sumber_durasi > 9);
 
   const hook = slots.filter((s: any) => s.perencana_baru?.peran === 'hook');
   assert.ok(hook.length >= 1 && hook.every((s: any) => s.video_id === 1));
@@ -356,10 +359,9 @@ test('G14 lokal pasangan proyek 01: momen kunci, kosong terlarang, anti-ulang', 
   assert.equal(cari(/Bahannya/), cari(/wool yang tebal/));
   assert.equal(cari(/jongkok/)?.unit, 'v1e4');
   assert.equal(cari(/pengait/)?.unit, 'v2e9');
-  const jahitan = slots.find(
-    (s: any) => /Jahitannya/.test(String(s.teks_asli || '')) && s.unit !== 'v2e9'
-  );
-  assert.ok(jahitan, 'jahitan terpisah dari pengait');
+  // G20 tempo kalimat: jahitan+pengait satu visual furing/pengait
+  // sepanjang kalimatnya.
+  assert.equal(cari(/Jahitannya/)?.unit, 'v2e9');
   // Tempo napas G15: slimfit + kaki jenjang satu kalimat satu
   // potongan demo dipakai; status kaki jenjang per kata kunci
   // terbukti (status utama slot mengikuti slimfit pendukung).
@@ -536,14 +538,17 @@ test('G16 lokal tanpa saklar: tanpa pilihan dan permintaan lama sama-sama perenc
   const reveal = tanpaPilihan.slot.find((s: any) => s.perencana_baru?.peran === 'reveal_merek');
   assert.ok(reveal, 'slot reveal perencana baru ada');
   assert.equal(reveal.kata_kunci_status, 'terbukti');
+  // G20: jendela reveal adalah unboxing berkesinambungan panjang
+  // dari kemasan berisi sampai produk tampak.
   assert.ok(
-    reveal.sumber_mulai + reveal.sumber_durasi <= 2.01,
-    `jendela kemasan ${reveal.sumber_mulai}+${reveal.sumber_durasi}`
+    reveal.sumber_mulai <= 0.41 &&
+      reveal.sumber_mulai + reveal.sumber_durasi > 9,
+    `jendela unboxing ${reveal.sumber_mulai}+${reveal.sumber_durasi}`
   );
 });
 
-test('G19 lokal cache: versi 19, rencana G18 wajib susun ulang', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 19);
+test('G20 lokal cache: versi 20, rencana G19 wajib susun ulang', () => {
+  assert.equal(LOCAL_PLANNER_VERSION, 20);
   const dasar = {
     footage: [{ id: 'e_detail', sha256: 'a', bucket: 'detail' }],
     scriptText: 'Aku baru nemu solusi dari Riliza.',
@@ -552,7 +557,7 @@ test('G19 lokal cache: versi 19, rencana G18 wajib susun ulang', () => {
     versiVisionBersama: 9,
   };
   const hashKini = hashInputRencanaLokal({ ...dasar, mesinPerencana: 'lama' });
-  assert.match(hashKini, /^g19-/);
+  assert.match(hashKini, /^g20-/);
   assert.equal(hashKini, hashInputRencanaLokal(dasar));
   const rencanaMesinLama = {
     ringkasan: {
@@ -566,7 +571,7 @@ test('G19 lokal cache: versi 19, rencana G18 wajib susun ulang', () => {
   assert.equal(rencanaLokalPerluDibangunUlang(rencanaMesinLama, 9, hashKini), true);
   const rencanaKini = {
     ringkasan: {
-      planner_local_version: 19,
+      planner_local_version: 20,
       vision_local_version: LOCAL_VISION_FIELD_VERSION,
       vision_schema_version: 9,
       planner_input_hash: hashKini,

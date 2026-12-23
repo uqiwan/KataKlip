@@ -33,32 +33,45 @@ test('dataset 01 pasangan: kemasan utuh RILIZA terbukti di slot merek', () => {
   const [slot] = slotKlausa(pasangan(), 'riliza');
   assert.equal(slot.adeganId, 'detail-kemasan-utuh');
   assert.equal(slot.peran, 'reveal_merek');
+  // G20: rangkaian reveal+curiosity satu slot unboxing panjang;
+  // momen merek/solusi terbukti kemasan berisi, info size di
+  // kalimat berikutnya tetap diflag jujur (label ukuran tidak
+  // terbaca di footage ini).
   assert.ok(
-    slot.kataKunci.every((k) => k.status === 'terbukti'),
+    slot.kataKunci
+      .filter((k) => k.id.includes('kemasan') || k.id.includes('solusi'))
+      .every((k) => k.status === 'terbukti'),
     JSON.stringify(slot.kataKunci)
   );
-  // Kemasan tampil sepanjang slot, termasuk saat nama merek diucapkan.
+  assert.ok(Math.abs(slot.mulai - 6.14) < 0.01);
+  assert.ok(Math.abs(slot.selesai - 15.3) < 0.01);
+  // Jendela berkesinambungan dari kemasan pertama tampil melewati
+  // membuka sampai produk terlipat tampak.
   assert.ok((slot.jendelaMulai ?? 99) <= 0.7);
+  assert.ok((slot.jendelaSelesai ?? 0) > 8);
 });
 
 test('dataset 01 pasangan: reveal lanjutan urutan unboxing, bukan demo', () => {
   const hasil = pasangan();
-  // "Penasaran nggak kenapa ini beda?" adalah kalimat tanya jembatan
-  // satu tarikan isi rangkaian reveal yang sama, jadi ia bergabung
-  // dengan kalimat jumbo-size; gabungannya menjadi urutan unboxing
-  // dua potongan membuka -> produk terlipat utuh.
+  // G20: kalimat size + "Penasaran nggak kenapa ini beda?" adalah
+  // rangkaian reveal+curiosity yang sama dengan kalimat merek:
+  // satu adegan unboxing berkesinambungan kemasan -> membuka ->
+  // terlipat, bukan potongan membuka/terlipat terpisah dan bukan
+  // presentasi demo.
   assert.equal(slotKlausa(hasil, 'penasaran').length, 0);
-  assert.deepEqual(
-    slotKlausa(hasil, 'jumbo-size').map((s) => s.adeganId),
-    ['detail-membuka', 'detail-terlipat-utuh']
-  );
+  assert.equal(slotKlausa(hasil, 'jumbo-size').length, 0);
+  const reveal = hasil.slot.filter((s) => s.peran.startsWith('reveal'));
+  assert.equal(reveal.length, 1);
+  assert.equal(reveal[0].sumber, 'detail');
 });
 
-test('dataset 01 pasangan: jahitan dan pengait terbukti terpisah berurutan', () => {
+test('dataset 01 pasangan: jahitan dan pengait terbukti satu visual kalimat', () => {
+  // G20 tempo kalimat: close-up furing/pengait dalam membuktikan
+  // jahitan + pengait sekaligus, jadi satu potongan sepanjang
+  // kalimatnya, bukan ganti scene 1,3 dtk di tengah kalimat.
   const slot = slotKlausa(pasangan(), 'jahitan-pengait');
-  assert.equal(slot.length, 2);
-  assert.equal(slot[0].adeganId, 'detail-jahitan-kantong');
-  assert.equal(slot[1].adeganId, 'detail-pengait-resleting');
+  assert.equal(slot.length, 1);
+  assert.equal(slot[0].adeganId, 'detail-furing-pengait-dalam');
   assert.ok(
     slot.every((s) =>
       s.kataKunci
@@ -98,13 +111,13 @@ test('dataset 01 pasangan: celah footage pendukung + flag, bukan klaim palsu', (
 
 test('dataset 01 pasangan: hook demo menarik bergantian, tanpa kemasan', () => {
   const hook = slotKlausa(pasangan(), 'hook');
-  // G19: adegan bentang kedua hanya 2 dtk bersih untuk slot
-  // 2,59 dtk; hook dipecah ke cutaway menarik berikutnya,
-  // bukan slow-mo terlihat/putar-mundur.
-  assert.equal(hook.length, 3);
+  // G20: potongan hook kedua dilayani jendela berkesinambungan
+  // lipat/goyang -> bentang lagi satu take, bukan fragmen cutaway
+  // ketiga dan bukan slow-mo terlihat/putar-mundur.
+  assert.equal(hook.length, 2);
   assert.deepEqual(
-    hook.slice(0, 2).map((s) => s.adeganId),
-    ['demo-bentang-lebar', 'demo-bentang-lagi']
+    hook.map((s) => s.adeganId),
+    ['demo-bentang-lebar', 'demo-lipat-goyang']
   );
   assert.ok(!hook.some((s) => String(s.adeganId).includes('kemasan')));
   assert.ok(
@@ -146,7 +159,7 @@ test('dataset 01 satu footage: merek+jahitan tetap terbukti, anti-ulang utuh', (
   const jahitan = slotKlausa(hasil, 'jahitan-pengait');
   assert.deepEqual(
     jahitan.map((s) => s.adeganId),
-    ['detail-jahitan-kantong', 'detail-pengait-resleting']
+    ['detail-furing-pengait-dalam']
   );
   const bahan = slotKlausa(hasil, 'bahan')[0];
   assert.ok(bahan.kataKunci.every((k) => k.status !== 'terbukti'));
@@ -207,9 +220,10 @@ test('dataset 01 footage baru: empat momen kunci + jongkok terbukti', () => {
   assert.equal(bahan.length, 1);
   assert.ok(bahan[0].kataKunci.every((k) => k.status === 'terbukti'));
   assert.equal(slotKlausa(hasil, 'jongkok')[0].adeganId, 'demo-baru-jongkok');
+  // Jahitan+pengait satu visual furing/pengait sepanjang kalimat.
   assert.deepEqual(
     slotKlausa(hasil, 'jahitan-pengait').map((s) => s.adeganId),
-    ['detail-baru-jahitan-ujung', 'detail-baru-furing-pengait']
+    ['detail-baru-furing-pengait']
   );
   const kaki = slotKlausa(hasil, 'kaki-jenjang');
   assert.equal(kaki.length, 1);
@@ -243,13 +257,14 @@ test('dataset 01 footage baru: hook presentasi demo, nol pelanggaran', () => {
   assert.ok(!ids.some((id) => String(id).includes('ekor')));
 });
 
-test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minimum detik', () => {
+test('tempo kalimat footage baru: satu kalimat satu potongan, reveal satu unboxing panjang', () => {
   const hasil = pasanganBaru();
-  // G19: membuka hanya 2 dtk bersih untuk slot reveal 2,8 dtk,
-  // jadi reveal dipecah membuka -> terlipat (bukan slow-mo
-  // terlihat/putar-mundur/plastik kosong).
-  assert.equal(hasil.slot.length, 13);
+  // G20: 9 potongan — hook 2 cepat, reveal+curiosity 1 unboxing
+  // berkesinambungan, tiap kalimat isi 1 potongan mengikuti
+  // kalimat/jeda napasnya. Tidak ada fragmen 1-1,5 dtk non-Hook.
+  assert.equal(hasil.slot.length, 9);
   assert.equal(slotKlausa(hasil, 'penasaran').length, 0);
+  assert.equal(slotKlausa(hasil, 'jumbo-size').length, 0);
   const perKlausa = Object.fromEntries(
     [...new Set(hasil.slot.map((s) => s.klausaId))].map((id) => [
       id,
@@ -259,14 +274,19 @@ test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minim
   assert.deepEqual(perKlausa, {
     hook: 2,
     riliza: 1,
-    'jumbo-size': 3,
     bahan: 1,
     jongkok: 1,
-    'jahitan-pengait': 2,
+    'jahitan-pengait': 1,
     profesional: 1,
     'kaki-jenjang': 1,
     cta: 1,
   });
+  for (const s of hasil.slot.filter((x) => x.peran !== 'hook')) {
+    assert.ok(
+      s.selesai - s.mulai > 1.5,
+      `fragmen non-Hook ${s.klausaId} ${s.selesai - s.mulai}`
+    );
+  }
 
   // Hook tetap dua potongan cepat penghenti scroll dari demo.
   const hook = slotKlausa(hasil, 'hook');
@@ -274,58 +294,33 @@ test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minim
   assert.ok(hook.every((s) => s.sumber === 'demo'));
   assert.ok(hook.every((s) => s.selesai - s.mulai <= 2.75));
 
-  // Reveal gabungan: batas di frasa sesudah koma kalimat jumbo-size
-  // ("...ukuran jumbo, mulai dari size..."), urutan unboxing
-  // membuka lalu terlipat, tuntutan keras hanya di potongan pertama.
-  const reveal = slotKlausa(hasil, 'jumbo-size');
-  assert.deepEqual(
-    reveal.map((s) => s.adeganId),
-    [
-      'detail-baru-membuka',
-      'detail-baru-terlipat-hangtag',
-      'detail-baru-terlipat-hangtag',
-    ]
-  );
-  assert.equal(reveal[1].mulai, reveal[0].selesai);
-  assert.equal(reveal[2].mulai, reveal[1].selesai);
-  assert.equal(reveal[2].selesai, 15.3);
-  // Jendela sumber reveal maju berurutan: membuka 2-3,79 lalu
-  // terlipat 4-5 lalu 6,06-9,94 (tidak mundur, tidak kosong).
-  assert.ok((reveal[1].jendelaMulai ?? 0) >= (reveal[0].jendelaSelesai ?? 0));
-  assert.ok((reveal[2].jendelaMulai ?? 0) >= (reveal[1].jendelaSelesai ?? 0));
-  assert.ok(reveal[0].kataKunci.some((k) => k.kekuatan === 'keras'));
+  // Reveal satu adegan berkesinambungan: kemasan berisi 0,4 ->
+  // membuka -> terlipat/hangtag, jendela sumber satu rentang maju
+  // 0,4-9,56 selama kalimat merek+size+penasaran (6,14-15,30).
+  const reveal = slotKlausa(hasil, 'riliza');
+  assert.equal(reveal.length, 1);
+  assert.equal(reveal[0].adeganId, 'detail-baru-kemasan-utuh');
+  assert.ok(Math.abs(reveal[0].mulai - 6.14) < 0.01);
+  assert.ok(Math.abs(reveal[0].selesai - 15.3) < 0.01);
+  assert.ok(Math.abs((reveal[0].jendelaMulai ?? 0) - 0.4) < 0.05);
+  assert.ok((reveal[0].jendelaSelesai ?? 0) > 9);
 
-  // Jahitan -> pengait beralih saat frasa pengait mulai diucapkan
-  // ("terutama di bagian pengait"), sebelum kata "pengait" sendiri;
-  // durasi terukurnya mengikuti frasa itu, bukan penyeimbangan detik.
+  // Jahitan+pengait satu kalimat satu visual furing/pengait yang
+  // membuktikan keduanya sepanjang kalimatnya.
   const jahitan = slotKlausa(hasil, 'jahitan-pengait');
-  assert.equal(jahitan.length, 2);
-  assert.ok(Math.abs(jahitan[0].selesai - 24.7) < 0.2, String(jahitan[0].selesai));
-  const jangkarPengait =
-    jahitan[1].kataKunci.find((k) => k.id === 'pengait_pinggang')
-      ?.detikJangkar ?? 0;
-  assert.ok(jahitan[0].selesai < jangkarPengait);
-  assert.deepEqual(
-    jahitan.map((s) => s.adeganId),
-    ['detail-baru-jahitan-ujung', 'detail-baru-furing-pengait']
-  );
+  assert.equal(jahitan.length, 1);
+  assert.equal(jahitan[0].adeganId, 'detail-baru-furing-pengait');
   assert.ok(
-    jahitan.every((s) =>
-      s.kataKunci
-        .filter((k) => k.kekuatan === 'keras')
-        .every((k) => k.status === 'terbukti')
-    )
+    jahitan[0].kataKunci
+      .filter((k) => k.kekuatan === 'keras')
+      .every((k) => k.status === 'terbukti')
   );
 
-  // Momen kunci tetap terbukti sesudah tempo napas.
-  assert.equal(
-    slotKlausa(hasil, 'riliza')[0].adeganId,
-    'detail-baru-kemasan-utuh'
-  );
+  // Momen kunci tetap terbukti sesudah tempo kalimat.
   assert.ok(
-    slotKlausa(hasil, 'riliza')[0].kataKunci.every(
-      (k) => k.status === 'terbukti'
-    )
+    slotKlausa(hasil, 'riliza')[0].kataKunci
+      .filter((k) => k.id.includes('kemasan') || k.id.includes('solusi'))
+      .every((k) => k.status === 'terbukti')
   );
   const bahan = slotKlausa(hasil, 'bahan');
   assert.equal(bahan.length, 1);
@@ -362,7 +357,7 @@ test('tempo napas: kalimat pendek berisi info keras berpembukti tidak digabung',
         teks: 'Jahitannya rapi.',
         mulai: 3.4,
         selesai: 4.6,
-        segmen: 'PRODUCT REVEAL + CURIOSITY',
+        segmen: 'FEATURE DEMONSTRATION',
       },
     ],
     inventaris: [
@@ -387,8 +382,9 @@ test('tempo napas: kalimat pendek berisi info keras berpembukti tidak digabung',
     ],
     kategori: 'celana',
   });
-  // Walau pendek dan segmen sama, kalimat jahitan punya momen bukti
-  // sendiri mengikuti kalimatnya.
+  // Kalimat jahitan segmen feature sesudah reveal tidak ditelan
+  // rangkaian unboxing: ia punya momen bukti sendiri mengikuti
+  // kalimatnya walau pendek satu napas.
   assert.equal(slotKlausa(hasil, 'jahitan-pendek').length, 1);
   assert.equal(slotKlausa(hasil, 'jahitan-pendek')[0].adeganId, 'jahitan');
 });

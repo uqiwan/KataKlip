@@ -176,9 +176,25 @@ export function unitServerKeMentah(params: {
 function teksSubSlot(
   induk: Record<string, any>,
   slot: SlotRencanaBaru,
-  kataTeriris: any[]
+  kataTeriris: any[],
+  semuaSlotInduk: Array<Record<string, any>> = []
 ): string {
   if (kataTeriris.length) return kataTeriris.map((k) => k.kata).join(" ");
+  // G20: satu slot tempo kalimat bisa menelan beberapa kalimat
+  // induk berurutan (rangkaian reveal+curiosity satu unboxing
+  // panjang); teksnya gabungan kalimat yang tercakup rentangnya,
+  // bukan hanya kalimat induk pertama.
+  const tercakup = semuaSlotInduk.filter((s) => {
+    const mulai = Number(s.mulai || 0);
+    const akhir = Number(s.akhir || mulai);
+    return akhir > slot.mulai + 0.01 && mulai < slot.selesai - 0.01;
+  });
+  if (tercakup.length > 1) {
+    return tercakup
+      .map((s) => String(s.teks_asli || "").trim())
+      .filter(Boolean)
+      .join(" ");
+  }
   const teksInduk = String(induk.teks_asli || "");
   const mulaiInduk = Number(induk.mulai || 0);
   const akhirInduk = Number(induk.akhir || mulaiInduk);
@@ -272,12 +288,26 @@ export function rencanakanBaruServer(params: {
   hasil.slot.forEach((slot, i) => {
     const terpetakan = klausaById.get(slot.klausaId);
     const induk = slots[terpetakan?.indeksSlotInduk[0] ?? i] || {};
-    const kataInduk = (terpetakan?.indeksSlotInduk || []).flatMap(
-      (idx) => (Array.isArray(slots[idx]?.kata) ? slots[idx].kata : [])
+    // G20: kata dari semua slot induk, disaring rentang slot
+    // hasil — slot reveal panjang mencakup kata kalimat merek,
+    // size, dan curiosity sekaligus untuk caption/overlay.
+    const kataInduk = slots.flatMap((s) =>
+      (Array.isArray(s?.kata) ? s.kata : []).filter(
+        (k: any) =>
+          Number(k.mulai || 0) >= Number(s.mulai || 0) - 0.01 &&
+          Number(k.mulai || 0) < Number(s.akhir || 0)
+      )
     );
     const kataTeriris = kataInduk.filter((k: any) => {
       const tengah = (Number(k.mulai || 0) + Number(k.akhir || 0)) / 2;
-      return tengah >= slot.mulai - 0.01 && tengah < slot.selesai + 0.01;
+      // Kata yang mulai tepat di akhir klausa adalah kalimat
+      // berikutnya, bukan bagian slot ini.
+      const batasKlausa = terpetakan?.klausa.selesai ?? slot.selesai;
+      return (
+        tengah >= slot.mulai - 0.01 &&
+        tengah < slot.selesai + 0.01 &&
+        Number(k.mulai || 0) < batasKlausa - 0.01
+      );
     });
     const keras = slot.kataKunci.filter((k) => k.kekuatan === "keras");
     const utamaProto = keras[0] || slot.kataKunci[0] || null;
@@ -306,7 +336,7 @@ export function rencanakanBaruServer(params: {
       ...induk,
       mulai: Number(slot.mulai.toFixed(6)),
       akhir: Number(slot.selesai.toFixed(6)),
-      teks_asli: teksSubSlot(induk, slot, kataTeriris),
+      teks_asli: teksSubSlot(induk, slot, kataTeriris, slots),
       kata: kataTeriris,
       kata_kunci: kataKunciSlot,
       kata_kunci_utama: utamaInduk,

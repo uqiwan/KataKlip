@@ -15,14 +15,14 @@ import {
 
 function cetak(judul: string, hasil: HasilPerencanaBaru): void {
   console.log(`\n## ${judul}\n`);
-  console.log('| Slot VO | Peran | Adegan pilihan | Jendela footage | Kata kunci: status | Flag |');
-  console.log('|---|---|---|---|---|---|');
+  console.log('| Slot VO | Durasi | Peran | Adegan pilihan | Jendela footage | Kata kunci: status | Flag |');
+  console.log('|---|---|---|---|---|---|---|');
   for (const s of hasil.slot) {
     const kk = s.kataKunci
       .map((k) => `${k.id} (${k.kekuatan}): ${k.status}`)
       .join('; ');
     console.log(
-      `| ${s.mulai.toFixed(2)}–${s.selesai.toFixed(2)} ${s.klausaId} | ${s.peran} | ${s.adeganId ?? '—'} (${s.sumber ?? '—'}) | ${s.jendelaMulai?.toFixed(2) ?? '—'}–${s.jendelaSelesai?.toFixed(2) ?? '—'} | ${kk || '—'} | ${s.flag.join(' ') || '—'} |`
+      `| ${s.mulai.toFixed(2)}–${s.selesai.toFixed(2)} ${s.klausaId} | ${(s.selesai - s.mulai).toFixed(2)} dtk | ${s.peran} | ${s.adeganId ?? '—'} (${s.sumber ?? '—'}) | ${s.jendelaMulai?.toFixed(2) ?? '—'}–${s.jendelaSelesai?.toFixed(2) ?? '—'} | ${kk || '—'} | ${s.flag.join(' ') || '—'} |`
     );
   }
   console.log(

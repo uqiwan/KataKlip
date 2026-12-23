@@ -245,12 +245,26 @@ export function bangunSlotMesinBaruLokal(params: {
   const slots: SlotRencana[] = hasil.slot.map((slot, i) => {
     const terpetakan = klausaById.get(slot.klausaId);
     const induk = slotTemplat[terpetakan?.indeksSlotInduk[0] ?? i] || slotTemplat[0];
-    const kataInduk = (terpetakan?.indeksSlotInduk || []).flatMap(
-      (idx) => slotTemplat[idx]?.kata || []
+    // G20: kata dari semua slot templat, disaring rentang slot
+    // hasil — slot reveal panjang mencakup kata kalimat merek,
+    // size, dan curiosity sekaligus untuk caption/overlay.
+    const kataInduk = slotTemplat.flatMap((s) =>
+      (s?.kata || []).filter(
+        (k) =>
+          Number(k.mulai || 0) >= Number(s.mulai || 0) - 0.01 &&
+          Number(k.mulai || 0) < Number(s.akhir || 0)
+      )
     );
     const kataTeriris = kataInduk.filter((k) => {
       const tengah = (Number(k.mulai || 0) + Number(k.akhir || 0)) / 2;
-      return tengah >= slot.mulai - 0.01 && tengah < slot.selesai + 0.01;
+      // Kata yang mulai tepat di akhir klausa adalah kalimat
+      // berikutnya, bukan bagian slot ini.
+      const batasKlausa = terpetakan?.klausa.selesai ?? slot.selesai;
+      return (
+        tengah >= slot.mulai - 0.01 &&
+        tengah < slot.selesai + 0.01 &&
+        Number(k.mulai || 0) < batasKlausa - 0.01
+      );
     });
     const adegan = slot.adeganId ? adeganById.get(slot.adeganId) : null;
     // Gelombang 16A: fallback tidak pernah gambar kosong/ekor/buram
@@ -315,7 +329,20 @@ export function bangunSlotMesinBaruLokal(params: {
       slot.peran !== 'hook' && keras.some((k) => k.status !== 'terbukti');
     const teks = kataTeriris.length
       ? kataTeriris.map((k) => k.kata).join(' ')
-      : induk?.teks_asli || '';
+      : // G20: slot tempo kalimat yang menelan beberapa kalimat
+        // induk (reveal+curiosity) teksnya gabungan kalimat yang
+        // tercakup rentangnya.
+        slotTemplat
+          .filter((s) => {
+            const mulai = Number(s.mulai || 0);
+            const akhir = Number(s.akhir || mulai);
+            return akhir > slot.mulai + 0.01 && mulai < slot.selesai - 0.01;
+          })
+          .map((s) => String(s.teks_asli || '').trim())
+          .filter(Boolean)
+          .join(' ') ||
+        induk?.teks_asli ||
+        '';
 
     return {
       ...induk,

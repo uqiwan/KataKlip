@@ -360,9 +360,16 @@ export function bangunKlausaBaru(
         selesai: Number(k.akhir),
       }))
     );
+    // Segmen + peran digabung: peran reveal_curiosity/hook tetap
+    // terbaca perencana walau nama segmennya generik ("Solusi").
+    const segmenMentah = String(pertama.segmen || '').trim();
+    const peranMentah = String(pertama.peran || '').trim();
     const segmen =
-      pertama.segmen ||
-      (adalahSlotHook(pertama, g.indeks[0]) ? 'HOOK' : pertama.peran || null);
+      (peranMentah &&
+      !segmenMentah.toLowerCase().includes(peranMentah.toLowerCase())
+        ? [segmenMentah, peranMentah].filter(Boolean).join(' ')
+        : segmenMentah || peranMentah) ||
+      (adalahSlotHook(pertama, g.indeks[0]) ? 'HOOK' : null);
     return {
       klausa: {
         id: `slot-${g.indeks[0]}`,

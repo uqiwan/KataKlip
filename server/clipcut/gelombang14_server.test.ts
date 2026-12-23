@@ -180,7 +180,11 @@ test("G14 pasangan demo+detail proyek 01: momen kunci terpilih, kosong terlarang
   assert.equal(reveal.length, 1);
   assert.equal(reveal[0].c.unit, 11);
   assert.equal(reveal[0].c.kata_kunci_status, "terbukti");
-  assert.ok(reveal[0].c.mulai >= 0 && reveal[0].c.mulai + reveal[0].c.panjang <= 2.01);
+  // G20: satu unboxing berkesinambungan panjang dari kemasan
+  // berisi melewati membuka sampai produk tampak, selama
+  // kalimat reveal+curiosity.
+  assert.ok(reveal[0].c.mulai >= 0 && reveal[0].c.mulai <= 0.41);
+  assert.ok(reveal[0].c.mulai + reveal[0].c.panjang > 9);
   const jangkar = reveal[0].s.kata_kunci_jangkar_detik;
   assert.ok(Math.abs(reveal[0].s.perencana_baru.puncak_di_timeline - jangkar) <= 0.6);
 
@@ -197,7 +201,9 @@ test("G14 pasangan demo+detail proyek 01: momen kunci terpilih, kosong terlarang
   assert.ok(jahitan && [15, 18, 19].includes(jahitan.c.unit));
   const pengait = cariKataKunci("pengait_pinggang");
   assert.equal(pengait?.c.unit, 19);
-  assert.notEqual(jahitan?.c.unit, pengait?.c.unit);
+  // G20 tempo kalimat: jahitan+pengait satu visual furing/pengait
+  // sepanjang kalimatnya, bukan ganti scene di tengah kalimat.
+  assert.equal(jahitan?.c.unit, pengait?.c.unit);
   const kaki = cariKataKunci("model_kaki_jenjang");
   assert.ok(kaki && [3, 5].includes(kaki.c.unit), `kaki unit ${kaki?.c.unit}`);
   const warna = cariKataKunci("pilihan_warna");
@@ -293,17 +299,17 @@ test("G14 susunRencana: jendela mesin baru tidak diperpanjang", () => {
   assert.equal(rencana.slot[revealIdx].jendela_terkunci, true);
   assert.equal(rencana.pengaturan.mesin_perencana, "baru");
   assert.equal(rencana.ringkasan.mesin_perencana, "baru");
-  assert.equal(rencana.versi_logika_pemilihan, 19);
+  assert.equal(rencana.versi_logika_pemilihan, 20);
 });
 
-test("G19 cache/render-only: versi 19, rencana G18 versi 16 wajib replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 19);
+test("G20 cache/render-only: versi 20, rencana G19 versi 19 wajib replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 20);
   assert.equal(
     keputusanRenderOnly({ versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "replanning"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 19, pengaturan: { mesin_perencana: "baru" } }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 20, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "render_only"
   );
   assert.equal(
@@ -316,13 +322,13 @@ test("G19 cache/render-only: versi 19, rencana G18 versi 16 wajib replanning", (
   );
   assert.equal(
     keputusanRenderOnly(
-      { versi_logika_pemilihan: 19, pengaturan: { mesin_perencana: "baru" } },
+      { versi_logika_pemilihan: 20, pengaturan: { mesin_perencana: "baru" } },
       "lama"
     ).aksi,
     "render_only"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 19 }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 20 }).aksi,
     "replanning"
   );
 });
