@@ -27,7 +27,6 @@ import type {
   FocusScheduleTask,
 } from '../types/focusFlow';
 import type { FocusSessionController } from '../hooks/useFocusSessionController';
-import { HeaderFocusTimer } from './focusflow/HeaderFocusTimer';
 
 interface HeaderUserInfo {
   displayName?: string | null;
@@ -73,14 +72,6 @@ const HeaderComponent: React.FC<HeaderProps> = ({
   onSignInGoogle,
   onLogout,
   isCloudSynced = false,
-  focusSession,
-  focusTasks,
-  onSelectFocusTaskId,
-  todayFocusDoneCount = 0,
-  todayFocusTotalCount = 0,
-  focusAudioPrefs,
-  onUpdateFocusAudioPrefs,
-  activeProcessLabel = null,
   onOpenFocusFlowSettings,
   onOpenApiKey,
   onOpenHistory,
@@ -98,8 +89,6 @@ const HeaderComponent: React.FC<HeaderProps> = ({
   isEmbeddedInStickyTop = false,
 }) => {
   const [internalMenuOpen, setInternalMenuOpen] = useState<boolean>(false);
-  const [timerPopoverOpen, setTimerPopoverOpen] = useState<boolean>(false);
-  const [timerCloseSignal, setTimerCloseSignal] = useState<number>(0);
   const [isDarkTheme, setIsDarkTheme] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -130,16 +119,6 @@ const HeaderComponent: React.FC<HeaderProps> = ({
       }
     },
     [onToggleSettingsSheet]
-  );
-
-  const handleTimerPopoverToggle = React.useCallback(
-    (open: boolean) => {
-      setTimerPopoverOpen(open);
-      if (open) {
-        setMenuOpen(false);
-      }
-    },
-    [setMenuOpen]
   );
 
   // Sync light/dark theme class on documentElement
@@ -367,7 +346,7 @@ const HeaderComponent: React.FC<HeaderProps> = ({
           >
             <span className="flex items-center gap-3 min-w-0">
               <History className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
-              <span className="truncate whitespace-nowrap">Pusat Projek</span>
+              <span className="truncate whitespace-nowrap">Pusat Proyek</span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0">
               {totalHistoryCount > 0 && (
@@ -378,22 +357,6 @@ const HeaderComponent: React.FC<HeaderProps> = ({
               <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500 shrink-0" />
             </span>
           </button>
-
-          {onOpenFocusFlowSettings && (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="account-menu-focus-timer"
-              onClick={() => handleMenuAction(() => onOpenFocusFlowSettings('schedule'))}
-              className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100/85 dark:hover:bg-zinc-800/70 active:bg-slate-100 dark:active:bg-zinc-800 transition-colors cursor-pointer min-h-[40px] sm:min-h-[38px] focus:outline-none focus-visible:bg-slate-100 dark:focus-visible:bg-zinc-800"
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <Clock className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
-                <span className="truncate whitespace-nowrap">Focus Timer &amp; Jadwal</span>
-              </span>
-              <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500 shrink-0" />
-            </button>
-          )}
 
           <button
             type="button"
@@ -435,6 +398,33 @@ const HeaderComponent: React.FC<HeaderProps> = ({
         </div>
       </div>
 
+      {/* Produktivitas: FocusFlow disembunyikan dari header/kartu skrip, tetap terakses di sini */}
+      {onOpenFocusFlowSettings && (
+        <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-zinc-800/80">
+          <div className="px-3 py-1 text-[11px] font-semibold text-slate-400 dark:text-zinc-500">
+            Produktivitas
+          </div>
+          <div className="space-y-0.5">
+          {onOpenFocusFlowSettings && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="account-menu-focus-timer"
+              onClick={() => handleMenuAction(() => onOpenFocusFlowSettings('schedule'))}
+              className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl text-[13px] font-medium text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100/85 dark:hover:bg-zinc-800/70 active:bg-slate-100 dark:active:bg-zinc-800 transition-colors cursor-pointer min-h-[40px] sm:min-h-[38px] focus:outline-none focus-visible:bg-slate-100 dark:focus-visible:bg-zinc-800"
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Clock className="w-4 h-4 text-slate-500 dark:text-zinc-400 shrink-0" />
+                <span className="truncate whitespace-nowrap">FocusFlow · Timer &amp; Jadwal</span>
+              </span>
+              <ChevronRight className="w-4 h-4 text-slate-400 dark:text-zinc-500 shrink-0" />
+            </button>
+          )}
+
+          </div>
+        </div>
+      )}
+
       {/* 3. Preferensi: Hanya tombol ganti tema Terang / Gelap */}
       <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-zinc-800/80">
         <div className="px-3 py-1 text-[11px] font-semibold text-slate-400 dark:text-zinc-500">
@@ -471,7 +461,7 @@ const HeaderComponent: React.FC<HeaderProps> = ({
       className={`${
         isEmbeddedInStickyTop
           ? 'relative'
-          : `sticky top-0 ${isMenuOpen || timerPopoverOpen ? 'z-[60]' : 'z-30'}`
+          : `sticky top-0 ${isMenuOpen ? 'z-[60]' : 'z-30'}`
       } bg-white/92 dark:bg-[#0D1322]/92 backdrop-blur-md border-b border-slate-200/70 dark:border-zinc-800/80 shadow-[0_2px_16px_-6px_rgba(15,30,69,0.1)] transition-colors`}
     >
       {/* Focused Top-Right Layered Silk Wave Ornament (distinct in scale & direction from broader Page Background waves) */}
@@ -567,36 +557,14 @@ const HeaderComponent: React.FC<HeaderProps> = ({
           </div>
         </div>
 
-        {/* Right Nav: Header Focus Timer (hanya tampil saat sesi aktif) + Account Icon */}
+        {/* Right Nav: Account Icon saja — FocusFlow di menu Produktivitas */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0" ref={dropdownRef}>
-          {focusSession &&
-            onOpenFocusFlowSettings &&
-            focusSession.phase !== 'idle' &&
-            focusSession.phase !== 'completed' && (
-            <HeaderFocusTimer
-              session={focusSession}
-              tasks={focusTasks}
-              onSelectTaskId={onSelectFocusTaskId}
-              todayDoneCount={todayFocusDoneCount}
-              todayTotalCount={todayFocusTotalCount}
-              audioPrefs={focusAudioPrefs}
-              onUpdateAudioPrefs={onUpdateFocusAudioPrefs}
-              activeProcessLabel={activeProcessLabel}
-              onOpenSettings={onOpenFocusFlowSettings}
-              onPopoverToggle={handleTimerPopoverToggle}
-              closeSignal={timerCloseSignal}
-            />
-          )}
           <div className="relative">
             <button
               ref={triggerRef}
               type="button"
               onClick={() => {
-                const nextOpen = !isMenuOpen;
-                if (nextOpen) {
-                  setTimerCloseSignal((c) => c + 1);
-                }
-                setMenuOpen(nextOpen);
+                setMenuOpen(!isMenuOpen);
               }}
               aria-expanded={isMenuOpen}
               aria-haspopup="menu"

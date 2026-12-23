@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import {
+  resolveMediaBinary,
+  verifikasiTigaTitikBatch,
+  verifikasiTigaTitikKlip,
+} from "./ffmpeg.ts";
 import {
   findImpactedSlotIndices,
   parseFfmpegFreezeBlackOutput,
-  repairImpactedSlotsForPostQc,
 } from "./post_render_qc.ts";
 import type { Rencana } from "./types.ts";
 
@@ -46,67 +54,41 @@ test("findImpactedSlotIndices identifies non-locked slots overlapped by severe f
   assert.deepEqual(impacted, [1]);
 });
 
-test("repairImpactedSlotsForPostQc swaps defective slot with candidate alternative and clears visual hold", () => {
-  const rencana = {
-    produk: { nama_produk: "Serum Glow" },
-    durasi_audio: 6,
-    durasi_video_total: 6,
-    video_sumber: [
-      { id: 1, file: "demo.mp4", path: "/tmp/demo.mp4", durasi: 10, role: "demo" },
-      { id: 2, file: "detail.mp4", path: "/tmp/detail.mp4", durasi: 8, role: "detail" },
-    ],
-    slot: [
-      {
-        indeks: 0,
-        mulai: 0,
-        akhir: 3,
-        durasi: 3,
-        teks_asli: "Slot pertama bermasalah",
-        video_id: 1,
-        video_file: "demo.mp4",
-        video_path: "/tmp/demo.mp4",
-        sumber_mulai: 0,
-        sumber_durasi: 3,
-        terkunci: false,
-        kata: [],
-        kandidat_alternatif: [
-          {
-            video_id: 2,
-            video_file: "detail.mp4",
-            video_path: "/tmp/detail.mp4",
-            sumber_mulai: 1.2,
-            sumber_durasi: 3,
-            skor: { kecocokan: 0.9 },
-            alasan: "Detail tajam",
-            kategori_media: "detail",
-          },
-        ],
-      },
-      {
-        indeks: 1,
-        mulai: 3,
-        akhir: 6,
-        durasi: 3,
-        teks_asli: "Lanjutan visual",
-        video_id: 1,
-        video_file: "demo.mp4",
-        video_path: "/tmp/demo.mp4",
-        sumber_mulai: 3,
-        sumber_durasi: 3,
-        hold_with_prev: true,
-        visual_hold_group_id: "hold_0",
-        terkunci: false,
-        kata: [],
-      },
-    ],
-  } as unknown as Rencana;
 
-  const repaired = repairImpactedSlotsForPostQc(rencana, [0]);
-  assert.deepEqual(repaired, [0]);
-  assert.equal(rencana.slot[0].video_id, 2);
-  assert.equal(rencana.slot[0].video_file, "detail.mp4");
-  assert.equal(rencana.slot[0].sumber_mulai, 1.2);
-  // Following slot's hold_with_prev must be detached since slot 0 video changed
-  assert.equal(rencana.slot[1].hold_with_prev, false);
-  assert.equal(rencana.slot[1].visual_hold_group_id, null);
+test("Gelombang 17 batch tiga titik satu pass sama hasilnya dengan per slot", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kataklip-qc-batch-"));
+  const file = path.join(dir, "uji.mp4");
+  try {
+    // 2 dtk testsrc2 (bagus), 2 dtk hitam (buruk), 2 dtk testsrc2.
+    execFileSync(resolveMediaBinary("ffmpeg"), [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc2=size=320x568:rate=30:duration=2",
+      "-f", "lavfi", "-i", "color=c=black:size=320x568:rate=30:duration=2",
+      "-f", "lavfi", "-i", "testsrc2=size=320x568:rate=30:duration=2",
+      "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+      "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast",
+      "-pix_fmt", "yuv420p", file,
+    ]);
+    const windows = [
+      { startSec: 0, endSec: 2 },
+      { startSec: 2, endSec: 4 },
+      { startSec: 4, endSec: 6 },
+    ];
+    const batch = await verifikasiTigaTitikBatch(file, windows, 30);
+    const tunggal = [];
+    for (const w of windows) {
+      tunggal.push(await verifikasiTigaTitikKlip(file, w.startSec, w.endSec));
+    }
+    assert.deepEqual(
+      batch.map((b) => [b.startBad, b.midBad, b.endBad, b.passed]),
+      tunggal.map((b) => [b.startBad, b.midBad, b.endBad, b.passed])
+    );
+    // Jendela hitam terdeteksi buruk di ketiga titiknya.
+    assert.deepEqual(
+      [batch[1].startBad, batch[1].midBad, batch[1].endBad],
+      [true, true, true]
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

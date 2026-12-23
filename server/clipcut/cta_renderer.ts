@@ -575,73 +575,62 @@ export async function renderCtaOverlayAssets(params: {
   const cardPngPath = path.join(folderTemp, "cta_card.png");
   fs.writeFileSync(cardSvgPath, svg, "utf8");
 
-  try {
-    await jalankanPerintah("ffmpeg", [
-      "-y",
-      "-i",
-      cardSvgPath,
-      "-frames:v",
-      "1",
-      "-pix_fmt",
-      "rgba",
-      cardPngPath,
-    ]);
-    if (!fs.existsSync(cardPngPath) || fs.statSync(cardPngPath).size < 100) {
-      return null;
+  // Gelombang 17: kartu, shimmer, dan kursor adalah konversi SVG->PNG
+  // yang saling bebas; jalankan paralel, bukan tiga await berurutan.
+  // Semantik kegagalan sama: kartu gagal = null, shimmer/kursor gagal
+  // = aset itu saja yang hilang.
+  const konversiSvgPng = async (
+    svgPath: string,
+    pngPath: string,
+    ukuranMin: number
+  ): Promise<string | null> => {
+    try {
+      await jalankanPerintah("ffmpeg", [
+        "-y",
+        "-i",
+        svgPath,
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "rgba",
+        pngPath,
+      ]);
+      if (fs.existsSync(pngPath) && fs.statSync(pngPath).size > ukuranMin) {
+        return pngPath;
+      }
+    } catch {
+      // aset opsional/kartu ditangani pemanggil dari nilai null
     }
-  } catch {
     return null;
-  }
+  };
 
-  let shimmerPngPath: string | null = null;
+  let shimSvgPath: string | null = null;
+  let shimOut: string | null = null;
   if (animasi === "shimmer_pop") {
     const shim = buildShimmerSvg(width, height, scale);
-    const shimSvgPath = path.join(folderTemp, "cta_shimmer.svg");
-    const shimOut = path.join(folderTemp, "cta_shimmer.png");
+    shimSvgPath = path.join(folderTemp, "cta_shimmer.svg");
+    shimOut = path.join(folderTemp, "cta_shimmer.png");
     fs.writeFileSync(shimSvgPath, shim.svg, "utf8");
-    try {
-      await jalankanPerintah("ffmpeg", [
-        "-y",
-        "-i",
-        shimSvgPath,
-        "-frames:v",
-        "1",
-        "-pix_fmt",
-        "rgba",
-        shimOut,
-      ]);
-      if (fs.existsSync(shimOut) && fs.statSync(shimOut).size > 50) {
-        shimmerPngPath = shimOut;
-      }
-    } catch {
-      shimmerPngPath = null;
-    }
   }
-
-  let cursorPngPath: string | null = null;
+  let curSvgPath: string | null = null;
+  let curOut: string | null = null;
   if (gaya === "cursor_tap" || animasi === "tap_pulse") {
     const cur = buildCursorSvg(scale);
-    const curSvgPath = path.join(folderTemp, "cta_cursor.svg");
-    const curOut = path.join(folderTemp, "cta_cursor.png");
+    curSvgPath = path.join(folderTemp, "cta_cursor.svg");
+    curOut = path.join(folderTemp, "cta_cursor.png");
     fs.writeFileSync(curSvgPath, cur.svg, "utf8");
-    try {
-      await jalankanPerintah("ffmpeg", [
-        "-y",
-        "-i",
-        curSvgPath,
-        "-frames:v",
-        "1",
-        "-pix_fmt",
-        "rgba",
-        curOut,
-      ]);
-      if (fs.existsSync(curOut) && fs.statSync(curOut).size > 50) {
-        cursorPngPath = curOut;
-      }
-    } catch {
-      cursorPngPath = null;
-    }
   }
+
+  const [cardHasil, shimmerPngPath, cursorPngPath] = await Promise.all([
+    konversiSvgPng(cardSvgPath, cardPngPath, 99),
+    shimSvgPath && shimOut
+      ? konversiSvgPng(shimSvgPath, shimOut, 50)
+      : Promise.resolve(null),
+    curSvgPath && curOut
+      ? konversiSvgPng(curSvgPath, curOut, 50)
+      : Promise.resolve(null),
+  ]);
+  if (!cardHasil) return null;
 
   const pos = resolveCtaPositionCoords({
     posisi,

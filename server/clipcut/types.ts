@@ -1,6 +1,7 @@
 import type {
   FourAnchorsAuditSummary,
   FourAnchorType,
+  SlotAlignmentAudit,
   VisualRequirementContract,
 } from "../../shared/clipcutEditorialBrain.ts";
 
@@ -82,29 +83,12 @@ export interface BgmStructureSummary {
   }>;
 }
 
-export interface DirectorCritiqueItem {
-  slot_idx: number;
-  issue: string;
-  severity: "minor" | "major";
-  verdict?: "COCOK" | "RAGU" | "SALAH";
-  match_score?: number;
-  reason?: string;
-  suggested_alt_video_id?: number;
-  suggested_alt_start?: number;
-  suggested_transition?: TransitionHint;
-}
-
-export interface DirectorCritiqueResult {
-  narrative_coherence_score: number;
-  emotional_arc_score: number;
-  audio_visual_sync_score: number;
-  summary: string;
-  adjustments: DirectorCritiqueItem[];
-}
-
 export interface GagaswaraBlueprintSegment {
   segment_index: number;
   segment_name: string;
+  /** Nama segmen asli tahap 4 + subtype, di samping pilar kanonis. */
+  original_segment_name?: string | null;
+  segment_subtype?: string;
   time_range?: string;
   spoken_dialogue: string;
   visual_direction: string;
@@ -112,7 +96,7 @@ export interface GagaswaraBlueprintSegment {
   audio_note?: string;
   pillar?: "hook" | "solusi_produk" | "penjelasan_produk" | "penutup";
   required_shot_type?: "wide" | "medium" | "close-up" | "action";
-  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal" | "full_unboxing_sequence";
   must_show_product?: boolean;
   target_emotion?: string;
   target_energy?: "low" | "medium" | "high";
@@ -363,7 +347,21 @@ export interface KonfigurasiData {
   variasi_anti_duplikat: boolean;
   anti_duplikat_seed?: string;
   reroll_seed?: string;
-  prior_slot_signatures?: Array<{ slot_idx: number; video_id: number; sumber_mulai: number; arah_zoom?: "in" | "out" }>;
+  /** Indeks variasi berikutnya (2 = varian kedua); state UI/versi. */
+  variasi_indeks?: number;
+  prior_slot_signatures?: Array<{
+    slot_idx: number;
+    video_id: number;
+    sumber_mulai: number;
+    arah_zoom?: "in" | "out";
+    /** Tanda variasi G17 dari slot rencana versi sebelumnya. */
+    peran?: string | null;
+    mulai_timeline?: number | null;
+    adegan_id?: string | null;
+    footage_id?: string | null;
+    jendela_mulai?: number | null;
+    jendela_selesai?: number | null;
+  }>;
   auto_trim_edge_blur: boolean;
   seamless_loop: boolean;
   efek_layout_bukti: EfekLayoutBukti;
@@ -379,6 +377,9 @@ export interface KonfigurasiData {
   director_critique_aktif?: boolean;
   temporal_video_ai?: boolean;
   bisukan_audio_footage?: boolean;
+  /** Gelombang 16: perencana baru satu-satunya; selalu 'baru',
+   * nilai 'lama' dari klien/proyek lama dinormalisasi. */
+  mesin_perencana?: "lama" | "baru";
 }
 
 export interface InfoProyek {
@@ -441,6 +442,32 @@ export interface BlueprintIntent {
   wajib_visual_jelas: boolean;
 }
 
+/** Gelombang 13: kata kunci visual-audio ringkas per slot (kamus bersama). */
+export interface KataKunciSlotRingkas {
+  id: string;
+  kategori: string;
+  kelompok: string;
+  label: string;
+  kekuatan: "keras" | "lunak";
+  prioritas: number;
+  teks_cocok: string;
+  /** Alias bentuk klien lokal. */
+  teks: string;
+  detik_jangkar: number | null;
+  sumber: "vo" | "panduan";
+  diperkuat_panduan?: boolean;
+  dinamis?: "merek" | "warna" | null;
+  merek?: string | null;
+  warna?: string | null;
+  kunci_segmen?: string | null;
+  masalah?: boolean;
+  label_bukti: string[];
+  label_pendukung: string[];
+  visual_wajib: string;
+  saran_shot: string;
+}
+export type StatusBuktiKataKunciSlot = "terbukti" | "pendukung" | "belum_ada";
+
 export interface PeakVisualEvent {
   event_id: number;
   apex_start: number;
@@ -469,6 +496,13 @@ export interface PeakVisualEvent {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   polarity?: "problem" | "process" | "payoff" | "neutral";
   visible_actions?: string[];
   visible_objects?: string[];
@@ -500,6 +534,15 @@ export interface PeakVisualEvent {
   };
   source_sha256?: string;
   confidence?: number;
+  /** Gelombang 12: detik kemasan utuh bermerek pertama jelas terlihat/
+   * dipegang (sebelum mulai dibuka), dari vision; null bila tidak ada.
+   * Unitisasi melahirkan jendela awal terbungkus dari momen ini agar
+   * apex membuka/detail event panjang tidak menelannya. */
+  kemasan_utuh_mulai?: number | null;
+  kemasan_utuh_akhir?: number | null;
+  kategori_produk?: string | null;
+  /** Gelombang 13: label bukti visual eksplisit vision (id kamus kata kunci). */
+  label_bukti_visual?: string[];
 }
 
 export interface KandidatAlternatif {
@@ -529,6 +572,13 @@ export interface KandidatAlternatif {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   affiliate_pillar?: AffiliateStoryPillar;
   visual_hold_group_id?: string | null;
   hold_with_prev?: boolean;
@@ -536,6 +586,39 @@ export interface KandidatAlternatif {
   has_product_visible?: boolean | null;
   scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
   source_sha256?: string;
+  syarat_keras_lolos?: boolean;
+  skor_keselarasan_total?: number;
+  /** Gelombang 11: status pengenalan alternatif agar mutasi pasca-beam/QC
+   * tidak menurunkan tingkat kontrak slot pengenalan_utama. */
+  pengenalan_lolos?: boolean | null;
+  pengenalan_skor?: number | null;
+  pengenalan_peran?: string | null;
+  rangkaian_lengkap?: boolean;
+  merek_status?: string | null;
+  merek_disebut?: string | null;
+  slot_pengenalan_produk?: boolean;
+  /** Gelombang 12: bukti + tier reveal alternatif (guard tier-aware). */
+  pengenalan_tier?: number;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  kategori_produk?: string | null;
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
+  /** Gelombang 13: label bukti + status bukti kata kunci alternatif. */
+  label_bukti_visual?: string[];
+  kata_kunci_id?: string | null;
+  kata_kunci_kekuatan?: "keras" | "lunak" | null;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  kata_kunci_tingkat?: number;
+  kata_kunci_skor?: number;
+  kata_kunci_alasan?: string | null;
+  kata_kunci_saran?: string | null;
 }
 
 export interface SlotOverlay {
@@ -616,13 +699,19 @@ export interface SlotRencana {
   manual_zoom?: number;
   manual_pan_x?: number;
   manual_pan_y?: number;
-  boomerang?: boolean;
   camera_motion?: CameraMotionType;
   motion_speed?: number;
   visible_text_ocr?: string[];
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   affiliate_pillar?: AffiliateStoryPillar;
   visual_hold_group_id?: string | null;
   hold_with_prev?: boolean;
@@ -642,7 +731,7 @@ export interface SlotRencana {
   unusable_fallback?: boolean;
   stt_confidence_high?: boolean;
   required_shot_type?: "wide" | "medium" | "close-up" | "action";
-  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal";
+  required_unboxing_stage?: "none" | "sealed_package" | "opening_process" | "product_reveal" | "full_unboxing_sequence";
   must_show_product?: boolean;
   target_duration_sec?: number | null;
   audio_note?: string | null;
@@ -656,6 +745,72 @@ export interface SlotRencana {
   verifier_score?: number;
   verifier_reason?: string | null;
   availability_status?: "tersedia" | "footage_kurang";
+  /** Struktur asli tahap 4 di samping pilar kanonis (affiliate_pillar). */
+  segmen_subtype?: string | null;
+  struktur_asli?: {
+    nama_segmen: string | null;
+    subtype: string | null;
+    nama_struktur: string | null;
+  };
+  /** Skor keselarasan terpisah per komponen + alasan pilihan (audit). */
+  skor_keselarasan?: SlotAlignmentAudit;
+  syarat_keras?: SlotAlignmentAudit["syarat_keras"];
+  brief_klausa?: { ringkasan?: string; wajibTerlihat?: string[] } | null;
+  repick_hasil?: string | null;
+  alasan_potong?: string | null;
+  breath_before_sec?: number | null;
+  qc_verifier_status?: string;
+  qc_verifier_skor?: number | null;
+  qc_verifier_alasan?: string;
+  /** Gelombang 8: metadata slot pengenalan produk (storyboard/QC). */
+  slot_pengenalan_produk?: boolean;
+  merek_disebut?: string | null;
+  merek_status?: "cocok" | "beda" | "tidak_terbaca" | "tidak_disebut" | string | null;
+  pengenalan_lolos?: boolean | null;
+  pengenalan_skor?: number | null;
+  pengenalan_alasan?: string | null;
+  pengenalan_fallback?: boolean;
+  /** Gelombang 10: peran reveal + QC anti-ulang/reveal awal. */
+  pengenalan_peran?: string | null;
+  pengenalan_tingkat?: string | null;
+  reveal_qc_flag?: string | null;
+  adegan_berulang_dengan?: number[];
+  rangkaian_lengkap?: boolean;
+  /** Gelombang 12: bukti + tier reveal slot (guard mutasi/QC). */
+  pengenalan_tier?: number;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  kategori_produk?: string | null;
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
+  jangkar_kata?: string | null;
+  jangkar_merek?: string | null;
+  jangkar_tercapai?: boolean;
+  /** Gelombang 13: kata kunci slot + bukti visual terpilih. */
+  kata_kunci?: KataKunciSlotRingkas[];
+  kata_kunci_utama?: KataKunciSlotRingkas | null;
+  kata_kunci_jangkar_detik?: number | null;
+  kata_kunci_flag?: string | null;
+  kata_kunci_id?: string | null;
+  kata_kunci_kekuatan?: "keras" | "lunak" | null;
+  kata_kunci_status?: StatusBuktiKataKunciSlot | null;
+  kata_kunci_tingkat?: number;
+  kata_kunci_skor?: number;
+  kata_kunci_alasan?: string | null;
+  kata_kunci_saran?: string | null;
+  /** Alias bentuk klien lokal. */
+  kata_kunci_saran_shot?: string | null;
+  label_bukti_visual?: string[];
+  /** Gelombang 14: jendela mesin baru terkunci (tidak diperpanjang QC). */
+  jendela_terkunci?: boolean;
+  mesin_perencana?: "lama" | "baru";
+  perencana_baru?: Record<string, any>;
 }
 
 export interface OverlayInfo {
@@ -731,6 +886,9 @@ export interface OverlayInfo {
 
 export interface Rencana {
   versi_skema: number;
+  /** Gelombang 12: versi logika pemilihan klip pembuat rencana ini.
+   * Tidak ada/lebih tua dari kini -> render_only wajib replanning. */
+  versi_logika_pemilihan?: number;
   proyek: string;
   dibuat_pada: string;
   algoritma: string;
@@ -841,6 +999,8 @@ export interface ValidasiResult {
     selisih_av_detik: number;
     freeze_segments: Array<{ start: number; end: number; duration: number }>;
     black_segments: Array<{ start: number; end: number; duration: number }>;
+    /** G18: segmen meja/latar terang kosong terukur dari piksel output. */
+    blank_segments?: Array<{ start: number; end: number; duration: number }>;
     avg_sharpness?: number;
     min_frame_luma?: number;
     demo_terpakai: number;
@@ -943,6 +1103,13 @@ export interface VisualUnitAnalysis {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: SubjectBox | null;
+  /** Gelombang 8: keadaan produk eksplisit dari vision (7 golongan pengenalan). */
+  keadaan_produk?: string | null;
+  keadaan_produk_keyakinan?: number | null;
+  /** Teks merek persis yang terbaca (bukan tebakan dari brief). */
+  merek_terbaca?: string | null;
+  warna_dominan_produk?: string | null;
+  varian_label?: string | null;
   polarity?: "problem" | "process" | "payoff" | "neutral";
   visible_actions?: string[];
   visible_objects?: string[];
@@ -971,6 +1138,26 @@ export interface VisualUnitAnalysis {
   scene_class?: "HOOK" | "PRODUK_SOLUSI" | "DETAIL" | "CTA" | "BUANG";
   discard_reason?: string | null;
   source_sha256?: string;
+  /** Gelombang 12: kategori produk proyek untuk kemasan khas kategori. */
+  kategori_produk?: string | null;
+  /** Gelombang 12: unit jendela awal terbungkus hasil unitisasi event
+   * panjang (momen kemasan utuh di awal event membuka/detail). */
+  jendela_awal_terbungkus?: boolean;
+  awal_terbungkus?: number;
+  kemasan_utuh_mulai?: number | null;
+  kemasan_utuh_akhir?: number | null;
+  // Gelombang 6: struktur adegan (segmentasi shot + kurva aktivitas).
+  scene_forbidden?: boolean;
+  scene_forbidden_reasons?: string[];
+  evidence_score?: number;
+  peak_inside_window?: boolean;
+  tail_ratio?: number;
+  scene_peak_sec?: number | null;
+  scene_trimmed_end?: number;
+  /** G18: awal jendela sesudah potong kosong/terlarang di depan. */
+  scene_trimmed_start?: number;
+  /** Gelombang 13: label bukti visual eksplisit vision unit. */
+  label_bukti_visual?: string[];
 }
 
 export interface FrameVisualMetric {
@@ -1016,6 +1203,10 @@ export interface LedgerEntry {
   filename: string;
   bucket: AssetBucket;
   media_role?: MediaRole;
+  // Gelombang 4: identitas sumber seragam + pasangan dekat/jauh.
+  source_group_id?: string;
+  distance_role?: 'single' | 'near' | 'far';
+  pair_id?: string;
   status: AssetStatus;
   durasi: number | null;
   size_bytes: number;
@@ -1043,6 +1234,28 @@ export interface LedgerEntry {
   visual_summary?: string;
   shot_type?: string;
   ai_vision_done?: boolean;
+  /** Gelombang 12: metadata intro/pengenalan footage agar allocator
+   * tidak buta intro (ditulis pipeline sesudah vision, diteruskan ke
+   * allocator; footage berintro tidak yatim diam-diam). */
+  keadaan_produk?: string | null;
+  unboxing_stage?: string | null;
+  is_unboxing_reveal?: boolean;
+  is_packaging_hero?: boolean;
+  is_product_in_use?: boolean;
+  content_category?: string | null;
+  visible_text_ocr?: string[];
+  brand_visibility_score?: number;
+  merek_terbaca?: string | null;
+  visible_objects?: string[];
+  visible_parts?: string[];
+  visible_actions?: string[];
+  visual_tags?: string[];
+  fit_roles?: string[];
+  scene_class?: string | null;
+  kategori_produk?: string | null;
+  event_label?: string | null;
+  visual_events?: Array<Record<string, unknown>>;
+  is_product_intro_shot?: boolean;
 }
 
 export interface ProjectLedger {
@@ -1358,6 +1571,8 @@ export interface QueueJob {
   finished_at: string | null;
   duration_sec: number | null;
   quality_override?: RenderQualityPreset | null;
+  /** Gelombang 14: mesin perencana pilihan saat enqueue (default lama). */
+  mesin_perencana?: "lama" | "baru";
   project_id?: string;
   project_name?: string;
   product_id?: string;

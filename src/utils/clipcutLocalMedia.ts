@@ -696,6 +696,8 @@ export async function extractMultiSegmentVideoInsights(
           avg_luma?: number;
           warmth_score?: number;
           luma_histogram?: number[];
+          center_sharpness?: number;
+          edge_density?: number;
           motion_curve?: Array<{ t: number; motion: number }>;
           is_black?: boolean;
           is_blurry?: boolean;
@@ -879,6 +881,8 @@ export async function extractMultiSegmentVideoInsights(
           avg_luma?: number;
           warmth_score?: number;
           luma_histogram?: number[];
+          center_sharpness?: number;
+          edge_density?: number;
           motion_curve?: Array<{ t: number; motion: number }>;
           is_black?: boolean;
           is_blurry?: boolean;
@@ -892,12 +896,23 @@ export async function extractMultiSegmentVideoInsights(
           is_scroll_stopper?: boolean;
           scroll_stop_reason?: string;
         }> = [];
-        // Keep short clips (< 3.2s) lightly sampled without artificial micro-chopping
+        // Keep short clips (< 3.2s) lightly sampled without artificial micro-chopping.
+        // G19: footage panjang disampel tiap ~4 dtk (maks 48) agar
+        // segmen plastik kosong 156-160/178-182/191-199,83 pada
+        // detail 199,83 dtk punya event piksel sendiri; 7 sampel
+        // lama membuat satu event ~28 dtk menelan ekor kosong.
+        const jumlahSampelPanjang = Math.min(
+          48,
+          Math.max(7, Math.ceil(realDur / 4))
+        );
         const resolvedFracs =
           Array.isArray(fractions) && fractions.length > 0
             ? fractions
             : realDur >= 16
-              ? [0.08, 0.22, 0.36, 0.5, 0.64, 0.78, 0.9]
+              ? Array.from(
+                  { length: jumlahSampelPanjang },
+                  (_, i) => (i + 0.5) / jumlahSampelPanjang
+                )
               : realDur >= 8
                 ? [0.1, 0.28, 0.46, 0.64, 0.84]
                 : realDur <= 3.2
@@ -998,6 +1013,18 @@ export async function extractMultiSegmentVideoInsights(
             !hasMacroTexture &&
             ((motionScore <= 0.015 && freezeRatio >= 0.97 && calSharpness < 0.25) ||
               (motionScore <= 0.025 && freezeRatio >= 0.95 && mA.edgeDensity < 0.09));
+          // G19 penanda piksel lokal setara server: meja/plastik
+          // kosong terang, fraksi gelap produk nyaris nol, tengah
+          // datar. Teks merek di pojok tidak menyelamatkannya.
+          const hist = mA.lumaHistogram;
+          const fraksiGelap = hist.slice(0, 5).reduce((a, b) => a + b, 0);
+          const fraksiTerang = hist.slice(13).reduce((a, b) => a + b, 0);
+          const isEmptyBright =
+            mA.avgLuma >= 0.72 &&
+            fraksiGelap <= 0.08 &&
+            fraksiTerang >= 0.55 &&
+            mA.centerSharpness <= 0.12 &&
+            mA.edgeDensity <= 0.16;
           const scenePeak =
             !isBlack &&
             !isBlurry &&
@@ -1032,7 +1059,9 @@ export async function extractMultiSegmentVideoInsights(
             macro_detail_quality: macroDetailQuality,
             affiliate_pillar: affiliatePillar,
             scene_peak: scenePeak,
-            usable: !(isBlack || isBlurry || isFrozen),
+            center_sharpness: Number(mA.centerSharpness.toFixed(3)),
+            edge_density: Number(mA.edgeDensity.toFixed(3)),
+            usable: !(isBlack || isBlurry || isFrozen || isEmptyBright),
             ...(isScrollStopper
               ? {
                   is_scroll_stopper: true,

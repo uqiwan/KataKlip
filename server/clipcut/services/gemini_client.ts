@@ -5,7 +5,6 @@ import path from "node:path";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import {
   CLIPCUT_DIRECTOR_MODEL,
-  CLIPCUT_EMBEDDING_MODEL,
   CLIPCUT_TRANSCRIBE_MODEL,
   cleanSingleKey,
   parseApiKeys,
@@ -32,9 +31,12 @@ import {
   inferCanonicalSceneClassFromLegacy,
   normalizeCanonicalSceneClass,
 } from "../utils/content_cache.ts";
+import {
+  DAFTAR_ENTRI_KATA_KUNCI,
+  DAFTAR_WARNA,
+} from "../../../shared/clipcutKataKunci.ts";
 import type {
   AssetBucket,
-  DirectorCritiqueResult,
   EmotionMood,
   MotionDirection,
   NarrativeGenre,
@@ -43,6 +45,216 @@ import type {
   TransitionHint,
   VisualContrastRole,
 } from "../types.ts";
+
+/** Gelombang 8: 7 golongan keadaan produk eksplisit dari vision server. */
+export const KEADAAN_PRODUK_VISION = [
+  "terbungkus",
+  "dikeluarkan",
+  "baru_dibuka",
+  "merek_ditunjukkan",
+  "detail_bahan",
+  "dipakai_model",
+  "lainnya",
+] as const;
+
+export function normalizeKeadaanProdukVision(raw: unknown): string | undefined {
+  const v = String(raw || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return (KEADAAN_PRODUK_VISION as readonly string[]).includes(v) ? v : undefined;
+}
+
+function parseKeadaanMerekVision(row: any): {
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+} {
+  const keadaan = normalizeKeadaanProdukVision(row?.keadaan_produk);
+  const keyRaw = Number(row?.keadaan_produk_keyakinan);
+  const merek = String(row?.merek_terbaca || "").trim().slice(0, 64);
+  const warna = String(row?.warna_dominan_produk || "").trim().slice(0, 48);
+  const varian = String(row?.varian_label || "").trim().slice(0, 64);
+  return {
+    ...(keadaan ? { keadaan_produk: keadaan } : {}),
+    ...(keadaan && Number.isFinite(keyRaw)
+      ? { keadaan_produk_keyakinan: Number(Math.max(0, Math.min(1, keyRaw)).toFixed(3)) }
+      : {}),
+    ...(merek ? { merek_terbaca: merek } : {}),
+    ...(warna ? { warna_dominan_produk: warna } : {}),
+    ...(varian ? { varian_label: varian } : {}),
+  };
+}
+
+export interface BuktiPackagingHero {
+  /** Flag eksplisit vision; false tidak pernah ditimpa sintesis skor. */
+  flagEksplisit?: boolean | null;
+  brandVisibilityScore?: number | null;
+  contentCategory?: string | null;
+  keadaanProduk?: string | null;
+  unboxingStage?: string | null;
+  isUnboxingReveal?: boolean | null;
+  /** Teks bukti: label event, ringkasan, objek/bagian/tag terlihat. */
+  teksBukti?: Array<string | null | undefined>;
+}
+
+const RE_BUKTI_KEMASAN =
+  /\b(kemasan|plastik|box|kotak|dus|segel|bungkus|terbungkus|packaging|sealed|label kemasan|stiker merek)\b/i;
+
+/**
+ * Gelombang 11: tentukan is_packaging_hero tanpa sintesis dari skor
+ * merek saja. Merek/nametag terbaca pada produk yang sudah dipakai
+ * bukan kemasan hero. Flag eksplisit vision selalu menang (termasuk
+ * false). Tanpa flag, hero hanya disintesis bila skor merek tinggi
+ * DAN ada bukti kemasan/plastik/box/label kemasan (kategori kemasan,
+ * keadaan terbungkus/dikeluarkan/baru_dibuka/merek_ditunjukkan,
+ * tahap unboxing, atau teks bukti kemasan) dan keadaan bukan
+ * dipakai_model/detail_bahan. Hasil undefined = tidak diketahui.
+ */
+export function tentukanPackagingHero(
+  bukti: BuktiPackagingHero
+): boolean | undefined {
+  if (typeof bukti.flagEksplisit === "boolean") return bukti.flagEksplisit;
+  const keadaan = normalizeKeadaanProdukVision(bukti.keadaanProduk);
+  if (keadaan === "dipakai_model" || keadaan === "detail_bahan") {
+    return undefined;
+  }
+  const skor = Number(bukti.brandVisibilityScore ?? 0);
+  if (!Number.isFinite(skor) || skor < 0.72) return undefined;
+  const stage = String(bukti.unboxingStage || "").trim().toLowerCase();
+  const adaBuktiKemasan =
+    String(bukti.contentCategory || "").trim().toLowerCase() === "kemasan" ||
+    keadaan === "terbungkus" ||
+    keadaan === "dikeluarkan" ||
+    keadaan === "baru_dibuka" ||
+    keadaan === "merek_ditunjukkan" ||
+    stage === "sealed_package" ||
+    stage === "opening_process" ||
+    stage === "product_reveal" ||
+    stage === "full_unboxing_sequence" ||
+    bukti.isUnboxingReveal === true ||
+    RE_BUKTI_KEMASAN.test(
+      (bukti.teksBukti || []).filter(Boolean).join(" ")
+    );
+  return adaBuktiKemasan ? true : undefined;
+}
+
+/** Gelombang 13: versi cache vision (storyboard + peak events). */
+export const VERSI_CACHE_VISION = "v11_label_bukti_kata_kunci";
+
+/** Seluruh id label bukti sah dari kamus kata kunci Gelombang 13. */
+export const DAFTAR_LABEL_BUKTI_VISUAL: string[] = Array.from(
+  new Set([
+    ...DAFTAR_ENTRI_KATA_KUNCI.flatMap((e) => [e.id, ...e.labelBukti, ...e.labelPendukung]),
+    ...Object.keys(DAFTAR_WARNA).map((w) => `warna_${w}`),
+  ])
+).sort();
+const SET_LABEL_BUKTI_VISUAL = new Set(DAFTAR_LABEL_BUKTI_VISUAL);
+
+/**
+ * Normalisasi label_bukti_visual vision: hanya id kamus kata kunci
+ * (atau warna_<kanonis>) yang sah, unik, maks 8. Label karangan
+ * vision dibuang, bukan dipercaya sebagai bukti.
+ */
+export function normalisasiLabelBuktiVisual(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const hasil: string[] = [];
+  for (const item of raw) {
+    const label = String(item || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+    if (label && SET_LABEL_BUKTI_VISUAL.has(label) && !hasil.includes(label)) {
+      hasil.push(label);
+    }
+    if (hasil.length >= 8) break;
+  }
+  return hasil;
+}
+
+const RE_BUKTI_KEMASAN_CACHE =
+  /\b(kemasan|plastik|bungkus|hangtag|hang tag|terbungkus|tersegel|segel kemasan|box utuh|kotak utuh|kemasan utuh|mau dibuka|baru mau dibuka)\b/i;
+
+/**
+ * Gelombang 12: kelengkapan cache vision (peak/storyboard). Setiap
+ * event/verdict wajib membawa keadaan_produk; event yang mengklaim
+ * kemasan/unboxing/pengenalan wajib membawa merek terbaca atau OCR.
+ * Label detail_bahan/dipakai_model yang buktinya sendiri menunjukkan
+ * kemasan/merek pada bungkus (OCR merek + kemasan/plastik/hangtag,
+ * packaging hero, atau tahap unboxing) adalah label salah yang
+ * terkunci cache lama — ditolak agar dianalisis ulang, bukan dipakai.
+ * Nametag merek pada produk yang benar-benar sudah dipakai (OCR saja,
+ * tanpa bukti kemasan) tetap sah dipakai_model.
+ * Cache tidak lengkap tidak dipakai (analisis ulang sekali pada run
+ * itu) dan hasil analisis baru yang tetap tidak lengkap diterima
+ * untuk run tersebut tetapi TIDAK di-cache, agar tidak ada loop dalam
+ * satu run dan cache rusak tidak permanen mengunci label kosong.
+ */
+export function visionCacheLengkap(rows: unknown): boolean {
+  if (!Array.isArray(rows) || !rows.length) return false;
+  return rows.every((row: any) => {
+    // Gelombang 13: cache tanpa label_bukti_visual (field baru)
+    // ditolak agar dianalisis ulang dengan prompt v11.
+    if (!Array.isArray(row?.label_bukti_visual)) return false;
+    const keadaan = normalizeKeadaanProdukVision(row?.keadaan_produk);
+    if (!keadaan) return false;
+    const merek = String(row?.merek_terbaca || "").trim();
+    const ocr = Array.isArray(row?.visible_text_ocr)
+      ? row.visible_text_ocr.filter((t: unknown) => String(t || "").trim())
+      : [];
+    const stage = String(row?.unboxing_stage || "").trim().toLowerCase();
+    const blobBukti = [
+      row?.event_label,
+      row?.visual_summary,
+      ...(Array.isArray(row?.visible_objects) ? row.visible_objects : []),
+      ...(Array.isArray(row?.visible_parts) ? row.visible_parts : []),
+      ...(Array.isArray(row?.visible_actions) ? row.visible_actions : []),
+      ...(Array.isArray(row?.visual_tags) ? row.visual_tags : []),
+      ...(Array.isArray(row?.fit_roles) ? row.fit_roles : []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .replace(/[_-]+/g, " ");
+    const buktiKemasan =
+      RE_BUKTI_KEMASAN_CACHE.test(blobBukti) ||
+      row?.is_packaging_hero === true ||
+      stage === "sealed_package" ||
+      stage === "opening_process" ||
+      stage === "full_unboxing_sequence";
+    if (
+      (keadaan === "detail_bahan" || keadaan === "dipakai_model") &&
+      (merek || ocr.length) &&
+      buktiKemasan
+    ) {
+      return false;
+    }
+    if (
+      keadaan === "detail_bahan" &&
+      (merek || ocr.length) &&
+      Number(row?.brand_visibility_score ?? 0) >= 0.7
+    ) {
+      // Close-up yang fokusnya merek terbaca jelas bukan detail bahan.
+      return false;
+    }
+    const klaimKemasan =
+      row?.is_packaging_hero === true ||
+      row?.is_unboxing_reveal === true ||
+      String(row?.content_category || "").toLowerCase() === "kemasan" ||
+      (row?.unboxing_stage && row.unboxing_stage !== "none") ||
+      keadaan === "terbungkus" ||
+      keadaan === "dikeluarkan" ||
+      keadaan === "baru_dibuka" ||
+      keadaan === "merek_ditunjukkan";
+    if (!klaimKemasan) return true;
+    return Boolean(merek || ocr.length);
+  });
+}
+
+export const PROMPT_KEADAAN_PRODUK =
+  `- keadaan_produk: TEPAT SATU dari 7 golongan keadaan produk yang BENAR-BENAR terlihat: terbungkus (masih di kemasan/segel/plastik, belum dibuka) | dikeluarkan (sedang/baru dikeluarkan dari kotak/kemasan, belum dipakai) | baru_dibuka (sedang/baru membuka kemasan/segel) | merek_ditunjukkan (merek/nametag/label ditunjuk/didekatkan sampai terbaca jelas, belum dipakai) | dipakai_model (sudah dipakai/dikenakan/digunakan model) | detail_bahan (close-up bagian/tekstur/jahitan/fitur) | lainnya. Produk yang sudah dipakai model WAJIB dipakai_model meskipun merek terbaca; close-up bagian WAJIB detail_bahan. Jangan menebak dari nama produk/brief.\n` +
+  `- KEMASAN PER KATEGORI (wajib dikenali sebagai awal unboxing, bukan dipakai/detail): PAKAIAN — produk terlipat di dalam kemasan plastik transparan dengan label/merek pada plastiknya = terbungkus walau produk terlihat menembus plastik; tangan mulai membuka plastik = baru_dibuka; produk ditarik keluar dari plastik = dikeluarkan. ELEKTRONIK — box/kotak/dus bersegel atau bermerek yang belum dibuka = terbungkus; membuka segel/box = baru_dibuka; unit dikeluarkan dari box = dikeluarkan. KECANTIKAN/MAKANAN — botol/kotak/sachet bersegel utuh bermerek = terbungkus. Pada semua kategori, kemasan utuh bermerek yang ditunjukkan ke kamera adalah momen pengenalan produk (is_packaging_hero=true), sedangkan produk yang sudah dipakai/dikenakan model BUKAN kemasan hero walau merek/nametag terbaca jelas (is_packaging_hero=false).\n` +
+  `- KEMASAN PLASTIK BENING PAKAIAN (momen reveal terpenting, wajib dikenali persis): pakaian/celana terlipat di dalam kemasan plastik bening/transparan, TEKS MEREK BESAR tercetak pada plastiknya (huruf besar memenuhi bungkus, terbaca jelas), ada hangtag/tag kertas tergantung, dan tangan memegang kemasan utuh yang BARU MAU DIBUKA (belum dirobek/dibuka) = keadaan_produk "terbungkus", is_packaging_hero=true, is_product_in_use=false, content_category "kemasan", scene_class PRODUK_SOLUSI, merek_terbaca = teks merek besar pada plastik itu, visible_text_ocr memuat teks tersebut. Ini BUKAN detail_bahan dan BUKAN dipakai_model walaupun bidikannya close-up, berada di footage detail, dan produk terlihat menembus plastik bening. Tangan mulai merobek/membuka segel plastik = baru_dibuka; produk ditarik keluar dari plastik = dikeluarkan; hangtag saja pada produk yang sudah keluar/dipakai BUKAN terbungkus (nilai sesuai keadaan sebenarnya).\n` +
+  `- keadaan_produk_keyakinan: angka 0.0-1.0 keyakinan golongan keadaan_produk.\n` +
+  `- merek_terbaca: teks merek PERSIS seperti terbaca di kemasan/label/nametag, atau "" jika tidak terbaca jelas (jangan mengisi dari brief/nama produk).\n` +
+  `- warna_dominan_produk: warna dominan produk yang benar-benar terlihat (mis. "abu-abu", "navy"), atau "" jika tidak terlihat/beberapa warna setara; jangan menebak dari brief.\n` +
+  `- varian_label: label varian bebas yang terbaca/terlihat jelas (mis. "abu muda", "ukuran L"), atau "" jika tidak diketahui.\n` +
+  `- label_bukti_visual: daftar 0-8 id label bukti dari kamus berikut yang BENAR-BENAR terlihat jelas pada adegan ini (kosongkan [] bila tidak ada yang yakin; jangan menebak dari brief/nama produk): ${DAFTAR_LABEL_BUKTI_VISUAL.join(", ")}. Aturan ketat: detail_bahan hanya close-up kain/bahan/tekstur diraba/dilihat dekat; detail_jahitan hanya jahitan/stitching terlihat jelas (bukan kain generik); model_kaki_jenjang hanya model memakai celana dengan kaki penuh terlihat; kemasan_utuh_bermerek hanya kemasan masih utuh dengan teks merek terbaca; warna_<warna> hanya warna dominan produk yang terlihat. Satu adegan boleh membawa beberapa label bila semuanya benar-benar terlihat.\n`;
 
 const clipcutGeminiKeyStorage = new AsyncLocalStorage<string[]>();
 const MAX_CACHED_CLIP_AI_CLIENTS = 32;
@@ -888,10 +1100,24 @@ export interface UnitStoryboardVerdict {
   brand_visibility_score?: number;
   is_packaging_hero?: boolean;
   brand_focus_box?: { x: number; y: number; w: number; h: number } | null;
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
   has_product_visible?: boolean;
   has_meaningful_activity?: boolean;
   empty_moment_type?: EmptyMomentType;
   unusable_reason?: string;
+  /** Gelombang 12: tahap unboxing + bukti aksi/bagian/objek storyboard. */
+  unboxing_stage?: string;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  visible_actions?: string[];
+  visible_parts?: string[];
+  visible_objects?: string[];
+  /** Gelombang 13: label bukti visual eksplisit (id kamus kata kunci). */
+  label_bukti_visual?: string[];
 }
 
 export async function analyzeVideoStoryboardWithGemini(params: {
@@ -917,14 +1143,16 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       const videoContentHash = computeFileContentSha256(videoPath, folderCache);
       const key = cryptoMod.default
         .createHash("sha256")
-        .update(`${videoContentHash}:${sig}:sb_v4_sha`)
+        .update(`${videoContentHash}:${sig}:sb_${VERSI_CACHE_VISION}`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
       cacheFile = path.join(folderCache, `storyboard_${key}.json`);
       if (fs.existsSync(cacheFile)) {
         const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (Array.isArray(cached) && cached.length) {
+        // Cache tanpa keadaan/merek kemasan = tidak lengkap: jangan
+        // dipakai, analisis ulang sekali pada run ini.
+        if (visionCacheLengkap(cached)) {
           for (const row of cached) {
             if (typeof row?.unit === "number") verdicts.set(row.unit, row);
           }
@@ -964,8 +1192,15 @@ export async function analyzeVideoStoryboardWithGemini(params: {
             `- visual_tags: 4-8 kata kunci objek, aksi, bahan, atau suasana visual konkret bahasa Indonesia\n` +
             `- visible_text_ocr: daftar 0-8 teks merek, logo, nama varian, label kemasan, atau name tag yang benar-benar terbaca jelas di frame (kosongkan [] jika tidak ada teks terbaca)\n` +
             `- brand_visibility_score: angka 0.0-1.0 seberapa fokus, jelas, dan terbaca merek/label/kemasan utuh di frame (>=0.7 jika kemasan & merek tampak sangat jelas)\n` +
-            `- is_packaging_hero: true jika frame ini menonjolkan kemasan utuh, label, name tag, atau merek produk secara jelas & fokus\n` +
+            `- is_packaging_hero: true HANYA jika frame menonjolkan KEMASAN utuh (plastik transparan berisi produk terlipat berlabel merek, box/kotak bersegel, botol/sachet bersegel) atau label kemasan secara jelas & fokus; false jika produk sudah dipakai/dikenakan model walau merek/nametag terbaca jelas — skor merek tinggi saja bukan kemasan hero\n` +
             `- brand_focus_box_x, brand_focus_box_y, brand_focus_box_w, brand_focus_box_h: rasio 0.0-1.0 kotak posisi label/kemasan/merek jika terlihat jelas (isi 0 semua jika tidak terlihat)\n` +
+            PROMPT_KEADAAN_PRODUK +
+            `- unboxing_stage: TEPAT SATU dari sealed_package (kemasan utuh belum dibuka, termasuk kemasan plastik bening pakaian berteks merek besar + hangtag dipegang tangan baru mau dibuka) | opening_process (sedang membuka kemasan/segel) | product_reveal (produk baru dikeluarkan/terlihat utuh) | full_unboxing_sequence (rangkaian terbungkus -> dibuka -> merek terlihat dalam unit ini) | none\n` +
+            `- is_unboxing_reveal: true jika unit menampakkan kemasan utuh mau dibuka / proses membuka / reveal produk sebagai solusi; false jika tidak (termasuk produk sudah dipakai/detail bahan)\n` +
+            `- is_product_in_use: true HANYA jika produk sedang dipakai/dikenakan/diperagakan nyata; false eksplisit bila produk masih terbungkus/baru dibuka/dikeluarkan/detail (jangan dikosongkan)\n` +
+            `- visible_actions: 0-5 aksi nyata terlihat (mis. ["memegang_kemasan_utuh", "mau_membuka_kemasan", "membuka_plastik", "menunjukkan_hangtag", "memakai_produk"])\n` +
+            `- visible_parts: 0-6 bagian spesifik terlihat (mis. ["teks_merek_besar_pada_plastik", "hangtag", "kemasan_plastik_bening", "jahitan", "tekstur_kain", "label_merek"])\n` +
+            `- visible_objects: 1-5 benda/subjek fisik jelas tampak (mis. ["kemasan_plastik_bening", "hangtag", "tangan", "celana_terlipat"])\n` +
             `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di frame, false jika produk tidak terlihat\n` +
             `- has_meaningful_activity: boolean true jika ada pemakaian, demonstrasi, ekspresi, atau sorotan produk bermakna; false jika hanya ruangan/meja/background kosong, diam menunggu, atau orang baru berjalan ke kamera\n` +
             `- empty_moment_type: TEPAT SATU dari "none" | "empty_background" | "camera_setup_walk" | "idle_waiting" | "blur_black_blocked"\n` +
@@ -1053,6 +1288,18 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     brand_focus_box_y: { type: Type.NUMBER },
                     brand_focus_box_w: { type: Type.NUMBER },
                     brand_focus_box_h: { type: Type.NUMBER },
+                    keadaan_produk: { type: Type.STRING },
+                    keadaan_produk_keyakinan: { type: Type.NUMBER },
+                    merek_terbaca: { type: Type.STRING },
+                    warna_dominan_produk: { type: Type.STRING },
+                    varian_label: { type: Type.STRING },
+                    unboxing_stage: { type: Type.STRING },
+                    is_unboxing_reveal: { type: Type.BOOLEAN },
+                    is_product_in_use: { type: Type.BOOLEAN },
+                    visible_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    visible_parts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    visible_objects: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    label_bukti_visual: { type: Type.ARRAY, items: { type: Type.STRING } },
                     has_product_visible: { type: Type.BOOLEAN },
                     has_meaningful_activity: { type: Type.BOOLEAN },
                     empty_moment_type: { type: Type.STRING },
@@ -1068,6 +1315,19 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                     "shot_type",
                     "fit_roles",
                     "visual_tags",
+                    "visible_text_ocr",
+                    "brand_visibility_score",
+                    "is_packaging_hero",
+                    "keadaan_produk",
+                    "keadaan_produk_keyakinan",
+                    "merek_terbaca",
+                    "unboxing_stage",
+                    "is_unboxing_reveal",
+                    "is_product_in_use",
+                    "visible_actions",
+                    "visible_parts",
+                    "visible_objects",
+                    "label_bukti_visual",
                     "has_product_visible",
                     "has_meaningful_activity",
                     "empty_moment_type",
@@ -1147,7 +1407,36 @@ export async function analyzeVideoStoryboardWithGemini(params: {
                 }
               : null;
             const visualSummaryStr = String(row?.visual_summary || "").trim().slice(0, 120);
-            const isPkgHero = row?.is_packaging_hero === true || brand_visibility_score >= 0.72;
+            const visible_actions = Array.isArray(row?.visible_actions)
+              ? row.visible_actions.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const visible_parts = Array.isArray(row?.visible_parts)
+              ? row.visible_parts.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const visible_objects = Array.isArray(row?.visible_objects)
+              ? row.visible_objects.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 6)
+              : [];
+            const unboxingStageSb = normalizeUnboxingStage(row?.unboxing_stage);
+            const pkgHero = tentukanPackagingHero({
+              flagEksplisit:
+                typeof row?.is_packaging_hero === "boolean"
+                  ? row.is_packaging_hero
+                  : null,
+              brandVisibilityScore: brand_visibility_score,
+              contentCategory: content_category,
+              keadaanProduk: row?.keadaan_produk,
+              unboxingStage: unboxingStageSb,
+              isUnboxingReveal: row?.is_unboxing_reveal === true,
+              teksBukti: [
+                visualSummaryStr,
+                ...visual_tags,
+                ...fit_roles,
+                ...visible_objects,
+                ...visible_parts,
+                ...visible_actions,
+              ],
+            });
+            const isPkgHero = pkgHero === true;
             const hasProductVisible =
               typeof row?.has_product_visible === "boolean" ? row.has_product_visible : undefined;
             const hasMeaningfulActivity =
@@ -1182,8 +1471,24 @@ export async function analyzeVideoStoryboardWithGemini(params: {
               ...(usabilityVerdict.reason ? { unusable_reason: usabilityVerdict.reason } : {}),
               ...(visible_text_ocr.length ? { visible_text_ocr } : {}),
               ...(brand_visibility_score > 0 ? { brand_visibility_score } : {}),
-              ...(isPkgHero ? { is_packaging_hero: true } : {}),
+              // False eksplisit dipertahankan, bukan dibuang.
+              ...(pkgHero !== undefined ? { is_packaging_hero: pkgHero } : {}),
               ...(brand_focus_box ? { brand_focus_box } : {}),
+              ...parseKeadaanMerekVision(row),
+              // Gelombang 12: false eksplisit dipertahankan agar tidak
+              // kalah warisan unit dasar di pipeline.
+              unboxing_stage: unboxingStageSb,
+              ...(typeof row?.is_unboxing_reveal === "boolean"
+                ? { is_unboxing_reveal: row.is_unboxing_reveal }
+                : {}),
+              ...(typeof row?.is_product_in_use === "boolean"
+                ? { is_product_in_use: row.is_product_in_use }
+                : {}),
+              ...(visible_actions.length ? { visible_actions } : {}),
+              ...(visible_parts.length ? { visible_parts } : {}),
+              ...(visible_objects.length ? { visible_objects } : {}),
+              // Selalu ada (boleh kosong) agar cache v11 terbedakan.
+              label_bukti_visual: normalisasiLabelBuktiVisual(row?.label_bukti_visual),
             });
           }
         }
@@ -1192,7 +1497,9 @@ export async function analyzeVideoStoryboardWithGemini(params: {
       }
     }
 
-    if (cacheFile && verdicts.size > 0) {
+    // Hasil tetap tidak lengkap diterima run ini tetapi tidak di-cache
+    // (run berikutnya mencoba analisis lagi; tidak loop dalam run ini).
+    if (cacheFile && verdicts.size > 0 && visionCacheLengkap([...verdicts.values()])) {
       try {
         fs.writeFileSync(cacheFile, JSON.stringify([...verdicts.values()]), "utf8");
       } catch {
@@ -1243,14 +1550,16 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       // so renaming the file, copying to a new batch, or renaming the product NEVER invalidates analysis.
       const key = crypto
         .createHash("sha256")
-        .update(`${sourceVideoSha256}:peak_events_v7_5class`)
+        .update(`${sourceVideoSha256}:peak_events_${VERSI_CACHE_VISION}`)
         .digest("hex")
         .slice(0, 20);
       fs.mkdirSync(folderCache, { recursive: true });
       cacheFile = path.join(folderCache, `peak_events_${key}.json`);
       if (fs.existsSync(cacheFile)) {
         const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (Array.isArray(cached) && cached.length) {
+        // Cache tanpa keadaan/merek kemasan = tidak lengkap: jangan
+        // dipakai, analisis ulang sekali pada run ini.
+        if (visionCacheLengkap(cached)) {
           return {
             events: (cached as PeakVisualEvent[]).map((ev) => ({
               ...ev,
@@ -1375,6 +1684,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `Tugas: Identifikasi daftar peristiwa visual kronologis (2-6 event utama yang terpisah jelas) dalam video ini beserta momen puncak & atmosfer emosionalnya:\n` +
       `- apex_start, apex_end: rentang detik presisi saat aksi visual/pembuktian/ekspresi terbaik berlangsung (0..${durasi.toFixed(2)}, minimal 0.6s). WAJIB bebas dari momen transisi kosong, panning/geser kamera, atau berjalan mendekati/menjauhi tripod di awal/akhir rekaman.\n` +
       `- apex_peak_t: satu detik paling puncak (instan klimaks tepat saat dampak aksi/ekspresi/demonstrasi produk terjadi ke kamera, antara apex_start dan apex_end).\n` +
+      `- EVENT KEMASAN UTUH WAJIB TERPISAH: bila video memuat kemasan utuh bermerek yang baru mau dibuka (pakaian dalam plastik bening berteks merek BESAR + hangtag dipegang tangan, box utuh bermerek, botol/sachet bersegel), buat event tersendiri untuk momen terbungkus itu — apex_start saat kemasan utuh pertama jelas terlihat/dipegang, apex_end sebelum/saat mulai dibuka, apex_peak_t saat teks merek besar + hangtag paling jelas terbaca (BUKAN momen membuka/detail sesudahnya), keadaan_produk terbungkus, unboxing_stage sealed_package, is_packaging_hero true, is_product_in_use false, content_category kemasan, scene_class PRODUK_SOLUSI. Event panjang yang mulai terbungkus lalu membuka/mengeluarkan/detail WAJIB dipecah minimal 2 event (terbungkus awal + membuka/detail berikutnya) dengan keadaan/stage masing-masing; jangan menelan momen terbungkus ke dalam apex membuka/detail.\n` +
+      `- kemasan_utuh_mulai, kemasan_utuh_akhir: detik kemasan utuh bermerek pertama jelas terlihat/dipegang dan detik terakhir masih utuh sebelum dibuka, untuk event apa pun yang memuat fase terbungkus (termasuk full_unboxing_sequence/opening_process); isi -1 dan -1 bila tidak ada kemasan utuh.\n` +
       `- is_action_peak: true HANYA untuk 1-2 momen klimaks demonstrasi produk/pemakaian/reaksi paling kuat (JANGAN memilih gerakan berjalan menyalakan/mematikan kamera atau masuk/keluar frame).\n` +
       `- event_label: deskripsi ringkas konkret 3-6 kata bahasa Indonesia.\n` +
       `- content_category: TEPAT SATU dari detail_produk | demo_pemakaian | masalah | hasil | kemasan | broll.\n` +
@@ -1389,12 +1700,13 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `- subject_box_x, subject_box_y, subject_box_w, subject_box_h: rasio 0.0-1.0 kotak subjek utama.\n` +
       `- visible_text_ocr: daftar 0-8 tulisan merek, varian, label kemasan, atau name tag yang benar-benar terbaca jelas di layar.\n` +
       `- brand_visibility_score: angka 0.0-1.0 seberapa jelas & fokus merek/label/kemasan utuh tampak di frame (>=0.7 jika terbaca jelas).\n` +
-      `- is_packaging_hero: true jika momen ini menampakkan kemasan produk utuh, label, name tag, atau merek yang terbaca jelas.\n` +
+      `- is_packaging_hero: true HANYA jika momen menampakkan KEMASAN produk utuh (plastik transparan berisi produk terlipat berlabel merek, box/kotak bersegel, botol/sachet bersegel) atau label kemasan terbaca jelas; false jika produk sudah dipakai/dikenakan model walau merek/nametag terbaca jelas — skor merek tinggi saja bukan kemasan hero.\n` +
       `- brand_focus_box_x, brand_focus_box_y, brand_focus_box_w, brand_focus_box_h: rasio 0.0-1.0 posisi label/kemasan/name tag di frame (isi 0 jika tidak ada).\n` +
+      PROMPT_KEADAAN_PRODUK +
       `- fit_roles: 1-3 kecocokan peran (opening, detail_bahan, demo_pemakaian, before_problem, after_result, produk_hero, emotional_broll, closing).\n` +
       `- polarity: TEPAT SATU dari problem | process | payoff | neutral (problem=kondisi kusam/keluhan/before, process=sedang dioles/dipakai/uji/tekstur, payoff=hasil cerah/senyum puas/kemasan hero).\n` +
-      `- visible_actions: 0-5 kata kerja aksi nyata yang terlihat (mis. ["mengoles", "menekan", "membuka", "tersenyum"]).\n` +
-      `- visible_objects: 1-5 benda/subjek fisik yang jelas tampak (mis. ["botol_serum", "tangan", "pipi", "kemasan"]).\n` +
+      `- visible_actions: 0-5 kata kerja aksi nyata yang terlihat (mis. ["memegang_kemasan_utuh", "mau_membuka_kemasan", "membuka_plastik", "mengoles", "menekan", "tersenyum"]).\n` +
+      `- visible_objects: 1-5 benda/subjek fisik yang jelas tampak; kemasan plastik bening/hangtag/tangan yang terlihat WAJIB disebut (mis. ["kemasan_plastik_bening", "hangtag", "tangan", "celana_terlipat"]).\n` +
       `- anti_match_tags: 0-4 tag konteks yang SALAH jika dipasangkan dengan klip ini (mis. ["masalah_jerawat", "kulit_kusam"] untuk klip senyum glowing; atau ["hasil_akhir", "senyum_puas"] untuk klip masalah).\n` +
       `- affiliate_pillar: TEPAT SATU dari hook | solusi_produk | penjelasan_produk | penutup:\n` +
       `  * hook: visual kuat, dinamis/unik/mengejutkan/kontras yang menghentikan scroll.\n` +
@@ -1412,10 +1724,10 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       `- scroll_stop_reason: alasan singkat mengapa momen ini cocok sebagai scroll-stopper (atau string kosong).\n` +
       `- is_unboxing_reveal: true jika menampakkan adegan membuka kemasan/reveal produk sebagai solusi.\n` +
       `- is_packing_hero: true jika menampakkan hero shot produk rapi/siap dibeli atau pengemasan menarik untuk penutup.\n` +
-      `- is_product_in_use: true jika produk sedang dipakai/dikenakan/diperagakan secara nyata.\n` +
+      `- is_product_in_use: true HANYA jika produk sedang dipakai/dikenakan/diperagakan secara nyata; false eksplisit bila masih terbungkus/baru dibuka/dikeluarkan/detail (jangan dikosongkan).\n` +
       `- has_color_variants: true jika menampilkan pilihan warna, variasi, atau beberapa varian produk sekaligus.\n` +
       `- macro_detail_quality: angka 0.0-1.0 kejelasan tekstur/jahitan/detail fisik produk.\n` +
-      `- visible_parts: daftar 0-6 bagian spesifik produk yang terlihat jelas (mis. ["jahitan", "kerah", "kancing", "tekstur_kain", "pipet", "label_merek", "pilihan_warna"]).\n` +
+      `- visible_parts: daftar 0-6 bagian spesifik produk yang terlihat jelas; teks merek besar pada plastik dan hangtag WAJIB disebut bila terlihat (mis. ["teks_merek_besar_pada_plastik", "hangtag", "jahitan", "tekstur_kain", "label_merek"]).\n` +
       `- visual_tags: 4-10 kata kunci objek, aksi, emosi, suasana, dan sinonim bahasa Indonesia.\n` +
       `- has_product_visible: boolean true jika produk/kemasan/bahan tampak nyata di segmen ini, false jika produk tidak terlihat.\n` +
       `- has_meaningful_activity: boolean true jika ada demonstrasi, pemakaian, ekspresi, peragaan, atau sorotan produk bermakna; false jika hanya ruangan/latar/meja kosong, momen transisi kosong, diam menunggu tanpa aksi, atau berjalan ke kamera.\n` +
@@ -1451,6 +1763,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 apex_start: { type: Type.NUMBER },
                 apex_end: { type: Type.NUMBER },
                 apex_peak_t: { type: Type.NUMBER },
+                kemasan_utuh_mulai: { type: Type.NUMBER },
+                kemasan_utuh_akhir: { type: Type.NUMBER },
                 is_action_peak: { type: Type.BOOLEAN },
                 event_label: { type: Type.STRING },
                 content_category: { type: Type.STRING },
@@ -1473,6 +1787,11 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 brand_focus_box_y: { type: Type.NUMBER },
                 brand_focus_box_w: { type: Type.NUMBER },
                 brand_focus_box_h: { type: Type.NUMBER },
+                keadaan_produk: { type: Type.STRING },
+                keadaan_produk_keyakinan: { type: Type.NUMBER },
+                merek_terbaca: { type: Type.STRING },
+                warna_dominan_produk: { type: Type.STRING },
+                varian_label: { type: Type.STRING },
                 fit_roles: { type: Type.ARRAY, items: { type: Type.STRING } },
                 polarity: { type: Type.STRING },
                 visible_actions: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -1491,6 +1810,7 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 unboxing_stage: { type: Type.STRING },
                 macro_detail_quality: { type: Type.NUMBER },
                 visual_tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                label_bukti_visual: { type: Type.ARRAY, items: { type: Type.STRING } },
                 has_product_visible: { type: Type.BOOLEAN },
                 has_meaningful_activity: { type: Type.BOOLEAN },
                 empty_moment_type: { type: Type.STRING },
@@ -1506,6 +1826,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
               required: [
                 "apex_start",
                 "apex_end",
+                "kemasan_utuh_mulai",
+                "kemasan_utuh_akhir",
                 "is_action_peak",
                 "event_label",
                 "content_category",
@@ -1514,6 +1836,15 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
                 "emotion_mood",
                 "fit_roles",
                 "visual_tags",
+                "visible_text_ocr",
+                "brand_visibility_score",
+                "is_packaging_hero",
+                "keadaan_produk",
+                "keadaan_produk_keyakinan",
+                "merek_terbaca",
+                "unboxing_stage",
+                "is_unboxing_reveal",
+                "label_bukti_visual",
                 "has_product_visible",
                 "has_meaningful_activity",
                 "empty_moment_type",
@@ -1559,6 +1890,18 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       if (!Number.isFinite(peakT)) peakT = (a + b) * 0.5;
       peakT = Math.max(a, Math.min(b, peakT));
 
+      const kemasanMulaiRaw = Number(row?.kemasan_utuh_mulai);
+      const kemasanAkhirRaw = Number(row?.kemasan_utuh_akhir);
+      const kemasan_utuh_mulai =
+        Number.isFinite(kemasanMulaiRaw) && kemasanMulaiRaw >= 0
+          ? Number(Math.max(0, Math.min(durasi, kemasanMulaiRaw)).toFixed(3))
+          : null;
+      const kemasan_utuh_akhir =
+        kemasan_utuh_mulai != null &&
+        Number.isFinite(kemasanAkhirRaw) &&
+        kemasanAkhirRaw > kemasan_utuh_mulai
+          ? Number(Math.max(kemasan_utuh_mulai, Math.min(durasi, kemasanAkhirRaw)).toFixed(3))
+          : null;
       const preRoll = Math.max(0, Number((a - 0.32).toFixed(3)));
       const humanPresence = normalizeHumanPresence(row?.human_presence);
       const catRaw = String(row?.content_category || "broll").trim().toLowerCase();
@@ -1674,7 +2017,6 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         : [];
 
       const eventLabelStr = String(row?.event_label || "").trim().slice(0, 96) || "momen visual";
-      const isPkgHero = row?.is_packaging_hero === true || brand_visibility_score >= 0.72;
       const hasProductVisible =
         typeof row?.has_product_visible === "boolean" ? row.has_product_visible : undefined;
       const hasMeaningfulActivity =
@@ -1682,6 +2024,24 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       const emptyMomentType = normalizeEmptyMomentType(row?.empty_moment_type);
       const activityPhase = normalizeActivityTemporalPhase(row?.activity_phase);
       const unboxingStage = normalizeUnboxingStage(row?.unboxing_stage);
+      const pkgHero = tentukanPackagingHero({
+        flagEksplisit:
+          typeof row?.is_packaging_hero === "boolean"
+            ? row.is_packaging_hero
+            : null,
+        brandVisibilityScore: brand_visibility_score,
+        contentCategory: content_category,
+        keadaanProduk: row?.keadaan_produk,
+        unboxingStage,
+        isUnboxingReveal: row?.is_unboxing_reveal === true,
+        teksBukti: [
+          eventLabelStr,
+          ...visible_objects,
+          ...visible_parts,
+          ...(Array.isArray(row?.visual_tags) ? row.visual_tags : []),
+        ],
+      });
+      const isPkgHero = pkgHero === true;
       const usabilityVerdict = evaluateVisualMomentUsability({
         usable: row?.usable !== false,
         empty_moment_type: emptyMomentType,
@@ -1717,8 +2077,10 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         ...(subject_box ? { subject_box } : {}),
         ...(visible_text_ocr.length ? { visible_text_ocr } : {}),
         ...(brand_visibility_score > 0 ? { brand_visibility_score } : {}),
-        ...(isPkgHero ? { is_packaging_hero: true } : {}),
+        // False eksplisit dipertahankan, bukan dibuang.
+        ...(pkgHero !== undefined ? { is_packaging_hero: pkgHero } : {}),
         ...(brand_focus_box ? { brand_focus_box } : {}),
+        ...parseKeadaanMerekVision(row),
         polarity,
         ...(visible_actions.length ? { visible_actions } : {}),
         ...(visible_objects.length ? { visible_objects } : {}),
@@ -1728,12 +2090,25 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         ...(scroll_stop_score !== undefined ? { scroll_stop_score } : {}),
         ...(row?.scroll_stop_reason ? { scroll_stop_reason: String(row.scroll_stop_reason).trim().slice(0, 96) } : {}),
         ...(visible_parts.length ? { visible_parts } : {}),
-        ...(row?.is_unboxing_reveal === true ? { is_unboxing_reveal: true } : {}),
-        ...(row?.is_packing_hero === true ? { is_packing_hero: true } : {}),
-        ...(row?.is_product_in_use === true ? { is_product_in_use: true } : {}),
-        ...(row?.has_color_variants === true ? { has_color_variants: true } : {}),
+        // Gelombang 12: false eksplisit dipertahankan (terutama
+        // is_product_in_use=false pada kemasan utuh) agar tidak kalah
+        // warisan OR unit dasar di pipeline.
+        ...(typeof row?.is_unboxing_reveal === "boolean"
+          ? { is_unboxing_reveal: row.is_unboxing_reveal }
+          : {}),
+        ...(typeof row?.is_packing_hero === "boolean"
+          ? { is_packing_hero: row.is_packing_hero }
+          : {}),
+        ...(typeof row?.is_product_in_use === "boolean"
+          ? { is_product_in_use: row.is_product_in_use }
+          : {}),
+        ...(typeof row?.has_color_variants === "boolean"
+          ? { has_color_variants: row.has_color_variants }
+          : {}),
         ...(activityPhase !== "unknown" ? { activity_phase: activityPhase } : {}),
-        ...(unboxingStage !== "none" ? { unboxing_stage: unboxingStage } : {}),
+        unboxing_stage: unboxingStage,
+        kemasan_utuh_mulai,
+        kemasan_utuh_akhir,
         ...(macro_detail_quality !== undefined ? { macro_detail_quality } : {}),
         ...(hasProductVisible !== undefined ? { has_product_visible: hasProductVisible } : {}),
         ...(hasMeaningfulActivity !== undefined ? { has_meaningful_activity: hasMeaningfulActivity } : {}),
@@ -1744,6 +2119,8 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
         visual_tags: Array.isArray(row?.visual_tags)
           ? row.visual_tags.map((t: unknown) => String(t).trim().toLowerCase()).filter(Boolean).slice(0, 10)
           : [],
+        // Selalu ada (boleh kosong) agar cache v11 terbedakan.
+        label_bukti_visual: normalisasiLabelBuktiVisual(row?.label_bukti_visual),
         usable: usabilityVerdict.usable && normalizeCanonicalSceneClass(row?.scene_class) !== "BUANG",
         quality_score: Math.max(1, Math.min(100, Math.round(Number(row?.quality_score ?? 75)))),
         ...(usabilityVerdict.reason ? { unusable_reason: usabilityVerdict.reason.slice(0, 96) } : {}),
@@ -1782,7 +2159,9 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
       });
     }
 
-    if (cacheFile && events.length > 0) {
+    // Hasil tetap tidak lengkap diterima run ini tetapi tidak di-cache
+    // (run berikutnya mencoba analisis lagi; tidak loop dalam run ini).
+    if (cacheFile && events.length > 0 && visionCacheLengkap(events)) {
       try {
         fs.writeFileSync(cacheFile, JSON.stringify(events), "utf8");
       } catch {
@@ -1801,284 +2180,6 @@ export async function analyzeSourceVideoPeakEventsWithGemini(params: {
   }
 }
 
-export function cosineSimilarity(a?: number[] | null, b?: number[] | null): number {
-  if (!a || !b || !a.length || a.length !== b.length) return 0;
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    const va = a[i];
-    const vb = b[i];
-    dot += va * vb;
-    na += va * va;
-    nb += vb * vb;
-  }
-  if (na <= 1e-12 || nb <= 1e-12) return 0;
-  return dot / (Math.sqrt(na) * Math.sqrt(nb));
-}
-
-export async function computeTextEmbeddingsWithGemini(
-  texts: string[],
-  folderCache?: string
-): Promise<number[][] | null> {
-  if (!isGeminiConfigured() || !texts.length) return null;
-
-  const cleaned = texts.map((t) => String(t || "").trim().slice(0, 600));
-  const results: Array<number[] | null> = new Array(cleaned.length).fill(null);
-  const missingIndices: number[] = [];
-  const cachePaths: Array<string | null> = new Array(cleaned.length).fill(null);
-
-  if (folderCache) {
-    try {
-      fs.mkdirSync(folderCache, { recursive: true });
-    } catch {
-      // ignore cache dir failure
-    }
-  }
-
-  for (let i = 0; i < cleaned.length; i++) {
-    const txt = cleaned[i];
-    if (!txt) {
-      results[i] = [];
-      continue;
-    }
-    if (folderCache) {
-      const hash = crypto
-        .createHash("sha256")
-        .update(`embed_v1:${txt}`)
-        .digest("hex")
-        .slice(0, 20);
-      const cp = path.join(folderCache, `emb_${hash}.json`);
-      cachePaths[i] = cp;
-      try {
-        if (fs.existsSync(cp)) {
-          const parsed = JSON.parse(fs.readFileSync(cp, "utf8"));
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            results[i] = parsed;
-            continue;
-          }
-        }
-      } catch {
-        // ignore invalid cache
-      }
-    }
-    missingIndices.push(i);
-  }
-
-  if (missingIndices.length > 0) {
-    try {
-      const ai = getGeminiClient();
-      const BATCH_SIZE = 32;
-      for (let off = 0; off < missingIndices.length; off += BATCH_SIZE) {
-        const batchIdx = missingIndices.slice(off, off + BATCH_SIZE);
-        const batchTexts = batchIdx.map((idx) => cleaned[idx]);
-        const res = await withPromiseTimeout(
-          ai.models.embedContent({
-            model: CLIPCUT_EMBEDDING_MODEL,
-            contents: batchTexts,
-          }),
-          15_000,
-          "embedding semantik teks/visual"
-        );
-        const embs = res.embeddings || [];
-        for (let j = 0; j < batchIdx.length; j++) {
-          const idx = batchIdx[j];
-          const vec = Array.isArray(embs[j]?.values) ? (embs[j].values as number[]) : [];
-          results[idx] = vec;
-          const cp = cachePaths[idx];
-          if (cp && vec.length > 0) {
-            try {
-              fs.writeFileSync(cp, JSON.stringify(vec), "utf8");
-            } catch {
-              // ignore cache write failure
-            }
-          }
-        }
-      }
-    } catch {
-      // Fall back gracefully to whatever vectors we already cached or null if none
-    }
-  }
-
-  const anyValid = results.some((v) => Array.isArray(v) && v.length > 0);
-  if (!anyValid) return null;
-  return results.map((v) => v || []);
-}
-
-export interface HolisticSlotInput {
-  slotIdx: number;
-  peran: string;
-  teks: string;
-  arahan: string;
-  anchorType?: string;
-  requiredShotType?: string;
-  requiredUnboxingStage?: string;
-  targetEmotion?: string;
-  targetEnergy?: string;
-  overlayText?: string;
-  requiredProof?: string;
-}
-
-export interface HolisticCandidateInput {
-  unit: number;
-  video: number;
-  summary: string;
-  shot: string;
-  category: string;
-  score: number;
-}
-
-export async function rerankStoryboardWithGemini(params: {
-  slots: HolisticSlotInput[];
-  candidatesPerSlot: HolisticCandidateInput[][];
-  productName?: string | null;
-  folderCache?: string;
-  contactStripBase64?: string | null;
-  tileMappingText?: string | null;
-}): Promise<Map<string, number>> {
-  const bonuses = new Map<string, number>();
-  const { slots, candidatesPerSlot, productName, folderCache, contactStripBase64, tileMappingText } = params;
-  if (!isGeminiConfigured() || !slots.length || candidatesPerSlot.length !== slots.length) {
-    return bonuses;
-  }
-
-  const compactPayload = slots.map((s, idx) => ({
-    slot_idx: s.slotIdx,
-    anchor: s.anchorType || "PENDUKUNG",
-    peran: s.peran,
-    narasi: s.teks.slice(0, 140),
-    arahan: s.arahan.slice(0, 140),
-    ...(s.requiredShotType ? { target_shot: s.requiredShotType } : {}),
-    ...(s.requiredUnboxingStage ? { unboxing_stage: s.requiredUnboxingStage } : {}),
-    ...(s.targetEmotion ? { target_emotion: s.targetEmotion } : {}),
-    ...(s.targetEnergy ? { target_energy: s.targetEnergy } : {}),
-    ...(s.overlayText ? { overlay_text: s.overlayText.slice(0, 60) } : {}),
-    ...(s.requiredProof ? { required_proof: s.requiredProof.slice(0, 100) } : {}),
-    kandidat: (candidatesPerSlot[idx] || []).slice(0, 4).map((c) => ({
-      unit: c.unit,
-      video: c.video,
-      shot: c.shot,
-      kategori: c.category,
-      visual: c.summary.slice(0, 110),
-      skor_awal: Number(c.score.toFixed(3)),
-    })),
-  }));
-
-  let cacheFile: string | null = null;
-  if (folderCache) {
-    try {
-      fs.mkdirSync(folderCache, { recursive: true });
-      const stripSig = contactStripBase64 ? crypto.createHash("sha1").update(contactStripBase64.slice(0, 2048)).digest("hex").slice(0, 10) : "noimg";
-      const key = crypto
-        .createHash("sha256")
-        .update(`director_rerank_v4_stage4sync:${productName || ""}:${stripSig}:${JSON.stringify(compactPayload)}`)
-        .digest("hex")
-        .slice(0, 20);
-      cacheFile = path.join(folderCache, `rerank_${key}.json`);
-      if (fs.existsSync(cacheFile)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (Array.isArray(cached)) {
-          for (const row of cached) {
-            const sIdx = Number(row?.slot_idx);
-            const uId = Number(row?.unit);
-            const delta = Number(row?.delta);
-            if (Number.isFinite(sIdx) && Number.isFinite(uId) && Number.isFinite(delta)) {
-              bonuses.set(`${sIdx}:${uId}`, Math.max(-0.65, Math.min(0.75, delta)));
-            }
-          }
-          return bonuses;
-        }
-      }
-    } catch {
-      cacheFile = null;
-    }
-  }
-
-  if (isGeminiRateLimitCoolingDown()) {
-    return bonuses;
-  }
-
-  try {
-    const ai = getGeminiClient();
-    const stripNote = contactStripBase64
-      ? `\nGambar contact strip terlampir menampilkan 3 frame per kandidat urutan #1 (strip horizontal: AWAL - TENGAH - AKHIR tiap kotak): ${tileMappingText || "sesuai slot_idx 0..N"}.\n` +
-        `PERIKSA KETIGA FRAME (AWAL, TENGAH, AKHIR) DI CONTACT STRIP: Jika SALAH SATU frame kandidat teratas terlihat kosong (tembok/meja/lantai), blur/gelap, transisi kosong tanpa produk/model, atau objek/aksi di gambar TIDAK MEMBUKTIKAN klaim narasi slot tersebut, BERI penalti delta negatif (-0.30..-0.42) pada kandidat teratas dan beri delta positif (+0.28..+0.42) pada kandidat lain yang deskripsinya lebih membuktikan narasi & menampilkan produk jelas sepanjang klip!\n`
-      : "";
-    const prompt =
-      `Kamu adalah Kepala Sutradara & Video Director editing iklan profesional untuk produk "${productName || "produk"}".\n` +
-      `Berikut urutan slot cerita video (dari Hook sampai CTA) beserta top kandidat klip visual per slot:\n` +
-      `${JSON.stringify(compactPayload)}\n${stripNote}\n` +
-      `Evaluasi kesesuaian visual-dengan-narasi sebagai PENGAMBIL KEPUTUSAN UTAMA:\n` +
-      `- WAJIB patuhi urutan kronologis 4 Bagian Panduan Visual:\n` +
-      `  (1) HOOK: visual paling menarik/dinamis untuk menghentikan scroll (scroll-stopper).\n` +
-      `  (2) SOLUSI_PRODUK (Informasi produk sebagai solusi): momen pertama produk mau dibuka/unboxing — masih terbungkus kemasan, ada label atau identitas merek yang jelas.\n` +
-      `  (3) DETAIL_PRODUK (Detail fitur & manfaat): shot jarak dekat/close-up bagian detail, tekstur, bahan, jahitan, fungsi, dan manfaat nyata.\n` +
-      `  (4) CTA (Call to Action): produk atau model dalam keadaan terbaik — sedang dipakai dengan nyaman, siap dikemas, atau menampilkan banyak pilihan warna/ukuran/varian.\n` +
-      `- Patuhi panduan Tahap 4 bila tersedia pada slot (target_shot, unboxing_stage, target_emotion, target_energy, required_proof, overlay_text) sehingga klip terpilih selaras secara visual, jenis bidikan, energi gerak, dan nuansa emosi dengan narasi VO.\n` +
-      `- Berikan delta (-0.42 sampai +0.42): beri +0.28..+0.42 pada kandidat yang paling tepat membuktikan narasi & tahap Panduan Visual tersebut, dan -0.30..-0.42 pada kandidat yang meleset, tidak menampilkan produk, pasif, transisi kosong, atau melompat mundur secara kronologis.\n` +
-      `- Prioritaskan urutan cerita kronologis yang mengalir alami dan nol adegan kosong/tanpa produk (kepatuhan video affiliate).`;
-
-    const contents = contactStripBase64
-      ? {
-          parts: [
-            { inlineData: { mimeType: "image/jpeg", data: contactStripBase64 } },
-            { text: prompt },
-          ],
-        }
-      : prompt;
-
-    const response = await withPromiseTimeout(
-      ai.models.generateContent({
-        model: CLIPCUT_DIRECTOR_MODEL,
-        contents,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                slot_idx: { type: Type.INTEGER },
-                unit: { type: Type.INTEGER },
-                delta: { type: Type.NUMBER },
-              },
-              required: ["slot_idx", "unit", "delta"],
-            },
-          },
-        },
-      }),
-      22_000,
-      "rerank storyboard AI"
-    );
-
-    const parsed = JSON.parse((response.text ?? "[]").trim());
-    if (Array.isArray(parsed)) {
-      const normalizedRows: Array<{ slot_idx: number; unit: number; delta: number }> = [];
-      for (const row of parsed) {
-        const sIdx = Number(row?.slot_idx);
-        const uId = Number(row?.unit);
-        const rawDelta = Number(row?.delta);
-        if (!Number.isFinite(sIdx) || !Number.isFinite(uId) || !Number.isFinite(rawDelta)) continue;
-        const delta = Number(Math.max(-0.42, Math.min(0.42, rawDelta)).toFixed(4));
-        bonuses.set(`${sIdx}:${uId}`, delta);
-        normalizedRows.push({ slot_idx: sIdx, unit: uId, delta });
-      }
-      if (cacheFile && normalizedRows.length > 0) {
-        try {
-          fs.writeFileSync(cacheFile, JSON.stringify(normalizedRows), "utf8");
-        } catch {
-          // ignore cache write failure
-        }
-      }
-    }
-  } catch (err) {
-    noteGeminiPossibleRateLimitError(err);
-    // Graceful offline / API-failure fallback
-  }
-
-  return bonuses;
-}
 
 export async function generateStoryBeatSheetWithGemini(params: {
   slots: Array<{
@@ -2276,205 +2377,72 @@ export async function generateStoryBeatSheetWithGemini(params: {
   }
 }
 
-export async function critiqueStoryboardWithGemini(params: {
-  timelineSummary: Array<{
-    slot_idx: number;
-    peran: string;
-    narasi: string;
-    emosi: string;
-    visual_terpilih: string;
-    mood_visual: string;
-    shot: string;
-    alternatif: Array<{
-      video_id: number;
-      sumber_mulai: number;
-      visual: string;
-      mood: string;
-      shot: string;
-    }>;
-  }>;
-  productName?: string | null;
-  genre?: NarrativeGenre;
-  folderCache?: string;
-  contactStripBase64?: string | null;
-  tileMappingText?: string | null;
-}): Promise<DirectorCritiqueResult | null> {
-  const {
-    timelineSummary,
-    productName,
-    genre = "affiliate_persuasion",
-    folderCache,
-    contactStripBase64,
-    tileMappingText,
-  } = params;
-  if (!isGeminiConfigured() || timelineSummary.length < 2) return null;
 
-  let cacheFile: string | null = null;
-  if (folderCache) {
-    try {
-      fs.mkdirSync(folderCache, { recursive: true });
-      const stripSig = contactStripBase64 ? crypto.createHash("sha1").update(contactStripBase64.slice(0, 2048)).digest("hex").slice(0, 10) : "noimg";
-      const key = crypto
-        .createHash("sha256")
-        .update(`critic_v2_vision:${genre}:${productName || ""}:${stripSig}:${JSON.stringify(timelineSummary)}`)
-        .digest("hex")
-        .slice(0, 20);
-      cacheFile = path.join(folderCache, `critic_${key}.json`);
-      if (fs.existsSync(cacheFile)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (cached && typeof cached.narrative_coherence_score === "number") return cached;
-      }
-    } catch {
-      cacheFile = null;
-    }
-  }
 
-  if (isGeminiRateLimitCoolingDown()) {
-    return null;
-  }
 
+
+/**
+ * Pemanggil vision untuk verifier per slot (Gelombang 3).
+ *
+ * Satu panggilan untuk satu slot: frame awal/tengah/akhir (atau strip
+ * gabungannya) + prompt dari shared/slotVerifier.ts. Mengembalikan teks
+ * mentah jawaban model untuk diparse `parseSlotVerifierResponse`, atau null
+ * bila Gemini tidak terkonfigurasi / sedang cooldown rate-limit / gagal —
+ * pemanggil memperlakukan null sebagai "tidak dinilai", bukan error render.
+ * Keputusan aktif/tidak (flag KATAKLIP_SLOT_VERIFIER) dan cache ada di
+ * server/clipcut/services/slot_verifier.ts; fungsi ini tidak dipanggil
+ * sama sekali bila flag mati atau cache hit.
+ */
+export async function verifySlotFramesWithGemini(params: {
+  prompt: string;
+  frames: Array<{ mimeType: string; dataBase64: string }>;
+}): Promise<string | null> {
+  if (!isGeminiConfigured() || isGeminiRateLimitCoolingDown()) return null;
+  const frames = (params.frames || []).filter((f) => f && f.dataBase64);
+  if (frames.length === 0 || !params.prompt.trim()) return null;
   try {
     const ai = getGeminiClient();
-    const stripNote = contactStripBase64
-      ? `\nGambar contact strip terlampir memperlihatkan 3 frame aktual tiap slot yang saat ini terpilih (AWAL - TENGAH - AKHIR dalam satu strip horizontal per kotak: ${tileMappingText || "kiri-ke-kanan, atas-ke-bawah sesuai slot_idx"}).\n` +
-        `WAJIB INSPEKSI KETIGA FRAME (AWAL, TENGAH, AKHIR): Periksa apakah di awal, tengah, atau akhir slot muncul ruangan/meja/lantai kosong, transisi tanpa produk, blur/gelap, atau objek yang melenceng dari klaim "narasi" yang diucapkan. Jika melenceng atau melanggar kepatuhan affiliate (produk tidak tampak) sedangkan ada "alternatif" yang lebih akurat, WAJIB ganti slot tersebut!\n`
-      : "";
-    const prompt =
-      `Kamu adalah Kepala Sutradara / Senior Film Editor yang melakukan QA Visual-Audio terakhir sebelum video dirender (genre: ${genre}, produk/topik: "${productName || "-"}").\n` +
-      `Berikut susunan timeline saat ini beserta kandidat alternatif yang tersedia per slot:\n` +
-      `${JSON.stringify(timelineSummary)}\n${stripNote}\n` +
-      `Audit keselarasan frame visual dengan makna narasi, urutan kronologis 4 Bagian Panduan Visual (1. Hook scroll-stopper -> 2. Produk sebagai solusi/unboxing/label merek -> 3. Detail produk/close-up fitur & manfaat -> 4. CTA terbaik/dipakai/pilihan warna & ukuran), dan variasi visual antar-slot:\n` +
-      `1. Beri skor 0-100 untuk narrative_coherence_score, emotional_arc_score, dan audio_visual_sync_score.\n` +
-      `2. Untuk SETIAP slot (0..${timelineSummary.length - 1}), kembalikan entri pada "adjustments" berisi:\n` +
-      `   - "slot_idx": nomor slot\n` +
-      `   - "verdict": TEPAT SATU dari "COCOK" (visual benar-benar cocok narasi & kelas), "RAGU" (kurang spesifik/agak lemah), atau "SALAH" (melenceng/kosong/salah kelas)\n` +
-      `   - "match_score": angka 0-100 keselarasan visual aktual dengan kalimat narasi\n` +
-      `   - "reason": 1 kalimat singkat konkret bahasa Indonesia\n` +
-      `   - "issue": ringkasan masalah jika RAGU/SALAH (kosongkan "" jika COCOK)\n` +
-      `   - "severity": "major" jika SALAH, "minor" jika RAGU/COCOK\n` +
-      `   - Jika RAGU/SALAH dan ada kandidat lebih tepat, isi "suggested_alt_video_id" & "suggested_alt_start" PERSIS dari daftar "alternatif" slot tersebut, atau sarankan "suggested_transition" (hard_cut|j_cut|l_cut|beat_drop).`;
-
-    const contents = contactStripBase64
-      ? {
-          parts: [
-            { inlineData: { mimeType: "image/jpeg", data: contactStripBase64 } },
-            { text: prompt },
-          ],
-        }
-      : prompt;
-
     const response = await withPromiseTimeout(
       ai.models.generateContent({
         model: CLIPCUT_DIRECTOR_MODEL,
-        contents,
+        contents: {
+          parts: [
+            ...frames.map((f) => ({
+              inlineData: { mimeType: f.mimeType || "image/jpeg", data: f.dataBase64 },
+            })),
+            { text: params.prompt },
+          ],
+        },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              narrative_coherence_score: { type: Type.INTEGER },
-              emotional_arc_score: { type: Type.INTEGER },
-              audio_visual_sync_score: { type: Type.INTEGER },
-              summary: { type: Type.STRING },
-              adjustments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    slot_idx: { type: Type.INTEGER },
-                    verdict: { type: Type.STRING },
-                    match_score: { type: Type.INTEGER },
-                    reason: { type: Type.STRING },
-                    issue: { type: Type.STRING },
-                    severity: { type: Type.STRING },
-                    suggested_alt_video_id: { type: Type.INTEGER },
-                    suggested_alt_start: { type: Type.NUMBER },
-                    suggested_transition: { type: Type.STRING },
-                  },
-                  required: ["slot_idx", "verdict", "match_score", "reason", "issue", "severity"],
+              status: { type: Type.STRING },
+              skor: { type: Type.INTEGER },
+              alasan: { type: Type.STRING },
+              masalah: { type: Type.STRING },
+              catatan_frame: {
+                type: Type.OBJECT,
+                properties: {
+                  awal: { type: Type.STRING },
+                  tengah: { type: Type.STRING },
+                  akhir: { type: Type.STRING },
                 },
               },
             },
-            required: [
-              "narrative_coherence_score",
-              "emotional_arc_score",
-              "audio_visual_sync_score",
-              "summary",
-              "adjustments",
-            ],
+            required: ["status", "skor", "alasan", "masalah"],
           },
         },
       }),
-      28_000,
-      "kritik sutradara storytelling AI"
+      25_000,
+      "verifier vision per slot"
     );
-
-    const parsed = JSON.parse((response.text ?? "{}").trim());
-    const validTrans = new Set(["hard_cut", "j_cut", "l_cut", "beat_drop"]);
-    const validVerdicts = new Set(["COCOK", "RAGU", "SALAH"]);
-    const result: DirectorCritiqueResult = {
-      narrative_coherence_score: Math.max(0, Math.min(100, Math.round(Number(parsed?.narrative_coherence_score ?? 80)))),
-      emotional_arc_score: Math.max(0, Math.min(100, Math.round(Number(parsed?.emotional_arc_score ?? 80)))),
-      audio_visual_sync_score: Math.max(0, Math.min(100, Math.round(Number(parsed?.audio_visual_sync_score ?? 80)))),
-      summary: String(parsed?.summary || "Alur cerita visual-audio seimbang.").slice(0, 200),
-      adjustments: Array.isArray(parsed?.adjustments)
-        ? parsed.adjustments
-            .filter((a: any) => Number.isFinite(Number(a?.slot_idx)))
-            .slice(0, Math.max(12, timelineSummary.length))
-            .map((a: any) => {
-              const transRaw = String(a?.suggested_transition || "").trim().toLowerCase();
-              const rawVerdict = String(a?.verdict || "").trim().toUpperCase();
-              const scoreNum = Number(a?.match_score);
-              const verdict = (
-                validVerdicts.has(rawVerdict)
-                  ? rawVerdict
-                  : Number.isFinite(scoreNum)
-                    ? scoreNum >= 75
-                      ? "COCOK"
-                      : scoreNum >= 55
-                        ? "RAGU"
-                        : "SALAH"
-                    : a?.severity === "major"
-                      ? "SALAH"
-                      : "RAGU"
-              ) as "COCOK" | "RAGU" | "SALAH";
-              const matchScore = Number.isFinite(scoreNum)
-                ? Math.max(0, Math.min(100, Math.round(scoreNum)))
-                : verdict === "COCOK"
-                  ? 84
-                  : verdict === "RAGU"
-                    ? 64
-                    : 38;
-              return {
-                slot_idx: Number(a.slot_idx),
-                verdict,
-                match_score: matchScore,
-                reason: String(a?.reason || a?.issue || "").trim().slice(0, 180),
-                issue: String(a?.issue || "").trim().slice(0, 160),
-                severity: verdict === "SALAH" || a?.severity === "major" ? "major" : "minor",
-                ...(Number.isFinite(Number(a?.suggested_alt_video_id))
-                  ? { suggested_alt_video_id: Number(a.suggested_alt_video_id) }
-                  : {}),
-                ...(Number.isFinite(Number(a?.suggested_alt_start))
-                  ? { suggested_alt_start: Number(a.suggested_alt_start) }
-                  : {}),
-                ...(validTrans.has(transRaw) ? { suggested_transition: transRaw as TransitionHint } : {}),
-              };
-            })
-        : [],
-    };
-    if (cacheFile) {
-      try {
-        fs.writeFileSync(cacheFile, JSON.stringify(result), "utf8");
-      } catch {}
-    }
-    return result;
+    const text = String(response.text ?? "").trim();
+    return text || null;
   } catch (err) {
     noteGeminiPossibleRateLimitError(err);
     return null;
   }
 }
-
-
-

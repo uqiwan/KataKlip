@@ -3,11 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  FOLDER_SFX_DEFAULT,
   FOLDER_UTAMA,
   buatKonfigurasiDefault,
   terapkanPresetGayaEdit,
 } from "./config.ts";
-import { pruneCacheDirectoryLru } from "./utils/content_cache.ts";
+import {
+  cacheFinalDinonaktifkanDariEnv,
+  canonicalJsonUntukCache,
+  computeFileContentSha256,
+  hapusHasilCacheFinal,
+  hitungKunciCacheFinal,
+  pathFileCacheFinal,
+  pruneCacheDirectoryLru,
+  simpanHasilCacheFinal,
+} from "./utils/content_cache.ts";
 import {
   buildEditingTelemetry,
   computeVisualCutBoundaries,
@@ -21,34 +31,47 @@ import {
   resolveApexOrJCutSfxTiming,
   type SelectiveDiegeticWindow,
 } from "../../shared/clipcutEditorialBrain.ts";
+import { planShotReframe } from "../../shared/clipcutCaptionReframe.ts";
+import {
+  auditJendelaFinal,
+  hitungFlagPakaiUlang,
+} from "../../shared/clipcutAntiUlangAdegan.ts";
 import {
   assignCameraMotionToSlots,
   buildFfmpegPiecewiseSpeedRampPtsExpr,
   computeSlotColorContinuityAdjustments,
   getMotionPresetMeta,
   resolveSlotSpeedRampProfile,
+  retentionFxDinonaktifkanDariEnv,
   type SlotSpeedRampProfile,
 } from "../../shared/clipcutCameraMotion.ts";
 import {
+  beginRenderActivity,
   buildIntermediateEncoderArgs,
   buildLibx264EncoderConfig,
   buatSfx,
   cariBgm,
+  cariSfx,
   deteksiInfoVideo,
   deteksiKapabilitasFfmpeg,
   durasiFile,
   ensureNormalizedSourceForRender,
+  hwaccelDinonaktifkanDariEnv,
   jalankanPerintah,
   jalankanPerintahDenganProgress,
   kumpulkanSfxTransisi,
   markHardwareEncoderUnavailable,
+  markHwaccelDecodeUnavailable,
   pilihEncoderVideo,
+  putuskanDecodeSajaHwaccel,
+  putuskanHwaccelPotongan,
   siapkanSfxOverlay,
   siapkanSfxStorytelling,
   ukurLoudnessEbur128,
   ukurLoudnessTwoPass,
+  memoriTersediaGb,
 } from "./ffmpeg.ts";
-import { renderCtaOverlayAssets } from "./cta_renderer.ts";
+import { renderCtaOverlayAssets, type RenderedCtaAssets } from "./cta_renderer.ts";
 import {
   bangunFileAss,
   bangunFilterOverlayVideo,
@@ -61,7 +84,6 @@ import {
 } from "./project.ts";
 import {
   inspectRenderedVideoQuality,
-  repairImpactedSlotsForPostQc,
 } from "./post_render_qc.ts";
 import type {
   CameraMotionType,
@@ -93,7 +115,6 @@ import type {
   SubjectBox,
   TransisiGaya,
   ValidasiResult,
-  VideoSumber,
 } from "./types.ts";
 
 function normalizeTransisiGaya(raw?: string | null): TransisiGaya {
@@ -314,11 +335,8 @@ function hitungOverlapInterval(a1: number, d1: number, a2: number, d2: number): 
 }
 
 /**
- * Pass Auto-Repair pra-simpan (aman untuk slot terkunci):
- * 1) Menormalkan rentang sumber [sumber_mulai, sumber_durasi] agar tidak melampaui durasi video asli.
- * 2) Memutus overlap segmen video yang sama (>0.38s) dengan alternatif terkurasi atau menggeser offset sumber.
- * 3) Mencegah transisi beruntun dengan video_id & jenis_bidikan identik.
- * 4) Meningkatkan slot dengan bukti visual lemah ("perlu_cek") bila kandidat alternatif jauh lebih relevan.
+ * Audit QC pra-simpan: flag pakai-ulang/kekurangan adegan unik tanpa
+ * mengganti atau menggeser pilihan perencana (Gelombang 16).
  */
 export function perbaikiRencanaOtomatisQC(
   rencana: Rencana,
@@ -326,413 +344,57 @@ export function perbaikiRencanaOtomatisQC(
 ): string[] {
   const slots = rencana.slot || [];
   if (!slots.length) return [];
-  const cfgAktif = cfgDariRencana(rencana, cfgOverride);
-  const videoList = rencana.video_sumber || [];
-  const videoMap = new Map<number, VideoSumber>(
-    videoList.map((v) => [Number(v.id), v] as const)
-  );
-  const logPerbaikan: string[] = [];
-  let perluRehitung = false;
-
-  const cekBentrokTimeline = (
-    skipIdx: number,
-    vidId: number,
-    srcMulai: number,
-    srcDur: number
-  ): boolean => {
-    const buf = 0.5;
-    for (let k = 0; k < slots.length; k++) {
-      if (k === skipIdx) continue;
-      if (Number(slots[k].video_id) !== Number(vidId)) continue;
-      const kStart = Number(slots[k].sumber_mulai || 0);
-      const kDur = Math.max(0.3, Number(slots[k].sumber_durasi || slots[k].durasi || 0.8));
-      const ov = hitungOverlapInterval(
-        srcMulai - buf,
-        Math.max(0.3, srcDur) + buf * 2,
-        kStart,
-        kDur
-      );
-      if (ov > 0.01) return true;
-    }
-    return false;
-  };
-
-  const terapkanKandidat = (
-    targetIdx: number,
-    cand: KandidatAlternatif,
-    alasanPrefix: string
-  ) => {
-    const s = slots[targetIdx];
-    const vidInfo = videoMap.get(Number(cand.video_id));
-    const durVid = Number(vidInfo?.durasi || 999);
-    const mulaiAman = Math.max(
-      0,
-      Math.min(Number(cand.sumber_mulai || 0), Math.max(0, durVid - 0.35))
-    );
-    const durAman = Math.max(
-      0.3,
-      Math.min(
-        Number(cand.sumber_durasi || s.durasi || 1.0),
-        Math.max(0.3, durVid - mulaiAman)
-      )
-    );
-    s.video_id = Number(cand.video_id);
-    s.video_file = cand.video_file;
-    s.video_path = cand.video_path;
-    if (cand.kategori_media) s.kategori_media = cand.kategori_media;
-    s.sumber_mulai = Number(mulaiAman.toFixed(6));
-    s.sumber_durasi = Number(durAman.toFixed(6));
-    s.faktor_slowmo = Number(
-      Math.min(cfgAktif.slowmo_maks, Math.max(1.0, Number(s.durasi) / Math.max(0.1, durAman))).toFixed(6)
-    );
-    if (cand.jenis_bidikan) s.jenis_bidikan = cand.jenis_bidikan;
-    if (cand.focus_x != null) s.focus_x = cand.focus_x;
-    if (cand.focus_y != null) s.focus_y = cand.focus_y;
-    if (cand.kecemerlangan != null) s.kecemerlangan = cand.kecemerlangan;
-    if (typeof cand.skor_bukti_klaim === "number") s.skor_bukti_klaim = cand.skor_bukti_klaim;
-    if (cand.status_bukti) s.status_bukti = cand.status_bukti;
-    if (cand.event_label) s.event_label = cand.event_label;
-    if (Array.isArray(cand.visible_text_ocr)) s.visible_text_ocr = cand.visible_text_ocr;
-    if (typeof cand.brand_visibility_score === "number") {
-      s.brand_visibility_score = cand.brand_visibility_score;
-    }
-    if (typeof cand.is_packaging_hero === "boolean") s.is_packaging_hero = cand.is_packaging_hero;
-    if (cand.brand_focus_box !== undefined) {
-      s.brand_focus_box = cand.brand_focus_box;
-      if (cand.brand_focus_box) s.roi_box = cand.brand_focus_box;
-    }
-    s.frame_tengah = Math.round(
-      (mulaiAman + durAman * 0.5) / Math.max(0.1, cfgAktif.step_sampel)
-    );
-    s.alasan = `${alasanPrefix}: ${cand.alasan || cand.video_file}`;
-    perluRehitung = true;
-  };
-
-  // 1. Normalisasi rentang video sumber & anti-freeze ("Never Starve a Slot" maks 1.35x slowmo)
-  const slowmoMaksQC = Math.min(1.35, Math.max(1.0, Number(cfgAktif.slowmo_maks || 1.35)));
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (s.terkunci) continue;
-    const vidInfo = videoMap.get(Number(s.video_id));
-    if (!vidInfo) continue;
-    const durVid = Math.max(0.35, Number(vidInfo.durasi || 0));
-    const curStart = Number(s.sumber_mulai || 0);
-    const curDur = Number(s.sumber_durasi || s.durasi || 0.8);
-    if (curStart < 0 || curStart > durVid - 0.3 || curStart + curDur > durVid + 0.05) {
-      const startOk = Math.max(0, Math.min(curStart, Math.max(0, durVid - 0.35)));
-      const durOk = Math.max(0.3, Math.min(curDur, Math.max(0.3, durVid - startOk)));
-      s.sumber_mulai = Number(startOk.toFixed(6));
-      s.sumber_durasi = Number(durOk.toFixed(6));
-      s.faktor_slowmo = Number(
-        Math.min(slowmoMaksQC, Math.max(1.0, Number(s.durasi) / Math.max(0.1, durOk))).toFixed(6)
-      );
-      s.frame_tengah = Math.round(
-        (startOk + durOk * 0.5) / Math.max(0.1, cfgAktif.step_sampel)
-      );
-      logPerbaikan.push(`Adegan #${i + 1} dirapikan ke dalam batas durasi video ${s.video_file}.`);
-      perluRehitung = true;
-    }
-
-    const slotDur = Math.max(0.3, Number(s.durasi || 1.0));
-    const minSrcNeeded = slotDur / slowmoMaksQC;
-    const activeStart = Math.max(0, Number(s.sumber_mulai || 0));
-    const activeSpan = Math.max(0.3, Number(s.sumber_durasi || slotDur));
-    if (!s.boomerang && !s.hold_with_prev && activeSpan < minSrcNeeded - 0.04 && durVid < 990) {
-      if (durVid - activeStart >= minSrcNeeded) {
-        const expanded = Math.min(slotDur, durVid - activeStart);
-        s.sumber_durasi = Number(expanded.toFixed(6));
-        s.faktor_slowmo = Number(Math.min(slowmoMaksQC, Math.max(1.0, slotDur / expanded)).toFixed(6));
-        logPerbaikan.push(`Adegan #${i + 1} diperpanjang rentang sumbernya agar bebas freeze.`);
-        perluRehitung = true;
-      } else if (durVid >= minSrcNeeded) {
-        const shiftedStart = Math.max(0, durVid - minSrcNeeded);
-        const expanded = Math.min(slotDur, durVid - shiftedStart);
-        s.sumber_mulai = Number(shiftedStart.toFixed(6));
-        s.sumber_durasi = Number(expanded.toFixed(6));
-        s.faktor_slowmo = Number(Math.min(slowmoMaksQC, Math.max(1.0, slotDur / expanded)).toFixed(6));
-        logPerbaikan.push(`Adegan #${i + 1} digeser awal sumbernya agar klip tidak berhenti di ujung.`);
-        perluRehitung = true;
-      } else {
-        s.sumber_mulai = 0;
-        s.sumber_durasi = Number(Math.max(0.3, durVid).toFixed(6));
-        s.boomerang = true;
-        logPerbaikan.push(`Adegan #${i + 1} memakai boomerang mulus karena klip mentah (${durVid.toFixed(1)}s) lebih pendek dari durasi adegan.`);
-        perluRehitung = true;
+  // Gelombang 16: rencana hanya diaudit, tidak dimutasi. Keputusan
+  // perencana adalah satu-satunya keputusan; bentrok anti-ulang
+  // menjadi flag jujur, bukan penggantian/geser diam-diam.
+  void cfgOverride;
+    const jendela = slots.map((sl, idx) => ({
+      videoId: sl.video_id,
+      kunciSumber: (sl as any)?.source_sha256 || null,
+      mulai: Number(sl.sumber_mulai || 0),
+      durasi: Math.max(0.3, Number(sl.sumber_durasi || sl.durasi || 0.8)),
+      unitId: sl.unit ?? null,
+      sceneKey: (sl as any)?.sceneKey || null,
+      slotIndeks: idx,
+      terkunci: Boolean(sl.terkunci),
+      holdGroupId: sl.visual_hold_group_id || null,
+    }));
+    const logAudit: string[] = [];
+    for (const flag of hitungFlagPakaiUlang(jendela)) {
+      const sl = slots[flag.slotIndeks];
+      if (!sl) continue;
+      sl.pakai_ulang_slot = flag.pakaiUlang;
+      if (flag.berulangDengan.length) {
+        sl.adegan_berulang_dengan = flag.berulangDengan;
       }
-    }
-  }
-
-  // 2. Perbaiki overlap potongan sumber yang bertumpuk pada video_id yang sama
-  for (let i = 0; i < slots.length; i++) {
-    for (let j = i + 1; j < slots.length; j++) {
-      if (Number(slots[i].video_id) !== Number(slots[j].video_id)) continue;
-      const vidInfo = videoMap.get(Number(slots[i].video_id));
-      const durVid = Number(vidInfo?.durasi || 999);
-      // Skip jika total footage memang sangat pendek (< 2.4d) dan hanya 1 video
-      if (videoList.length <= 1 && durVid < 2.6) continue;
-
-      const ov = hitungOverlapInterval(
-        Number(slots[i].sumber_mulai || 0),
-        Math.max(0.3, Number(slots[i].sumber_durasi || slots[i].durasi || 0.8)),
-        Number(slots[j].sumber_mulai || 0),
-        Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
-      );
-      if (ov <= 0.38) continue;
-      if (
-        slots[i].visual_hold_group_id &&
-        slots[i].visual_hold_group_id === slots[j].visual_hold_group_id &&
-        ov <= 0.5
-      ) {
-        continue;
-      }
-
-      const targetIdx = !slots[j].terkunci ? j : !slots[i].terkunci ? i : -1;
-      if (targetIdx < 0) continue;
-
-      const target = slots[targetIdx];
-      const prevNeighbor = targetIdx > 0 ? slots[targetIdx - 1] : null;
-      const nextNeighbor = targetIdx + 1 < slots.length ? slots[targetIdx + 1] : null;
-      const alts = Array.isArray(target.kandidat_alternatif) ? target.kandidat_alternatif : [];
-
-      const validAlt = alts.find((cand) => {
-        if (cekBentrokTimeline(targetIdx, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
-          return false;
-        }
-        if (
-          prevNeighbor &&
-          Number(cand.video_id) === Number(prevNeighbor.video_id) &&
-          cand.jenis_bidikan === prevNeighbor.jenis_bidikan
-        ) {
-          return false;
-        }
-        if (
-          nextNeighbor &&
-          Number(cand.video_id) === Number(nextNeighbor.video_id) &&
-          cand.jenis_bidikan === nextNeighbor.jenis_bidikan
-        ) {
-          return false;
-        }
-        return true;
-      });
-
-      if (validAlt) {
-        terapkanKandidat(targetIdx, validAlt, "Auto-QC Anti-Ulang");
-        logPerbaikan.push(
-          `Anti-duplikat: adegan #${targetIdx + 1} dipindah ke ${validAlt.video_file} [${validAlt.sumber_mulai.toFixed(1)}s] agar tidak bertumpuk.`
-        );
-        continue;
-      }
-
-      // Fallback: cari offset bebas pada video yang sama atau video lain yang cukup panjang
-      const targetDur = Math.max(0.4, Number(target.sumber_durasi || target.durasi || 1.0));
-      let shifted = false;
-      const curVid = videoMap.get(Number(target.video_id));
-      const curVidDur = Number(curVid?.durasi || 0);
-      if (curVidDur >= targetDur + 0.4) {
-        const step = 0.45;
-        for (let off = 0; off + targetDur <= curVidDur + 0.01; off += step) {
-          if (!cekBentrokTimeline(targetIdx, target.video_id, off, targetDur)) {
-            target.sumber_mulai = Number(off.toFixed(6));
-            target.frame_tengah = Math.round(
-              (off + targetDur * 0.5) / Math.max(0.1, cfgAktif.step_sampel)
-            );
-            target.alasan = `Auto-QC: rentang adegan digeser ke ${off.toFixed(1)}s agar tidak mengulang segmen lain.`;
-            logPerbaikan.push(
-              `Adegan #${targetIdx + 1} digeser ke ${off.toFixed(1)}s pada ${target.video_file} untuk menghindari pengulangan.`
-            );
-            perluRehitung = true;
-            shifted = true;
-            break;
-          }
-        }
-      }
-      if (!shifted && videoList.length > 1) {
-        for (const v of videoList) {
-          if (Number(v.id) === Number(target.video_id) || Number(v.durasi || 0) < 0.8) continue;
-          const srcSpan = Math.min(Number(v.durasi), targetDur);
-          for (let off = 0; off + srcSpan <= Number(v.durasi) + 0.01; off += 0.6) {
-            if (!cekBentrokTimeline(targetIdx, v.id, off, srcSpan)) {
-              target.video_id = Number(v.id);
-              target.video_file = v.file;
-              target.video_path = v.path;
-              if (v.role) target.kategori_media = v.role;
-              target.sumber_mulai = Number(off.toFixed(6));
-              target.sumber_durasi = Number(srcSpan.toFixed(6));
-              target.faktor_slowmo = Number(
-                Math.min(
-                  cfgAktif.slowmo_maks,
-                  Math.max(1.0, Number(target.durasi) / Math.max(0.1, srcSpan))
-                ).toFixed(6)
-              );
-              target.alasan = `Auto-QC: dipindah ke ${v.file} [${off.toFixed(1)}s] untuk variasi visual.`;
-              logPerbaikan.push(
-                `Adegan #${targetIdx + 1} dipindah ke klip ${v.file} [${off.toFixed(1)}s] untuk memutus pengulangan.`
-              );
-              perluRehitung = true;
-              shifted = true;
-              break;
-            }
-          }
-          if (shifted) break;
-        }
-      }
-    }
-  }
-
-  // 3. Hindari transisi beruntun dengan video_id + jenis_bidikan identik (kecuali continuous visual hold)
-  for (let i = 1; i < slots.length; i++) {
-    const prev = slots[i - 1];
-    const cur = slots[i];
-    if (cur.hold_with_prev) continue;
-    if (
-      Number(prev.video_id) === Number(cur.video_id) &&
-      (prev.jenis_bidikan || "medium") === (cur.jenis_bidikan || "medium")
-    ) {
-      const targetIdx = !cur.terkunci ? i : !prev.terkunci ? i - 1 : -1;
-      if (targetIdx < 0) continue;
-      const target = slots[targetIdx];
-      const other = targetIdx === i ? prev : cur;
-      const curSkor = typeof target.skor_bukti_klaim === "number" ? target.skor_bukti_klaim : 62;
-      const alts = Array.isArray(target.kandidat_alternatif) ? target.kandidat_alternatif : [];
-      const diffAlt = alts.find((cand) => {
-        if (cekBentrokTimeline(targetIdx, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
-          return false;
-        }
-        const diffVidOrShot =
-          Number(cand.video_id) !== Number(other.video_id) ||
-          cand.jenis_bidikan !== other.jenis_bidikan;
-        const qualityOk = (cand.skor_bukti_klaim ?? 62) >= curSkor - 10;
-        return diffVidOrShot && qualityOk;
-      });
-      if (diffAlt) {
-        terapkanKandidat(targetIdx, diffAlt, "Auto-QC Kontras Transisi");
-        logPerbaikan.push(
-          `Kontras transisi adegan #${targetIdx + 1} ditingkatkan ke ${diffAlt.video_file} (${diffAlt.jenis_bidikan}).`
-        );
-      } else if (!target.variasi_ulang || target.variasi_ulang === "normal") {
-        target.variasi_ulang = "subklip_geser";
-        target.kekuatan_zoom = Number(Math.max(0.045, Number(target.kekuatan_zoom || 0.03)).toFixed(4));
-        logPerbaikan.push(
-          `Adegan #${targetIdx + 1} diberi variasi sub-klip agar tidak identik dengan adegan sebelah.`
+      if (flag.pakaiUlang) {
+        sl.footage_kurang = true;
+        sl.missing_reason =
+          sl.missing_reason ||
+          "Adegan yang sama masih dipakai di bagian lain (audit, tidak diganti otomatis).";
+        logAudit.push(
+          `Audit perencana: adegan #${flag.slotIndeks + 1} berulang dengan slot ${flag.berulangDengan.map((x) => x + 1).join(", ")}; tidak diganti otomatis.`
         );
       }
     }
-  }
-
-  // 4. Tingkatkan slot berstatus bukti visual "perlu_cek" bila ada kandidat alternatif yang jauh lebih relevan
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (s.terkunci) continue;
-    const curSkor = typeof s.skor_bukti_klaim === "number" ? s.skor_bukti_klaim : null;
-    if (s.status_bukti !== "perlu_cek" && (curSkor == null || curSkor >= 54)) continue;
-
-    const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-    const baseSkor = curSkor ?? 50;
-    const bestAlt = alts
-      .filter((cand) => {
-        if (typeof cand.skor_bukti_klaim !== "number") return false;
-        if (cand.skor_bukti_klaim < Math.max(70, baseSkor + 14)) return false;
-        if (cekBentrokTimeline(i, cand.video_id, cand.sumber_mulai, cand.sumber_durasi)) {
-          return false;
-        }
-        const prev = i > 0 ? slots[i - 1] : null;
-        if (
-          prev &&
-          Number(prev.video_id) === Number(cand.video_id) &&
-          prev.jenis_bidikan === cand.jenis_bidikan
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .sort((a, b) => Number(b.skor_bukti_klaim || 0) - Number(a.skor_bukti_klaim || 0))[0];
-
-    if (bestAlt) {
-      terapkanKandidat(i, bestAlt, "Auto-QC Upgrade Visual");
-      logPerbaikan.push(
-        `Bukti visual adegan #${i + 1} ditingkatkan otomatis (skor ${baseSkor} -> ${bestAlt.skor_bukti_klaim}).`
-      );
-    }
-  }
-
-  // 5. Pastikan kedua kategori (Demo & Detail) benar-benar terpakai saat kedua sumber tersedia
-  const demoSources = videoList.filter((v) => v.role === "demo");
-  const detailSources = videoList.filter((v) => v.role === "detail");
-  if (demoSources.length > 0 && detailSources.length > 0 && slots.length >= 2) {
-    const resolveRole = (s: SlotRencana) =>
-      s.kategori_media || videoMap.get(Number(s.video_id))?.role || "umum";
-    const ensureRolePresent = (missingRole: "demo" | "detail") => {
-      if (slots.some((s) => resolveRole(s) === missingRole)) return;
-      const roleSources = missingRole === "demo" ? demoSources : detailSources;
-      // Pick best non-locked slot (skip slot 0 unless <=2 slots), prefer matching pillar
-      const candidateSlots = slots
-        .map((s, idx) => ({ s, idx }))
-        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || slots.length <= 2))
-        .sort((a, b) => {
-          const prefA =
-            (missingRole === "detail" && a.s.affiliate_pillar === "penjelasan_produk") ||
-            (missingRole === "demo" && (a.s.affiliate_pillar === "solusi_produk" || a.s.affiliate_pillar === "penutup"))
-              ? 1
-              : 0;
-          const prefB =
-            (missingRole === "detail" && b.s.affiliate_pillar === "penjelasan_produk") ||
-            (missingRole === "demo" && (b.s.affiliate_pillar === "solusi_produk" || b.s.affiliate_pillar === "penutup"))
-              ? 1
-              : 0;
-          return prefB - prefA;
-        });
-
-      for (const { s, idx } of candidateSlots) {
-        const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-        const altMatch = alts.find(
-          (c) =>
-            (c.kategori_media === missingRole || videoMap.get(Number(c.video_id))?.role === missingRole) &&
-            !cekBentrokTimeline(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
-        );
-        if (altMatch) {
-          terapkanKandidat(idx, altMatch, `Auto-QC Wajib ${missingRole === "detail" ? "Detail" : "Demo"}`);
-          if (s.variasi_ulang === "punch_in_detail") s.variasi_ulang = "normal";
-          logPerbaikan.push(
-            `Adegan #${idx + 1} diarahkan ke klip ${missingRole} (${altMatch.video_file}) agar kedua kategori terpakai.`
-          );
-          return;
-        }
-        // Direct source fallback
-        for (const srcVid of roleSources) {
-          const tDur = Math.max(0.4, Math.min(Number(srcVid.durasi || 1.2), Number(s.durasi || 1.5)));
-          for (let off = 0; off + tDur <= Number(srcVid.durasi || 0) + 0.01; off += 0.5) {
-            if (!cekBentrokTimeline(idx, srcVid.id, off, tDur)) {
-              s.video_id = Number(srcVid.id);
-              s.video_file = srcVid.file;
-              s.video_path = srcVid.path;
-              s.kategori_media = missingRole;
-              s.sumber_mulai = Number(off.toFixed(6));
-              s.sumber_durasi = Number(tDur.toFixed(6));
-              if (s.variasi_ulang === "punch_in_detail") s.variasi_ulang = "normal";
-              s.alasan = `Auto-QC Wajib ${missingRole}: ${srcVid.file}`;
-              perluRehitung = true;
-              logPerbaikan.push(
-                `Adegan #${idx + 1} memakai klip ${missingRole} (${srcVid.file}) agar Demo & Detail lengkap.`
-              );
-              return;
-            }
-          }
-        }
-      }
+    const pasangan = auditJendelaFinal(jendela);
+    rencana.ringkasan = rencana.ringkasan || {};
+    (rencana.ringkasan as any).kekurangan_adegan_unik = {
+      ada: pasangan.length > 0,
+      pasangan: pasangan.map((x) => ({
+        slotA: x.slotA,
+        slotB: x.slotB,
+        overlapDetik: x.overlapDetik,
+        sebab: x.terkunciA || x.terkunciB ? "terkunci" : "stok_habis",
+        pesan: x.pesan,
+      })),
+      saran:
+        pasangan.length > 0
+          ? "Tambahkan footage adegan lain atau longgarkan kunci slot yang berulang."
+          : null,
     };
-    ensureRolePresent("demo");
-    ensureRolePresent("detail");
+    return logAudit;
   }
-
-  rencana.ringkasan = rencana.ringkasan || {};
-  rencana.ringkasan.qc_perbaikan_otomatis = logPerbaikan;
-
-  if (perluRehitung && slots.length) {
-    rehitungTimelineSlot(rencana, cfgAktif);
-  }
-
-  return logPerbaikan;
-}
 
 export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
   const slots = rencana.slot || [];
@@ -1096,14 +758,18 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
         Number(slots[j].sumber_mulai || 0),
         Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
       );
-      if (ovLen > 0.38) {
+      if (ovLen > 0.12) {
         overlapCount++;
         if (isuTerdeteksi.length < 6) {
+          const sebab =
+            s.terkunci || slots[j].terkunci
+              ? "karena slot terkunci"
+              : "karena stok adegan berbeda habis";
           isuTerdeteksi.push({
             kode: "OVERLAP_KLIP",
             tingkat: "peringatan",
             slot_idx: j,
-            pesan: `Adegan #${i + 1} dan #${j + 1} memakai potongan waktu yang bertumpuk pada ${s.video_file || "video yang sama"}.`,
+            pesan: `Bagian ${i + 1} dan ${j + 1} masih memakai adegan yang sama (${ovLen.toFixed(2)} detik tumpang tindih) ${sebab} — tambah footage adegan lain agar tiap bagian berbeda.`,
           });
         }
       }
@@ -1431,6 +1097,24 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
   };
 }
 
+
+/** Gerbang anti-ulang mutasi manual server: pilihan pengguna dikunci
+ * sementara, slot lain diganti kandidat bebas/terflag, lalu kunci asli
+ * dipulihkan. Dipakai ganti/ubah/pisah/hapus/pindah/restore. */
+function tegakkanAntiUlangManualServer(rencana: Rencana, indeksManual: number[] = []): void {
+  const kunciAsli = rencana.slot.map((sl) => Boolean(sl.terkunci));
+  for (const idx of indeksManual) {
+    if (rencana.slot[idx]) rencana.slot[idx].terkunci = true;
+  }
+  try {
+    perbaikiRencanaOtomatisQC(rencana);
+  } finally {
+    rencana.slot.forEach((sl, i) => {
+      sl.terkunci = kunciAsli[i] ?? Boolean(sl.terkunci);
+    });
+  }
+}
+
 export function gantiKlipSlot(
   rencana: Rencana,
   params: {
@@ -1460,21 +1144,20 @@ export function gantiKlipSlot(
   const slowmoMaks = Math.min(1.35, Math.max(1.0, Number(cfgAktif.slowmo_maks || 1.35)));
   const minNeededSrc = durSlot / slowmoMaks;
   let mulaiBersih = Math.max(0, Math.min(Number(sumberMulai), Math.max(0, durVid - 0.35)));
-  let sumberDur =
+  // G19: jendela kandidat adalah batas bersih; jangan diperpanjang
+  // mengejar durasi slot dan jangan digeser masuk ekor footage.
+  // Bila jendela bersih lebih pendek dari slot, durasi slot
+  // dipersingkat ke jendela x slow-mo tak-terlihat dan sisanya
+  // diberikan ke slot berikutnya (visual lanjut lebih cepat),
+  // bukan putar-mundur di dalam jendela.
+  void minNeededSrc;
+  const sumberDur =
     sumberDurasi == null
       ? Math.min(durSlot, Math.max(0.35, durVid - mulaiBersih))
       : Math.max(
           0.35,
-          Math.min(
-            Math.max(Number(sumberDurasi), Math.min(durSlot, minNeededSrc)),
-            Math.max(0.35, durVid - mulaiBersih)
-          )
+          Math.min(Number(sumberDurasi), Math.max(0.35, durVid - mulaiBersih))
         );
-  if (durVid < 990 && sumberDur < minNeededSrc && mulaiBersih > 0 && durVid >= minNeededSrc) {
-    mulaiBersih = Math.max(0, Number((durVid - minNeededSrc).toFixed(3)));
-    sumberDur = Math.max(0.35, Math.min(durSlot, durVid - mulaiBersih));
-  }
-  const needsBoomerang = durVid < 990 && sumberDur * slowmoMaks < durSlot - 0.04 && sumberDur >= 0.3;
 
   s.video_id = Number(sumber.id);
   s.video_file = sumber.file;
@@ -1485,7 +1168,16 @@ export function gantiKlipSlot(
   s.faktor_slowmo = Number(
     Math.min(slowmoMaks, Math.max(1.0, durSlot / Math.max(0.1, sumberDur))).toFixed(6)
   );
-  s.boomerang = needsBoomerang;
+  delete (s as unknown as Record<string, unknown>).boomerang;
+  if (sumberDur * slowmoMaks < durSlot - 0.04) {
+    const maksDur = Math.max(0.6, sumberDur * slowmoMaks);
+    const sisa = durSlot - maksDur;
+    s.durasi = Number(maksDur.toFixed(6));
+    const tetangga = slots[slotIdx + 1] || slots[slotIdx - 1];
+    if (tetangga) {
+      tetangga.durasi = Number((Number(tetangga.durasi) + sisa).toFixed(6));
+    }
+  }
   s.hold_with_prev = false;
   s.visual_hold_group_id = null;
   delete s.manual_zoom;
@@ -1502,7 +1194,10 @@ export function gantiKlipSlot(
   }
   s.frame_tengah = Math.round((mulaiBersih + sumberDur * 0.5) / Math.max(0.1, cfgAktif.step_sampel));
   s.alasan = alasan || `Dipilih manual (${s.video_file} [${mulaiBersih.toFixed(1)}s])`;
+  Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, pengenalan_lolos: null, event_mulai: null, event_akhir: null });
 
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1514,10 +1209,9 @@ export function ubahMulaiDanDurasiSlot(
     sumberMulai?: number | null;
     durasiSlot?: number | null;
     peranAlur?: string | null;
-    boomerang?: boolean | null;
   }
 ): Rencana {
-  const { slotIdx, sumberMulai, durasiSlot, peranAlur, boomerang } = params;
+  const { slotIdx, sumberMulai, durasiSlot, peranAlur } = params;
   const slots = rencana.slot;
   if (slotIdx < 0 || slotIdx >= slots.length) {
     throw new Error(`Indeks slot tidak valid: ${slotIdx}`);
@@ -1528,9 +1222,7 @@ export function ubahMulaiDanDurasiSlot(
   const sumber = (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id));
   const durVid = sumber ? Number(sumber.durasi) : 999.0;
 
-  if (typeof boomerang === "boolean") {
-    s.boomerang = boomerang;
-  }
+  delete (s as unknown as Record<string, unknown>).boomerang;
   if (sumberMulai != null && Number.isFinite(sumberMulai)) {
     const m = Math.max(0, Math.min(Number(sumberMulai), Math.max(0, durVid - 0.3)));
     s.sumber_mulai = Number(m.toFixed(6));
@@ -1542,45 +1234,30 @@ export function ubahMulaiDanDurasiSlot(
       const tetangga = slots[tetanggaIdx];
       const gabung = Number(s.durasi) + Number(tetangga.durasi);
       const durMin = 0.6;
-      const durBaru = Math.max(durMin, Math.min(Number(durasiSlot), gabung - durMin));
+      // G19: durasi slot tidak melebihi jendela bersih x slow-mo
+      // tak-terlihat; kelebihan durasi tetap di slot tetangga.
+      const maksJendela =
+        Number(s.sumber_durasi || 0) > 0
+          ? Number(s.sumber_durasi) * slowmoMaks
+          : gabung - durMin;
+      const durBaru = Math.max(
+        durMin,
+        Math.min(Number(durasiSlot), gabung - durMin, Math.max(durMin, maksJendela))
+      );
       s.durasi = Number(durBaru.toFixed(6));
       tetangga.durasi = Number((gabung - durBaru).toFixed(6));
-      const effSrcNeed = durBaru / slowmoMaks;
-      if (
-        sumberMulai == null &&
-        !s.boomerang &&
-        durVid < 990 &&
-        effSrcNeed > durVid - Number(s.sumber_mulai) &&
-        Number(s.sumber_mulai) > 0
-      ) {
-        s.sumber_mulai = Number(Math.max(0, durVid - effSrcNeed).toFixed(6));
-      }
-      s.sumber_durasi = Number(
-        Math.min(durBaru, Math.max(0.3, durVid - Number(s.sumber_mulai))).toFixed(6)
-      );
     } else {
-      const maxPlayable = durVid < 990 ? durVid * slowmoMaks : 999;
+      const maksJendela =
+        Number(s.sumber_durasi || 0) > 0
+          ? Number(s.sumber_durasi) * slowmoMaks
+          : durVid < 990
+            ? durVid * slowmoMaks
+            : 999;
       const durBaru = Math.max(
         0.6,
-        Math.min(
-          Number(durasiSlot),
-          s.boomerang ? Math.max(durVid, Number(durasiSlot)) : maxPlayable
-        )
+        Math.min(Number(durasiSlot), Math.max(0.6, maksJendela))
       );
       s.durasi = Number(durBaru.toFixed(6));
-      const effSrcNeed = durBaru / slowmoMaks;
-      if (
-        sumberMulai == null &&
-        !s.boomerang &&
-        durVid < 990 &&
-        effSrcNeed > durVid - Number(s.sumber_mulai) &&
-        Number(s.sumber_mulai) > 0
-      ) {
-        s.sumber_mulai = Number(Math.max(0, durVid - effSrcNeed).toFixed(6));
-      }
-      s.sumber_durasi = Number(
-        Math.min(durBaru, Math.max(0.3, durVid - Number(s.sumber_mulai))).toFixed(6)
-      );
     }
   }
   if (typeof peranAlur === "string" && peranAlur.trim()) {
@@ -1590,6 +1267,8 @@ export function ubahMulaiDanDurasiSlot(
     s.metode_peran = "manual";
   }
 
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1624,6 +1303,8 @@ export function hapusSlot(rencana: Rencana, slotIdx: number): Rencana {
   tujuan.label_bukti = buktiGabung;
 
   rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [targetIdx]);
+  rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
 
@@ -1637,6 +1318,8 @@ export function pindahSlot(rencana: Rencana, dariIdx: number, keIdx: number): Re
   const cfgAktif = cfgDariRencana(rencana);
   const [item] = slots.splice(dariIdx, 1);
   slots.splice(keIdx, 0, item);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [keIdx]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1786,7 +1469,12 @@ export function pisahSlot(
     label_bukti: Array.isArray(s.label_bukti) ? [...s.label_bukti] : [],
   };
 
+  const holdGroupId = (s as any).visual_hold_group_id || `hold_pisah_${slotIdx}_${Date.now()}`;
+  Object.assign(slotA, { visual_hold_group_id: holdGroupId });
+  Object.assign(slotB, { visual_hold_group_id: holdGroupId, hold_with_prev: true });
   slots.splice(slotIdx, 1, slotA, slotB);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, [slotIdx, slotIdx + 1]);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -1823,6 +1511,8 @@ export function pulihkanSnapshotRencana(
     };
   }
   const cfgAktif = cfgDariRencana(rencana);
+  rehitungTimelineSlot(rencana, cfgAktif);
+  tegakkanAntiUlangManualServer(rencana, []);
   rehitungTimelineSlot(rencana, cfgAktif);
   return rencana;
 }
@@ -2512,6 +2202,327 @@ function seedByte(seed: string, slotIdx: number, byteIdx = 0): number {
   return h[byteIdx % h.length];
 }
 
+// ---------------------------------------------------------------------------
+// Render satu kali encode (Gelombang 2):
+// Overlay (hook/CTA/subtitle ASS/progress bar/watermark) dibakar saat render
+// potongan dengan pengaturan encoder final, lalu rakitan akhir hanya concat
+// stream-copy + audio. Jalur lama (potongan intermediate + encode ulang
+// seluruh durasi untuk overlay) tetap tersedia sebagai fallback otomatis.
+// ---------------------------------------------------------------------------
+
+export type JalurRender =
+  | "satu_encode"
+  | "lama_overlay_final"
+  | "lama_cta_ekor"
+  | "copy_tanpa_overlay"
+  | "cache_final";
+
+export function pilihJalurRender(params: {
+  adaOverlayFinal: boolean;
+  jumlahSlot: number;
+  paksaLama?: boolean;
+  /** Kill-switch eksplisit (env/config); true = jangan pakai jalur baru. */
+  nonaktifkanSatuEncode?: boolean;
+}): { jalur: JalurRender; alasan: string } {
+  if (!params.adaOverlayFinal) {
+    return { jalur: "copy_tanpa_overlay", alasan: "tidak ada overlay final" };
+  }
+  if (params.paksaLama) {
+    return { jalur: "lama_overlay_final", alasan: "dipaksa jalur lama (fallback)" };
+  }
+  if (params.nonaktifkanSatuEncode) {
+    return { jalur: "lama_overlay_final", alasan: "satu-encode dinonaktifkan via env/config" };
+  }
+  if (!Number.isFinite(params.jumlahSlot) || params.jumlahSlot < 1) {
+    return { jalur: "lama_overlay_final", alasan: "tidak ada slot" };
+  }
+  return { jalur: "satu_encode", alasan: "overlay dibakar per potongan, rakit concat copy" };
+}
+
+function parseWaktuAss(waktu: string): number | null {
+  const m = String(waktu || "").trim().match(/^(\d+):(\d{2}):(\d{2})\.(\d{2})$/);
+  if (!m) return null;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 100;
+}
+
+function formatWaktuAssPotongan(detik: number): string {
+  const d = Math.max(0, detik);
+  let cs = Math.round(d * 100);
+  const jam = Math.floor(cs / 360000);
+  cs %= 360000;
+  const menit = Math.floor(cs / 6000);
+  cs %= 6000;
+  const dtk = Math.floor(cs / 100);
+  cs %= 100;
+  return `${jam}:${String(menit).padStart(2, "0")}:${String(dtk).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+/**
+ * Sesuaikan tag animasi \t(a,b,...) pada teks ASS bila event terpotong di
+ * awal potongan: animasi yang sudah selesai diganti keadaan akhirnya,
+ * animasi yang sedang berjalan digeser waktunya (dan skala awal
+ * diinterpolasi) agar tidak mengulang dari awal di potongan berikutnya.
+ */
+function sesuaikanAnimasiAssTerpotong(teks: string, elapsedMs: number): string {
+  if (!(elapsedMs > 0)) return teks;
+  const hapusTagSejenis = (isi: string, tagAkhir: string): string => {
+    let out = isi;
+    for (const nama of [...tagAkhir.matchAll(/\\([a-zA-Z]+)/g)].map((x) => x[1])) {
+      out = out.replace(
+        new RegExp(`\\\\${nama}(?:&H[0-9A-Fa-f]+&|[-0-9.]+)?(?=\\\\|$)`, "g"),
+        ""
+      );
+    }
+    return out;
+  };
+  return teks.replace(/\{([^}]*)\}/g, (_blokUtuh, isi: string) => {
+    const transformRe = /\\t\((\d+),(\d+),([^)]*)\)/g;
+    let hasil = "";
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    let adaTransform = false;
+    while ((m = transformRe.exec(isi)) !== null) {
+      adaTransform = true;
+      hasil += isi.slice(cursor, m.index);
+      cursor = m.index + m[0].length;
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      const tagAkhir = m[3];
+      if (elapsedMs >= b) {
+        // Animasi selesai sebelum potongan mulai: pakai keadaan akhir,
+        // buang tag awal sejenis agar tidak membeku di nilai awal.
+        hasil = hapusTagSejenis(hasil, tagAkhir) + tagAkhir;
+      } else if (elapsedMs > a) {
+        // Sedang berjalan: geser jendela, interpolasi skala awal.
+        const progres = (elapsedMs - a) / Math.max(1, b - a);
+        for (const nama of ["fscx", "fscy"]) {
+          const akhirMatch = tagAkhir.match(new RegExp(`\\\\${nama}([-0-9.]+)`));
+          if (!akhirMatch) continue;
+          const nilaiAkhir = Number(akhirMatch[1]);
+          hasil = hasil.replace(
+            new RegExp(`\\\\${nama}([-0-9.]+)(?=\\\\|$)`),
+            (_cocok: string, nilaiAwal: string) =>
+              `\\${nama}${Math.round(Number(nilaiAwal) + (nilaiAkhir - Number(nilaiAwal)) * progres)}`
+          );
+        }
+        hasil += `\\t(0,${Math.max(1, Math.round(b - elapsedMs))},${tagAkhir})`;
+      } else {
+        hasil +=
+          `\\t(${Math.max(0, Math.round(a - elapsedMs))},` +
+          `${Math.max(1, Math.round(b - elapsedMs))},${tagAkhir})`;
+      }
+    }
+    if (!adaTransform) return `{${isi}}`;
+    hasil += isi.slice(cursor);
+    return `{${hasil}}`;
+  });
+}
+
+/**
+ * Pecah file ASS global menjadi ASS satu potongan: hanya event yang
+ * tumpang tindih jendela [mulai, akhir), waktunya digeser relatif ke awal
+ * potongan dan dipotong (clip) di batas potongan. Mengembalikan null bila
+ * tidak ada event pada potongan ini.
+ */
+export function pecahAssUntukPotongan(
+  assText: string,
+  mulai: number,
+  akhir: number
+): string | null {
+  if (!assText || !(akhir > mulai)) return null;
+  const baris = assText.split(/\r?\n/);
+  const header: string[] = [];
+  const events: string[] = [];
+  let diEvents = false;
+  for (const line of baris) {
+    if (/^\[Events\]/i.test(line.trim())) {
+      diEvents = true;
+      header.push(line);
+      continue;
+    }
+    if (!diEvents) {
+      header.push(line);
+      continue;
+    }
+    if (/^Format:/i.test(line.trim())) {
+      header.push(line);
+      continue;
+    }
+    const dialogue = line.match(/^Dialogue:\s?(.*)$/);
+    if (!dialogue) continue;
+    // 10 field; field Text boleh mengandung koma.
+    const fields: string[] = [];
+    let sisa = dialogue[1];
+    for (let i = 0; i < 9; i++) {
+      const koma = sisa.indexOf(",");
+      if (koma < 0) break;
+      fields.push(sisa.slice(0, koma));
+      sisa = sisa.slice(koma + 1);
+    }
+    if (fields.length < 9) continue;
+    fields.push(sisa);
+    const evMulai = parseWaktuAss(fields[1]);
+    const evAkhir = parseWaktuAss(fields[2]);
+    if (evMulai == null || evAkhir == null) continue;
+    if (evAkhir <= mulai || evMulai >= akhir) continue;
+    const clipMulai = Math.max(evMulai, mulai);
+    const clipAkhir = Math.min(evAkhir, akhir);
+    if (clipAkhir - clipMulai < 0.01) continue;
+    fields[1] = formatWaktuAssPotongan(clipMulai - mulai);
+    fields[2] = formatWaktuAssPotongan(clipAkhir - mulai);
+    fields[9] = sesuaikanAnimasiAssTerpotong(fields[9], (clipMulai - evMulai) * 1000);
+    events.push(`Dialogue: ${fields.join(",")}`);
+  }
+  if (!events.length) return null;
+  return header.join("\n") + "\n" + events.join("\n") + "\n";
+}
+
+function jendelaTumpangTindih(
+  mulai: number,
+  akhir: number,
+  winMulai: number,
+  winAkhir: number
+): boolean {
+  return akhir > winMulai && mulai < winAkhir;
+}
+
+/**
+ * Geser OverlayInfo global menjadi relatif terhadap satu potongan.
+ * Hook/CTA yang tidak tampil pada potongan dimatikan; yang tampil digeser
+ * (boleh negatif bila sudah mulai sebelum potongan, agar fase animasi
+ * drawtext/overlay tetap kontinu). Progress bar dimatikan di sini karena
+ * ditangani terpisah dengan posisi absolut.
+ */
+export function geserOverlayUntukPotongan(
+  overlayInfo: OverlayInfo,
+  mulaiPotongan: number,
+  durasiPotongan: number
+): { overlay: OverlayInfo; hookTampil: boolean; ctaTampil: boolean } {
+  const akhirPotongan = mulaiPotongan + Math.max(0, durasiPotongan);
+  const hookMulai = Number(overlayInfo.hook_mulai || 0);
+  const hookAkhir = Math.max(hookMulai, Number(overlayInfo.hook_akhir || 0));
+  const hookTampil = Boolean(
+    overlayInfo.hook_aktif &&
+      overlayInfo.hook_text &&
+      jendelaTumpangTindih(hookMulai, hookAkhir, mulaiPotongan, akhirPotongan)
+  );
+  const ctaMulai = Number(overlayInfo.cta_mulai || 0);
+  const ctaAkhir = Math.max(ctaMulai, Number(overlayInfo.cta_akhir || 0));
+  const ctaTampil = Boolean(
+    overlayInfo.cta_aktif &&
+      jendelaTumpangTindih(ctaMulai, ctaAkhir, mulaiPotongan, akhirPotongan)
+  );
+  const overlay: OverlayInfo = {
+    ...overlayInfo,
+    hook_aktif: hookTampil,
+    hook_mulai: hookMulai - mulaiPotongan,
+    hook_akhir: hookAkhir - mulaiPotongan,
+    cta_aktif: ctaTampil,
+    cta_mulai: ctaMulai - mulaiPotongan,
+    cta_akhir: ctaAkhir - mulaiPotongan,
+    progress_bar_aktif: false,
+    proof_callouts: (overlayInfo.proof_callouts || [])
+      .filter((pc) =>
+        jendelaTumpangTindih(Number(pc.mulai), Number(pc.akhir), mulaiPotongan, akhirPotongan)
+      )
+      .map((pc) => ({
+        ...pc,
+        mulai: Number(pc.mulai) - mulaiPotongan,
+        akhir: Number(pc.akhir) - mulaiPotongan,
+      })),
+  };
+  return { overlay, hookTampil, ctaTampil };
+}
+
+/** Filter progress bar satu potongan dengan posisi absolut pada timeline. */
+export function bangunFilterProgressBarPotongan(params: {
+  mulaiAbs: number;
+  durTotal: number;
+  lebar: number;
+  fps: number;
+  durasiPotongan: number;
+  warnaMerah?: boolean;
+}): string {
+  const skala = params.lebar / 1080;
+  const barH = Math.max(4, Math.round(6 * skala));
+  const barCol = params.warnaMerah ? "#FF3232@0.95" : "#FFE600@0.95";
+  const durTotal = Math.max(0.1, params.durTotal);
+  const durSrc = (Math.max(0.1, params.durasiPotongan) + 0.25).toFixed(3);
+  return (
+    `color=c=${barCol}:s=${params.lebar}x${barH}:r=${params.fps}:d=${durSrc}[v_pbar_src];` +
+    `[__CUR__][v_pbar_src]overlay=x='-W+W*min((t+${params.mulaiAbs.toFixed(3)})/${durTotal.toFixed(3)}\\,1)':y=0:shortest=1[v_prog]`
+  );
+}
+
+export interface OverlayPotonganSpec {
+  /** OverlayInfo yang sudah digeser relatif ke potongan. */
+  overlayInfo: OverlayInfo;
+  hookTampil: boolean;
+  ctaTampil: boolean;
+  /** Path absolut ASS khusus potongan ini, atau null. */
+  assPath: string | null;
+  ctaAssets: RenderedCtaAssets | null;
+  /** Jendela input PNG CTA relatif potongan. */
+  ctaWinStartLocal: number;
+  ctaWinDur: number;
+  progress: { mulaiAbs: number; durTotal: number } | null;
+  durasiPotongan: number;
+  /** Hash semua hal overlay yang relevan; masuk kunci cache potongan. */
+  kunci: string;
+}
+
+/**
+ * Hash overlay per potongan untuk kunci cache: perubahan subtitle/hook/CTA/
+ * watermark/progress/font harus membatalkan cache potongan lama.
+ */
+export function hitungKunciOverlayPotongan(params: {
+  overlayGeser: OverlayInfo;
+  assPotonganText: string | null;
+  ctaHash: string;
+  progress: { mulaiAbs: number; durTotal: number } | null;
+  cfg: KonfigurasiData;
+}): string {
+  const o = params.overlayGeser;
+  const relevan = {
+    v: 1,
+    hook: [o.hook_aktif, o.hook_text, o.hook_mulai, o.hook_akhir, o.hook_warna_tekanan,
+      o.hook_animasi_mode || "", o.hook_gaya_teks || "", o.hook_pos_x ?? null,
+      o.hook_pos_y ?? null, o.hook_scale ?? null, o.hook_kata_penekanan || []],
+    cta: [o.cta_aktif, o.cta_mulai, o.cta_akhir, o.cta_instruksi_text || "",
+      o.cta_alasan_text || "", o.cta_alasan_aktif !== false, o.cta_gaya_visual || "",
+      o.cta_warna_tema || "", o.cta_animasi || "", o.cta_posisi || "",
+      o.cta_pos_x ?? null, o.cta_pos_y ?? null, o.cta_scale ?? null,
+      o.cta_posisi_kiri, o.cta_jenis],
+    sub: [o.subtitle_aktif, o.subtitle_ukuran_font ?? null, o.subtitle_pos_x ?? null,
+      o.subtitle_pos_y ?? null],
+    proof: o.proof_callouts || [],
+    wm: [o.watermark_text || "", o.watermark_posisi || "", o.watermark_opasitas ?? null],
+    font: o.font_gaya || "",
+    ass: params.assPotonganText
+      ? crypto.createHash("sha256").update(params.assPotonganText).digest("hex")
+      : "",
+    ctaAset: params.ctaHash,
+    progress: params.progress
+      ? [Number(params.progress.mulaiAbs.toFixed(3)), Number(params.progress.durTotal.toFixed(3))]
+      : null,
+    cfg: [
+      params.cfg.platform_target || "",
+      params.cfg.subtitle_posisi || "",
+      params.cfg.subtitle_margin_bawah || 0,
+      params.cfg.hook_posisi || "",
+      params.cfg.font_overlay || "",
+      params.cfg.font_gaya || "",
+      Boolean(params.cfg.hook_animasi_ketik),
+      params.cfg.hook_text_durasi_maks || 0,
+      params.cfg.cta_animasi || "",
+      params.cfg.watermark_text || "",
+      params.cfg.watermark_posisi || "",
+      params.cfg.watermark_opasitas ?? null,
+    ],
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(relevan)).digest("hex").slice(0, 24);
+}
+
 function kunciCachePotongan(params: {
   videoPath: string;
   sumberMulai: number;
@@ -2533,6 +2544,10 @@ function kunciCachePotongan(params: {
   efekLayoutAktif?: EfekLayoutBukti;
   pipVideoPath?: string | null;
   pipStart?: number;
+  /** G18: panjang jendela bersih klip sekunder PiP/split. */
+  pipDurasi?: number | null;
+  /** G18: panjang jendela bersih potongan utama. */
+  sumberDurasi?: number | null;
   roiBox?: SubjectBox;
   lumaAvg?: number | null;
   colorContLuma?: number | null;
@@ -2541,11 +2556,19 @@ function kunciCachePotongan(params: {
   manualZoom?: number;
   manualPanX?: number;
   manualPanY?: number;
-  boomerang?: boolean;
   cameraMotion?: CameraMotionType | string | null;
   motionSpeed?: number | null;
   speedRampKey?: string | null;
   requiresRoiPunchIn?: boolean;
+  /** Pita skala planner Gelombang 5 (lebar/ketat/netral/statis). */
+  pitaSkala?: string | null;
+  skalaTarget?: number | null;
+  /** Hash overlay yang dibakar ke potongan (jalur satu-encode). */
+  overlayKey?: string | null;
+  /** Identitas encoder final (tanpa threads) untuk jalur satu-encode. */
+  encoderKey?: string | null;
+  /** Mode decode/scale GPU (codec + kill-switch) untuk jalur non-satu-encode. */
+  hwaccelKey?: string | null;
 }): string {
   const st = fs.existsSync(params.videoPath) ? fs.statSync(params.videoPath) : null;
   const isHook =
@@ -2573,7 +2596,9 @@ function kunciCachePotongan(params: {
     mz,
     mpx: hasMan ? Number(Math.max(-0.4, Math.min(1.4, mpxRaw)).toFixed(4)) : 0.5,
     mpy: hasMan ? Number(Math.max(-0.4, Math.min(1.4, mpyRaw)).toFixed(4)) : 0.5,
-    bm: params.boomerang ? 1 : 0,
+    // G19: cache potongan lama (termasuk yang berputar mundur)
+    // tidak boleh tersaji lagi.
+    g19: 1,
     rb: params.roiBox
       ? `${params.roiBox.x.toFixed(2)},${params.roiBox.y.toFixed(2)},${params.roiBox.w.toFixed(2)},${params.roiBox.h.toFixed(2)}`
       : "",
@@ -2587,11 +2612,13 @@ function kunciCachePotongan(params: {
     fp: params.fasePacing || "",
     s0: isHook && params.slotIdx === 0 ? 1 : 0,
     az: params.arahZoom,
-    kz: isHook
-      ? Number(params.kekuatanZoom.toFixed(3))
-      : params.cfg.zoom_halus
-        ? Number((params.kekuatanZoom || params.cfg.zoom_maks || 0.1).toFixed(3))
-        : 0,
+    // Amplitudo (termasuk pita skala lebar/ketat) selalu masuk kunci:
+    // cache lama tidak boleh menyajikan variasi skala lama. mv membedakan
+    // interpretasi amplitudo Gelombang 5 dari render sebelumnya.
+    kz: Number((params.kekuatanZoom || 0).toFixed(3)),
+    mv: 2,
+    ps: params.pitaSkala || "",
+    st: params.skalaTarget != null ? Number(params.skalaTarget.toFixed(3)) : null,
     zh: Boolean(params.cfg.zoom_halus),
     psl: Number((params.cfg.pacing_speed_lift || 1).toFixed(2)),
     hsb: isHook && params.slotIdx === 0 ? Number(params.cfg.hook_speed_boost.toFixed(2)) : 1,
@@ -2614,12 +2641,21 @@ function kunciCachePotongan(params: {
     esb: Boolean(params.cfg.efek_spotlight_bukti),
     pvp: params.pipVideoPath ? path.resolve(params.pipVideoPath) : "",
     pm: Number((params.pipStart || 0).toFixed(2)),
+    // G18: batas jendela bersih mengubah isi potongan; cache lama
+    // yang menerus masuk segmen kosong tidak boleh tersaji lagi.
+    g19b: 1,
+    sd: params.sumberDurasi != null ? Number(params.sumberDurasi.toFixed(3)) : null,
+    pd: params.pipDurasi != null ? Number(params.pipDurasi.toFixed(3)) : null,
     vad: Boolean(params.cfg.variasi_anti_duplikat),
     ads: params.cfg.variasi_anti_duplikat ? String(params.cfg.anti_duplikat_seed || "") : "",
     si: params.cfg.variasi_anti_duplikat ? params.slotIdx : -1,
     asm: params.butuhDetik >= 2.2 ? 1 : 0,
     vt: params.useVideoToolbox,
     im: params.isIntermediate ? 1 : 0,
+    // Hanya diisi jalur satu-encode agar kunci cache jalur lama tidak berubah.
+    ...(params.overlayKey ? { ov: params.overlayKey } : {}),
+    ...(params.encoderKey ? { enc: params.encoderKey } : {}),
+    ...(params.hwaccelKey ? { hw: params.hwaccelKey } : {}),
   });
   return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 24);
 }
@@ -2631,26 +2667,27 @@ function rantaiSlowmo(
   peranAlur: string | null,
   fasePacing: FasePacing | null | undefined,
   cfg: KonfigurasiData,
-  speedRampProfile?: SlotSpeedRampProfile | null
+  speedRampProfile?: SlotSpeedRampProfile | null,
+  larangPercepat = false
 ): string {
   if (speedRampProfile?.enabled) {
     const expr = buildFfmpegPiecewiseSpeedRampPtsExpr(speedRampProfile);
     if (expr) return `${expr},`;
   }
-  if (variasiUlang === "speed_115" && faktor <= 1.05) {
+  if (!larangPercepat && variasiUlang === "speed_115" && faktor <= 1.05) {
     return "setpts=PTS/1.15,";
   }
   const isOpening = slotIdx === 0 || fasePacing === "opening" || peranAlur === "Hook";
-  if (isOpening && slotIdx === 0 && faktor <= 1.05 && cfg.hook_speed_boost > 1.01) {
+  if (!larangPercepat && isOpening && slotIdx === 0 && faktor <= 1.05 && cfg.hook_speed_boost > 1.01) {
     return `setpts=PTS/${cfg.hook_speed_boost.toFixed(2)},`;
   }
   const isBodyPacing =
     fasePacing === "body" || peranAlur === "Masalah" || peranAlur === "Solusi";
-  if (isBodyPacing && faktor <= 1.01 && (cfg.pacing_speed_lift || 1) > 1.01) {
+  if (!larangPercepat && isBodyPacing && faktor <= 1.01 && (cfg.pacing_speed_lift || 1) > 1.01) {
     return `setpts=PTS/${cfg.pacing_speed_lift.toFixed(2)},`;
   }
   if (faktor <= 1.001) {
-    if (cfg.variasi_anti_duplikat) {
+    if (!larangPercepat && cfg.variasi_anti_duplikat) {
       const seed = String(cfg.anti_duplikat_seed || "default");
       const micro = 1.02 + (seedByte(seed, slotIdx, 0) % 4) * 0.01;
       return `setpts=PTS/${micro.toFixed(2)},`;
@@ -2790,9 +2827,117 @@ function bangunColorFilter(params: {
   return out;
 }
 
+/**
+ * Gelombang 19: batas keras jendela bersih saat render, TANPA
+ * putar-mundur.
+ *
+ * Riwayat: render lama membaca footage terus melewati jendela
+ * bersih masuk meja kosong (G18 memperbaikinya dengan batas `-t`
+ * tetapi mengisi kekurangan durasi dengan putar maju-mundur di
+ * dalam jendela — uji nyata arufi: terlihat mainan, lebih buruk).
+ * Sekarang kekurangan durasi dicegah di perencana (adegan bersih
+ * cukup panjang dipilih, slot dipecah ke cutaway berbeda). Di
+ * render, sumberDurasi tetap batas mutlak baca footage, awal
+ * tidak digeser masuk ekor, dan faktor slow-mo dinaikkan sangat
+ * terbatas (normal <=1,12 dari perencana; darurat kekurangan
+ * footage terflag sampai 1,35) agar frame slot terpenuhi dengan
+ * gerakan MAJU saja. Loop maju hanya darurat terakhir bila
+ * slow-mo darurat pun tidak cukup (kekurangan footage nyata yang
+ * sudah diflag perencana), tidak pernah mundur/beku/kosong.
+ */
+export function hitungBatasRenderPotongan(params: {
+  mulaiSumber: number;
+  butuhDetik: number;
+  faktor: number;
+  durasiVideoSumber?: number | null;
+  sumberDurasi?: number | null;
+}): {
+  effMulaiSumber: number;
+  effFaktor: number;
+  availSrcDur: number;
+  batasInputDetik: number | null;
+  /** Kekurangan footage nyata: loop maju darurat (terflag). */
+  perluLoopMajuDarurat: boolean;
+  /** Slow-mo di atas batas tak-terlihat 1,12 (terflag). */
+  slowmoDarurat: boolean;
+} {
+  const durVideoNum = Number(params.durasiVideoSumber || 0);
+  const butuhDetik = Math.max(0.1, Number(params.butuhDetik || 0));
+  let effMulaiSumber = Math.max(
+    0,
+    Number.isFinite(params.mulaiSumber) ? params.mulaiSumber : 0
+  );
+  let effFaktor = Math.min(1.35, Math.max(1.0, Number(params.faktor || 1)));
+  const sumberDurasi = Number(params.sumberDurasi || 0);
+  if (sumberDurasi > 0.1) {
+    const sisaFootage =
+      durVideoNum > 0.2
+        ? Math.max(0.25, durVideoNum - effMulaiSumber)
+        : sumberDurasi;
+    const batas = Math.max(0.25, Math.min(sumberDurasi, sisaFootage));
+    // Faktor yang membuat jendela bersih menutup slot dengan
+    // gerakan maju; margin 0,98 menutup pembulatan frame.
+    const faktorPerlu = butuhDetik / (batas * 0.98);
+    effFaktor = Math.min(
+      1.35,
+      Math.max(1.0, faktorPerlu, Math.min(effFaktor, 1.12))
+    );
+    return {
+      effMulaiSumber,
+      effFaktor,
+      availSrcDur: batas,
+      batasInputDetik: batas,
+      perluLoopMajuDarurat: batas * 1.35 < butuhDetik * 0.98,
+      slowmoDarurat: effFaktor > 1.12 + 0.001,
+    };
+  }
+  // Jalur tanpa jendela bersih (rencana manual lama): awal digeser
+  // mundur di dalam footage yang sama agar slot terisi maju, atau
+  // slow-mo terbatas bila footage memang lebih pendek dari slot.
+  if (durVideoNum > 0.2) {
+    const reqSrc = butuhDetik / effFaktor;
+    const availFromStart = Math.max(0, durVideoNum - effMulaiSumber);
+    if (availFromStart < reqSrc - 0.04) {
+      if (durVideoNum >= reqSrc + 0.04) {
+        effMulaiSumber = Math.max(
+          0,
+          Number((durVideoNum - reqSrc - 0.02).toFixed(3))
+        );
+      } else {
+        effMulaiSumber = Math.max(
+          0,
+          Math.min(effMulaiSumber, Math.max(0, durVideoNum - 0.35))
+        );
+        const maxAvail = Math.max(0.25, durVideoNum - effMulaiSumber);
+        effFaktor = Math.min(
+          1.35,
+          Math.max(effFaktor, butuhDetik / (maxAvail * 0.98))
+        );
+      }
+    }
+  }
+  const availSrcDur = Math.max(
+    0.25,
+    durVideoNum > 0.2
+      ? durVideoNum - effMulaiSumber
+      : Math.max(butuhDetik, Number(params.durasiVideoSumber || butuhDetik))
+  );
+  return {
+    effMulaiSumber,
+    effFaktor,
+    availSrcDur,
+    batasInputDetik: null,
+    perluLoopMajuDarurat:
+      durVideoNum > 0.2 && availSrcDur * 1.35 < butuhDetik * 0.98,
+    slowmoDarurat: effFaktor > 1.12 + 0.001,
+  };
+}
+
 async function renderPotongan(params: {
   fileVideo: string;
   mulaiSumber: number;
+  /** G18: panjang jendela bersih; render tidak membaca melewatinya. */
+  sumberDurasi?: number | null;
   butuhDetik: number;
   faktor: number;
   focusX: number;
@@ -2812,6 +2957,7 @@ async function renderPotongan(params: {
   efekLayoutAktif?: EfekLayoutBukti;
   pipVideoPath?: string | null;
   pipStart?: number;
+  pipDurasi?: number | null;
   roiBox?: SubjectBox;
   brandFocusBox?: SubjectBox | null;
   lumaAvg?: number | null;
@@ -2821,7 +2967,6 @@ async function renderPotongan(params: {
   manualZoom?: number;
   manualPanX?: number;
   manualPanY?: number;
-  boomerang?: boolean;
   durasiVideoSumber?: number;
   cameraMotion?: CameraMotionType | string | null;
   motionSpeed?: number | null;
@@ -2832,6 +2977,10 @@ async function renderPotongan(params: {
   speedRampAktif?: boolean | null;
   jenisBidikan?: string | null;
   requiresRoiPunchIn?: boolean;
+  /** Jumlah render potongan yang berjalan paralel; membagi thread encoder. */
+  activeWorkers?: number;
+  /** Overlay yang dibakar pada encode potongan ini (jalur satu-encode). */
+  overlaySeg?: OverlayPotonganSpec | null;
 }): Promise<void> {
   const {
     fileVideo,
@@ -2864,7 +3013,6 @@ async function renderPotongan(params: {
     manualZoom = 1,
     manualPanX = 0.5,
     manualPanY = 0.5,
-    boomerang = false,
     cameraMotion = null,
     motionSpeed = null,
     apexTerdeteksi = false,
@@ -2874,6 +3022,8 @@ async function renderPotongan(params: {
     speedRampAktif = null,
     jenisBidikan = null,
     requiresRoiPunchIn = false,
+    activeWorkers = 1,
+    overlaySeg = null,
   } = params;
 
   const rawMz = Number(manualZoom);
@@ -2915,46 +3065,65 @@ async function renderPotongan(params: {
           : focusY;
 
   const caps = await deteksiKapabilitasFfmpeg();
-  const baseEnc = await pilihEncoderVideo(cfg);
+  const baseEnc = await pilihEncoderVideo(cfg, activeWorkers);
   const enc = isIntermediate
     ? {
         ...baseEnc,
-        videoCodecArgs: buildIntermediateEncoderArgs(baseEnc, cfg),
+        videoCodecArgs: buildIntermediateEncoderArgs(baseEnc, cfg, activeWorkers),
       }
     : baseEnc;
+  // Gelombang 17: decode hardware saja untuk graf kompleks/overlay
+  // (filter CPU + encoder final tidak berubah). Graf sederhana tetap
+  // memakai decode+scale GPU dari putuskanHwaccelPotongan di bawah.
+  const keputusanDecodeSaja = putuskanDecodeSajaHwaccel({
+    hwCodec: enc.hwCodec ?? null,
+    isHardware: Boolean(enc.isHardware),
+    hdr: Boolean(infoVideo.is_hdr),
+    codecSumber: String(
+      (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+    ),
+    bitDepth: Number(infoVideo.bit_depth || 8),
+    pixFmt: String(infoVideo.pix_fmt || ""),
+    lebarSumber: Number(infoVideo.lebar || 0),
+    tinggiSumber: Number(infoVideo.tinggi || 0),
+  });
+  const codecDecodeSaja = keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null;
   const jumlahFrame = Math.max(1, jumlahFrameOverride ?? Math.round(butuhDetik * cfg.fps));
   const durVideoNum = Number(params.durasiVideoSumber || 0);
-  let effMulaiSumber = Math.max(0, Number.isFinite(mulaiSumber) ? mulaiSumber : 0);
-  let effFaktor = Math.min(1.35, Math.max(1.0, Number(faktor || 1)));
-  if (durVideoNum > 0.2 && !boomerang) {
-    const reqSrc = butuhDetik / effFaktor;
-    const availFromStart = Math.max(0, durVideoNum - effMulaiSumber);
-    if (availFromStart < reqSrc - 0.04) {
-      if (durVideoNum >= reqSrc + 0.04) {
-        effMulaiSumber = Math.max(0, Number((durVideoNum - reqSrc - 0.02).toFixed(3)));
-      } else {
-        effMulaiSumber = Math.max(0, Math.min(effMulaiSumber, Math.max(0, durVideoNum - 0.35)));
-        const maxAvail = Math.max(0.25, durVideoNum - effMulaiSumber);
-        effFaktor = Math.min(1.35, Math.max(effFaktor, butuhDetik / maxAvail));
-      }
-    }
-  }
-  const availSrcDur = Math.max(
-    0.25,
-    durVideoNum > 0.2 ? durVideoNum - effMulaiSumber : Math.max(butuhDetik, Number(params.durasiVideoSumber || butuhDetik))
-  );
+  // G19: jendela bersih adalah batas mutlak baca footage dan
+  // gerakan selalu maju (lihat hitungBatasRenderPotongan).
+  const batasRender = hitungBatasRenderPotongan({
+    mulaiSumber,
+    butuhDetik,
+    faktor,
+    durasiVideoSumber: durVideoNum,
+    sumberDurasi: params.sumberDurasi ?? null,
+  });
+  const effMulaiSumber = batasRender.effMulaiSumber;
+  const effFaktor = batasRender.effFaktor;
+  const availSrcDur = batasRender.availSrcDur;
   const effSlowFactor = Math.max(1.0, Number(effFaktor || 1));
-  const useBoomerang =
-    (boomerang === true || (durVideoNum > 0.2 && butuhDetik > availSrcDur * effSlowFactor + 0.04)) &&
-    availSrcDur <= 16 &&
-    availSrcDur >= 0.25;
+  if (batasRender.slowmoDarurat || batasRender.perluLoopMajuDarurat) {
+    console.warn(
+      `[G19] slot ${slotIdx}: jendela bersih ${availSrcDur.toFixed(2)} dtk untuk slot ${butuhDetik.toFixed(2)} dtk; ` +
+        (batasRender.perluLoopMajuDarurat
+          ? "loop maju darurat (kekurangan footage terflag perencana)"
+          : `slow-mo darurat ${effFaktor.toFixed(2)}x`)
+    );
+  }
+  const batasInputArgs: string[] =
+    batasRender.batasInputDetik != null
+      ? ["-t", batasRender.batasInputDetik.toFixed(3)]
+      : [];
+  const pipBatas = Number(params.pipDurasi || 0);
+  const pipBatasInputArgs: string[] =
+    pipBatas > 0.1 ? ["-t", pipBatas.toFixed(3)] : [];
   const reqSrcDur = Math.max(0.25, Math.min(availSrcDur, butuhDetik / effSlowFactor));
   const speedRampProfile = resolveSlotSpeedRampProfile({
     slotDur: butuhDetik,
     srcDur: reqSrcDur,
     sumberMulai: effMulaiSumber,
     faktorSlowmo: effFaktor,
-    boomerang: useBoomerang,
     speedRampAktif,
     variasiUlang,
     peranAlur,
@@ -2971,9 +3140,31 @@ async function renderPotongan(params: {
     peranAlur,
     fasePacing,
     cfg,
-    speedRampProfile
+    speedRampProfile,
+    // Percepatan hook/pacing hanya bila jendela bersih cukup
+    // panjang menutup slot sesudah dipercepat; selain itu rantai
+    // tidak boleh mengonsumsi sumber lebih cepat dari slot.
+    batasRender.batasInputDetik != null && availSrcDur < butuhDetik * 1.18
   );
-  const modeBingkai = String(cfg.mode_bingkai || "crop").toLowerCase();
+  // Gelombang 6: reframing per shot hanya bila sumber bukan 9:16.
+  // Crop path dihitung per potongan editorial (tidak pernah interpolasi
+  // melewati cut); subjek menyebar -> blur-fill. Vertikal: nol biaya.
+  const reframePlan =
+    process.env.KATAKLIP_REFRAME === "0" || hasManualFraming
+      ? null
+      : planShotReframe({
+          sourceWidth: infoVideo.lebar,
+          sourceHeight: infoVideo.tinggi,
+          startSec: effMulaiSumber,
+          endSec: effMulaiSumber + Math.max(0.3, butuhDetik),
+          subjectSamples: activeRoi
+            ? [{ t: effMulaiSumber, box: activeRoi }]
+            : [],
+        });
+  const modeBingkai =
+    reframePlan?.needed && reframePlan.mode === "blur_fill"
+      ? "blur"
+      : String(cfg.mode_bingkai || "crop").toLowerCase();
   const isHook = slotIdx === 0 || fasePacing === "opening" || peranAlur === "Hook";
   const isBuktiSlot =
     peranAlur === "Bukti" ||
@@ -3006,19 +3197,50 @@ async function renderPotongan(params: {
       ? flt.replace(/format=yuv420p(\[vout\])?$/i, "format=nv12,hwupload$1")
       : flt;
 
+  // buildArgs(encoder, pakaiHwaccel): pakaiHwaccel hanya true pada percobaan
+  // pertama graf sederhana. Urutan fallback per potongan:
+  //   GPU decode/scale -> CPU decode/filter (encoder hardware sama,
+  //   bitrate/preset sama) -> libx264 CPU (bila encoder hardware gagal).
   const runEncodeWithFallback = async (
-    buildArgs: (encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>) => string[]
+    buildArgs: (
+      encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>,
+      pakaiHwaccel: boolean
+    ) => string[],
+    hwaccelCodec?: "videotoolbox" | "nvenc" | "vaapi" | null
   ) => {
     try {
-      await jalankanPerintah("ffmpeg", buildArgs(enc));
+      await jalankanPerintah("ffmpeg", buildArgs(enc, Boolean(hwaccelCodec)));
+      return;
     } catch (err) {
+      if (hwaccelCodec) {
+        // Decode/scale GPU gagal: jangan tandai encoder tidak tersedia,
+        // cukup matikan hwaccel untuk sisa proses dan ulang potongan ini CPU.
+        markHwaccelDecodeUnavailable(hwaccelCodec);
+        console.warn(
+          `[edl] Hwaccel ${hwaccelCodec} gagal pada potongan ${slotIdx}, fallback CPU per potongan:`,
+          (err as Error)?.message || err
+        );
+        try {
+          await jalankanPerintah("ffmpeg", buildArgs(enc, false));
+          return;
+        } catch (cpuErr) {
+          if (!enc.useVideoToolbox && !enc.isHardware) throw cpuErr;
+          markHardwareEncoderUnavailable(enc.hwCodec || "videotoolbox");
+          const swBase = buildLibx264EncoderConfig(cfg, activeWorkers);
+          const swEnc = isIntermediate
+            ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
+            : swBase;
+          await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
+          return;
+        }
+      }
       if (!enc.useVideoToolbox && !enc.isHardware) throw err;
       markHardwareEncoderUnavailable(enc.hwCodec || "videotoolbox");
-      const swBase = buildLibx264EncoderConfig(cfg);
+      const swBase = buildLibx264EncoderConfig(cfg, activeWorkers);
       const swEnc = isIntermediate
-        ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg) }
+        ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
         : swBase;
-      await jalankanPerintah("ffmpeg", buildArgs(swEnc));
+      await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
     }
   };
 
@@ -3041,9 +3263,22 @@ async function renderPotongan(params: {
         : "";
 
   const runSafeSegmentFallback = async () => {
-    const swEnc = buildLibx264EncoderConfig(cfg);
+    const swEnc = buildLibx264EncoderConfig(cfg, activeWorkers);
+    // G18: fallback aman pun tidak membaca melewati jendela bersih;
+    // kekurangan durasi diisi loop di dalam jendela itu.
+    const safeLoop =
+      batasRender.batasInputDetik != null
+        ? [
+            `trim=duration=${batasRender.batasInputDetik.toFixed(3)}`,
+            "setpts=PTS-STARTPTS",
+            "loop=loop=-1:size=32767:start=0",
+            `trim=duration=${(butuhDetik + 0.35).toFixed(3)}`,
+            "setpts=PTS-STARTPTS",
+          ]
+        : [];
     const safeVf = [
       `fps=${cfg.fps}`,
+      ...safeLoop,
       `scale=${cfg.lebar}:${cfg.tinggi}:force_original_aspect_ratio=increase`,
       `crop=${cfg.lebar}:${cfg.tinggi}`,
       "setsar=1",
@@ -3054,6 +3289,7 @@ async function renderPotongan(params: {
       "-y",
       "-ss",
       safeStart.toFixed(3),
+      ...batasInputArgs,
       "-i",
       fileVideo,
       "-an",
@@ -3072,41 +3308,137 @@ async function renderPotongan(params: {
       fs.existsSync(pipVideoPath)
   );
 
+  // Jalur satu-encode: overlay potongan ditempel di ujung graf dasar
+  // (yang berakhir [vout]) dalam proses ffmpeg yang sama, sehingga encode
+  // potongan ini adalah encode final. Input PNG CTA menyusul input dasar.
+  const overlayInputArgs = (): string[] => {
+    if (!overlaySeg?.ctaTampil || !overlaySeg.ctaAssets) return [];
+    const args: string[] = [];
+    const pushPng = (pngPath: string) => {
+      args.push(
+        "-loop", "1",
+        "-framerate", String(cfg.fps),
+        "-itsoffset", overlaySeg.ctaWinStartLocal.toFixed(3),
+        "-t", overlaySeg.ctaWinDur.toFixed(3),
+        "-i", pngPath
+      );
+    };
+    pushPng(overlaySeg.ctaAssets.cardPngPath);
+    if (overlaySeg.ctaAssets.shimmerPngPath) pushPng(overlaySeg.ctaAssets.shimmerPngPath);
+    if (overlaySeg.ctaAssets.cursorPngPath) pushPng(overlaySeg.ctaAssets.cursorPngPath);
+    return args;
+  };
+
+  const grafDenganOverlay = (
+    baseGraph: string,
+    encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>
+  ): string => {
+    if (!overlaySeg) return baseGraph;
+    const baseInputCount = hasSecondaryClip ? 2 : 1;
+    const assets = overlaySeg.ctaTampil ? overlaySeg.ctaAssets : null;
+    const { filterChain, outputLabel } = bangunFilterOverlayVideo({
+      overlayInfo: overlaySeg.overlayInfo,
+      assFilename: overlaySeg.assPath,
+      cfg,
+      ctaAssets: assets,
+      ctaCardInpIdx: assets ? baseInputCount : null,
+      ctaShimmerInpIdx: assets?.shimmerPngPath ? baseInputCount + 1 : null,
+      ctaCursorInpIdx: assets?.cursorPngPath
+        ? baseInputCount + (assets.shimmerPngPath ? 2 : 1)
+        : null,
+    });
+    let cur = "[v_seg_ov]";
+    const parts: string[] = [baseGraph.replace(/\[vout\]$/, "[v_seg_ov]")];
+    if (filterChain && outputLabel) {
+      parts.push(filterChain.replace("[0:v]", cur));
+      cur = outputLabel;
+    }
+    if (overlaySeg.progress) {
+      parts.push(
+        bangunFilterProgressBarPotongan({
+          mulaiAbs: overlaySeg.progress.mulaiAbs,
+          durTotal: overlaySeg.progress.durTotal,
+          lebar: cfg.lebar,
+          fps: cfg.fps,
+          durasiPotongan: overlaySeg.durasiPotongan,
+          warnaMerah: overlaySeg.overlayInfo.hook_warna_tekanan === "merah",
+        }).replace("[__CUR__]", cur)
+      );
+      cur = "[v_prog]";
+    }
+    parts.push(
+      `${cur}setsar=1,${encoder.needsVaapiUpload ? "format=nv12,hwupload" : "format=yuv420p"}[vout]`
+    );
+    return parts.join(";");
+  };
+
+  const buildPrimaryInputGraph = (outLabel: string): string => {
+    // G19: graf utama selalu maju. Loop maju hanya darurat
+    // kekurangan footage nyata (terflag), di dalam jendela bersih.
+    if (!batasRender.perluLoopMajuDarurat) {
+      return `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps}[${outLabel}]`;
+    }
+    const trimSrcSec = Math.max(0.22, availSrcDur * effSlowFactor - 0.06).toFixed(3);
+    const loopCap = (butuhDetik + 0.35).toFixed(3);
+    return (
+      `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps},trim=duration=${trimSrcSec},setpts=PTS-STARTPTS,` +
+      `loop=loop=-1:size=32767:start=0,trim=duration=${loopCap},setpts=PTS-STARTPTS[${outLabel}]`
+    );
+  };
+
+  // G19: klip sekunder PiP/split tetap di dalam jendela bersihnya
+  // sendiri; kekurangan durasi diisi slow-mo terbatas, loop maju
+  // hanya darurat. Tidak menerus masuk segmen kosong.
+  const pipFaktor =
+    pipBatas > 0.1 ? Math.min(1.35, Math.max(1.0, butuhDetik / pipBatas)) : 1.0;
+  const pipLoopChain =
+    pipBatas > 0.1
+      ? `trim=duration=${pipBatas.toFixed(3)},setpts=PTS-STARTPTS` +
+        (pipFaktor > 1.001 ? `,setpts=PTS*${pipFaktor.toFixed(4)}` : "") +
+        (pipBatas * 1.35 < butuhDetik * 0.98
+          ? `,loop=loop=-1:size=32767:start=0,trim=duration=${(butuhDetik + 0.35).toFixed(3)},setpts=PTS-STARTPTS`
+          : "") +
+        ","
+      : "";
+
   try {
   if (hasSecondaryClip && pipVideoPath) {
     if (efekLayoutAktif === "split_before_after") {
       const halfH = Math.round(cfg.tinggi / 2 / 2) * 2;
       const botH = cfg.tinggi - halfH;
       const filterSplit =
-        `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps},` +
-        `scale=${cfg.lebar}:${halfH}:force_original_aspect_ratio=increase,crop=${cfg.lebar}:${halfH}${colorFilter}[top_v];` +
-        `[1:v]fps=${cfg.fps},` +
+        `${buildPrimaryInputGraph("v_main_src")};` +
+        `[v_main_src]scale=${cfg.lebar}:${halfH}:force_original_aspect_ratio=increase,crop=${cfg.lebar}:${halfH}${colorFilter}[top_v];` +
+        `[1:v]fps=${cfg.fps},${pipLoopChain}` +
         `scale=${cfg.lebar}:${botH}:force_original_aspect_ratio=increase,crop=${cfg.lebar}:${botH}${colorFilter}[bot_v];` +
         `[top_v][bot_v]vstack=inputs=2,` +
         `drawbox=x=0:y=${halfH - 2}:w=${cfg.lebar}:h=4:color=white@0.92:t=fill${transFilter},` +
         `setsar=1,format=yuv420p[vout]`;
 
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
         "-y",
-        ...e.hwaccelInputArgs,
+        ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
         "-ss",
         effMulaiSumber.toFixed(3),
+        ...batasInputArgs,
         "-i",
         fileVideo,
         "-ss",
         Math.max(0, pipStart).toFixed(3),
+        ...pipBatasInputArgs,
         "-i",
         pipVideoPath,
+        ...overlayInputArgs(),
         "-an",
         "-filter_complex",
-        filterSplit,
+        grafDenganOverlay(filterSplit, e),
         "-map",
         "[vout]",
         "-frames:v",
         String(jumlahFrame),
         ...e.videoCodecArgs,
         outPath,
-      ]);
+      ], codecDecodeSaja);
       return;
     }
 
@@ -3117,57 +3449,53 @@ async function renderPotongan(params: {
     const marginR = Math.round(cfg.lebar * 0.05);
     const topY = Math.round(cfg.tinggi * 0.24);
     const filterPip =
-      `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps},` +
-      `scale=${cfg.lebar}:${cfg.tinggi}:force_original_aspect_ratio=increase,crop=${cfg.lebar}:${cfg.tinggi}${colorFilter}[main_v];` +
-      `[1:v]fps=${cfg.fps},` +
+      `${buildPrimaryInputGraph("v_main_src")};` +
+      `[v_main_src]scale=${cfg.lebar}:${cfg.tinggi}:force_original_aspect_ratio=increase,crop=${cfg.lebar}:${cfg.tinggi}${colorFilter}[main_v];` +
+      `[1:v]fps=${cfg.fps},${pipLoopChain}` +
       `scale=${pipW}:${pipH}:force_original_aspect_ratio=increase,crop=${pipW}:${pipH},` +
       `pad=iw+${padPx * 2}:ih+${padPx * 2}:${padPx}:${padPx}:color=white@0.95[pip_v];` +
       `[main_v][pip_v]overlay=x=W-w-${marginR}:y=${topY}:shortest=1${transFilter},` +
       `setsar=1,format=yuv420p[vout]`;
 
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
+      ...batasInputArgs,
       "-i",
       fileVideo,
       "-ss",
       Math.max(0, pipStart).toFixed(3),
+      ...pipBatasInputArgs,
       "-i",
       pipVideoPath,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      filterPip,
+      grafDenganOverlay(filterPip, e),
       "-map",
       "[vout]",
       "-frames:v",
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
-  const isPunchIn = variasiUlang === "punch_in_detail";
-  const wantDynamicRoiPush = !hasManualFraming && (isPunchIn || (requiresRoiPunchIn && Boolean(activeRoi)));
-  const buildPrimaryInputGraph = (outLabel: string): string => {
-    if (!useBoomerang) {
-      return `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps}[${outLabel}]`;
-    }
-    const trimSrcSec = Math.max(0.22, availSrcDur * effSlowFactor - 0.06).toFixed(3);
-    const revTrim = availSrcDur >= 0.35 ? ",trim=start=0.034,setpts=PTS-STARTPTS" : "";
-    const loopCap = (butuhDetik + 0.35).toFixed(3);
-    return (
-      `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps},trim=duration=${trimSrcSec},setpts=PTS-STARTPTS,` +
-      `split=2[b_fwd][b_rev_src];[b_rev_src]reverse,setpts=PTS-STARTPTS${revTrim}[b_rev];` +
-      `[b_fwd][b_rev]concat=n=2:v=1:a=0,loop=loop=-1:size=32767:start=0,` +
-      `trim=duration=${loopCap},setpts=PTS-STARTPTS[${outLabel}]`
-    );
-  };
-
+  // Kill-switch: motion_preset=none mengalahkan ROI punch-in, punch detail,
+  // dan whip-zoom di semua jalur render potongan.
+  const motionNone = String(cfg.motion_preset || "dynamic").toLowerCase() === "none";
+  const isPunchIn = !motionNone && variasiUlang === "punch_in_detail";
+  const wantDynamicRoiPush =
+    !motionNone &&
+    !hasManualFraming &&
+    (isPunchIn ||
+      (requiresRoiPunchIn && Boolean(activeRoi) && cameraMotion !== "static"));
+  const pitaAmp = amplitudoPitaSkalaEfektif(kekuatanZoom);
   const presetMeta = getMotionPresetMeta(cfg.motion_preset || "dynamic");
-  const effMotion: CameraMotionType = hasManualFraming
+  const effMotion: CameraMotionType = hasManualFraming || motionNone
     ? "static"
     : (cameraMotion as CameraMotionType) ||
       (isPunchIn ? "punch_in" : effArahZoom === "out" ? "zoom_out" : "zoom_in");
@@ -3180,7 +3508,7 @@ async function renderPotongan(params: {
     effMotion === "pan_right" ||
     effMotion === "pan_up" ||
     effMotion === "pan_down";
-  const isWhipSlide = normTrans === "whip_slide" && !hasManualFraming;
+  const isWhipSlide = !motionNone && normTrans === "whip_slide" && !hasManualFraming;
   const whipDir = slotIdx % 2 === 0 ? 1 : -1;
 
   if (modeBingkai === "blur") {
@@ -3190,9 +3518,11 @@ async function renderPotongan(params: {
     const blurZoomFrac =
       effMotion === "static" || hasManualFraming
         ? 0
-        : isPanMotion
-          ? 0.08
-          : Math.max(0.04, Math.min(0.14, kekuatanZoom || presetMeta.zoomRange[1] || 0.06));
+        : pitaAmp != null
+          ? pitaAmp
+          : isPanMotion
+            ? 0.08
+            : Math.max(0.04, Math.min(0.14, kekuatanZoom || presetMeta.zoomRange[1] || 0.06));
     let fgChain: string;
     let manualBlurPos: string | null = null;
     if (hasManualFraming) {
@@ -3264,23 +3594,25 @@ async function renderPotongan(params: {
       fgChain +
       `[bg][fg]overlay=${overlayPos}:shortest=1${transFilter},setsar=1,format=yuv420p[vout]`;
 
-    await runEncodeWithFallback((e) => [
+    await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
+      ...batasInputArgs,
       "-i",
       fileVideo,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      filterCmp,
+      grafDenganOverlay(filterCmp, e),
       "-map",
       "[vout]",
       "-frames:v",
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
@@ -3309,23 +3641,25 @@ async function renderPotongan(params: {
         `[vbg]scale=${blurProxyW}:${blurProxyH}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${blurProxyW}:${blurProxyH},boxblur=6:1,scale=${cfg.lebar}:${cfg.tinggi}:flags=fast_bilinear,eq=brightness=-0.06[bg];` +
         `[vfg]scale=${dw}:${dh}:flags=bilinear${colorFilter}[fg];` +
         `[bg][fg]overlay=x=${dx}:y=${dy}:shortest=1${transFilter},setsar=1,format=yuv420p[vout]`;
-      await runEncodeWithFallback((e) => [
+      await runEncodeWithFallback((e, pakaiHwaccel) => [
         "-y",
-        ...e.hwaccelInputArgs,
+        ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
         "-ss",
         effMulaiSumber.toFixed(3),
+        ...batasInputArgs,
         "-i",
         fileVideo,
+        ...overlayInputArgs(),
         "-an",
         "-filter_complex",
-        adaptFilterForEncoder(filterManualBlur, e),
+        overlaySeg ? grafDenganOverlay(filterManualBlur, e) : adaptFilterForEncoder(filterManualBlur, e),
         "-map",
         "[vout]",
         "-frames:v",
         String(jumlahFrame),
         ...e.videoCodecArgs,
         outPath,
-      ]);
+      ], codecDecodeSaja);
       return;
     }
   }
@@ -3356,7 +3690,9 @@ async function renderPotongan(params: {
           ? isWhipSlide
             ? 0.1
             : 0
-          : hookZoom > 0 && (effMotion === "zoom_in" || effMotion === "zoom_out" || effMotion === "punch_in" || effMotion === "punch_out")
+          : pitaAmp != null
+            ? pitaAmp
+            : hookZoom > 0 && (effMotion === "zoom_in" || effMotion === "zoom_out" || effMotion === "punch_in" || effMotion === "punch_out")
             ? Math.max(hookZoom, motionZoom)
             : motionZoom > 0
               ? motionZoom
@@ -3454,28 +3790,34 @@ async function renderPotongan(params: {
   if (colorFilter) cropChainParts.push(colorFilter.replace(/^,/, ""));
   if (transFilter) cropChainParts.push(transFilter.replace(/^,/, ""));
   cropChainParts.push("setsar=1", "format=yuv420p");
+  // Crop animasi (zoom/pan/punch/whip) memakai ekspresi waktu: graf kompleks,
+  // tidak eligible decode/scale GPU.
+  const grafCropAnimasi =
+    isWhipSlide || cropChainParts.some((p) => p.includes("min(t/") || p.includes("lt(t"));
 
-  if (useBoomerang) {
-    const filterBoomCrop =
+  if (batasRender.perluLoopMajuDarurat) {
+    const filterLoopCrop =
       `${buildPrimaryInputGraph("v_base")};` +
       `[v_base]${cropChainParts.join(",")}[vout]`;
-    await runEncodeWithFallback((e) => [
+    await runEncodeWithFallback((e, pakaiHwaccel) => [
       "-y",
-      ...e.hwaccelInputArgs,
+      ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
       "-ss",
       effMulaiSumber.toFixed(3),
+      ...batasInputArgs,
       "-i",
       fileVideo,
+      ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      adaptFilterForEncoder(filterBoomCrop, e),
+      overlaySeg ? grafDenganOverlay(filterLoopCrop, e) : adaptFilterForEncoder(filterLoopCrop, e),
       "-map",
       "[vout]",
       "-frames:v",
       String(jumlahFrame),
       ...e.videoCodecArgs,
       outPath,
-    ]);
+    ], codecDecodeSaja);
     return;
   }
 
@@ -3485,27 +3827,112 @@ async function renderPotongan(params: {
   ];
   const vf = vfParts.join(",");
 
-  await runEncodeWithFallback((e) => [
-    "-y",
-    ...e.hwaccelInputArgs,
-    "-ss",
-    effMulaiSumber.toFixed(3),
-    "-i",
-    fileVideo,
-    "-an",
-    "-vf",
-    adaptFilterForEncoder(vf, e),
-    "-frames:v",
-    String(jumlahFrame),
-    ...e.videoCodecArgs,
-    outPath,
-  ]);
+  // Decode + scale GPU hanya untuk graf sederhana tanpa overlay di potongan
+  // ini (jalur lama intermediate / copy tanpa overlay). Satu-encode dengan
+  // overlay, HDR, warna, transisi, crop animasi, dan slowmo interpolasi
+  // tetap CPU. Kegagalan proses GPU jatuh ke CPU per potongan di
+  // runEncodeWithFallback dengan encoder/bitrate yang sama.
+  const slowmoSederhana = slowmo === "" || /^setpts=PTS[/\*][\d.]+,$/.test(slowmo);
+  const keputusanHw = putuskanHwaccelPotongan({
+    hwCodec: enc.hwCodec ?? null,
+    isHardware: Boolean(enc.isHardware),
+    adaOverlay: Boolean(overlaySeg),
+    hdr: Boolean(hdrPrefix) || Boolean(infoVideo.is_hdr),
+    blur: false,
+    pipAtauSplit: false,
+    grafKompleks:
+      grafCropAnimasi || Boolean(colorFilter) || Boolean(transFilter) || !slowmoSederhana,
+    codecSumber: String(
+      (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+    ),
+    bitDepth: Number(infoVideo.bit_depth || 8),
+    pixFmt: String(infoVideo.pix_fmt || ""),
+    filterScaleTersedia:
+      enc.hwCodec === "videotoolbox"
+        ? caps.hasScaleVt
+        : enc.hwCodec === "nvenc"
+          ? caps.hasScaleCuda
+          : enc.hwCodec === "vaapi"
+            ? caps.hasScaleVaapi
+            : undefined,
+  });
+  const bangunVfGpu = (): string => {
+    // Dimensi "cover" yang sama seperti scale force_original_aspect_ratio=
+    // increase pada jalur CPU, dihitung dari dimensi sumber yang terdeteksi.
+    const iw = Math.max(2, Number(infoVideo.lebar || scaleW));
+    const ih = Math.max(2, Number(infoVideo.tinggi || scaleH));
+    const faktorCover = Math.max(scaleW / iw, scaleH / ih);
+    const coverW = Math.max(scaleW, Math.ceil((iw * faktorCover) / 2) * 2);
+    const coverH = Math.max(scaleH, Math.ceil((ih * faktorCover) / 2) * 2);
+    return [
+      `${slowmo}fps=${cfg.fps}`,
+      `${keputusanHw.filterScale}=${coverW}:${coverH}`,
+      "hwdownload",
+      "format=nv12",
+      // Sisa rantai CPU yang sama (crop statis, setsar, format akhir).
+      ...cropChainParts.slice(1),
+    ].join(",");
+  };
+
+  await runEncodeWithFallback(
+    (e, pakaiHwaccel) =>
+      overlaySeg
+        ? [
+            "-y",
+            ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
+            "-ss",
+            effMulaiSumber.toFixed(3),
+            ...batasInputArgs,
+            "-i",
+            fileVideo,
+            ...overlayInputArgs(),
+            "-an",
+            "-filter_complex",
+            grafDenganOverlay(`[0:v]${vf}[vout]`, e),
+            "-map",
+            "[vout]",
+            "-frames:v",
+            String(jumlahFrame),
+            ...e.videoCodecArgs,
+            outPath,
+          ]
+        : [
+            "-y",
+            ...(pakaiHwaccel
+              ? keputusanHw.pakai
+                ? keputusanHw.inputArgs
+                : keputusanDecodeSaja.inputArgs
+              : e.hwaccelInputArgs),
+            "-ss",
+            effMulaiSumber.toFixed(3),
+            ...batasInputArgs,
+            "-i",
+            fileVideo,
+            "-an",
+            "-vf",
+            adaptFilterForEncoder(
+              pakaiHwaccel && keputusanHw.pakai ? bangunVfGpu() : vf,
+              e
+            ),
+            "-frames:v",
+            String(jumlahFrame),
+            ...e.videoCodecArgs,
+            outPath,
+          ],
+    keputusanHw.pakai || keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null
+  );
   } catch (segErr: any) {
+    // Pada jalur satu-encode, kegagalan tidak boleh ditelan filter aman
+    // tanpa overlay; lempar agar rakitan jatuh ke jalur lama secara utuh.
+    if (overlaySeg) throw segErr;
     console.warn(`[edl] Segmen ${slotIdx} memakai filter aman cadangan:`, segErr?.message || segErr);
     await runSafeSegmentFallback();
   }
 
   if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 512) {
+    if (overlaySeg) {
+      throw new Error(`Potongan ${slotIdx} jalur satu-encode kosong/gagal ditulis.`);
+    }
     await runSafeSegmentFallback();
   }
 }
@@ -3586,6 +4013,135 @@ function pilihTitikSfxTransisi(
     });
   }
   return titik;
+}
+
+export interface TitikSfxKataKunci {
+  waktu: number;
+  volume: number;
+  sumber: "proof_callout" | "kata_bukti";
+}
+
+/**
+ * SFX kata kunci Gelombang 5: pop/ting pelan (0.18–0.25) pada awal
+ * proof_callouts dan/atau kata bukti pertama per slot. Deterministik,
+ * maks 6 titik, jeda minimum 1.2 dtk antar titik, hormati sfx_aktif dan
+ * kill-switch KATAKLIP_RETENTION_FX=0 (retentionFx=false).
+ */
+export function pilihTitikSfxKataKunci(params: {
+  proofCallouts?: Array<{ mulai: number; akhir?: number; teks?: string; peran?: string }> | null;
+  slots?: Rencana["slot"];
+  durTotalVideo: number;
+  sfxAktif?: boolean;
+  retentionFx?: boolean;
+  maksTitik?: number;
+  jedaMinDetik?: number;
+}): TitikSfxKataKunci[] {
+  if (params.sfxAktif === false || params.retentionFx === false) return [];
+  const durTotal = Number(params.durTotalVideo || 0);
+  if (!(durTotal > 1)) return [];
+  const maks = Math.max(0, Math.min(12, params.maksTitik ?? 6));
+  const jedaMin = Math.max(0, params.jedaMinDetik ?? 1.2);
+  const kandidat: TitikSfxKataKunci[] = [];
+
+  for (const pc of params.proofCallouts || []) {
+    const waktu = Number(pc?.mulai);
+    if (Number.isFinite(waktu)) {
+      kandidat.push({ waktu, volume: 0.22, sumber: "proof_callout" });
+    }
+  }
+
+  const normalKata = (teks: string): string =>
+    teks.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  for (const slot of params.slots || []) {
+    const label = (slot.label_bukti || []).filter(Boolean);
+    const peranBukti = /bukti|proof|detail|hasil/i.test(String(slot.peran_alur || ""));
+    if (label.length === 0 && !peranBukti) continue;
+    const kata = Array.isArray(slot.kata) ? slot.kata : [];
+    const tokenLabel = new Set(
+      label.flatMap((lb) => String(lb).split(/[_\s-]+/)).map(normalKata).filter(Boolean)
+    );
+    const kataBukti =
+      kata.find((k) => tokenLabel.has(normalKata(String(k.kata || "")))) || kata[0];
+    const waktu = kataBukti
+      ? Number(kataBukti.mulai)
+      : Number(slot.mulai || 0) + 0.05;
+    if (Number.isFinite(waktu)) {
+      kandidat.push({ waktu, volume: 0.19, sumber: "kata_bukti" });
+    }
+  }
+
+  // Urut waktu; proof_callout menang pada waktu yang sama. Greedy jeda
+  // minimum + cap agar SFX tidak menumpuk/masking VO.
+  kandidat.sort(
+    (a, b) =>
+      a.waktu - b.waktu ||
+      (a.sumber === b.sumber ? 0 : a.sumber === "proof_callout" ? -1 : 1)
+  );
+  const hasil: TitikSfxKataKunci[] = [];
+  for (const k of kandidat) {
+    if (hasil.length >= maks) break;
+    if (k.waktu < 0.4 || k.waktu > durTotal - 0.25) continue;
+    const terakhir = hasil[hasil.length - 1];
+    if (terakhir && k.waktu - terakhir.waktu < jedaMin) continue;
+    hasil.push({
+      waktu: Number(k.waktu.toFixed(3)),
+      volume: Math.max(0.18, Math.min(0.25, k.volume)),
+      sumber: k.sumber,
+    });
+  }
+  return hasil;
+}
+
+/**
+ * Ducking BGM deterministik di bawah jendela SFX kata kunci: rantai
+ * `volume=0.6:enable='between(...)'` yang ditempel ke rantai volume BGM
+ * yang sudah ada (graf audio yang sama, tanpa pass tambahan).
+ */
+export function bangunDuckBgmSfxKataKunci(titik: TitikSfxKataKunci[]): string {
+  return (titik || [])
+    .map((t) => {
+      const a = Math.max(0, t.waktu - 0.02);
+      const b = t.waktu + 0.3;
+      return `,volume=0.600:enable='between(t,${a.toFixed(3)},${b.toFixed(3)})'`;
+    })
+    .join("");
+}
+
+/**
+ * Jadwal riser: berakhir tepat di climax (mulai = climax - durasi file),
+ * bukan mulai terlalu awal lalu hening. File lebih panjang dari sisa
+ * waktu di-trim dari depan agar tetap berakhir di climax.
+ */
+export function hitungJadwalRiser(
+  waktuClimax: number,
+  durasiFileRiser: number
+): { mulai: number; trimMulai: number } {
+  const climax = Math.max(0, Number(waktuClimax || 0));
+  const dur = Math.max(0.1, Math.min(4, Number(durasiFileRiser) || 0.65));
+  const lead = Math.min(dur, climax);
+  return {
+    mulai: Number(Math.max(0, climax - lead).toFixed(3)),
+    trimMulai: Number(Math.max(0, dur - lead).toFixed(3)),
+  };
+}
+
+/** Volume sfx_awal efektif: default lama 0.9 rawan masking VO, cap 0.3. */
+export function volumeSfxAwalEfektif(volumeCfg?: number | null): number {
+  const v = Number(volumeCfg);
+  if (!Number.isFinite(v) || v <= 0) return 0.3;
+  return Number(Math.min(v, 0.3).toFixed(3));
+}
+
+/**
+ * Amplitudo pita skala planner yang harus dihormati persis render
+ * (lebar <=0.045, ketat >=0.115); amplitudo netral lama -> null (rumus
+ * lama pan/punch/hook tetap berlaku).
+ */
+export function amplitudoPitaSkalaEfektif(kekuatanZoom?: number | null): number | null {
+  const k = Number(kekuatanZoom);
+  if (!Number.isFinite(k) || k <= 0) return null;
+  if (k <= 0.045 || k >= 0.115) return Math.max(0.01, Math.min(0.2, k));
+  return null;
 }
 
 export function bangunKurvaEnvelopeBgm(
@@ -3732,14 +4288,229 @@ function resolveSegmentCacheDir(folderProyek: string): string {
 }
 
 function computeSafeSubConcurrency(requestedWorkers: number): number {
-  const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
+  const freeMemGb = memoriTersediaGb();
   const req = Math.max(1, Math.min(4, Math.round(requestedWorkers || 2)));
   if (freeMemGb < 1.8) return 1;
   if (freeMemGb < 3.5) return Math.min(2, req);
   return Math.max(2, req);
 }
 
-export async function rakitDariRencana(params: {
+function resolveFinalCacheDir(folderProyek: string): string {
+  const folderAbs = path.resolve(folderProyek);
+  const parent = path.dirname(folderAbs);
+  if (path.basename(parent) === "videos") {
+    return path.join(path.dirname(parent), "_shared_cache", "final");
+  }
+  return path.join(folderAbs, "_cache", "final");
+}
+
+/** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
+export const VERSI_RENDER_CACHE_FINAL = "g21-rombak-pakem-1";
+
+/**
+ * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
+ * bila cache dimatikan (cfg/env) atau aset wajib hilang — render biasa tetap
+ * berjalan dan akan melaporkan error asetnya sendiri.
+ */
+async function hitungKunciCacheFinalRender(params: {
+  rencana: Rencana;
+  folderProyek: string;
+  cfg: KonfigurasiData;
+  overlayInfo: OverlayInfo;
+  namaProyek: string;
+  bgmOverride?: string | null;
+  paksaLama?: boolean;
+  skipTwoPassLoudnorm?: boolean;
+}): Promise<{ kunci: string; cacheDir: string; encoderLabel: string } | null> {
+  const { rencana, folderProyek, cfg, overlayInfo, namaProyek } = params;
+  if (!cfg.gunakan_cache || cacheFinalDinonaktifkanDariEnv()) return null;
+  const cacheDir = resolveFinalCacheDir(folderProyek);
+  const enc = await pilihEncoderVideo(cfg, 1);
+
+  const gantiPathAset = new Map<string, string>();
+  const hashPerPath = new Map<string, string>();
+  const hashAsetFile = (rawPath: string): string => {
+    const abs = path.resolve(rawPath);
+    let h = hashPerPath.get(abs);
+    if (!h) {
+      h = computeFileContentSha256(abs, cacheDir);
+      hashPerPath.set(abs, h);
+    }
+    gantiPathAset.set(rawPath, `sha256:${h}`);
+    gantiPathAset.set(abs, `sha256:${h}`);
+    return h;
+  };
+
+  // Footage slot wajib ada; kandidat PiP/video sumber boleh hilang (render
+  // melewatinya), jadi ketiadaannya dicatat sebagai penanda eksplisit.
+  const hashFootage = new Set<string>();
+  for (const s of rencana.slot) {
+    if (!fs.existsSync(path.resolve(s.video_path))) return null;
+    hashFootage.add(hashAsetFile(s.video_path));
+    for (const alt of s.kandidat_alternatif || []) {
+      if (alt.video_path && fs.existsSync(path.resolve(alt.video_path))) {
+        hashFootage.add(hashAsetFile(alt.video_path));
+      } else if (alt.video_path) {
+        gantiPathAset.set(alt.video_path, `missing:${path.basename(alt.video_path)}`);
+        gantiPathAset.set(
+          path.resolve(alt.video_path),
+          `missing:${path.basename(alt.video_path)}`
+        );
+      }
+    }
+  }
+  for (const v of rencana.video_sumber || []) {
+    if (v.path && fs.existsSync(path.resolve(v.path))) {
+      hashFootage.add(hashAsetFile(v.path));
+    } else if (v.path) {
+      gantiPathAset.set(v.path, `missing:${path.basename(v.path)}`);
+      gantiPathAset.set(path.resolve(v.path), `missing:${path.basename(v.path)}`);
+    }
+  }
+
+  if (!fs.existsSync(path.resolve(rencana.audio))) return null;
+  const hashAudio = hashAsetFile(rencana.audio);
+
+  // BGM ter-resolve persis seperti jalur render di bawah.
+  let bgmPath =
+    cfg.bgm_aktif === false
+      ? null
+      : params.bgmOverride ||
+        overlayInfo.bgm_file ||
+        cariBgm(folderProyek, cfg, null, {
+          seed: cfg.anti_duplikat_seed || namaProyek,
+        });
+  if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
+  const hashBgm = bgmPath ? hashAsetFile(bgmPath) : null;
+  if (overlayInfo.bgm_file && !bgmPath) {
+    gantiPathAset.set(overlayInfo.bgm_file, "missing:bgm");
+  }
+
+  // SFX yang benar-benar dipakai mix audio (hanya bila aktif). File yang
+  // belum ada akan dibuat deterministik saat render; run berikutnya hash-nya
+  // ikut dan kunci stabil sesudah itu.
+  const hashSfx: Record<string, string | null> = {};
+  const hashSfxTransisi: string[] = [];
+  if (cfg.sfx_aktif !== false) {
+    for (const nama of [
+      "sfx_awal",
+      "sfx_ketik",
+      "sfx_ting",
+      "sfx_hook_pop",
+      "sfx_cta_whoosh",
+      "sfx_cta_click",
+      "sfx_cta_sparkle",
+      "sfx_riser",
+      "sfx_sub_drop",
+    ]) {
+      const p = cariSfx(nama, folderProyek, FOLDER_UTAMA);
+      hashSfx[nama] = p ? hashAsetFile(p) : null;
+    }
+    const terlihat = new Set<string>();
+    for (const dir of [folderProyek, FOLDER_SFX_DEFAULT, FOLDER_UTAMA]) {
+      if (!dir || !fs.existsSync(dir)) continue;
+      for (const nama of fs.readdirSync(dir).sort()) {
+        const low = nama.toLowerCase();
+        if (!low.startsWith("sfx_transisi")) continue;
+        if (![".wav", ".mp3", ".m4a"].includes(path.extname(low))) continue;
+        if (terlihat.has(low)) continue;
+        terlihat.add(low);
+        hashSfxTransisi.push(hashAsetFile(path.join(dir, nama)));
+      }
+    }
+  }
+
+  const envSatuEncode = String(process.env.KATAKLIP_RENDER_SATU_ENCODE || "")
+    .trim()
+    .toLowerCase();
+  // Jumlah worker adaptif (RAM/CPU) hanya membagi thread encoder; tidak
+  // mengubah kualitas/tampilan, jadi tidak boleh membatalkan cache final.
+  const rencanaUntukKunci = {
+    ...rencana,
+    pengaturan: { ...(rencana.pengaturan || {}) },
+  };
+  delete rencanaUntukKunci.pengaturan.jumlah_worker_render;
+  const cfgUntukKunci = { ...cfg } as Record<string, unknown>;
+  delete cfgUntukKunci.jumlah_worker_render;
+
+  const kunci = hitungKunciCacheFinal({
+    versiRender: VERSI_RENDER_CACHE_FINAL,
+    rencana: rencanaUntukKunci,
+    cfg: cfgUntukKunci,
+    hashAset: {
+      audio_vo: hashAudio,
+      bgm: hashBgm,
+      footage: [...hashFootage].sort(),
+      sfx: Object.entries(hashSfx).map(([k, v]) => `${k}=${v || "missing"}`),
+      sfx_transisi: hashSfxTransisi,
+    },
+    gantiPathAset,
+    encoderArgs: enc.videoCodecArgs,
+    hwCodec: enc.hwCodec ?? null,
+    opsiRender: {
+      lebar: cfg.lebar,
+      tinggi: cfg.tinggi,
+      fps: cfg.fps,
+      preset_kualitas: cfg.render_quality_preset || "",
+      paksa_lama: Boolean(params.paksaLama),
+      skip_two_pass_loudnorm: Boolean(params.skipTwoPassLoudnorm),
+      env_satu_encode: envSatuEncode,
+      env_retention_fx: retentionFxDinonaktifkanDariEnv() ? "off" : "on",
+      hwaccel_env: hwaccelDinonaktifkanDariEnv() ? "cpu" : "auto",
+    },
+  });
+  return { kunci, cacheDir, encoderLabel: enc.label };
+}
+
+/** Validasi file cache final utuh sebelum dipakai; gagal = render biasa. */
+async function validasiFileCacheFinal(
+  fileCache: string,
+  cfg: KonfigurasiData,
+  durTotalVideo: number,
+  targetTotalFrames: number
+): Promise<boolean> {
+  try {
+    if (!fs.existsSync(fileCache) || fs.statSync(fileCache).size < 1024) return false;
+    const [info, dur] = await Promise.all([
+      deteksiInfoVideo(fileCache),
+      durasiFile(fileCache).catch(() => 0),
+    ]);
+    if (!info || info.lebar !== cfg.lebar || info.tinggi !== cfg.tinggi) return false;
+    if (!(dur >= 0.1) || Math.abs(dur - durTotalVideo) > 0.4) return false;
+    const { stdout } = await jalankanPerintah("ffprobe", [
+      "-v",
+      "error",
+      "-select_streams",
+      "v:0",
+      "-show_entries",
+      "stream=nb_frames",
+      "-of",
+      "json",
+      fileCache,
+    ]);
+    const nbFrames = Number(JSON.parse(stdout || "{}")?.streams?.[0]?.nb_frames || 0);
+    const toleransiFrame = Math.max(2, Math.round(cfg.fps * 0.1));
+    if (nbFrames > 0 && Math.abs(nbFrames - targetTotalFrames) > toleransiFrame) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function rakitDariRencana(
+  params: Parameters<typeof rakitDariRencanaInternal>[0]
+): ReturnType<typeof rakitDariRencanaInternal> {
+  const endRenderActivity = beginRenderActivity();
+  try {
+    return await rakitDariRencanaInternal(params);
+  } finally {
+    endRenderActivity();
+  }
+}
+
+async function rakitDariRencanaInternal(params: {
   rencana: Rencana;
   folderProyek: string;
   cfg: KonfigurasiData;
@@ -3747,14 +4518,28 @@ export async function rakitDariRencana(params: {
   bgmOverride?: string | null;
   skipTwoPassLoudnorm?: boolean;
   onProgress?: (subPct: number, stepLabel: string) => void;
+  /** Internal: paksa jalur lama (fallback dari jalur satu-encode). */
+  paksaLama?: boolean;
 }): Promise<{
   outputPath: string;
   cacheHit: number;
   totalPotongan: number;
   encodePasses: number;
   fastCopyAssembly: boolean;
+  phaseTimingsMs: Record<string, number>;
+  jalurRender: JalurRender;
+  fallbackAlasan: string | null;
+  cacheFinalHit: boolean;
+  cacheFinalKey: string | null;
 }> {
   const { rencana, folderProyek, cfg, output, bgmOverride, onProgress } = params;
+  const phaseTimingsMs: Record<string, number> = {};
+  let phaseMarkMs = Date.now();
+  const markPhase = (stage: string) => {
+    const now = Date.now();
+    phaseTimingsMs[stage] = Math.max(0, now - phaseMarkMs);
+    phaseMarkMs = now;
+  };
   const namaProyek = rencana.proyek || path.basename(path.resolve(folderProyek));
   const outputAbs = pathOutputProyek(namaProyek, folderProyek, cfg.folder_output, output);
   const outputDir = path.dirname(outputAbs);
@@ -3787,6 +4572,87 @@ export async function rakitDariRencana(params: {
   );
   const durTotalVideo = Number((targetTotalFrames / cfg.fps).toFixed(6));
 
+  // Cache render final: rencana+aset+preset+overlay+encoder identik ->
+  // salin hasil akhir, lewati seluruh encode. Kegagalan apa pun di sini
+  // (kunci, validasi, salin) jatuh ke render biasa.
+  let cacheFinal: { kunci: string; cacheDir: string; encoderLabel: string } | null =
+    null;
+  const tCacheFinal0 = Date.now();
+  try {
+    cacheFinal = await hitungKunciCacheFinalRender({
+      rencana,
+      folderProyek,
+      cfg,
+      overlayInfo,
+      namaProyek,
+      bgmOverride,
+      paksaLama: params.paksaLama,
+      skipTwoPassLoudnorm: params.skipTwoPassLoudnorm,
+    });
+  } catch (cacheErr) {
+    console.warn(
+      "[edl] Kunci cache final gagal dihitung, render biasa:",
+      (cacheErr as Error)?.message || cacheErr
+    );
+    cacheFinal = null;
+  }
+  if (cacheFinal) {
+    const fileCache = pathFileCacheFinal(cacheFinal.cacheDir, cacheFinal.kunci);
+    if (fs.existsSync(fileCache)) {
+      const valid = await validasiFileCacheFinal(
+        fileCache,
+        cfg,
+        durTotalVideo,
+        targetTotalFrames
+      );
+      if (valid) {
+        try {
+          emitProg(0.5, "Hasil render identik ditemukan di cache final...");
+          fs.copyFileSync(fileCache, tmpOutputAbs);
+          try {
+            fs.renameSync(tmpOutputAbs, outputAbs);
+          } catch {
+            fs.copyFileSync(tmpOutputAbs, outputAbs);
+            try {
+              fs.unlinkSync(tmpOutputAbs);
+            } catch {
+              // ignore temp cleanup error
+            }
+          }
+          phaseTimingsMs.cache_final = Math.max(0, Date.now() - tCacheFinal0);
+          emitProg(1, "Video akhir selesai (cache final)");
+          return {
+            outputPath: outputAbs,
+            cacheHit: slots.length,
+            totalPotongan: slots.length,
+            encodePasses: 0,
+            fastCopyAssembly: true,
+            phaseTimingsMs,
+            jalurRender: "cache_final",
+            fallbackAlasan: null,
+            cacheFinalHit: true,
+            cacheFinalKey: cacheFinal.kunci,
+          };
+        } catch (copyErr) {
+          console.warn(
+            "[edl] Salin cache final gagal, render biasa:",
+            (copyErr as Error)?.message || copyErr
+          );
+          try {
+            if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        console.warn("[edl] File cache final tidak valid, dibuang dan render biasa.");
+        hapusHasilCacheFinal(cacheFinal.cacheDir, cacheFinal.kunci);
+      }
+    }
+    phaseTimingsMs.cache_final = Math.max(0, Date.now() - tCacheFinal0);
+    phaseMarkMs = Date.now();
+  }
+
   const allowJlCut = slots.every((s) => s.stt_confidence_high !== false);
   const visualBounds = computeVisualCutBoundaries(slots, durTotalVideo, { allowJlCut });
   const slotFrameTargets: number[] = [];
@@ -3807,15 +4673,55 @@ export async function rakitDariRencana(params: {
     prevCumFrames = cumFrames;
   }
 
+  // Untuk fallback otomatis: jalur yang terpilih & file cache potongan
+  // satu-encode yang mungkin perlu dibuang bila jalur baru gagal.
+  let jalurTerpilih: JalurRender | null = null;
+  const daftarCacheSatuEncode: string[] = [];
+
   try {
     emitProg(0.02, "Memeriksa & menormalkan resolusi footage...");
     const uniqueSrcPaths = [...new Set(slots.map((s) => path.resolve(s.video_path)))];
+    // Pemakaian per sumber: normalisasi penuh hanya bila menguntungkan
+    // (banyak slot dari sumber sama), selain itu filter potongan menangani
+    // sumber besar/fps tinggi langsung.
+    const pemakaianSumber = new Map<
+      string,
+      { jumlahSlot: number; totalDurasiSlotDetik: number; durasiSumberDetik: number }
+    >();
+    slots.forEach((s, idx) => {
+      const key = path.resolve(s.video_path);
+      const cur = pemakaianSumber.get(key) || {
+        jumlahSlot: 0,
+        totalDurasiSlotDetik: 0,
+        durasiSumberDetik: Number(
+          (rencana.video_sumber || []).find(
+            (v) => Number(v.id) === Number(s.video_id) || path.resolve(v.path) === key
+          )?.durasi || 0
+        ),
+      };
+      cur.jumlahSlot++;
+      cur.totalDurasiSlotDetik += (slotFrameTargets[idx] || 0) / cfg.fps;
+      pemakaianSumber.set(key, cur);
+    });
     const sourceResolvedMap = new Map<string, { path: string; info: InfoVideo }>();
     let inspectedCount = 0;
     const inspectConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
-    await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
+    // Gelombang 17: aset CTA (SVG->PNG) bebas dari inspeksi sumber;
+    // mulai sekarang, hasilnya ditunggu sesudah inspeksi selesai.
+    const janjiCtaAssets = overlayInfo.cta_aktif
+      ? renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
+      : Promise.resolve(null);
+    janjiCtaAssets.catch(() => {});
+    try {
+      await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
       const rawInfo = await deteksiInfoVideo(vp);
-      const norm = await ensureNormalizedSourceForRender(vp, rawInfo, folderProyek, cfg);
+      const norm = await ensureNormalizedSourceForRender(
+        vp,
+        rawInfo,
+        folderProyek,
+        cfg,
+        pemakaianSumber.get(vp)
+      );
       sourceResolvedMap.set(vp, { path: norm.path, info: norm.info });
       inspectedCount++;
       emitProg(
@@ -3824,9 +4730,13 @@ export async function rakitDariRencana(params: {
       );
     });
 
-    const ctaAssets = overlayInfo.cta_aktif
-      ? await renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
-      : null;
+    } catch (inspErr) {
+      await janjiCtaAssets.catch(() => {});
+      throw inspErr;
+    }
+
+    markPhase("normalisasi_sumber");
+    const ctaAssets = await janjiCtaAssets;
 
     let assFilename: string | null = null;
     const hasProofAss = Boolean(
@@ -3885,7 +4795,8 @@ export async function rakitDariRencana(params: {
     }
 
     const caps = await deteksiKapabilitasFfmpeg();
-    const enc = await pilihEncoderVideo(cfg);
+    // Encode final adalah satu proses: activeWorkers=1 agar memakai semua core.
+    const enc = await pilihEncoderVideo(cfg, 1);
 
     // Group consecutive held sentences (`hold_with_prev`) into single continuous EditorialShots
     // so FFmpeg decodes one uninterrupted source take with zero frame jump/splice across sentence boundaries.
@@ -3918,11 +4829,106 @@ export async function rakitDariRencana(params: {
       }
     }
 
+    const envSatuEncode = String(process.env.KATAKLIP_RENDER_SATU_ENCODE || "").trim().toLowerCase();
+    const keputusanJalur = pilihJalurRender({
+      adaOverlayFinal: willReencodeFinalVideo,
+      jumlahSlot: slots.length,
+      paksaLama: Boolean(params.paksaLama),
+      nonaktifkanSatuEncode:
+        envSatuEncode === "0" ||
+        envSatuEncode === "false" ||
+        (cfg as unknown as Record<string, unknown>).render_satu_encode === false,
+    });
+    let jalurRender: JalurRender = keputusanJalur.jalur;
+    jalurTerpilih = jalurRender;
+    const satuEncode = jalurRender === "satu_encode";
+    // Identitas encoder final tanpa threads (threads dibagi antar-worker).
+    const encoderKeySatuEncode = enc.videoCodecArgs
+      .filter((arg, idx, arr) => arg !== "-threads" && arr[idx - 1] !== "-threads")
+      .join(" ");
+
+    // Spec overlay per editorial shot untuk jalur satu-encode.
+    const overlaySpecs: Array<OverlayPotonganSpec | null> = editorialShots.map(() => null);
+    if (satuEncode) {
+      const assGlobalText = assFilename
+        ? fs.readFileSync(path.join(folderTemp, assFilename), "utf8")
+        : null;
+      let ctaHash = "drawtext";
+      if (ctaAssets) {
+        const h = crypto.createHash("sha256");
+        for (const png of [ctaAssets.cardPngPath, ctaAssets.shimmerPngPath, ctaAssets.cursorPngPath]) {
+          if (png && fs.existsSync(png)) h.update(fs.readFileSync(png));
+        }
+        h.update(
+          JSON.stringify([ctaAssets.x, ctaAssets.y, ctaAssets.width, ctaAssets.height, ctaAssets.dimBackdrop])
+        );
+        ctaHash = h.digest("hex");
+      }
+      let accFramesSpec = 0;
+      editorialShots.forEach((shot, shotPos) => {
+        const mulaiAbs = accFramesSpec / cfg.fps;
+        const durasiPotongan = shot.frames / cfg.fps;
+        accFramesSpec += shot.frames;
+        const { overlay: overlayGeser, hookTampil, ctaTampil } = geserOverlayUntukPotongan(
+          overlayInfo,
+          mulaiAbs,
+          durasiPotongan
+        );
+        const assPotonganText = assGlobalText
+          ? pecahAssUntukPotongan(assGlobalText, mulaiAbs, mulaiAbs + durasiPotongan)
+          : null;
+        // ASS adalah sumber kebenaran hook animasi; tanpa event ASS pada
+        // potongan ini jangan munculkan hook drawtext cadangan.
+        if (assGlobalText && cfg.hook_animasi_ketik && !assPotonganText) {
+          overlayGeser.hook_aktif = false;
+        }
+        let assPath: string | null = null;
+        if (assPotonganText) {
+          assPath = path.join(folderTemp, `ass_seg_${String(shotPos).padStart(3, "0")}.ass`);
+          fs.writeFileSync(assPath, assPotonganText, "utf8");
+        }
+        const progress = overlayInfo.progress_bar_aktif
+          ? { mulaiAbs, durTotal: durTotalVideo }
+          : null;
+        const ctaWinStartLocal = ctaTampil
+          ? Math.max(0, Math.min(durasiPotongan, overlayGeser.cta_mulai - 0.15))
+          : 0;
+        const ctaWinDur = ctaTampil
+          ? Math.max(
+              0.5,
+              Math.min(
+                durasiPotongan - ctaWinStartLocal + 0.25,
+                overlayGeser.cta_akhir + 0.35 - ctaWinStartLocal
+              )
+            )
+          : 0.5;
+        overlaySpecs[shotPos] = {
+          overlayInfo: overlayGeser,
+          hookTampil,
+          ctaTampil,
+          assPath,
+          ctaAssets: ctaTampil ? ctaAssets : null,
+          ctaWinStartLocal,
+          ctaWinDur,
+          progress,
+          durasiPotongan,
+          kunci: hitungKunciOverlayPotongan({
+            overlayGeser,
+            assPotonganText,
+            ctaHash: ctaTampil ? ctaHash : "",
+            progress,
+            cfg,
+          }),
+        };
+      });
+    }
+
     const hasGlobalWm = Boolean(String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "").trim());
     const hasGlobalHook = Boolean(overlayInfo.hook_aktif && overlayInfo.hook_text);
     const hasGlobalProgBar = Boolean(overlayInfo.progress_bar_aktif);
     const isCtaOnlyTailOverlay = Boolean(
-      willReencodeFinalVideo &&
+      !satuEncode &&
+        willReencodeFinalVideo &&
         ctaAssets &&
         !assFilename &&
         !hasGlobalHook &&
@@ -3949,16 +4955,480 @@ export async function rakitDariRencana(params: {
       }
     }
     const useWindowedCtaComposite = ctaTailSplitShotIdx >= 1;
-    let fastCopyAssembly = !willReencodeFinalVideo;
-    let encodePasses = willReencodeFinalVideo ? 2 : 1;
+    if (useWindowedCtaComposite) jalurRender = "lama_cta_ekor";
+    let fastCopyAssembly = satuEncode || !willReencodeFinalVideo;
+    let encodePasses = satuEncode || !willReencodeFinalVideo ? 1 : 2;
 
     const daftar: string[] = new Array(editorialShots.length).fill("");
     let cacheHit = 0;
     let completedSegs = 0;
 
-    await jalankanParalelTerbatas(
+    // Gelombang 17: mix audio (VO+BGM+SFX -> audio_final.m4a) tidak
+    // bergantung pada hasil potongan video, jadi dimulai sekarang dan
+    // berjalan tumpang tindih dengan render potongan di bawah, bukan
+    // serial sesudahnya. Graf, filter, dan bitrate audio persis sama;
+    // semaphore FFmpeg tetap membatasi total proses yang berjalan.
+    // phaseTimingsMs.audio_mix mencatat durasi kerja mix itu sendiri,
+    // audio_mix_tunggu mencatat sisa tunggu sesudah potongan selesai.
+    let durasiAudioMixMs = 0;
+    const janjiAudioMix = (async () => {
+      const tAudio0 = Date.now();
+      try {
+        const sfxAktif = cfg.sfx_aktif !== false;
+        // Kill-switch sfx_aktif=false melewati semua persiapan SFX (tidak ada
+        // file SFX yang dibuat/dikumpulkan). Saat aktif, persiapan independen
+        // berjalan paralel, bukan empat await berurutan.
+        const sfxOverlayKosong = {
+          sfxKetik: "",
+          sfxTing: "",
+          sfxHookPop: "",
+          sfxCtaWhoosh: "",
+          sfxCtaClick: "",
+          sfxCtaSparkle: "",
+        };
+        const [{ sfxAwal }, sfxTransAll, sfxOverlay, sfxStory] = sfxAktif
+          ? await Promise.all([
+              buatSfx(folderProyek, FOLDER_UTAMA),
+              kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA),
+              siapkanSfxOverlay(folderProyek, FOLDER_UTAMA),
+              siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA),
+            ])
+          : [
+              { sfxAwal: "" },
+              [] as string[],
+              sfxOverlayKosong,
+              { sfxRiser: "", sfxSubDrop: "" },
+            ];
+        const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } = sfxOverlay;
+        const { sfxRiser, sfxSubDrop } = sfxStory;
+
+        let bgmPath =
+          cfg.bgm_aktif === false
+            ? null
+            : bgmOverride ||
+              overlayInfo.bgm_file ||
+              cariBgm(folderProyek, cfg, null, {
+                seed: cfg.anti_duplikat_seed || namaProyek,
+              });
+        if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
+
+        const titik = sfxAktif ? pilihTitikSfxTransisi(slots, sfxTransAll.length, cfg) : [];
+        const titikKataKunci = pilihTitikSfxKataKunci({
+          proofCallouts:
+            overlayInfo.proof_callout_aktif === false ? [] : overlayInfo.proof_callouts || [],
+          slots,
+          durTotalVideo,
+          sfxAktif,
+          retentionFx: !retentionFxDinonaktifkanDariEnv(),
+        });
+        const ketikTimings =
+          sfxAktif && overlayInfo.hook_aktif && (overlayInfo.hook_ketik_timings || []).length
+            ? overlayInfo.hook_ketik_timings.slice(0, 12)
+            : [];
+        const ctaSfxPreset = overlayInfo.cta_sfx_preset || cfg.cta_sfx_preset || "whoosh_click";
+        const ctaTingWaktu =
+          sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
+            ? Number(overlayInfo.cta_mulai || 0)
+            : null;
+        const ctaTapWaktu =
+          sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
+            ? Number(overlayInfo.cta_tap_timing ?? Number(overlayInfo.cta_mulai || 0) + 0.38)
+            : null;
+
+        // Audio-only mix graph (zero video inputs for maximum speed & zero loudnorm re-demuxing overhead)
+        const audioCmd: string[] = ["-y", "-i", fileAudio];
+        if (sfxAktif) {
+          audioCmd.push("-i", path.resolve(sfxAwal));
+        }
+
+        const audioParts: string[] = [];
+        const tailPadSec = Math.max(0.2, durTotalVideo - durAudio + outroDetik + 0.15);
+        const apad = `,apad=pad_dur=${tailPadSec.toFixed(3)}`;
+        const voMasterChain = cfg.vo_mastering
+          ? `,highpass=f=85${caps.hasAfftdn ? ",afftdn=nf=-25" : ""},acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2,equalizer=f=3000:width_type=h:width=1200:g=2.0`
+          : "";
+
+        audioParts.push(
+          `[0:a]aformat=sample_rates=44100:channel_layouts=stereo${voMasterChain}${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS[voice_base]`
+        );
+        if (bgmPath) {
+          audioParts.push("[voice_base]asplit=2[voice][voice_sc]");
+        } else {
+          audioParts.push("[voice_base]anull[voice]");
+        }
+        const labelMix = ["[voice]"];
+        let nextAudioInp = 1;
+
+        if (sfxAktif) {
+          nextAudioInp = 2;
+          audioParts.push(
+            `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volumeSfxAwalEfektif(cfg.volume_sfx_awal)}[sa]`
+          );
+          labelMix.push("[sa]");
+
+          const perSfxIdx = new Map<number, Array<{ ti: number; waktu: number; volume: number }>>();
+          titik.forEach((item, ti) => {
+            const list = perSfxIdx.get(item.sfxIdx) || [];
+            list.push({ ti, waktu: item.waktu, volume: item.volume });
+            perSfxIdx.set(item.sfxIdx, list);
+          });
+          for (const [sfxI, list] of perSfxIdx.entries()) {
+            const inpIdx = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxTransAll[sfxI]));
+            if (list.length > 1) {
+              const splitLbls = list.map((_, k) => `[ts_${sfxI}_${k}]`).join("");
+              audioParts.push(
+                `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${list.length}${splitLbls}`
+              );
+              list.forEach((it, k) => {
+                const ms = Math.max(0, Math.round(it.waktu * 1000));
+                audioParts.push(`[ts_${sfxI}_${k}]volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`);
+                labelMix.push(`[dt_${it.ti}]`);
+              });
+            } else {
+              const it = list[0];
+              const ms = Math.max(0, Math.round(it.waktu * 1000));
+              audioParts.push(
+                `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`
+              );
+              labelMix.push(`[dt_${it.ti}]`);
+            }
+          }
+
+          const hookAnimMode = overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop";
+          if (hookAnimMode === "instant_pop" && ketikTimings.length && fs.existsSync(sfxHookPop)) {
+            const popInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxHookPop));
+            const msPop = Math.max(0, Math.round(ketikTimings[0] * 1000));
+            const volPop = Math.max(cfg.volume_sfx_ketik, 0.42);
+            audioParts.push(
+              `[${popInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volPop},adelay=${msPop}|${msPop}[d_hpop]`
+            );
+            labelMix.push("[d_hpop]");
+          } else if (ketikTimings.length && fs.existsSync(sfxKetik)) {
+            const ketikInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxKetik));
+            if (ketikTimings.length > 1) {
+              const splitK = ketikTimings.map((_, i) => `[sk_${i}]`).join("");
+              audioParts.push(
+                `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},asplit=${ketikTimings.length}${splitK}`
+              );
+              ketikTimings.forEach((tk, i) => {
+                const ms = Math.max(0, Math.round(tk * 1000));
+                audioParts.push(`[sk_${i}]adelay=${ms}|${ms}[dk_${i}]`);
+                labelMix.push(`[dk_${i}]`);
+              });
+            } else {
+              const ms = Math.max(0, Math.round(ketikTimings[0] * 1000));
+              audioParts.push(
+                `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},adelay=${ms}|${ms}[dk_0]`
+              );
+              labelMix.push("[dk_0]");
+            }
+          }
+
+          if (ctaTingWaktu !== null) {
+            const entrySfx =
+              ctaSfxPreset === "promo_sparkle"
+                ? { file: sfxCtaSparkle, vol: Math.min(0.45, cfg.volume_sfx_ting * 1.05), lead: 0.05 }
+                : ctaSfxPreset === "ting_pop"
+                  ? { file: sfxTing, vol: cfg.volume_sfx_ting, lead: 0.04 }
+                  : { file: sfxCtaWhoosh, vol: Math.min(0.48, cfg.volume_sfx_ting * 1.12), lead: 0.08 };
+            if (fs.existsSync(entrySfx.file)) {
+              const ctaEntryInp = nextAudioInp++;
+              audioCmd.push("-i", path.resolve(entrySfx.file));
+              const msEntry = Math.max(0, Math.round((ctaTingWaktu - entrySfx.lead) * 1000));
+              audioParts.push(
+                `[${ctaEntryInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${entrySfx.vol.toFixed(3)},adelay=${msEntry}|${msEntry}[d_cta_in]`
+              );
+              labelMix.push("[d_cta_in]");
+            }
+            if (ctaTapWaktu !== null && fs.existsSync(sfxCtaClick)) {
+              const ctaTapInp = nextAudioInp++;
+              audioCmd.push("-i", path.resolve(sfxCtaClick));
+              const msTap = Math.max(0, Math.round(ctaTapWaktu * 1000));
+              const volTap =
+                ctaSfxPreset === "whoosh_click"
+                  ? Math.min(0.42, cfg.volume_sfx_ting * 0.96)
+                  : Math.min(0.35, cfg.volume_sfx_ting * 0.78);
+              audioParts.push(
+                `[${ctaTapInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volTap.toFixed(3)},adelay=${msTap}|${msTap}[d_cta_tap]`
+              );
+              labelMix.push("[d_cta_tap]");
+            }
+          }
+
+          if (titikKataKunci.length > 0 && sfxTing && fs.existsSync(sfxTing)) {
+            const kataInp = nextAudioInp++;
+            audioCmd.push("-i", path.resolve(sfxTing));
+            if (titikKataKunci.length > 1) {
+              const splitKata = titikKataKunci.map((_, i) => `[skk_${i}]`).join("");
+              audioParts.push(
+                `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${titikKataKunci.length}${splitKata}`
+              );
+              titikKataKunci.forEach((tk, i) => {
+                const ms = Math.max(0, Math.round(tk.waktu * 1000));
+                audioParts.push(
+                  `[skk_${i}]volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_${i}]`
+                );
+                labelMix.push(`[d_kata_${i}]`);
+              });
+            } else {
+              const tk = titikKataKunci[0];
+              const ms = Math.max(0, Math.round(tk.waktu * 1000));
+              audioParts.push(
+                `[${kataInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${tk.volume.toFixed(3)},adelay=${ms}|${ms}[d_kata_0]`
+              );
+              labelMix.push("[d_kata_0]");
+            }
+          }
+
+          const storyRisers = Array.isArray(overlayInfo.story_risers) ? overlayInfo.story_risers : [];
+          if (storyRisers.length > 0 && sfxRiser && fs.existsSync(sfxRiser)) {
+            const riserTime = storyRisers[0];
+            if (riserTime >= 0.35 && riserTime < durTotalVideo) {
+              const durRiser = await durasiFile(sfxRiser).catch(() => 0.65);
+              const jadwalRiser = hitungJadwalRiser(riserTime, durRiser);
+              const riserInp = nextAudioInp++;
+              if (jadwalRiser.trimMulai > 0.01) {
+                audioCmd.push("-ss", jadwalRiser.trimMulai.toFixed(3));
+              }
+              audioCmd.push("-i", path.resolve(sfxRiser));
+              const msRiser = Math.max(0, Math.round(jadwalRiser.mulai * 1000));
+              audioParts.push(
+                `[${riserInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.22,adelay=${msRiser}|${msRiser}[d_riser]`
+              );
+              labelMix.push("[d_riser]");
+              if (sfxSubDrop && fs.existsSync(sfxSubDrop)) {
+                const dropInp = nextAudioInp++;
+                audioCmd.push("-i", path.resolve(sfxSubDrop));
+                const msDrop = Math.max(0, Math.round(riserTime * 1000));
+                audioParts.push(
+                  `[${dropInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.26,adelay=${msDrop}|${msDrop}[d_drop]`
+                );
+                labelMix.push("[d_drop]");
+              }
+            }
+          }
+        }
+
+        // Selective Diegetic Ambient Audio (ASMR swells inside apex windows during VO silence valleys)
+        const diegeticSchedule = bangunJadwalAudioJL(slots, cfg, durTotalVideo);
+        diegeticSchedule.forEach((dj, dIdx) => {
+          const rawVp = path.resolve(dj.videoPath);
+          if (!fs.existsSync(rawVp)) return;
+          const dInp = nextAudioInp++;
+          audioCmd.push("-ss", dj.srcStart.toFixed(3), "-t", dj.srcDur.toFixed(3), "-i", rawVp);
+          const msDelay = Math.max(0, Math.round(dj.outStart * 1000));
+          const fadeOutSt = Math.max(0.05, dj.srcDur - dj.fadeOut).toFixed(3);
+          const asmrWins = (dj.asmrWindows || []).filter((w) => w.kind === "asmr_apex");
+          let volFilter = `volume=${dj.gain}`;
+          if (asmrWins.length > 0) {
+            const duckVols = [
+              `volume=0.032`,
+              ...asmrWins.map((w) => {
+                const relA = Math.max(0, w.start - dj.outStart);
+                const relB = Math.min(dj.srcDur, w.end - dj.outStart);
+                if (relB <= relA + 0.05) return "";
+                const boostMult = Math.max(1.5, w.gain / 0.032);
+                return `volume=${boostMult.toFixed(2)}:enable='between(t,${relA.toFixed(3)},${relB.toFixed(3)})'`;
+              }).filter(Boolean),
+            ];
+            volFilter = duckVols.join(",");
+          }
+          audioParts.push(
+            `[${dInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${dj.srcDur.toFixed(3)},asetpts=PTS-STARTPTS,${volFilter},afade=t=in:st=0:d=${dj.fadeIn.toFixed(3)},afade=t=out:st=${fadeOutSt}:d=${dj.fadeOut.toFixed(3)},adelay=${msDelay}|${msDelay}[d_amb_${dIdx}]`
+          );
+          labelMix.push(`[d_amb_${dIdx}]`);
+        });
+
+        if (bgmPath) {
+          const bgmInp = nextAudioInp++;
+          const bgmOffset = Math.max(0, Number(overlayInfo.bgm_start_offset || 0));
+          if (cfg.bgm_auto_energy_start && bgmOffset > 0.2) {
+            audioCmd.push("-ss", bgmOffset.toFixed(2), "-stream_loop", "-1", "-i", path.resolve(bgmPath));
+          } else {
+            audioCmd.push("-stream_loop", "-1", "-i", path.resolve(bgmPath));
+          }
+          const fadeIn = Math.min(cfg.bgm_fade_in, durTotalVideo * 0.25);
+          const fadeOutCap = overlayInfo.cta_aktif ? 0.45 : cfg.bgm_fade_out;
+          const fadeOut = Math.min(fadeOutCap, cfg.bgm_fade_out, durTotalVideo * 0.35);
+          const stOut = Math.max(0, durTotalVideo - fadeOut);
+          let bgmVolChain = `volume=${cfg.bgm_volume}`;
+          if (cfg.bgm_dynamic_envelope !== false) {
+            bgmVolChain = bangunKurvaEnvelopeBgm(
+              slots,
+              durTotalVideo,
+              cfg.bgm_volume,
+              overlayInfo.cta_mulai,
+              overlayInfo.cta_aktif
+            );
+          } else if (overlayInfo.cta_aktif) {
+            const dipStart = Math.max(0, Number(overlayInfo.cta_mulai || 0) - 0.18);
+            const dipEnd = Math.min(durTotalVideo, Number(overlayInfo.cta_mulai || 0) + 0.08);
+            if (dipEnd > dipStart + 0.05 && dipStart > 0.2) {
+              bgmVolChain += `,volume=0.55:enable='between(t,${dipStart.toFixed(3)},${dipEnd.toFixed(3)})'`;
+            }
+          }
+          bgmVolChain += bangunDuckBgmSfxKataKunci(titikKataKunci);
+          audioParts.push(
+            `[${bgmInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${bgmVolChain},afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${stOut.toFixed(3)}:d=${fadeOut.toFixed(3)}[bgm_prep]`
+          );
+          audioParts.push(
+            "[bgm_prep][voice_sc]sidechaincompress=threshold=0.015:ratio=6.5:attack=20:release=320:makeup=1[bgm_duck]"
+          );
+          labelMix.push("[bgm_duck]");
+        }
+
+        const mixPrefix = `${audioParts.join(";")};${labelMix.join("")}amix=inputs=${labelMix.length}:duration=first:dropout_transition=0:normalize=0`;
+        const audioLoopFade = isSeamlessLoop
+          ? `,afade=t=in:st=0:d=0.06,afade=t=out:st=${Math.max(0.2, durTotalVideo - 0.12).toFixed(3)}:d=0.12`
+          : "";
+        const audioFinalPath = path.join(folderTemp, "audio_final.m4a");
+
+        try {
+          let loudnormStage = `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11`;
+          const useTwoPassLoudnorm =
+            Boolean(cfg.loudnorm_two_pass) &&
+            cfg.lebar >= 720 &&
+            cfg.render_quality_preset !== "cepat_720p" &&
+            !params.skipTwoPassLoudnorm;
+          if (useTwoPassLoudnorm) {
+            const audioMixWav = path.join(folderTemp, "audio_mix.wav");
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                ...audioCmd,
+                "-vn",
+                "-filter_complex",
+                `${mixPrefix}[amix_raw]`,
+                "-map",
+                "[amix_raw]",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioMixWav,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+            const measured = await ukurLoudnessTwoPass(
+              ["-i", "audio_mix.wav"],
+              "[0:a]anull",
+              cfg.target_lufs,
+              folderTemp
+            );
+            if (measured) {
+              loudnormStage =
+                `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11:` +
+                `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:` +
+                `measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:` +
+                `offset=${measured.offset}:linear=true`;
+            }
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                "-y",
+                "-i",
+                "audio_mix.wav",
+                "-af",
+                `${loudnormStage}${audioLoopFade},alimiter=limit=0.95`,
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "192k",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioFinalPath,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+          } else {
+            const fastAudioFilter = buildFastBatchAudioFilter({
+              isSeamlessLoop,
+              durTotalVideo,
+            });
+            await jalankanPerintah(
+              "ffmpeg",
+              [
+                ...audioCmd,
+                "-vn",
+                "-filter_complex",
+                `${mixPrefix},${fastAudioFilter}[aout]`,
+                "-map",
+                "[aout]",
+                "-c:a",
+                "aac",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-b:a",
+                "192k",
+                "-t",
+                durTotalVideo.toFixed(3),
+                audioFinalPath,
+              ],
+              folderTemp,
+              { timeoutMs: 45_000 }
+            );
+          }
+        } catch (audioErr: any) {
+          console.warn(
+            `[edl] Mix audio kompleks gagal (${audioErr?.message || audioErr}), memakai VO bersih...`
+          );
+          const fallbackNorm =
+            cfg.render_quality_preset === "cepat_720p" || params.skipTwoPassLoudnorm || !cfg.loudnorm_two_pass
+              ? buildFastBatchAudioFilter({ isSeamlessLoop, durTotalVideo })
+              : `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11,alimiter=limit=0.95`;
+          await jalankanPerintah(
+            "ffmpeg",
+            [
+              "-y",
+              "-i",
+              fileAudio,
+              "-af",
+              `aformat=sample_rates=44100:channel_layouts=stereo${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${fallbackNorm}`,
+              "-c:a",
+              "aac",
+              "-ar",
+              "44100",
+              "-ac",
+              "2",
+              "-b:a",
+              "192k",
+              "-t",
+              durTotalVideo.toFixed(3),
+              audioFinalPath,
+            ],
+            folderTemp,
+            { timeoutMs: 45_000 }
+          );
+        }
+
+      } finally {
+        durasiAudioMixMs = Math.max(0, Date.now() - tAudio0);
+      }
+    })();
+    // Cegah unhandled rejection bila render potongan gagal lebih dulu;
+    // await janjiAudioMix sesudah potongan tetap melempar error aslinya.
+    janjiAudioMix.catch(() => {});
+
+    const segmentConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
+    try {
+      await jalankanParalelTerbatas(
       editorialShots,
-      computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2)),
+      segmentConcurrency,
       async (shot, shotPos) => {
         const i = shot.firstIdx;
         const s = slots[i];
@@ -3995,6 +5465,7 @@ export async function rakitDariRencana(params: {
               /before|after|bukti|hasil|perbandingan|detail/i.test(String(curRole || ""))));
         let pipVideoPath: string | null = null;
         let pipStart = 0;
+        let pipDurasi: number | null = null;
         let efekLayoutAktif: EfekLayoutBukti = "normal";
         if (isLayoutSlot) {
           const altDiff = (s.kandidat_alternatif || []).find(
@@ -4003,36 +5474,21 @@ export async function rakitDariRencana(params: {
           if (altDiff) {
             pipVideoPath = path.resolve(altDiff.video_path);
             pipStart = Number(altDiff.sumber_mulai || 0);
+            pipDurasi = Number(altDiff.sumber_durasi || 0) || null;
             efekLayoutAktif = layoutCfg;
-          } else {
-            const sumberList = rencana.video_sumber || [];
-            const targetRole = s.kategori_media === "demo" ? "detail" : "demo";
-            const srcDiff =
-              sumberList.find(
-                (v) =>
-                  Number(v.id) !== Number(s.video_id) &&
-                  v.role === targetRole &&
-                  fs.existsSync(path.resolve(v.path))
-              ) ||
-              sumberList.find(
-                (v) => Number(v.id) !== Number(s.video_id) && fs.existsSync(path.resolve(v.path))
-              );
-            if (srcDiff) {
-              pipVideoPath = path.resolve(srcDiff.path);
-              pipStart = 0;
-              efekLayoutAktif = layoutCfg;
-            }
           }
+          // G19: tanpa kandidat alternatif bersih, layout tetap
+          // normal; inset dari detik 0 footage lain bisa meja kosong.
         }
 
         const activeRoiFlag = Boolean(s.brand_focus_box || s.roi_box);
         const requiresRoiPunchIn = Boolean(
-          activeRoiFlag &&
+          String(cfg.motion_preset || "dynamic").toLowerCase() !== "none" &&
+            activeRoiFlag &&
             (s.is_packaging_hero ||
               variasiUlang === "punch_in_detail" ||
               /bukti|solusi|detail/i.test(String(s.peran_alur || "")))
         );
-        const isBoomerangSeg = Boolean(s.boomerang) && shot.slotIndices.length === 1;
         const slotSrcDur = shot.slotIndices.reduce(
           (acc, idx) => acc + Number(slots[idx]?.sumber_durasi || slots[idx]?.durasi || 0),
           0
@@ -4042,7 +5498,6 @@ export async function rakitDariRencana(params: {
           srcDur: Math.max(0.25, Math.min(slotSrcDur || butuh, butuh / Math.max(1, Number(s.faktor_slowmo || 1)))),
           sumberMulai: Number(s.sumber_mulai),
           faktorSlowmo: Number(s.faktor_slowmo),
-          boomerang: isBoomerangSeg,
           speedRampAktif: s.speed_ramp_aktif ?? null,
           variasiUlang,
           peranAlur: s.peran_alur ?? null,
@@ -4075,23 +5530,41 @@ export async function rakitDariRencana(params: {
           efekLayoutAktif,
           pipVideoPath,
           pipStart,
+          pipDurasi,
+          sumberDurasi: slotSrcDur,
           roiBox: s.brand_focus_box || s.roi_box,
           lumaAvg: s.luma_avg ?? null,
           colorContLuma: s.color_continuity_luma_delta ?? 0,
           colorContWarmth: s.color_continuity_warmth_delta ?? 0,
+          // Satu-encode: potongan adalah encode final (bukan intermediate),
+          // kunci cache memasukkan overlay + identitas encoder final.
           isIntermediate:
+            !satuEncode &&
             willReencodeFinalVideo &&
             (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
+          overlayKey: satuEncode ? overlaySpecs[shotPos]?.kunci || "" : null,
+          encoderKey: satuEncode ? encoderKeySatuEncode : null,
+          // Hasil scale GPU/CPU bisa beda tipis: bedakan kunci cache-nya.
+          hwaccelKey:
+            !satuEncode && enc.isHardware && enc.hwCodec
+              ? `${enc.hwCodec}:${hwaccelDinonaktifkanDariEnv() ? "cpu" : "gpu"}`
+              : null,
           manualZoom: s.manual_zoom ?? 1,
           manualPanX: s.manual_pan_x ?? 0.5,
           manualPanY: s.manual_pan_y ?? 0.5,
-          boomerang: isBoomerangSeg,
           cameraMotion: s.camera_motion ?? null,
           motionSpeed: s.motion_speed ?? null,
           speedRampKey: srKey,
           requiresRoiPunchIn,
+          pitaSkala:
+            (s as unknown as { pita_skala?: string | null }).pita_skala ?? null,
+          skalaTarget:
+            (s as unknown as { skala_target?: number | null }).skala_target ?? null,
         });
         const cachedPath = path.join(folderCachePotongan, `${key}.mp4`);
+        if (satuEncode && cfg.gunakan_cache && cfg.cache_potongan) {
+          daftarCacheSatuEncode.push(cachedPath);
+        }
         if (
           cfg.gunakan_cache &&
           cfg.cache_potongan &&
@@ -4116,6 +5589,7 @@ export async function rakitDariRencana(params: {
             await renderPotongan({
               fileVideo: vp,
               mulaiSumber: Number(s.sumber_mulai),
+              sumberDurasi: shotSrcSum,
               butuhDetik: butuh,
               jumlahFrameOverride: slotFrames,
               faktor: Number(s.faktor_slowmo),
@@ -4130,24 +5604,27 @@ export async function rakitDariRencana(params: {
               kekuatanZoom: Number(s.kekuatan_zoom || 0),
               outPath: outP,
               cfg,
+              activeWorkers: segmentConcurrency,
               infoVideo: iv,
               transIn,
               efekLayoutAktif,
               pipVideoPath,
               pipStart,
+              pipDurasi,
               roiBox: s.roi_box,
               brandFocusBox: s.brand_focus_box,
               lumaAvg: s.luma_avg ?? null,
               colorContLuma: s.color_continuity_luma_delta ?? 0,
               colorContWarmth: s.color_continuity_warmth_delta ?? 0,
               isIntermediate:
+                !satuEncode &&
                 willReencodeFinalVideo &&
                 (!useWindowedCtaComposite || shotPos >= ctaTailSplitShotIdx),
+              overlaySeg: satuEncode ? overlaySpecs[shotPos] : null,
               manualZoom: s.manual_zoom ?? 1,
               manualPanX: s.manual_pan_x ?? 0.5,
               manualPanY: s.manual_pan_y ?? 0.5,
-              boomerang: isBoomerangSeg,
-              durasiVideoSumber: Number(
+                  durasiVideoSumber: Number(
                 (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id))?.durasi ||
                   (Number(s.sumber_mulai) + Math.max(butuh, shotSrcSum))
               ),
@@ -4195,6 +5672,14 @@ export async function rakitDariRencana(params: {
       }
     );
 
+    } catch (segErr) {
+      // Tunggu mix audio selesai agar tidak ada proses yatim yang
+      // menulis folderTemp saat fallback membersihkannya.
+      await janjiAudioMix.catch(() => {});
+      throw segErr;
+    }
+
+    markPhase("render_potongan");
     const fileDaftar = path.join(folderTemp, "daftar.txt");
     fs.writeFileSync(
       fileDaftar,
@@ -4202,392 +5687,13 @@ export async function rakitDariRencana(params: {
       "utf8"
     );
 
-    emitProg(0.49, "Menyelaraskan audio narasi, musik & efek suara...");
-    const sfxAktif = cfg.sfx_aktif !== false;
-    const { sfxAwal } = await buatSfx(folderProyek, FOLDER_UTAMA);
-    const sfxTransAll = await kumpulkanSfxTransisi(folderProyek, FOLDER_UTAMA);
-    const { sfxKetik, sfxTing, sfxHookPop, sfxCtaWhoosh, sfxCtaClick, sfxCtaSparkle } =
-      await siapkanSfxOverlay(folderProyek, FOLDER_UTAMA);
-    const { sfxRiser, sfxSubDrop } = sfxAktif
-      ? await siapkanSfxStorytelling(folderProyek, FOLDER_UTAMA)
-      : { sfxRiser: "", sfxSubDrop: "" };
-
-    let bgmPath =
-      cfg.bgm_aktif === false
-        ? null
-        : bgmOverride ||
-          overlayInfo.bgm_file ||
-          cariBgm(folderProyek, cfg, null, {
-            seed: cfg.anti_duplikat_seed || namaProyek,
-          });
-    if (bgmPath && !fs.existsSync(bgmPath)) bgmPath = null;
-
-    const titik = sfxAktif ? pilihTitikSfxTransisi(slots, sfxTransAll.length, cfg) : [];
-    const ketikTimings =
-      sfxAktif && overlayInfo.hook_aktif && (overlayInfo.hook_ketik_timings || []).length
-        ? overlayInfo.hook_ketik_timings.slice(0, 12)
-        : [];
-    const ctaSfxPreset = overlayInfo.cta_sfx_preset || cfg.cta_sfx_preset || "whoosh_click";
-    const ctaTingWaktu =
-      sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
-        ? Number(overlayInfo.cta_mulai || 0)
-        : null;
-    const ctaTapWaktu =
-      sfxAktif && overlayInfo.cta_aktif && ctaSfxPreset !== "silent"
-        ? Number(overlayInfo.cta_tap_timing ?? Number(overlayInfo.cta_mulai || 0) + 0.38)
-        : null;
-
-    // Audio-only mix graph (zero video inputs for maximum speed & zero loudnorm re-demuxing overhead)
-    const audioCmd: string[] = ["-y", "-i", fileAudio];
-    if (sfxAktif) {
-      audioCmd.push("-i", path.resolve(sfxAwal));
-    }
-
-    const audioParts: string[] = [];
-    const tailPadSec = Math.max(0.2, durTotalVideo - durAudio + outroDetik + 0.15);
-    const apad = `,apad=pad_dur=${tailPadSec.toFixed(3)}`;
-    const voMasterChain = cfg.vo_mastering
-      ? `,highpass=f=85${caps.hasAfftdn ? ",afftdn=nf=-25" : ""},acompressor=threshold=-18dB:ratio=3:attack=15:release=180:makeup=2,equalizer=f=3000:width_type=h:width=1200:g=2.0`
-      : "";
-
-    audioParts.push(
-      `[0:a]aformat=sample_rates=44100:channel_layouts=stereo${voMasterChain}${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS[voice_base]`
-    );
-    if (bgmPath) {
-      audioParts.push("[voice_base]asplit=2[voice][voice_sc]");
-    } else {
-      audioParts.push("[voice_base]anull[voice]");
-    }
-    const labelMix = ["[voice]"];
-    let nextAudioInp = 1;
-
-    if (sfxAktif) {
-      nextAudioInp = 2;
-      audioParts.push(
-        `[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_awal}[sa]`
-      );
-      labelMix.push("[sa]");
-
-      const perSfxIdx = new Map<number, Array<{ ti: number; waktu: number; volume: number }>>();
-      titik.forEach((item, ti) => {
-        const list = perSfxIdx.get(item.sfxIdx) || [];
-        list.push({ ti, waktu: item.waktu, volume: item.volume });
-        perSfxIdx.set(item.sfxIdx, list);
-      });
-      for (const [sfxI, list] of perSfxIdx.entries()) {
-        const inpIdx = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxTransAll[sfxI]));
-        if (list.length > 1) {
-          const splitLbls = list.map((_, k) => `[ts_${sfxI}_${k}]`).join("");
-          audioParts.push(
-            `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,asplit=${list.length}${splitLbls}`
-          );
-          list.forEach((it, k) => {
-            const ms = Math.max(0, Math.round(it.waktu * 1000));
-            audioParts.push(`[ts_${sfxI}_${k}]volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`);
-            labelMix.push(`[dt_${it.ti}]`);
-          });
-        } else {
-          const it = list[0];
-          const ms = Math.max(0, Math.round(it.waktu * 1000));
-          audioParts.push(
-            `[${inpIdx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${it.volume},adelay=${ms}|${ms}[dt_${it.ti}]`
-          );
-          labelMix.push(`[dt_${it.ti}]`);
-        }
-      }
-
-      const hookAnimMode = overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop";
-      if (hookAnimMode === "instant_pop" && ketikTimings.length && fs.existsSync(sfxHookPop)) {
-        const popInp = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxHookPop));
-        const msPop = Math.max(0, Math.round(ketikTimings[0] * 1000));
-        const volPop = Math.max(cfg.volume_sfx_ketik, 0.42);
-        audioParts.push(
-          `[${popInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volPop},adelay=${msPop}|${msPop}[d_hpop]`
-        );
-        labelMix.push("[d_hpop]");
-      } else if (ketikTimings.length && fs.existsSync(sfxKetik)) {
-        const ketikInp = nextAudioInp++;
-        audioCmd.push("-i", path.resolve(sfxKetik));
-        if (ketikTimings.length > 1) {
-          const splitK = ketikTimings.map((_, i) => `[sk_${i}]`).join("");
-          audioParts.push(
-            `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},asplit=${ketikTimings.length}${splitK}`
-          );
-          ketikTimings.forEach((tk, i) => {
-            const ms = Math.max(0, Math.round(tk * 1000));
-            audioParts.push(`[sk_${i}]adelay=${ms}|${ms}[dk_${i}]`);
-            labelMix.push(`[dk_${i}]`);
-          });
-        } else {
-          const ms = Math.max(0, Math.round(ketikTimings[0] * 1000));
-          audioParts.push(
-            `[${ketikInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${cfg.volume_sfx_ketik},adelay=${ms}|${ms}[dk_0]`
-          );
-          labelMix.push("[dk_0]");
-        }
-      }
-
-      if (ctaTingWaktu !== null) {
-        const entrySfx =
-          ctaSfxPreset === "promo_sparkle"
-            ? { file: sfxCtaSparkle, vol: Math.min(0.45, cfg.volume_sfx_ting * 1.05), lead: 0.05 }
-            : ctaSfxPreset === "ting_pop"
-              ? { file: sfxTing, vol: cfg.volume_sfx_ting, lead: 0.04 }
-              : { file: sfxCtaWhoosh, vol: Math.min(0.48, cfg.volume_sfx_ting * 1.12), lead: 0.08 };
-        if (fs.existsSync(entrySfx.file)) {
-          const ctaEntryInp = nextAudioInp++;
-          audioCmd.push("-i", path.resolve(entrySfx.file));
-          const msEntry = Math.max(0, Math.round((ctaTingWaktu - entrySfx.lead) * 1000));
-          audioParts.push(
-            `[${ctaEntryInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${entrySfx.vol.toFixed(3)},adelay=${msEntry}|${msEntry}[d_cta_in]`
-          );
-          labelMix.push("[d_cta_in]");
-        }
-        if (ctaTapWaktu !== null && fs.existsSync(sfxCtaClick)) {
-          const ctaTapInp = nextAudioInp++;
-          audioCmd.push("-i", path.resolve(sfxCtaClick));
-          const msTap = Math.max(0, Math.round(ctaTapWaktu * 1000));
-          const volTap =
-            ctaSfxPreset === "whoosh_click"
-              ? Math.min(0.42, cfg.volume_sfx_ting * 0.96)
-              : Math.min(0.35, cfg.volume_sfx_ting * 0.78);
-          audioParts.push(
-            `[${ctaTapInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=${volTap.toFixed(3)},adelay=${msTap}|${msTap}[d_cta_tap]`
-          );
-          labelMix.push("[d_cta_tap]");
-        }
-      }
-
-      const storyRisers = Array.isArray(overlayInfo.story_risers) ? overlayInfo.story_risers : [];
-      if (storyRisers.length > 0 && sfxRiser && fs.existsSync(sfxRiser)) {
-        const riserTime = storyRisers[0];
-        if (riserTime >= 1.1 && riserTime < durTotalVideo) {
-          const riserInp = nextAudioInp++;
-          audioCmd.push("-i", path.resolve(sfxRiser));
-          const msRiser = Math.max(0, Math.round((riserTime - 1.05) * 1000));
-          audioParts.push(
-            `[${riserInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.22,adelay=${msRiser}|${msRiser}[d_riser]`
-          );
-          labelMix.push("[d_riser]");
-          if (sfxSubDrop && fs.existsSync(sfxSubDrop)) {
-            const dropInp = nextAudioInp++;
-            audioCmd.push("-i", path.resolve(sfxSubDrop));
-            const msDrop = Math.max(0, Math.round(riserTime * 1000));
-            audioParts.push(
-              `[${dropInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.26,adelay=${msDrop}|${msDrop}[d_drop]`
-            );
-            labelMix.push("[d_drop]");
-          }
-        }
-      }
-    }
-
-    // Selective Diegetic Ambient Audio (ASMR swells inside apex windows during VO silence valleys)
-    const diegeticSchedule = bangunJadwalAudioJL(slots, cfg, durTotalVideo);
-    diegeticSchedule.forEach((dj, dIdx) => {
-      const rawVp = path.resolve(dj.videoPath);
-      if (!fs.existsSync(rawVp)) return;
-      const dInp = nextAudioInp++;
-      audioCmd.push("-ss", dj.srcStart.toFixed(3), "-t", dj.srcDur.toFixed(3), "-i", rawVp);
-      const msDelay = Math.max(0, Math.round(dj.outStart * 1000));
-      const fadeOutSt = Math.max(0.05, dj.srcDur - dj.fadeOut).toFixed(3);
-      const asmrWins = (dj.asmrWindows || []).filter((w) => w.kind === "asmr_apex");
-      let volFilter = `volume=${dj.gain}`;
-      if (asmrWins.length > 0) {
-        const duckVols = [
-          `volume=0.032`,
-          ...asmrWins.map((w) => {
-            const relA = Math.max(0, w.start - dj.outStart);
-            const relB = Math.min(dj.srcDur, w.end - dj.outStart);
-            if (relB <= relA + 0.05) return "";
-            const boostMult = Math.max(1.5, w.gain / 0.032);
-            return `volume=${boostMult.toFixed(2)}:enable='between(t,${relA.toFixed(3)},${relB.toFixed(3)})'`;
-          }).filter(Boolean),
-        ];
-        volFilter = duckVols.join(",");
-      }
-      audioParts.push(
-        `[${dInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${dj.srcDur.toFixed(3)},asetpts=PTS-STARTPTS,${volFilter},afade=t=in:st=0:d=${dj.fadeIn.toFixed(3)},afade=t=out:st=${fadeOutSt}:d=${dj.fadeOut.toFixed(3)},adelay=${msDelay}|${msDelay}[d_amb_${dIdx}]`
-      );
-      labelMix.push(`[d_amb_${dIdx}]`);
-    });
-
-    if (bgmPath) {
-      const bgmInp = nextAudioInp++;
-      const bgmOffset = Math.max(0, Number(overlayInfo.bgm_start_offset || 0));
-      if (cfg.bgm_auto_energy_start && bgmOffset > 0.2) {
-        audioCmd.push("-ss", bgmOffset.toFixed(2), "-stream_loop", "-1", "-i", path.resolve(bgmPath));
-      } else {
-        audioCmd.push("-stream_loop", "-1", "-i", path.resolve(bgmPath));
-      }
-      const fadeIn = Math.min(cfg.bgm_fade_in, durTotalVideo * 0.25);
-      const fadeOutCap = overlayInfo.cta_aktif ? 0.45 : cfg.bgm_fade_out;
-      const fadeOut = Math.min(fadeOutCap, cfg.bgm_fade_out, durTotalVideo * 0.35);
-      const stOut = Math.max(0, durTotalVideo - fadeOut);
-      let bgmVolChain = `volume=${cfg.bgm_volume}`;
-      if (cfg.bgm_dynamic_envelope !== false) {
-        bgmVolChain = bangunKurvaEnvelopeBgm(
-          slots,
-          durTotalVideo,
-          cfg.bgm_volume,
-          overlayInfo.cta_mulai,
-          overlayInfo.cta_aktif
-        );
-      } else if (overlayInfo.cta_aktif) {
-        const dipStart = Math.max(0, Number(overlayInfo.cta_mulai || 0) - 0.18);
-        const dipEnd = Math.min(durTotalVideo, Number(overlayInfo.cta_mulai || 0) + 0.08);
-        if (dipEnd > dipStart + 0.05 && dipStart > 0.2) {
-          bgmVolChain += `,volume=0.55:enable='between(t,${dipStart.toFixed(3)},${dipEnd.toFixed(3)})'`;
-        }
-      }
-      audioParts.push(
-        `[${bgmInp}:a]aformat=sample_rates=44100:channel_layouts=stereo,atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${bgmVolChain},afade=t=in:st=0:d=${fadeIn.toFixed(3)},afade=t=out:st=${stOut.toFixed(3)}:d=${fadeOut.toFixed(3)}[bgm_prep]`
-      );
-      audioParts.push(
-        "[bgm_prep][voice_sc]sidechaincompress=threshold=0.015:ratio=6.5:attack=20:release=320:makeup=1[bgm_duck]"
-      );
-      labelMix.push("[bgm_duck]");
-    }
-
-    const mixPrefix = `${audioParts.join(";")};${labelMix.join("")}amix=inputs=${labelMix.length}:duration=first:dropout_transition=0:normalize=0`;
-    const audioLoopFade = isSeamlessLoop
-      ? `,afade=t=in:st=0:d=0.06,afade=t=out:st=${Math.max(0.2, durTotalVideo - 0.12).toFixed(3)}:d=0.12`
-      : "";
-    const audioFinalPath = path.join(folderTemp, "audio_final.m4a");
-
-    try {
-      let loudnormStage = `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11`;
-      const useTwoPassLoudnorm =
-        Boolean(cfg.loudnorm_two_pass) &&
-        cfg.lebar >= 720 &&
-        cfg.render_quality_preset !== "cepat_720p" &&
-        !params.skipTwoPassLoudnorm;
-      if (useTwoPassLoudnorm) {
-        const audioMixWav = path.join(folderTemp, "audio_mix.wav");
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            ...audioCmd,
-            "-vn",
-            "-filter_complex",
-            `${mixPrefix}[amix_raw]`,
-            "-map",
-            "[amix_raw]",
-            "-c:a",
-            "pcm_s16le",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioMixWav,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-        emitProg(0.53, "Mengukur standar kekerasan audio...");
-        const measured = await ukurLoudnessTwoPass(
-          ["-i", "audio_mix.wav"],
-          "[0:a]anull",
-          cfg.target_lufs,
-          folderTemp
-        );
-        if (measured) {
-          loudnormStage =
-            `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11:` +
-            `measured_I=${measured.input_i}:measured_TP=${measured.input_tp}:` +
-            `measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}:` +
-            `offset=${measured.offset}:linear=true`;
-        }
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            "-y",
-            "-i",
-            "audio_mix.wav",
-            "-af",
-            `${loudnormStage}${audioLoopFade},alimiter=limit=0.95`,
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-b:a",
-            "192k",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioFinalPath,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-      } else {
-        const fastAudioFilter = buildFastBatchAudioFilter({
-          isSeamlessLoop,
-          durTotalVideo,
-        });
-        await jalankanPerintah(
-          "ffmpeg",
-          [
-            ...audioCmd,
-            "-vn",
-            "-filter_complex",
-            `${mixPrefix},${fastAudioFilter}[aout]`,
-            "-map",
-            "[aout]",
-            "-c:a",
-            "aac",
-            "-ar",
-            "44100",
-            "-ac",
-            "2",
-            "-b:a",
-            "192k",
-            "-t",
-            durTotalVideo.toFixed(3),
-            audioFinalPath,
-          ],
-          folderTemp,
-          { timeoutMs: 45_000 }
-        );
-      }
-    } catch (audioErr: any) {
-      console.warn(
-        `[edl] Mix audio kompleks gagal (${audioErr?.message || audioErr}), memakai VO bersih...`
-      );
-      const fallbackNorm =
-        cfg.render_quality_preset === "cepat_720p" || params.skipTwoPassLoudnorm || !cfg.loudnorm_two_pass
-          ? buildFastBatchAudioFilter({ isSeamlessLoop, durTotalVideo })
-          : `loudnorm=I=${cfg.target_lufs.toFixed(1)}:TP=-1.5:LRA=11,alimiter=limit=0.95`;
-      await jalankanPerintah(
-        "ffmpeg",
-        [
-          "-y",
-          "-i",
-          fileAudio,
-          "-af",
-          `aformat=sample_rates=44100:channel_layouts=stereo${apad},atrim=0:${durTotalVideo.toFixed(3)},asetpts=PTS-STARTPTS,${fallbackNorm}`,
-          "-c:a",
-          "aac",
-          "-ar",
-          "44100",
-          "-ac",
-          "2",
-          "-b:a",
-          "192k",
-          "-t",
-          durTotalVideo.toFixed(3),
-          audioFinalPath,
-        ],
-        folderTemp,
-        { timeoutMs: 45_000 }
-      );
-    }
-
+    // Audio mix berjalan tumpang tindih dengan render potongan di
+    // atas; di sini tinggal menunggu sisanya (biasanya nol).
+    const tTungguAudio0 = Date.now();
+    await janjiAudioMix;
+    phaseTimingsMs.audio_mix = durasiAudioMixMs;
+    phaseTimingsMs.audio_mix_tunggu = Math.max(0, Date.now() - tTungguAudio0);
+    phaseMarkMs = Date.now();
     emitProg(0.56, "Merender video akhir...");
     const cmd: string[] = [
       "-y",
@@ -4600,7 +5706,7 @@ export async function rakitDariRencana(params: {
       "-i",
       "audio_final.m4a",
     ];
-    if (ctaAssets) {
+    if (ctaAssets && !satuEncode) {
       const cMulaiNum = Math.max(0, Number(overlayInfo.cta_mulai || 0));
       const cAkhirNum = Math.max(cMulaiNum + 0.5, Number(overlayInfo.cta_akhir || durTotalVideo));
       const ctaWinStart = cMulaiNum > 0.5 ? Math.max(0, cMulaiNum - 0.15) : 0;
@@ -4652,7 +5758,21 @@ export async function rakitDariRencana(params: {
       });
 
     try {
-      if (useWindowedCtaComposite && ctaAssets && finalOverlayVf && finalVOutLbl) {
+      if (satuEncode) {
+        // Overlay sudah dibakar per potongan: rakit concat stream-copy + audio.
+        await runFinalProgressCmd([
+          ...cmd,
+          "-map",
+          "0:v",
+          "-map",
+          "1:a",
+          "-c:v",
+          "copy",
+          ...tailArgs,
+        ]);
+        fastCopyAssembly = true;
+        encodePasses = 1;
+      } else if (useWindowedCtaComposite && ctaAssets && finalOverlayVf && finalVOutLbl) {
         // Smart Windowed Tail Composite:
         // Copy untouched head segments (zero second encode!), composite CTA ONLY on the tail window,
         // then stream-copy join head + tail with audio_final.m4a.
@@ -4820,6 +5940,7 @@ export async function rakitDariRencana(params: {
         encodePasses = 1;
       }
     } catch (assembleErr: any) {
+      if (satuEncode) throw assembleErr;
       console.warn(
         `[edl] Assembly kompleks gagal (${assembleErr?.message || assembleErr}), menjalankan assembly cadangan aman...`
       );
@@ -4861,6 +5982,35 @@ export async function rakitDariRencana(params: {
     if (!probed || !(probed.lebar > 0 && probed.tinggi > 0) || !(probedDur >= 0.1)) {
       throw new Error("File video MP4 hasil render tidak valid atau durasi terpotong.");
     }
+    // Durasi kontainer bisa ditopang audio walau frame video hilang
+    // (mis. cache potongan korup pada concat stream-copy). Periksa stream
+    // video itu sendiri; kegagalan di jalur satu-encode memicu fallback lama.
+    try {
+      const { stdout } = await jalankanPerintah("ffprobe", [
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=duration,nb_frames",
+        "-of", "json",
+        tmpOutputAbs,
+      ]);
+      const streamVideo = JSON.parse(stdout || "{}")?.streams?.[0] || {};
+      const nbFrames = Number(streamVideo.nb_frames || 0);
+      const durStreamVideo = Number(streamVideo.duration || 0);
+      const toleransiFrame = Math.max(2, Math.round(cfg.fps * 0.1));
+      if (nbFrames > 0 && Math.abs(nbFrames - targetTotalFrames) > toleransiFrame) {
+        throw new Error(
+          `Jumlah frame video hasil render tidak sesuai (${nbFrames}/${targetTotalFrames}).`
+        );
+      }
+      if (!(nbFrames > 0) && durStreamVideo > 0 && Math.abs(durStreamVideo - durTotalVideo) > 0.25) {
+        throw new Error(
+          `Durasi stream video hasil render tidak sesuai (${durStreamVideo.toFixed(2)}/${durTotalVideo.toFixed(2)}s).`
+        );
+      }
+    } catch (probeErr: any) {
+      if (/tidak sesuai/.test(String(probeErr?.message || ""))) throw probeErr;
+      // Probe tambahan gagal: jangan gagalkan render yang lolos cek dasar.
+    }
 
     try {
       fs.renameSync(tmpOutputAbs, outputAbs);
@@ -4880,6 +6030,30 @@ export async function rakitDariRencana(params: {
       });
     }
 
+    // Simpan salinan ke cache final untuk render identik berikutnya.
+    if (cacheFinal) {
+      const tersimpan = simpanHasilCacheFinal(
+        cacheFinal.cacheDir,
+        cacheFinal.kunci,
+        outputAbs,
+        {
+          lebar: cfg.lebar,
+          tinggi: cfg.tinggi,
+          fps: cfg.fps,
+          durasi_detik: durTotalVideo,
+          preset: cfg.render_quality_preset || "",
+          encoder: cacheFinal.encoderLabel,
+        }
+      );
+      if (tersimpan) {
+        pruneCacheDirectoryLru(cacheFinal.cacheDir, {
+          maxBytes: 2 * 1024 * 1024 * 1024,
+          extensions: [".mp4"],
+        });
+      }
+    }
+
+    markPhase("rakit_final_qc");
     emitProg(1, "Video akhir selesai disatukan");
     return {
       outputPath: outputAbs,
@@ -4887,7 +6061,31 @@ export async function rakitDariRencana(params: {
       totalPotongan: slots.length,
       encodePasses,
       fastCopyAssembly,
+      phaseTimingsMs,
+      jalurRender,
+      fallbackAlasan: null,
+      cacheFinalHit: false,
+      cacheFinalKey: cacheFinal?.kunci ?? null,
     };
+  } catch (rakitErr: any) {
+    // Fallback otomatis: jalur satu-encode gagal di titik mana pun ->
+    // ulangi utuh dengan jalur lama (potongan intermediate + overlay final).
+    if (jalurTerpilih === "satu_encode" && !params.paksaLama) {
+      console.warn(
+        `[edl] Jalur satu-encode gagal (${rakitErr?.message || rakitErr}), fallback ke jalur lama...`
+      );
+      // Buang cache potongan ber-overlay agar tidak meracuni percobaan berikut.
+      for (const f of daftarCacheSatuEncode) {
+        try {
+          if (fs.existsSync(f)) fs.unlinkSync(f);
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      const hasilLama = await rakitDariRencanaInternal({ ...params, paksaLama: true });
+      return { ...hasilLama, fallbackAlasan: String(rakitErr?.message || rakitErr) };
+    }
+    throw rakitErr;
   } finally {
     try {
       if (fs.existsSync(tmpOutputAbs)) fs.unlinkSync(tmpOutputAbs);
@@ -4939,8 +6137,96 @@ export async function eksporPreviewCepat(
     cache_hit: res.cacheHit,
     total_potongan: res.totalPotongan,
     resolusi: "360x640",
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x jalur=${res.jalurRender} cache_final=${res.cacheFinalHit ? "hit" : "miss"}`,
   };
+}
+
+/**
+ * Gelombang 23: cache laporan QC + loudness per isi output.
+ * Render identik (termasuk cache final hit) sebelumnya tetap membayar
+ * scan QC decode penuh + audit loudness sesudah render. Laporan QC
+ * deterministik dari isi file output + slot rencana + opsi scan, jadi
+ * kunci cache adalah hash isi output dan kanonik semua masukan laporan.
+ * Hanya hasil scan yang benar-benar berjalan dan loudness yang terbaca
+ * yang disimpan; kegagalan sesaat tidak terkunci. Naikkan
+ * VERSI_CACHE_QC_FINAL bila logika QC berubah. Kill-switch:
+ * KATAKLIP_QC_CACHE=0.
+ */
+export const VERSI_CACHE_QC_FINAL = "g23-qc-1";
+
+export function qcCacheDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_QC_CACHE || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+interface CacheQcFinal {
+  report: ValidasiResult["post_render_qc"];
+  criticalSlotIndices: number[];
+  loudness: LoudnessInfo | null;
+}
+
+function pathCacheQcFinal(params: {
+  outputPath: string;
+  folderProyek: string;
+  rencana: Rencana;
+  dualFootageValidation: unknown;
+  attempt: number;
+  repairedSlots?: number[];
+  skipFullFrameScan: boolean;
+  shouldAuditLoudness: boolean;
+}): string | null {
+  if (qcCacheDinonaktifkanDariEnv()) return null;
+  try {
+    const folderCache = path.join(path.resolve(params.folderProyek), "_cache");
+    const hashOutput = computeFileContentSha256(params.outputPath, folderCache);
+    const payload = [
+      `versi=${VERSI_CACHE_QC_FINAL}`,
+      `output=${hashOutput}`,
+      `durasi_audio=${Number(params.rencana.durasi_audio || 0)}`,
+      `slot=${canonicalJsonUntukCache(params.rencana.slot)}`,
+      `video_sumber=${canonicalJsonUntukCache(
+        (params.rencana.video_sumber || []).map((v) => ({
+          id: v.id,
+          role: (v as unknown as Record<string, unknown>).role ?? null,
+        }))
+      )}`,
+      `fps=${Number(
+        (params.rencana.pengaturan as Record<string, unknown> | undefined)?.fps || 30
+      )}`,
+      `dual=${canonicalJsonUntukCache(params.dualFootageValidation ?? null)}`,
+      `attempt=${params.attempt}`,
+      `repaired=${canonicalJsonUntukCache(params.repairedSlots ?? null)}`,
+      `skip_scan=${params.skipFullFrameScan ? 1 : 0}`,
+      `audit_loudness=${params.shouldAuditLoudness ? 1 : 0}`,
+    ].join("\n");
+    const kunci = crypto.createHash("sha256").update(payload).digest("hex").slice(0, 32);
+    const dir = path.join(folderCache, "qc_final");
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `qc_${kunci}.json`);
+  } catch {
+    return null;
+  }
+}
+
+function bacaCacheQcFinal(cacheFile: string | null): CacheQcFinal | null {
+  if (!cacheFile) return null;
+  try {
+    if (!fs.existsSync(cacheFile)) return null;
+    const parsed = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    if (
+      parsed &&
+      parsed.report &&
+      typeof parsed.report.skor === "number" &&
+      Array.isArray(parsed.criticalSlotIndices)
+    ) {
+      return parsed as CacheQcFinal;
+    }
+  } catch {
+    // cache rusak: QC ulang
+  }
+  return null;
 }
 
 export async function eksporFinal(
@@ -4968,9 +6254,17 @@ export async function eksporFinal(
   post_render_qc?: ValidasiResult["post_render_qc"];
   encode_passes?: number;
   fast_copy_assembly?: boolean;
+  phase_timings_ms?: Record<string, number>;
+  render_path?: JalurRender;
+  render_fallback_reason?: string | null;
+  cache_final_hit?: boolean;
+  cache_final_key?: string | null;
 }> {
   const t0 = Date.now();
   const cfgFinal = cfgDariRencana(rencana);
+  // Gerbang final anti-ulang sebelum render (idempoten), termasuk
+  // sesudah repair post-QC pada percobaan render ulang.
+  perbaikiRencanaOtomatisQC(rencana, cfgFinal);
   rehitungTimelineSlot(rencana, cfgFinal);
   if (rencanaPath) {
     simpanRencana(rencana, rencanaPath);
@@ -4990,42 +6284,60 @@ export async function eksporFinal(
   });
 
   const attempt = Number(options?._postQcAttempt || 0);
+  const tQc0 = Date.now();
   const preRenderVal = validasiSinkronDanAlur(rencana);
   const isFast720p = cfgFinal.render_quality_preset === "cepat_720p";
+  // Gelombang 17: audit loudness (decode audio) bebas dari Auto-QC
+  // (decode video); jalankan sejajar, bukan serial sesudah QC.
+  const shouldAuditLoudness =
+    rencana.algoritma !== "lama" &&
+    !options?.skipLoudnessAudit &&
+    cfgFinal.render_quality_preset !== "cepat_720p";
+  const skipFullFrameScanEfektif = Boolean(isFast720p || options?.skipFullFrameScan);
+  const cacheQcFile = cfgFinal.gunakan_cache
+    ? pathCacheQcFinal({
+        outputPath: res.outputPath,
+        folderProyek,
+        rencana,
+        dualFootageValidation: preRenderVal?.dual_footage_validation ?? null,
+        attempt,
+        repairedSlots: options?._repairedSlots,
+        skipFullFrameScan: skipFullFrameScanEfektif,
+        shouldAuditLoudness,
+      })
+    : null;
+  const qcDariCache = bacaCacheQcFinal(cacheQcFile);
+  const janjiLoudness = qcDariCache
+    ? Promise.resolve(qcDariCache.loudness)
+    : shouldAuditLoudness
+      ? ukurLoudnessEbur128(res.outputPath)
+      : Promise.resolve(null);
+  janjiLoudness.catch(() => {});
   onProgress?.(96, "Memeriksa kualitas video hasil render (Auto-QC)...");
-  const postQc = await inspectRenderedVideoQuality({
-    outputPath: res.outputPath,
-    rencana,
-    validasiPraRender: preRenderVal,
-    repairedSlots: options?._repairedSlots,
-    repairAttempts: attempt,
-    skipFullFrameScan: Boolean(isFast720p || options?.skipFullFrameScan),
-  });
-
-  const maxRepairAttempts = isFast720p || options?.skipAutoQcRepair ? 0 : 1;
-  if (attempt < maxRepairAttempts && postQc.criticalSlotIndices.length > 0) {
-    const repaired = repairImpactedSlotsForPostQc(rencana, postQc.criticalSlotIndices);
-    if (repaired.length > 0) {
-      const mergedRepaired = Array.from(
-        new Set([...(options?._repairedSlots || []), ...repaired])
-      ).sort((a, b) => a - b);
-      rehitungTimelineSlot(rencana, cfgFinal);
-      if (rencanaPath) {
-        simpanRencana(rencana, rencanaPath);
+  const postQc = qcDariCache
+    ? {
+        report: qcDariCache.report,
+        criticalSlotIndices: qcDariCache.criticalSlotIndices,
+        scan_ok: true,
       }
-      onProgress?.(
-        97,
-        `Auto-QC memperbaiki ${repaired.length} slot (percobaan ${attempt + 1}/${maxRepairAttempts})...`
-      );
-      return eksporFinal(rencana, folderProyek, rencanaPath, output, onProgress, {
-        ...options,
-        _postQcAttempt: attempt + 1,
-        _repairedSlots: mergedRepaired,
+    : await inspectRenderedVideoQuality({
+        outputPath: res.outputPath,
+        rencana,
+        validasiPraRender: preRenderVal,
+        repairedSlots: options?._repairedSlots,
+        repairAttempts: attempt,
+        skipFullFrameScan: skipFullFrameScanEfektif,
       });
-    }
-  }
+
+  // Gelombang 16: post-render repair tidak memutasi rencana;
+  // kekurangan diflag untuk keputusan pengguna/replanning.
 
   rencana.ringkasan = rencana.ringkasan || {};
+  (rencana.ringkasan as Record<string, unknown>).render_jalur = res.jalurRender;
+  (rencana.ringkasan as Record<string, unknown>).encode_passes = res.encodePasses;
+  (rencana.ringkasan as Record<string, unknown>).render_fallback_alasan = res.fallbackAlasan;
+  (rencana.ringkasan as Record<string, unknown>).render_cache_final_hit = res.cacheFinalHit;
+  (rencana.ringkasan as Record<string, unknown>).render_cache_final_key = res.cacheFinalKey;
   rencana.ringkasan.post_render_qc = postQc.report;
   rencana.ringkasan.editing_telemetry = buildEditingTelemetry(
     rencana.slot,
@@ -5045,14 +6357,36 @@ export async function eksporFinal(
     }
   }
 
-  const shouldAuditLoudness =
-    rencana.algoritma !== "lama" &&
-    !options?.skipLoudnessAudit &&
-    cfgFinal.render_quality_preset !== "cepat_720p";
   if (shouldAuditLoudness) {
     onProgress?.(98, "Memeriksa kualitas audio akhir...");
   }
-  const loudness = shouldAuditLoudness ? await ukurLoudnessEbur128(res.outputPath) : null;
+  const loudness = await janjiLoudness;
+  if (
+    !qcDariCache &&
+    cacheQcFile &&
+    postQc.scan_ok &&
+    (!shouldAuditLoudness || loudness?.integrated_lufs != null)
+  ) {
+    try {
+      const tmpQc = `${cacheQcFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(
+        tmpQc,
+        JSON.stringify({
+          report: postQc.report,
+          criticalSlotIndices: postQc.criticalSlotIndices,
+          loudness,
+        } satisfies CacheQcFinal),
+        "utf8"
+      );
+      fs.renameSync(tmpQc, cacheQcFile);
+      pruneCacheDirectoryLru(path.dirname(cacheQcFile), {
+        maxBytes: 16 * 1024 * 1024,
+        extensions: [".json"],
+      });
+    } catch {
+      // ignore QC cache write failure
+    }
+  }
   onProgress?.(100, "Selesai");
 
   return {
@@ -5062,10 +6396,18 @@ export async function eksporFinal(
     total_potongan: res.totalPotongan,
     loudness,
     resolusi: `${cfgFinal.lebar}x${cfgFinal.tinggi}`,
-    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0}`,
+    log_kualitas: `cache_potongan=${res.cacheHit}/${res.totalPotongan} encode=${res.encodePasses}x copy=${res.fastCopyAssembly ? 1 : 0} jalur=${res.jalurRender} cache_final=${res.cacheFinalHit ? "hit" : "miss"}${res.fallbackAlasan ? " fallback=1" : ""}`,
     post_render_qc: postQc.report,
     encode_passes: res.encodePasses,
     fast_copy_assembly: res.fastCopyAssembly,
+    render_path: res.jalurRender,
+    render_fallback_reason: res.fallbackAlasan,
+    cache_final_hit: res.cacheFinalHit,
+    cache_final_key: res.cacheFinalKey,
+    phase_timings_ms: {
+      ...res.phaseTimingsMs,
+      qc_loudness: Math.max(0, Date.now() - tQc0),
+    },
   };
 }
 

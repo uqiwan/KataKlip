@@ -9,6 +9,12 @@
  * 3. Dynamic Cognitive Pacing Budget (Emotion x Concept Density x Visual Complexity + Rhythm Wave)
  */
 
+import {
+  antiUlangAktif,
+  bentrokDenganTerpakai,
+  type JendelaSumber,
+} from '../../shared/clipcutAntiUlangAdegan';
+
 export interface ProWordTiming {
   kata: string;
   mulai: number;
@@ -1466,7 +1472,6 @@ export interface VisualHoldSlotLike {
   variasi_ulang?: string;
   kekuatan_zoom?: number;
   arah_zoom?: 'in' | 'out';
-  boomerang?: boolean;
   focus_x?: number;
   focus_y?: number;
   roi_box?: any;
@@ -1475,6 +1480,17 @@ export interface VisualHoldSlotLike {
   hold_with_prev?: boolean;
   alasan?: string;
   teks_asli?: string | null;
+  source_sha256?: string | null;
+  visual_dhash?: string | null;
+  dhash?: string | null;
+  sceneKey?: string | null;
+  rangkaian_lengkap?: boolean;
+  pengenalan_tier?: number | null;
+  pengenalan_peran?: string | null;
+  unit?: number | string | null;
+  callback_eksplisit?: boolean;
+  event_mulai?: number | null;
+  event_akhir?: number | null;
 }
 
 /**
@@ -1573,7 +1589,7 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
         (curRole === 'detail' && prevRole !== 'detail' && detailCount <= 1));
 
     const prevVidDur = durMap?.get(Number(prev.video_id));
-    const prevSlowmo = Math.max(1, Math.min(1.35, Number(prev.faktor_slowmo || 1)));
+    const prevSlowmo = Math.max(1, Math.min(1.12, Number(prev.faktor_slowmo || 1)));
     const prevSrcStart = Number(prev.sumber_mulai || 0);
     const prevSrcSpan = Math.max(0.3, Number(prev.sumber_durasi || (Number(prev.durasi || 0.8) / prevSlowmo)));
     const prevSrcEnd = prevSrcStart + prevSrcSpan;
@@ -1584,10 +1600,64 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
         ? prevVidDur - prevSrcEnd >= neededSrcForCur - 0.02
         : false;
 
+    const gidCalon = activeGroupId || `hold_${i - 1}`;
+    const jendelaHold = (slot: VisualHoldSlotLike, idx: number, mulai: number, durasi: number, gid: string | null): JendelaSumber => ({
+      videoId: slot.video_id,
+      kunciSumber: slot.source_sha256 || null,
+      mulai,
+      durasi,
+      unitId: slot.unit ?? null,
+      sceneKey:
+        slot.sceneKey ||
+        (slot.rangkaian_lengkap ? `unboxing:${slot.video_id}:${slot.unit || 'full'}` : null),
+      dhash: slot.visual_dhash || slot.dhash || null,
+      slotIndeks: idx,
+      terkunci: Boolean(slot.terkunci),
+      holdGroupId: gid,
+      callbackEksplisit: Boolean(slot.callback_eksplisit),
+    });
+    const curCalon: VisualHoldSlotLike = {
+      ...cur,
+      video_id: prev.video_id,
+      video_file: prev.video_file,
+      video_path: prev.video_path,
+      kategori_media: prev.kategori_media,
+      source_sha256: prev.source_sha256,
+      visual_dhash: prev.visual_dhash,
+      dhash: prev.dhash,
+      sceneKey: prev.sceneKey,
+      rangkaian_lengkap: prev.rangkaian_lengkap,
+      unit: prev.unit,
+      sumber_mulai: prevSrcEnd,
+      sumber_durasi: neededSrcForCur,
+    };
+    // Kemasan utuh bermerek tier 3 hanya slot pertama reveal;
+    // hold tidak boleh memanjangkannya ke slot berikutnya.
+    const fullDiBukanUtama =
+      (Boolean(prev.rangkaian_lengkap) ||
+        Number(prev.pengenalan_tier || 0) >= 3) &&
+      cur.pengenalan_peran &&
+      cur.pengenalan_peran !== 'pengenalan_utama';
+    const holdBebas =
+      !antiUlangAktif() ||
+      (!fullDiBukanUtama &&
+        !bentrokDenganTerpakai(
+          jendelaHold(curCalon, i, prevSrcEnd, neededSrcForCur, gidCalon),
+          slots
+            .map((lain, j) => {
+              if (j === i) return null;
+              if (j === i - 1) {
+                return jendelaHold(prev, j, prevSrcStart, prevSrcSpan, gidCalon);
+              }
+              return jendelaHold(lain, j, Number(lain.sumber_mulai || 0), Math.max(0.3, Number(lain.sumber_durasi || lain.durasi || 0.8)), lain.visual_hold_group_id || null);
+            })
+            .filter(Boolean) as JendelaSumber[]
+        ));
     const canChain =
       roleCompatible &&
       !wouldEraseSoleRole &&
       hasRemainingFrames &&
+      holdBebas &&
       (sameClip || prevSrcSpan + neededSrcForCur <= (prevVidDur ?? 0) * 0.94);
 
     if (!canChain) {
@@ -1612,7 +1682,7 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
     const unifiedZoom = Math.min(0.035, Math.max(0, Number(prev.kekuatan_zoom ?? 0.02) || 0.02));
     prev.visual_hold_group_id = gid;
     prev.variasi_ulang = 'normal';
-    prev.boomerang = false;
+    delete (prev as unknown as Record<string, unknown>).boomerang;
     prev.kekuatan_zoom = unifiedZoom;
 
     cur.visual_hold_group_id = gid;
@@ -1629,9 +1699,17 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
     if (prev.arah_zoom) cur.arah_zoom = prev.arah_zoom;
     if ((prev as any).kecemerlangan != null) (cur as any).kecemerlangan = (prev as any).kecemerlangan;
     if ((prev as any).luma_avg != null) (cur as any).luma_avg = (prev as any).luma_avg;
+    cur.source_sha256 = prev.source_sha256;
+    cur.visual_dhash = prev.visual_dhash;
+    cur.dhash = prev.dhash;
+    cur.sceneKey = prev.sceneKey;
+    cur.rangkaian_lengkap = prev.rangkaian_lengkap;
+    cur.unit = prev.unit;
+    cur.event_mulai = prev.event_mulai;
+    cur.event_akhir = prev.event_akhir;
     cur.kekuatan_zoom = unifiedZoom;
     cur.variasi_ulang = 'normal';
-    cur.boomerang = false;
+    delete (cur as unknown as Record<string, unknown>).boomerang;
     cur.faktor_slowmo = Number(prevSlowmo.toFixed(6));
     cur.sumber_mulai = Number(prevSrcEnd.toFixed(6));
     const maxAvail = Math.max(0.3, Number(prevVidDur ?? prevSrcEnd + neededSrcForCur) - prevSrcEnd);

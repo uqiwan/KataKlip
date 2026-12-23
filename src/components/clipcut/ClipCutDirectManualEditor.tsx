@@ -62,6 +62,7 @@ import {
   type DirectOverlayPatch,
 } from './ClipCutVerticalFocusModal';
 import { type ClipCutToastItem, ToastStack } from './ClipCutUiPrimitives';
+import { candidateAlignmentLabel } from './qcCoverageView';
 
 interface ClipCutDirectManualEditorProps {
   campaignId: string;
@@ -827,8 +828,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
   const handleVerticalTrimCommit = async (
     slotIdx: number,
     sumberMulai: number,
-    durasi: number,
-    opts?: { boomerang?: boolean | null }
+    durasi: number
   ) => {
     await flushPendingDelete();
     if (data?.rencana) {
@@ -841,21 +841,16 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
             nextRencana,
             slotIdx,
             'left',
-            sumberMulai - target.sumber_mulai,
-            opts
+            sumberMulai - target.sumber_mulai
           ).nextRencana;
         }
         const curDur = nextRencana.slot[slotIdx]?.durasi ?? target.durasi;
-        if (
-          Math.abs(durasi - curDur) > 0.005 ||
-          (Math.abs(sumberMulai - target.sumber_mulai) <= 0.005 && opts?.boomerang !== undefined)
-        ) {
+        if (Math.abs(durasi - curDur) > 0.005) {
           nextRencana = applyOptimisticTrim(
             nextRencana,
             slotIdx,
             'right',
-            durasi - curDur,
-            opts
+            durasi - curDur
           ).nextRencana;
         }
         setData((prev) => (prev ? { ...prev, rencana: nextRencana } : prev));
@@ -871,7 +866,6 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
         slot_indeks: slotIdx,
         sumber_mulai: sumberMulai,
         durasi,
-        ...(opts?.boomerang !== undefined ? { boomerang: opts.boomerang } : {}),
       });
       void syncRencanaSilently();
     } catch (err: any) {
@@ -1555,7 +1549,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
         onSaveSceneClassOverride={(slot, sceneClass) =>
           void handleSaveSceneClassOverride(slot, sceneClass)
         }
-        onTrimCommit={(idx, sMulai, dur, opts) => void handleVerticalTrimCommit(idx, sMulai, dur, opts)}
+        onTrimCommit={(idx, sMulai, dur) => void handleVerticalTrimCommit(idx, sMulai, dur)}
         onSplitCommit={(idx, localSec) => void handleSplitSlot(idx, localSec)}
         onReorderCommit={(fromIdx, toIdx) => void handleReorderSlot(fromIdx, toIdx)}
         onToggleLock={(idx, locked) => void handleToggleLockSlot(idx, locked)}
@@ -1673,6 +1667,19 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
                           {k.skor_bukti_klaim != null ? ` · Cocok ${k.skor_bukti_klaim}%` : ''}
                           {k.apex_terdeteksi ? ' · Momen Puncak' : ''}
                         </div>
+                        {(() => {
+                          const candScore = candidateAlignmentLabel(k);
+                          if (candScore.percent == null && !candScore.gagalSyarat) return null;
+                          return (
+                            <div
+                              className={`text-[11px] font-bold tabular-nums ${
+                                candScore.gagalSyarat ? 'text-rose-300' : 'text-emerald-300'
+                              }`}
+                            >
+                              Keselarasan {candScore.label}
+                            </div>
+                          );
+                        })()}
                         <div className="text-[11px] text-zinc-400 line-clamp-2 mt-0.5">
                           {k.alasan}
                         </div>

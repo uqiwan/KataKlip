@@ -50,6 +50,10 @@ import {
   type EditStylePresetUiDef,
 } from '../../utils/clipcutPresets';
 import { partitionVideoMp4MovFiles } from '../../utils/clipcutTimelineHelpers';
+import {
+  pairMinimalValidation,
+  uploadBoxesForFootageMode,
+} from '../../utils/simpleFlowUi';
 import type { BatchClipCutProgress } from '../../utils/gagaswaraClipCutBatch';
 import { GLOBAL_THEME_SURFACES } from '../../utils/globalDesignTokens';
 import { isMobileApp } from '../../utils/api';
@@ -244,7 +248,8 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     }
   };
 
-  const [showMixedAiUpload, setShowMixedAiUpload] = useState(false);
+  // G17: kotak unggah mengikuti pola footage dan selalu terbuka di muka —
+  // pasangan hanya Demo+Detail, unggah campuran hanya satu sumber.
   const autoRender = true;
   const [useAiVision, setUseAiVision] = useState(true);
   const [modeUpdating, setModeUpdating] = useState(false);
@@ -423,7 +428,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           mode: modeAccent,
           stage: 'step5_sync',
           contextSummary: campaign.title,
-          liveStepText: 'Menyinkronkan skrip & Voice Over ke Edit Video 9:16...',
+          liveStepText: 'Sedang mencocokkan visual dengan narasi…',
           priority: 28,
           cancellable: false,
         }
@@ -833,25 +838,62 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     try {
       setStage('analyzing');
       setStagePct(5);
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const rel = (file as any).webkitRelativePath || file.name;
-        setStageMessage(`Mengunggah video (${i + 1}/${files.length}): ${file.name}`);
-        await clipcutApi.uploadSmartFile(
-          campaign.id,
-          batchId,
-          file,
-          rel,
-          true,
-          effectiveAiVision,
-          (filePct) => {
-            const overall = Math.round(((i + filePct / 100) / files.length) * 55);
-            setStagePct(Math.max(5, Math.min(58, overall)));
-          },
-          forcedBucket,
-          true
+      // Unggah paralel maks 2 file: progres per file diagregasi ke persen
+      // tahap yang sama; error pertama menghentikan pengambilan file baru
+      // (file yang sedang berjalan dibiarkan selesai, lalu error dilempar).
+      const progresPerFile = new Array<number>(files.length).fill(0);
+      const namaAktif = new Set<string>();
+      let selesaiCount = 0;
+      let nextIdx = 0;
+      let uploadError: any = null;
+      const segarkanProgresUpload = () => {
+        const totalPersen = progresPerFile.reduce((acc, p) => acc + p, 0);
+        const overall = Math.round((totalPersen / 100 / files.length) * 55);
+        setStagePct(Math.max(5, Math.min(58, overall)));
+        const aktif = [...namaAktif].join(', ');
+        setStageMessage(
+          `Mengunggah video (${selesaiCount}/${files.length} selesai)` +
+            (aktif ? `: ${aktif}` : '')
         );
-      }
+      };
+      segarkanProgresUpload();
+      const workerUpload = async () => {
+        while (!uploadError) {
+          const i = nextIdx++;
+          if (i >= files.length) break;
+          const file = files[i];
+          const rel = (file as any).webkitRelativePath || file.name;
+          namaAktif.add(file.name);
+          segarkanProgresUpload();
+          try {
+            await clipcutApi.uploadSmartFile(
+              campaign.id,
+              batchId,
+              file,
+              rel,
+              true,
+              effectiveAiVision,
+              (filePct) => {
+                progresPerFile[i] = Math.max(0, Math.min(100, filePct));
+                segarkanProgresUpload();
+              },
+              forcedBucket,
+              true
+            );
+            progresPerFile[i] = 100;
+            selesaiCount++;
+          } catch (err: any) {
+            if (!uploadError) uploadError = err;
+          } finally {
+            namaAktif.delete(file.name);
+            segarkanProgresUpload();
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(2, files.length) }, () => workerUpload())
+      );
+      if (uploadError) throw uploadError;
 
       setStage('analyzing');
       setStageMessage(
@@ -1113,7 +1155,6 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
   const consumedHybridDurTotal = consumedHybridClips.reduce((acc, c) => acc + (c.durasi || 0), 0);
   const uniqueVideosAvail =
     auto_pair_preview.ringkasan.unique_videos_available ?? availableFootage.length;
-  const voNeededCount = requiredScriptCount || auto_pair_preview.ringkasan.vo_tersedia;
   const hasBatchReady = totalActionable > 0 && !quotaGateBlocked;
 
   useEffect(() => {
@@ -1212,7 +1253,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
         {syncInfo?.isSyncing && (
           <div className="flex items-center gap-2 text-xs font-semibold text-blue-700 dark:text-sky-300">
             <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            <span>Menyinkronkan skrip &amp; Voice Over dari halaman sebelumnya...</span>
+            <span>Sedang mencocokkan visual dengan narasi…</span>
           </div>
         )}
 
@@ -1363,7 +1404,8 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       {/* Main Card: Pola Footage & Unggah Klip */}
       <SectionCard title="Unggah Footage Video">
         <div className="space-y-4">
-          {/* Clean 2-Button Pattern Segmented Toggle */}
+          {/* Pola footage: keputusan lanjutan, bawaan sistem dipakai */}
+          <div data-testid="clipcut-pattern-advanced">
           <div className="space-y-1.5" data-testid="clipcut-phase-pattern-select">
             <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900 border border-slate-200/80 dark:border-zinc-800" role="radiogroup" aria-label="Pola Video Produk">
               <button
@@ -1380,9 +1422,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 }`}
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-extrabold truncate">1 Klip / Video</div>
+                  <div className="text-xs font-extrabold truncate">Satu sumber</div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                    1 video utuh
+                    1 footage untuk 1 video
                   </div>
                 </div>
                 {shootingMode === 'single_per_video' && (
@@ -1404,9 +1446,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 }`}
               >
                 <div className="min-w-0">
-                  <div className="text-xs font-extrabold truncate">Demo + Detail</div>
+                  <div className="text-xs font-extrabold truncate">Pasangan dekat + jauh</div>
                   <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
-                    Gabung 2+ klip
+                    Produk besar: detail dekat + model jauh
                   </div>
                 </div>
                 {shootingMode === 'multi_demo_detail' && (
@@ -1421,6 +1463,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
               </div>
             )}
           </div>
+          </div>
 
           {/* Reuse Product Footage Banner (Batch 2+ without re-upload) */}
           {relatedProductClips.length > 0 && (
@@ -1434,9 +1477,6 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                   <span>
                     {relatedProductClips.length} footage produk ini tersedia dari batch sebelumnya
                   </span>
-                </p>
-                <p className="text-[11px] text-slate-600 dark:text-zinc-300">
-                  Pakai ulang langsung tanpa upload ulang — hasil edit dan hook tetap dibedakan otomatis.
                 </p>
               </div>
               <button
@@ -1607,7 +1647,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                           {opts.progress
                             ? `Mengunggah ${opts.progress.count} video · ${opts.progress.pct}%`
                             : isDragActive
-                              ? 'Lepaskan file video di sini'
+                              ? 'Lepaskan file/folder video di sini'
                               : isOff || isCompletedOnly
                                 ? opts.hasClipsLabel
                                 : opts.emptyLabel}
@@ -1618,15 +1658,12 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                               ? `Video langsung masuk ke kolom ${opts.title}`
                               : isCompletedOnly
                                 ? 'Sudah dipakai render · Seret video ke sini atau klik untuk tambah'
-                                : 'Seret file video (.mp4 / .mov) ke area ini atau klik untuk unggah'}
+                                : 'Seret file atau folder video ke sini, atau klik untuk memilih'}
                           </span>
                         )}
                       </button>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10.5px] font-medium text-slate-400 dark:text-zinc-500">
-                          Format: .mp4 / .mov
-                        </span>
+                      <div className="flex items-center justify-end gap-2">
                         <button
                           type="button"
                           data-testid={opts.folderTestId}
@@ -1732,25 +1769,68 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                 );
               };
 
-              if (shootingMode === 'single_per_video') {
-                return renderUniformBucketCard({
-                  title: 'Video Footage Utama',
-                  clips: visibleHybridClips,
-                  consumedClips: consumedHybridClips,
-                  totalDur: hybridDurTotal,
-                  consumedDur: consumedHybridDurTotal,
-                  progress: bucketProgress.umum,
-                  emptyLabel: 'Klik untuk Unggah Footage',
-                  hasClipsLabel: '+ Tambah Video Footage',
-                  filesTestId: 'clipcut-upload-single-files',
-                  folderTestId: 'clipcut-upload-single-folder',
-                  filesRef: singleFilesInputRef,
-                  folderRef: singleFolderInputRef,
-                  bucket: 'umum',
-                  mediaRole: 'hybrid',
-                });
+              // G17: unggah campuran hanya untuk satu sumber; pasangan
+              // dekat+jauh hanya kotak Demo + Detail (multi-file, seret-lepas).
+              if (uploadBoxesForFootageMode(shootingMode).includes('campuran')) {
+                return (
+                  <div className="space-y-3">
+                    {renderUniformBucketCard({
+                      title: 'Video Footage Utama',
+                      clips: visibleHybridClips,
+                      consumedClips: consumedHybridClips,
+                      totalDur: hybridDurTotal,
+                      consumedDur: consumedHybridDurTotal,
+                      progress: bucketProgress.umum,
+                      emptyLabel: 'Klik untuk Unggah Footage',
+                      hasClipsLabel: '+ Tambah Video Footage',
+                      filesTestId: 'clipcut-upload-single-files',
+                      folderTestId: 'clipcut-upload-single-folder',
+                      filesRef: singleFilesInputRef,
+                      folderRef: singleFolderInputRef,
+                      bucket: 'umum',
+                      mediaRole: 'hybrid',
+                    })}
+                    <div className="p-3 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40 space-y-2">
+                      <p className="text-[11px] font-extrabold text-[#0F1E45] dark:text-white">Unggah campuran &amp; pilah otomatis</p>
+                      <button
+                        type="button"
+                        data-testid="clipcut-express-pick-files"
+                        disabled={busy}
+                        onClick={() => openFilePicker(mixedFilesInputRef)}
+                        className={`interactive-press min-h-[42px] w-full px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+                      >
+                        {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                        <span>Pilih Video Campuran (.mp4 / .mov)</span>
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <SwitchField
+                          label="Analisis AI Visual Klip"
+                          checked={useAiVision}
+                          onChange={setUseAiVision}
+                          disabled={busy}
+                        />
+                        <button
+                          type="button"
+                          data-testid="clipcut-express-pick-folder"
+                          disabled={busy}
+                          onClick={() => openFolderPicker(mixedFolderInputRef)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                            isCreator
+                              ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
+                              : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
+                          }`}
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                          <span>Pilih Folder Campuran</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
               }
 
+              const pairValidation = pairMinimalValidation(demoStockCount, detailStockCount);
               return (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-stretch">
@@ -1790,13 +1870,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
                   {(availableFootage.length > 0 || Boolean(detail.stage4_blueprint_summary?.segments?.length)) && (
                     <BlueprintSyncPanel
-                      title={
-                        detail.stage4_blueprint_summary?.segments?.length
-                          ? 'Sinkronisasi Panduan Visual Tahap 4 → 5'
-                          : 'Cek Kesiapan 4 Bagian Panduan Visual'
-                      }
+                      title="Panduan visual"
                       compact
-                      defaultExpanded={Boolean(detail.stage4_blueprint_summary?.segments?.length)}
+                      defaultExpanded={false}
                       stage4Summary={detail.stage4_blueprint_summary || null}
                       preflight={
                         availableFootage.length > 0
@@ -1818,98 +1894,28 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                       }
                     />
                   )}
-
-                  <div className="flex items-center justify-center">
-                    <button
-                      type="button"
-                      data-testid="clipcut-toggle-mixed-ai-btn"
-                      onClick={() => setShowMixedAiUpload((v) => !v)}
-                      className={`text-[11px] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer ${accentTextClass}`}
+                  {hasPendingWorkForGate && (
+                    <p
+                      data-testid="clipcut-pair-minimal-validation"
+                      className={`text-[11px] font-bold ${
+                        pairValidation.ready
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                      }`}
                     >
-                      <Sparkles className="w-3 h-3" />
-                      <span>
-                        {showMixedAiUpload
-                          ? 'Tutup unggah campur AI'
-                          : 'Atau unggah campur & pilah otomatis dengan AI'}
-                      </span>
-                    </button>
-                  </div>
-
-                  {showMixedAiUpload && (
-                    <div className="p-3 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/40 space-y-2 animate-page-enter">
-                      <button
-                        type="button"
-                        data-testid="clipcut-express-pick-files"
-                        disabled={busy}
-                        onClick={() => openFilePicker(mixedFilesInputRef)}
-                        className={`interactive-press min-h-[42px] w-full px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-                      >
-                        {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                        <span>Pilih Video Campuran (.mp4 / .mov)</span>
-                      </button>
-
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <SwitchField
-                          label="Analisis AI Visual Klip"
-                          checked={useAiVision}
-                          onChange={setUseAiVision}
-                          disabled={busy}
-                        />
-                        <button
-                          type="button"
-                          data-testid="clipcut-express-pick-folder"
-                          disabled={busy}
-                          onClick={() => openFolderPicker(mixedFolderInputRef)}
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
-                            isCreator
-                              ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
-                              : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
-                          }`}
-                        >
-                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                          <span>Pilih Folder Campuran</span>
-                        </button>
-                      </div>
-                    </div>
+                      {pairValidation.message}
+                    </p>
                   )}
                 </div>
               );
             })()}
           </div>
 
-          {/* 1 Crisp Readiness Line + Simplified Clip List */}
+          {/* G17: status kesiapan cukup di bar bawah + kotak peringatan
+              yang butuh tindakan; di sini hanya tombol atur/lihat klip. */}
           {(footageItems.length > 0 || hasBatchReady) && (
             <div className="pt-3.5 border-t border-slate-200/70 dark:border-zinc-800 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs text-slate-600 dark:text-zinc-300 flex items-center gap-2 flex-wrap tabular-nums">
-                  <span className="font-extrabold text-[#0F1E45] dark:text-white">
-                    {!quotaGateBlocked && readyToPairCount > 0
-                      ? `Siap merakit ${readyToPairCount} video`
-                      : !quotaGateBlocked && activeOrPendingVideos > 0
-                        ? `${activeOrPendingVideos} video siap diproses`
-                        : quotaBlockingMessage
-                          ? quotaBlockingMessage
-                          : renderableVideosCount > 0
-                            ? `${renderableVideosCount} video sudah selesai dirender`
-                            : 'Menunggu pasangan VO & footage'}
-                  </span>
-                  {voNeededCount > 0 && (
-                    <span
-                      data-testid="clipcut-unique-video-ratio"
-                      className={`text-[11px] font-semibold ${
-                        !quotaGateBlocked
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-amber-600 dark:text-amber-400'
-                      }`}
-                    >
-                      ·{' '}
-                      {useMultiQuota
-                        ? `Demo ${demoStockCount}/${voNeededCount} · Detail ${detailStockCount}/${voNeededCount}`
-                        : `${singleStockCount}/${voNeededCount} klip`}
-                    </span>
-                  )}
-                </div>
-
+              {(footageItems.length > 0 || auto_pair_preview.siap_dibuat.length > 0) && (
                 <div className="flex items-center gap-1.5 flex-wrap ml-auto">
                   {footageItems.length > 0 && (
                     <button
@@ -1945,7 +1951,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     </button>
                   )}
                 </div>
-              </div>
+              )}
 
               {/* Simplified Clip Role List with 1 Cyclic Role Pill */}
               {showClipRoles && footageItems.length > 0 && (
@@ -2095,39 +2101,11 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                         : auto_pair_preview.dual_footage_warnings || [];
                     const actions = gate?.recommended_actions || [];
                     const isBlocked = gate?.status === 'blocked' || quotaGateBlocked;
-                    const sharedReuseCount = auto_pair_preview.ringkasan.shared_reuse_count || 0;
-                    const showSharePoolInfo =
-                      !isBlocked &&
-                      !isStrictPolicyGlobal &&
-                      (sharedReuseCount > 0 ||
-                        (requiredScriptCount > 1 &&
-                          availableFootage.length > 0 &&
-                          availableFootage.length < requiredScriptCount));
                     if (
-                      blockingIssues.length === 0 &&
-                      !(auto_pair_preview.dual_footage_valid === false && warningList.length > 0) &&
-                      !showSharePoolInfo
-                    ) {
-                      return null;
-                    }
-                    if (
-                      showSharePoolInfo &&
                       blockingIssues.length === 0 &&
                       !(auto_pair_preview.dual_footage_valid === false && warningList.length > 0)
                     ) {
-                      return (
-                        <div
-                          data-testid="clipcut-share-pool-notice"
-                          className="px-3.5 py-2.5 rounded-xl border border-sky-300/80 dark:border-sky-800/70 bg-sky-50/85 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200 text-[11px] space-y-0.5"
-                        >
-                          <div className="font-extrabold">
-                            Mode Pool Bersama Aktif · {requiredScriptCount} Video dari {availableFootage.length} Footage
-                          </div>
-                          <div>
-                            Seluruh adegan dari Demo &amp; Detail digabung sebagai satu pustaka. Analisis cukup 1x dan setiap skrip otomatis dibedakan (terutama Hook &amp; potongan waktu).
-                          </div>
-                        </div>
-                      );
+                      return null;
                     }
                     return (
                       <div
@@ -2220,9 +2198,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           </div>
       </SectionCard>
 
-      {/* Quick Edit Style Preset Selector — Appears automatically after footage is uploaded (right before Render) */}
+      {/* Gaya edit (Lanjutan): lipat bawaan, dibuka manual sebelum render */}
       {(() => {
-        const showExpandedPresets = footageItems.length > 0 || hasBatchReady || styleCardExpanded;
+        const showExpandedPresets = styleCardExpanded;
         return (
           <section
             data-testid="clipcut-quick-style-presets"
@@ -2258,7 +2236,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                     <span>Atur detail</span>
                   </button>
                 )}
-                {footageItems.length === 0 && !hasBatchReady && (
+                {(
                   <button
                     type="button"
                     onClick={() => setStyleCardExpanded((v) => !v)}
@@ -2464,12 +2442,18 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           statusHint = `Mengunggah ${activeUploadTasks.length} berkas di latar belakang...`;
         } else if (quotaGateBlocked && quotaBlockingMessage) {
           statusHint = quotaBlockingMessage;
+        } else if (
+          shootingMode === 'multi_demo_detail' &&
+          hasPendingWorkForGate &&
+          !pairMinimalValidation(demoStockCount, detailStockCount).ready
+        ) {
+          statusHint = pairMinimalValidation(demoStockCount, detailStockCount).message;
         } else if (hasBatchReady) {
           statusHint = `${readyToPairCount || activeOrPendingVideos} video siap dirakit`;
         } else if (footageItems.length === 0) {
           statusHint =
             shootingMode === 'multi_demo_detail'
-              ? `Unggah minimal ${requiredScriptCount || 1} Demo & ${requiredScriptCount || 1} Detail`
+              ? pairMinimalValidation(demoStockCount, detailStockCount).message
               : `Unggah minimal ${requiredScriptCount || 1} footage`;
         } else if (renderableVideosCount > 0) {
           statusHint = `${renderableVideosCount} hasil siap`;
@@ -2484,12 +2468,12 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
             : `Antrekan Render (${activeUploadTasks.length})`
           : !quotaGateBlocked && readyToPairCount > 0
             ? autoRender
-              ? `Buat & Render ${readyToPairCount} Video`
+              ? `Buat ${readyToPairCount} Video`
               : `Susun Draft ${readyToPairCount} Video`
             : !quotaGateBlocked && activeOrPendingVideos > 0
               ? `Proses ${activeOrPendingVideos} Video Siap`
               : autoRender
-                ? 'Buat & Render Video'
+                ? 'Buat Video'
                 : 'Susun Draft Video';
 
         return (

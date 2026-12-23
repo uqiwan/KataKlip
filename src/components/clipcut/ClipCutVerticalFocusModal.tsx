@@ -44,6 +44,12 @@ import {
 } from 'lucide-react';
 import { clipcutApi } from '../../services/clipcutApi';
 import { BlueprintSyncPanel } from './BlueprintSyncPanel';
+import { QcCoveragePanel } from './QcCoveragePanel';
+import {
+  candidateAlignmentLabel,
+  revealDiagnostikSatuBaris,
+  summarizeQcCoverage,
+} from './qcCoverageView';
 import type {
   BlueprintSyncAudit,
   PanduanVisualPreflightReport,
@@ -180,12 +186,7 @@ interface ClipCutVerticalFocusModalProps {
     slot: SlotRencana,
     sceneClass: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG'
   ) => void;
-  onTrimCommit: (
-    slotIdx: number,
-    sumberMulai: number,
-    durasi: number,
-    opts?: { boomerang?: boolean | null }
-  ) => void;
+  onTrimCommit: (slotIdx: number, sumberMulai: number, durasi: number) => void;
   onSplitCommit: (slotIdx: number, localSplitSec?: number) => void;
   onReorderCommit: (fromIdx: number, toIdx: number) => void;
   onToggleLock: (slotIdx: number, nextLocked: boolean) => void;
@@ -1314,23 +1315,6 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
     onTrimCommit(selectedSlotIdx, slot.sumber_mulai, newDur);
   };
 
-  const handleToggleBoomerang = () => {
-    if (selectedSlotIdx === null || !rencana) return;
-    const slot = rencana.slot[selectedSlotIdx];
-    if (!slot) return;
-    const nextBoomerang = !Boolean(slot.boomerang);
-    setLoopingScene(false);
-    onTrimCommit(selectedSlotIdx, slot.sumber_mulai, slot.durasi, {
-      boomerang: nextBoomerang,
-    });
-    notify(
-      nextBoomerang
-        ? 'Boomerang aktif: klip diputar maju-mundur mulus mengikuti panjang adegan.'
-        : 'Efek Boomerang dimatikan.',
-      'info'
-    );
-  };
-
   const handleSplitAtPlayhead = (explicitIdx?: number) => {
     const nowTime = latestGlobalTimeRef.current || currentTime;
     const autoIdx = slots.findIndex(
@@ -1444,6 +1428,18 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   const panduanVisualPreflight = rencana?.ringkasan?.panduan_visual_preflight as
     | PanduanVisualPreflightReport
     | undefined;
+  const qcCoverage = summarizeQcCoverage(rencana?.ringkasan?.qc_coverage_pra_render);
+  const revealDiagnostik = revealDiagnostikSatuBaris(
+    rencana?.slot,
+    rencana?.video_sumber
+  );
+  const qcCoverageNeedsAction = Boolean(
+    qcCoverage &&
+      (qcCoverage.status === 'perlu_swap' || qcCoverage.status === 'perlu_footage')
+  );
+  const hasSlotAlignment = Boolean(
+    rencana?.slot?.some((s) => s.skor_keselarasan || s.syarat_keras)
+  );
   const isWeakSlot = slotSeverity !== 'green';
   const missingSlotIndices = useMemo(
     () =>
@@ -1477,7 +1473,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
   }, [rencana?.slot]);
   const hasSceneInfo = Boolean(hasSlotScore || missingHints.length > 0 || dualNeedsAction || selectedSlot);
   const hasQcDiagnostics = Boolean(
-    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0
+    dim || postQc || dualVal?.wajib_dua_kategori || fourAnchors || blueprintSyncAudit || panduanVisualPreflight || missingSlotIndices.length > 0 || qcCoverage || hasSlotAlignment
   );
   const infoText =
     selectedSlot?.verifier_reason ||
@@ -1605,7 +1601,8 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
           {(onRunQualityAudit || hasQcDiagnostics || hasSceneInfo) && (() => {
             const qcSkor = validasi?.qc_audit?.skor;
             const qcStatus = validasi?.qc_audit?.status;
-            const hasAttentionAlert = dualNeedsAction || isWeakSlot;
+            const hasAttentionAlert =
+              dualNeedsAction || isWeakSlot || qcCoverageNeedsAction;
             const badgeTone = qcPanelOpen
               ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-100'
               : qcStatus === 'siap_tayang'
@@ -1814,6 +1811,20 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
         </div>
       </header>
 
+      {/* Peringatan reveal sebelum render (Gelombang 11): terlihat
+          tanpa membuka QC, tidak memblokir render. Ketuk untuk detail. */}
+      {revealDiagnostik?.peringatan && (
+        <button
+          type="button"
+          data-testid="clipcut-reveal-warning-banner"
+          onClick={() => setQcPanelOpen(true)}
+          className="mx-2 mt-2 rounded-xl border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-left text-[11px] font-bold leading-snug text-amber-200 cursor-pointer"
+        >
+          Peringatan sebelum render — {revealDiagnostik.teks}. Render
+          tetap bisa dilanjutkan; ketuk untuk detail QC.
+        </button>
+      )}
+
       {/* 2. UPPER STAGE: 9:16 VERTICAL VIDEO PREVIEW (MAXIMIZED AREA) */}
       <main
         data-testid="clipcut-vertical-backdrop"
@@ -1999,6 +2010,19 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                       <div className="text-[9px] text-zinc-400 truncate">
                         {alt.event_label || alt.jenis_bidikan || alt.alasan}
                       </div>
+                      {(() => {
+                        const altScore = candidateAlignmentLabel(alt);
+                        if (altScore.percent == null && !altScore.gagalSyarat) return null;
+                        return (
+                          <div
+                            className={`text-[9px] font-bold tabular-nums ${
+                              altScore.gagalSyarat ? 'text-rose-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            Keselarasan {altScore.label}
+                          </div>
+                        );
+                      })()}
                     </button>
                   ))}
                 </div>
@@ -2112,6 +2136,31 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                     {postQc.lulus ? `Lulus ${Math.round(postQc.skor)}%` : `Cek ${Math.round(postQc.skor)}%`}
                   </span>
                 </div>
+              )}
+              {qcCoverage && (
+                <button
+                  type="button"
+                  data-testid="clipcut-qc-coverage-strip-btn"
+                  onClick={() => setQcPanelOpen(true)}
+                  title="Lihat QC coverage pra-render & skor keselarasan per slot"
+                  className="w-full flex items-center justify-between gap-2 cursor-pointer hover:bg-white/5 rounded-lg px-1 py-0.5 -mx-1 transition-colors"
+                >
+                  <span className="text-zinc-400">QC Coverage</span>
+                  <span
+                    className={`font-bold tabular-nums ${
+                      qcCoverage.tone === 'ok'
+                        ? 'text-emerald-300'
+                        : qcCoverage.tone === 'warn'
+                          ? 'text-amber-300'
+                          : qcCoverage.tone === 'swap'
+                            ? 'text-orange-300'
+                            : 'text-rose-300'
+                    }`}
+                  >
+                    {qcCoverage.statusLabel}
+                    {qcCoverage.skor != null ? ` · ${qcCoverage.skor}%` : ''}
+                  </span>
+                </button>
               )}
               {editingTelemetry && editingTelemetry.held_sentence_count ? (
                 <div className="flex items-center justify-between gap-2">
@@ -2850,14 +2899,6 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                           #{idx + 1}
                         </span>
                         <div className="flex items-center gap-0.5">
-                          {slot.boomerang && (
-                            <span
-                              title="Efek Maju-Mundur aktif"
-                              className="px-1 py-0.2 rounded bg-cyan-500 text-slate-950 text-[8px] font-black shadow whitespace-nowrap"
-                            >
-                              Maju-Mundur
-                            </span>
-                          )}
                           {slot.terkunci && (
                             <span className="p-0.5 rounded bg-amber-500 text-slate-950 shadow">
                               <Lock className="w-2.5 h-2.5" />
@@ -3040,12 +3081,12 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
           </div>
         </div>
 
-        {/* PRECISION MICRO-NUDGE (-0.1s / +0.1s), PLAYHEAD TRIM, & BOOMERANG BAR */}
+        {/* PRECISION MICRO-NUDGE (-0.1s / +0.1s) & PLAYHEAD TRIM BAR */}
         {trimPanelOpen && selectedSlot && (() => {
           const durVid = rencana ? getSourceVideoDuration(rencana, selectedSlot.video_id) : 999;
           const remSrc = durVid < 990 ? Math.max(0, durVid - Number(selectedSlot.sumber_mulai)) : 999;
-          const maxNormalDur = durVid < 990 ? remSrc * 1.35 : 999;
-          const needsBoomerang = !selectedSlot.boomerang && durVid < 990 && selectedSlot.durasi > maxNormalDur + 0.05;
+          const jendelaBersih = Number(selectedSlot.sumber_durasi || selectedSlot.durasi);
+          const jendelaPendek = selectedSlot.durasi > jendelaBersih * 1.12 + 0.05;
           return (
             <div
               data-testid="clipcut-vertical-precision-trim-bar"
@@ -3101,100 +3142,22 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                 </div>
 
                 <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    data-testid="clipcut-vertical-loop-scene-btn"
-                    aria-label={loopingScene ? 'Hentikan putar ulang adegan' : 'Putar ulang adegan ini'}
-                    title={loopingScene ? 'Hentikan Ulang Adegan' : 'Putar Ulang Adegan Ini'}
-                    onClick={handleToggleLoopScene}
-                    className={`h-8 w-8 rounded-xl flex items-center justify-center cursor-pointer ${
-                      loopingScene
-                        ? 'bg-emerald-500 text-slate-950 shadow'
-                        : 'bg-white/10 hover:bg-white/20 text-white'
-                    }`}
-                  >
-                    <Repeat className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Tutup panel presisi"
-                    title="Tutup"
-                    onClick={() => {
-                      setTrimPanelOpen(false);
-                      setLoopingScene(false);
-                    }}
-                    className="h-8 w-8 rounded-xl bg-white/5 hover:bg-white/15 text-zinc-300 flex items-center justify-center cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Quick Playhead Trim Row (CapCut style) + Boomerang */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-white/10">
-                <div className="flex items-center gap-1 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-left"
-                    onClick={() => handleTrimToPlayhead('left')}
-                    title="Pangkas bagian kiri adegan hingga posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Scissors className="w-3 h-3 text-sky-300" />
-                    <span>Kiri</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-split"
-                    onClick={() => handleSplitAtPlayhead()}
-                    title="Pisah adegan tepat di posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <SplitSquareHorizontal className="w-3 h-3 text-amber-300" />
-                    <span>Pisah</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-right"
-                    onClick={() => handleTrimToPlayhead('right')}
-                    title="Pangkas bagian kanan adegan hingga posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Scissors className="w-3 h-3 text-emerald-300" />
-                    <span>Kanan</span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-boomerang-btn"
-                    onClick={handleToggleBoomerang}
-                    title="Putar klip maju-mundur agar adegan panjang bebas kedip/beku"
-                    className={`min-h-[30px] px-2 rounded-lg text-[10.5px] font-extrabold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap border ${
-                      selectedSlot.boomerang
-                        ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow'
-                        : needsBoomerang
-                          ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-400/50'
-                          : 'bg-white/10 hover:bg-white/20 text-zinc-200 border-white/15'
-                    }`}
-                  >
-                    <Repeat className="w-3 h-3" />
-                    <span>Maju-Mundur</span>
-                  </button>
                   {durVid < 990 && (
                     <span
                       className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                        needsBoomerang
+                        jendelaPendek
                           ? 'bg-amber-500/15 text-amber-300'
                           : 'text-zinc-400'
                       }`}
+                      title={
+                        jendelaPendek
+                          ? 'Jendela bersih lebih pendek dari adegan; perencana memecahnya ke adegan lain, bukan memutar mundur.'
+                          : 'Jendela bersih cukup untuk adegan ini.'
+                      }
                     >
-                      {selectedSlot.boomerang
-                        ? `Maju-Mundur · ${remSrc.toFixed(1)}s`
-                        : needsBoomerang
-                          ? `Klip ${remSrc.toFixed(1)}s (< ${selectedSlot.durasi.toFixed(1)}s)`
-                          : `Stok ${remSrc.toFixed(1)}s`}
+                      {jendelaPendek
+                        ? `Jendela ${jendelaBersih.toFixed(1)}s (< ${selectedSlot.durasi.toFixed(1)}s)`
+                        : `Stok ${remSrc.toFixed(1)}s`}
                     </span>
                   )}
                 </div>
@@ -3565,7 +3528,7 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-sm rounded-t-3xl sm:rounded-2xl bg-[#141A29] border-t sm:border border-white/15 p-4 pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-4 shadow-2xl space-y-3 text-xs text-white animate-page-enter"
+            className="w-full sm:max-w-md max-h-[92dvh] overflow-y-auto overscroll-contain rounded-t-3xl sm:rounded-2xl bg-[#141A29] border-t sm:border border-white/15 p-4 pb-[calc(env(safe-area-inset-bottom)+16px)] sm:pb-4 shadow-2xl space-y-3 text-xs text-white animate-page-enter"
           >
             <div className="sm:hidden flex justify-center -mt-1">
               <span className="w-10 h-1 rounded-full bg-white/20" />
@@ -3621,6 +3584,18 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                   </button>
                 )}
               </div>
+            )}
+
+            {(qcCoverage || hasSlotAlignment || revealDiagnostik) && (
+              <QcCoveragePanel
+                rencana={rencana}
+                defaultExpanded={qcCoverageNeedsAction}
+                selectedSlotIdx={safeSelectedIdx}
+                onSelectSlot={(idx) => {
+                  onSelectSlot(idx);
+                  setQcPanelOpen(false);
+                }}
+              />
             )}
 
             {hasQcDiagnostics ? (

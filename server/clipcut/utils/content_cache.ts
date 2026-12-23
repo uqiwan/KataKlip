@@ -368,12 +368,13 @@ export function inferCanonicalSceneClassFromLegacy(ev: {
   ) {
     return "CTA";
   }
+  // Gelombang 11: skor merek tinggi saja (mis. nametag pada produk
+  // dipakai) bukan bukti kemasan/unboxing; perlu flag/kategori kemasan.
   if (
     ev.is_unboxing_reveal ||
-    ev.is_packaging_hero ||
+    ev.is_packaging_hero === true ||
     ev.content_category === "kemasan" ||
-    ev.affiliate_pillar === "solusi_produk" ||
-    (typeof ev.brand_visibility_score === "number" && ev.brand_visibility_score >= 0.65)
+    ev.affiliate_pillar === "solusi_produk"
   ) {
     return "PRODUK_SOLUSI";
   }
@@ -475,5 +476,171 @@ export class StageBenchmarkTracker {
       // ignore non-critical benchmark write failures
     }
     return report;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cache render final (Gelombang 3)
+//
+// Render dengan rencana + aset + preset + overlay + encoder yang identik
+// menyalin hasil akhir dari cache alih-alih meng-encode ulang seluruh video.
+// Kunci adalah SHA-256 atas JSON kanonis semua input yang berpengaruh:
+//   - rencana (slot, overlay hook/CTA/subtitle/watermark/progress, produk,
+//     pengaturan) tanpa field volatil (ringkasan, dibuat_pada, nama proyek)
+//   - konfigurasi render utuh (preset kualitas, dimensi, fps, volume
+//     BGM/SFX, loudnorm, gaya edit, ...) kecuali path output/workspace
+//   - hash ISI file aset relevan (footage slot + kandidat PiP + video
+//     sumber, audio/VO, BGM ter-resolve, SFX ter-resolve) — bukan path/mtime
+//   - identitas encoder final terpilih + jalur render + opsi loudnorm
+// Path aset di dalam rencana diganti hash isinya agar kunci stabil walau
+// folder proyek dipindah. File cache divalidasi (probe dimensi/durasi/frame)
+// oleh pemanggil sebelum dipakai; gagal validasi = render biasa.
+// Kill-switch: KATAKLIP_CACHE_FINAL=0 (juga menghormati cfg.gunakan_cache).
+// ---------------------------------------------------------------------------
+
+export function cacheFinalDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_CACHE_FINAL || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+/**
+ * JSON kanonis deterministik: kunci objek diurutkan rekursif, field volatil
+ * tingkat atas dibuang, dan string yang persis sama dengan path aset dikenal
+ * diganti penanda hash isinya.
+ */
+export function canonicalJsonUntukCache(
+  value: unknown,
+  opts?: {
+    stripTopKeys?: string[];
+    gantiString?: Map<string, string>;
+  }
+): string {
+  const strip = new Set(opts?.stripTopKeys || []);
+  const ganti = opts?.gantiString;
+  const norm = (v: unknown, top: boolean): unknown => {
+    if (typeof v === "string") return ganti?.get(v) ?? v;
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (Array.isArray(v)) return v.map((item) => norm(item, false));
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        if (top && strip.has(k)) continue;
+        const val = (v as Record<string, unknown>)[k];
+        if (val === undefined) continue;
+        out[k] = norm(val, false);
+      }
+      return out;
+    }
+    return v ?? null;
+  };
+  return JSON.stringify(norm(value, true));
+}
+
+export interface KunciCacheFinalParams {
+  /** Versi logika render; naikkan manual bila graf filter/assembly berubah. */
+  versiRender: string;
+  /** Rencana mentah (akan dikanonisasi; field volatil dibuang). */
+  rencana: unknown;
+  /** Konfigurasi render (preset/dimensi/fps/volume/...). */
+  cfg: unknown;
+  /** Hash isi aset per peran, mis. { audio: "ab12…", bgm: "cd34…" | null }. */
+  hashAset: Record<string, string | string[] | null>;
+  /** Peta path aset absolut/relatif -> "sha256:…" untuk penggantian di rencana. */
+  gantiPathAset?: Map<string, string>;
+  /** Argumen encoder final terpilih (codec, preset, bitrate, threads). */
+  encoderArgs: string[];
+  hwCodec: string | null;
+  /** Jalur render + opsi yang mengubah hasil (satu-encode, loudnorm, dll). */
+  opsiRender: Record<string, string | number | boolean | null>;
+}
+
+export function hitungKunciCacheFinal(params: KunciCacheFinalParams): string {
+  const payload = [
+    `versi=${params.versiRender}`,
+    `rencana=${canonicalJsonUntukCache(params.rencana, {
+      stripTopKeys: ["ringkasan", "dibuat_pada", "proyek"],
+      gantiString: params.gantiPathAset,
+    })}`,
+    `cfg=${canonicalJsonUntukCache(params.cfg, {
+      stripTopKeys: ["folder_output", "workspace_proyek"],
+      gantiString: params.gantiPathAset,
+    })}`,
+    `aset=${canonicalJsonUntukCache(params.hashAset)}`,
+    `encoder=${params.hwCodec || "cpu"}:${params.encoderArgs.join(" ")}`,
+    `opsi=${canonicalJsonUntukCache(params.opsiRender)}`,
+  ].join("\n");
+  return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 32);
+}
+
+export interface MetaCacheFinal {
+  kunci: string;
+  dibuat_pada: string;
+  ukuran_bytes: number;
+  lebar: number;
+  tinggi: number;
+  fps: number;
+  durasi_detik: number;
+  preset: string;
+  encoder: string;
+}
+
+export function pathFileCacheFinal(cacheDir: string, kunci: string): string {
+  return path.join(cacheDir, `final_${kunci}.mp4`);
+}
+
+export function bacaMetaCacheFinal(cacheDir: string, kunci: string): MetaCacheFinal | null {
+  try {
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(cacheDir, `final_${kunci}.json`), "utf8")
+    );
+    return parsed && typeof parsed === "object" ? (parsed as MetaCacheFinal) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Simpan salinan hasil render final ke cache secara atomik (tmp + rename).
+ * Kegagalan tidak fatal: render yang sudah jadi tetap sah.
+ */
+export function simpanHasilCacheFinal(
+  cacheDir: string,
+  kunci: string,
+  sumberPath: string,
+  meta: Omit<MetaCacheFinal, "kunci" | "dibuat_pada" | "ukuran_bytes">
+): boolean {
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const target = pathFileCacheFinal(cacheDir, kunci);
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp.mp4`;
+    fs.copyFileSync(sumberPath, tmp);
+    fs.renameSync(tmp, target);
+    const full: MetaCacheFinal = {
+      ...meta,
+      kunci,
+      dibuat_pada: new Date().toISOString(),
+      ukuran_bytes: fs.statSync(target).size,
+    };
+    const metaTmp = `${target}.json.${process.pid}.tmp`;
+    fs.writeFileSync(metaTmp, JSON.stringify(full, null, 2), "utf8");
+    fs.renameSync(metaTmp, path.join(cacheDir, `final_${kunci}.json`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function hapusHasilCacheFinal(cacheDir: string, kunci: string): void {
+  for (const fp of [
+    pathFileCacheFinal(cacheDir, kunci),
+    path.join(cacheDir, `final_${kunci}.json`),
+  ]) {
+    try {
+      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+    } catch {
+      // ignore
+    }
   }
 }

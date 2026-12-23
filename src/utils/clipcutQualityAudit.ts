@@ -14,6 +14,17 @@ import type { AudioSpeechAnalysis } from './clipcutLocalMedia';
 import type { LocalLedgerRecord } from '../services/clipcutLocalDb';
 import { classifyAffiliateStoryPillar } from './clipcutProEditorRules';
 import { evaluateVisualMomentUsability } from '../../shared/clipcutEditorialBrain';
+import {
+  antiUlangAktif,
+  auditJendelaFinal,
+  bentrokDenganTerpakai,
+  bentukKekuranganAdeganUnik,
+  cariJendelaBebas,
+  hitungFlagPakaiUlang,
+  pesanKekuranganAdeganUnik,
+  tegakkanAntiUlang,
+  type JendelaSumber,
+} from '../../shared/clipcutAntiUlangAdegan';
 
 export type NarrativeIntentCategory =
   | 'hook_masalah'
@@ -167,6 +178,17 @@ export function classifyNarrativeRoleDetailed(
   }
 
   if (
+    /\b(product\s+reveal|reveal\s+produk|reveal\s*\+\s*curiosity|product\s+solution|solusi\s+produk)\b/.test(combined) &&
+    !/\b(after|hasil\s+dipakai|dipakai\s+model|cta|checkout)\b/.test(roleLower)
+  ) {
+    return {
+      category: 'pengenalan_produk',
+      preferredMode: 'detail',
+      reasonLabel: 'Reveal awal produk (kemasan utuh, unboxing, merek pada bungkus terbaca)',
+    };
+  }
+
+  if (
     /\b(cara\s*pakai|tinggal\s*(oles|semprot|tuang|pakai|pasang|buka|tekan|tarik)|aplikasi|step|langkah|gunakan|dipakai|kenakan|coba|uji|tes|digosok|usap|celup)\b/.test(
       combined
     )
@@ -256,7 +278,7 @@ export function pickBestMomentOffsetForClip(params: {
   const { entry, vidDur, clipSpan, preferredMode = 'hybrid', affiliatePillar, usedRanges = [] } = params;
   const maxStart = Math.max(0, vidDur - clipSpan);
   const collides = (cand: number): boolean =>
-    usedRanges.some(([ra, rb]) => !(cand + clipSpan <= ra - 0.35 || cand >= rb + 0.35));
+    usedRanges.some(([ra, rb]) => !(cand + clipSpan <= ra - 0.42 || cand >= rb + 0.42));
 
   const badEvents = (entry?.visual_events || []).filter(
     (ev) => !evaluateVisualMomentUsability(ev).usable
@@ -279,11 +301,11 @@ export function pickBestMomentOffsetForClip(params: {
         if (preferredMode !== 'hybrid' && m.recommended_mode === preferredMode) sc += 18;
         if (affiliatePillar && m.affiliate_pillar === affiliatePillar) sc += 18;
         if (m.is_scene_peak) sc += 10;
-        if (collides(rawStart)) sc -= 35;
-        return { m, rawStart, sc };
+        if (collides(rawStart)) sc -= 1000;
+        return { m, rawStart, sc, bebas: !collides(rawStart) };
       })
-      .sort((a, b) => b.sc - a.sc);
-    const top = scored[0];
+      .sort((a, b) => Number(b.bebas) - Number(a.bebas) || b.sc - a.sc);
+    const top = scored.find((x) => x.bebas) || null;
     if (top) {
       return {
         offset: Number(top.rawStart.toFixed(3)),
@@ -307,18 +329,47 @@ export function pickBestMomentOffsetForClip(params: {
         if (affiliatePillar === 'solusi_produk' && (ev.is_packaging_hero || ev.is_unboxing_reveal)) sc += 25;
         if (affiliatePillar === 'penjelasan_produk' && (ev.macro_detail_quality ?? 0) >= 0.65) sc += 20;
         if (affiliatePillar === 'penutup' && (ev.is_packing_hero || ev.is_packaging_hero)) sc += 22;
-        if (collides(start)) sc -= 35;
-        return { start, sc };
+        if (collides(start)) sc -= 1000;
+        return { start, sc, bebas: !collides(start), ev };
       })
-      .sort((a, b) => b.sc - a.sc);
-    if (sortedEv[0]) {
-      return { offset: Number(sortedEv[0].start.toFixed(3)), score: sortedEv[0].sc, moment: null };
+      .sort((a, b) => Number(b.bebas) - Number(a.bebas) || b.sc - a.sc);
+    const bebasEv = sortedEv.find((x) => x.bebas);
+    if (bebasEv) {
+      return { offset: Number(bebasEv.start.toFixed(3)), score: bebasEv.sc, moment: null };
+    }
+    // Geser hanya di dalam event layak untuk mencari jendela bebas.
+    for (const item of sortedEv) {
+      const bebas = cariJendelaBebas({
+        videoId: (entry as any)?.id || 'audit',
+        rentangEvent: { mulai: item.ev.start_frac * vidDur, akhir: item.ev.end_frac * vidDur },
+        durasi: clipSpan,
+        terpakai: usedRanges.map(([a, b], idx) => ({ videoId: (entry as any)?.id || 'audit', mulai: a, durasi: b - a, slotIndeks: idx })),
+        mulaiDiinginkan: item.start,
+      });
+      if (bebas) return { offset: bebas.mulai, score: item.sc + 1000, moment: null };
     }
   }
 
+  if (usableEvents.length > 0) {
+    // Event layak ada tetapi semua jendelanya bentrok: jangan geser
+    // buta ke wilayah tak berlabel di awal file.
+    const ev = usableEvents[0];
+    return {
+      offset: Number(Math.max(0, Math.min(maxStart, (ev.apex_start_frac ?? ev.start_frac) * vidDur)).toFixed(3)),
+      score: -1000,
+      moment: null,
+    };
+  }
+  const bebasFallback = cariJendelaBebas({
+    videoId: (entry as any)?.id || 'audit',
+    rentangEvent: { mulai: 0, akhir: vidDur },
+    durasi: clipSpan,
+    terpakai: usedRanges.map(([a, b], idx) => ({ videoId: (entry as any)?.id || 'audit', mulai: a, durasi: b - a, slotIndeks: idx })),
+    mulaiDiinginkan: 0,
+  });
   return {
-    offset: 0,
-    score: badEvents.length > 0 && usableEvents.length === 0 ? 5 : 50,
+    offset: bebasFallback ? bebasFallback.mulai : 0,
+    score: bebasFallback ? 50 : badEvents.length > 0 && usableEvents.length === 0 ? 5 : -1000,
     moment: null,
   };
 }
@@ -371,6 +422,43 @@ function isEntryUsableForAudit(entry?: LocalLedgerRecord | null): boolean {
  * 3) 4-Pillar affiliate narrative coherence & Demo vs Detail role distribution
  * 4) Respects multi-sentence visual holds (`hold_with_prev`) without forcing false re-cuts
  */
+function jendelaAuditSlot(slot: any, idx: number): JendelaSumber {
+  const full = Boolean(slot?.rangkaian_lengkap);
+  return {
+    videoId: slot?.video_id ?? null,
+    kunciSumber: slot?.source_sha256 || slot?.sha256 || null,
+    mulai: Number(slot?.sumber_mulai || 0),
+    durasi: Number(slot?.sumber_durasi || slot?.durasi || 0),
+    unitId: slot?.unit ?? null,
+    sceneKey:
+      slot?.sceneKey ||
+      (full ? `unboxing:${slot?.video_id}:${slot?.unit || 'full'}` : null),
+    dhash: slot?.visual_dhash || slot?.dhash || null,
+    slotIndeks: idx,
+    terkunci: Boolean(slot?.terkunci),
+    holdGroupId: slot?.visual_hold_group_id || null,
+    callbackEksplisit: Boolean(slot?.callback_eksplisit),
+  };
+}
+
+function bebasAudit(cand: any, idx: number, slots: any[]): boolean {
+  if (!antiUlangAktif()) return true;
+  const peran = slots[idx]?.pengenalan_peran;
+  if (cand?.rangkaian_lengkap && peran && peran !== 'pengenalan_utama') {
+    const utamaIdx = slots.findIndex((sl) => sl.pengenalan_peran === 'pengenalan_utama');
+    if (utamaIdx >= 0 && !slots[utamaIdx]?.rangkaian_lengkap) return false;
+    if (utamaIdx >= 0 && jendelaAuditSlot(cand, idx).sceneKey === jendelaAuditSlot(slots[utamaIdx], utamaIdx).sceneKey) return false;
+  }
+  const terpakai = slots.map((sl, j) => (j === idx ? null : jendelaAuditSlot(sl, j))).filter(Boolean) as JendelaSumber[];
+  return !bentrokDenganTerpakai(jendelaAuditSlot(cand, idx), terpakai);
+}
+
+function usedRangesSemuaSlot(slots: any[], videoId: number, skipIdx: number): Array<[number, number]> {
+  return slots
+    .filter((sl, j) => j !== skipIdx && Number(sl.video_id) === Number(videoId))
+    .map((sl) => [Number(sl.sumber_mulai || 0), Number(sl.sumber_mulai || 0) + Number(sl.sumber_durasi || sl.durasi || 0)] as [number, number]);
+}
+
 export function auditAndAutoFixLocalRencana(params: {
   rencana: Rencana;
   sourceEntries: LocalLedgerRecord[];
@@ -505,15 +593,38 @@ export function auditAndAutoFixLocalRencana(params: {
 
     // If assigned clip itself was marked unusable and a usable alternative exists, swap immediately
     if (!isEntryUsableForAudit(entry) && applyFix && !s.terkunci && usableVideoSources.length > 0) {
-      const replacement = usableVideoSources[0];
-      const nextEntry = entryByVideoId.get(Number(replacement.id));
-      const best = pickBestMomentOffsetForClip({
+      let replacement = usableVideoSources[0];
+      let nextEntry = entryByVideoId.get(Number(replacement.id));
+      let best = pickBestMomentOffsetForClip({
         entry: nextEntry,
         vidDur: replacement.durasi,
         clipSpan: Math.min(replacement.durasi, Math.max(0.5, s.durasi)),
         affiliatePillar: s.affiliate_pillar,
-        usedRanges: usedRanges.get(replacement.id) || [],
+        usedRanges: usedRangesSemuaSlot(slots, replacement.id, i),
       });
+      for (const calonSrc of usableVideoSources) {
+        const calonEntry = entryByVideoId.get(Number(calonSrc.id));
+        const calonBest = pickBestMomentOffsetForClip({
+          entry: calonEntry,
+          vidDur: calonSrc.durasi,
+          clipSpan: Math.min(calonSrc.durasi, Math.max(0.5, s.durasi)),
+          affiliatePillar: s.affiliate_pillar,
+          usedRanges: usedRangesSemuaSlot(slots, calonSrc.id, i),
+        });
+        const calonObjek = { ...s, video_id: calonSrc.id, sumber_mulai: calonBest.offset, sumber_durasi: Math.min(calonSrc.durasi, Math.max(0.45, s.durasi)), unit: null, sceneKey: null, rangkaian_lengkap: false, source_sha256: (calonEntry as any)?.source_sha256 || (calonEntry as any)?.sha256 || null, visual_dhash: calonEntry?.visual_dhash || null };
+        if (bebasAudit(calonObjek, i, slots)) {
+          replacement = calonSrc;
+          nextEntry = calonEntry;
+          best = calonBest;
+          break;
+        }
+      }
+      const replacementObjek = { ...s, video_id: replacement.id, sumber_mulai: best.offset, sumber_durasi: Math.min(replacement.durasi, Math.max(0.45, s.durasi)), unit: null, sceneKey: null, rangkaian_lengkap: false, source_sha256: (nextEntry as any)?.source_sha256 || (nextEntry as any)?.sha256 || null, visual_dhash: nextEntry?.visual_dhash || null };
+      const penggantiBebas = bebasAudit(replacementObjek, i, slots);
+      // Anti-kosong menang atas anti-ulang: slot kosong wajib diganti
+      // klip layak walau jendelanya berulang; kekurangan adegan unik
+      // terflag eksplisit, bukan diam dan bukan membiarkan kosong.
+      if (true) {
       s.video_id = replacement.id;
       s.video_file = replacement.file;
       s.video_path = replacement.path;
@@ -523,8 +634,15 @@ export function auditAndAutoFixLocalRencana(params: {
       s.sumber_mulai = best.offset;
       s.sumber_durasi = Number(Math.min(replacement.durasi, Math.max(0.45, s.durasi)).toFixed(3));
       fixesApplied.push(`Adegan #${i + 1} dipindahkan dari klip tidak layak (${vid?.file}) ke ${replacement.file}.`);
+      Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, source_sha256: replacementObjek.source_sha256 || undefined, visual_dhash: replacementObjek.visual_dhash, event_mulai: null, event_akhir: null });
+      if (!penggantiBebas) {
+        s.footage_kurang = true;
+        s.missing_reason = s.missing_reason || 'Adegan pengganti masih memakai adegan slot lain karena stok adegan berbeda habis — tambah footage adegan lain.';
+        s.suggested_shot_to_record = s.suggested_shot_to_record || 'Tambahkan footage adegan lain agar tiap bagian video memakai adegan berbeda.';
+      }
       vid = replacement;
       entry = nextEntry;
+      }
     }
 
     const vidDur = Math.max(0.4, Number(vid?.durasi || entry?.durasi || 6));
@@ -541,7 +659,7 @@ export function auditAndAutoFixLocalRencana(params: {
     });
     const outOfBounds = sStart < 0 || sEnd > vidDur + 0.08;
     const freezeRisk =
-      Boolean(!s.boomerang && !s.hold_with_prev && s.durasi > Math.max(0.4, clipSpan) * 1.35 + 0.05 && vidDur <= 24);
+      Boolean(!s.hold_with_prev && s.durasi > Math.max(0.4, clipSpan) * 1.12 + 0.05);
 
     if (overlappingBadEvent || outOfBounds) {
       if (applyFix && !s.terkunci) {
@@ -550,13 +668,19 @@ export function auditAndAutoFixLocalRencana(params: {
           vidDur,
           clipSpan,
           affiliatePillar: s.affiliate_pillar,
-          usedRanges: usedRanges.get(Number(s.video_id)) || [],
+          usedRanges: usedRangesSemuaSlot(slots, Number(s.video_id), i),
         });
-        s.sumber_mulai = pickedBest.offset;
-        s.sumber_durasi = Number(Math.min(clipSpan, Math.max(0.35, vidDur - pickedBest.offset)).toFixed(3));
-        fixesApplied.push(
-          `Adegan #${i + 1} dipindahkan ke momen paling tajam & terang (${pickedBest.offset.toFixed(1)}s di ${s.video_file}).`
-        );
+        const calonDurasi = Number(Math.min(clipSpan, Math.max(0.35, vidDur - pickedBest.offset)).toFixed(3));
+        if (bebasAudit({ ...s, sumber_mulai: pickedBest.offset, sumber_durasi: calonDurasi }, i, slots)) {
+          s.sumber_mulai = pickedBest.offset;
+          s.sumber_durasi = calonDurasi;
+          fixesApplied.push(
+            `Adegan #${i + 1} dipindahkan ke momen paling tajam & terang (${pickedBest.offset.toFixed(1)}s di ${s.video_file}).`
+          );
+        } else {
+          blurBlackHits++;
+          extraIssues.push({ kode: 'OVERLAP_KLIP', tingkat: 'peringatan', slot_idx: i, pesan: `Adegan #${i + 1} tidak dipindahkan karena momen pengganti memakai adegan slot lain — tambah footage adegan lain.` });
+        }
       } else {
         blurBlackHits++;
         extraIssues.push({
@@ -573,23 +697,38 @@ export function auditAndAutoFixLocalRencana(params: {
     }
 
     if (freezeRisk && applyFix && !s.terkunci) {
-      const availSpan = Math.max(clipSpan, vidDur - Math.max(0, Number(s.sumber_mulai || 0)));
-      const minNeeded = s.durasi / 1.35;
-      if (availSpan >= minNeeded) {
-        s.sumber_durasi = Number(Math.min(availSpan, s.durasi).toFixed(3));
-        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
-        fixesApplied.push(`Adegan #${i + 1} rentang sumber diperpanjang bersih agar bebas freeze tanpa boomerang.`);
-      } else if (vidDur >= minNeeded) {
-        const pulledStart = Math.max(0, vidDur - minNeeded);
-        s.sumber_mulai = Number(pulledStart.toFixed(3));
-        s.sumber_durasi = Number(Math.min(vidDur - pulledStart, s.durasi).toFixed(3));
-        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
-        fixesApplied.push(`Adegan #${i + 1} ditarik ke awal klip agar durasi cukup tanpa freeze.`);
+      // G19: jendela bersih tidak diperpanjang masuk segmen yang
+      // belum terbukti bersih dan tidak diputar mundur. Geser
+      // jendela di dalam event layak yang sama bila muat; selain
+      // itu flag kekurangan footage jujur (slow-mo terbatas).
+      const minNeeded = s.durasi / 1.12;
+      const rentang = Number.isFinite(Number((s as any).event_mulai)) && Number.isFinite(Number((s as any).event_akhir))
+        ? { mulai: Number((s as any).event_mulai), akhir: Number((s as any).event_akhir), sceneKey: (s as any).sceneKey || null, dhash: (s as any).visual_dhash || null }
+        : null;
+      const bebas = rentang && rentang.akhir - rentang.mulai >= minNeeded
+        ? cariJendelaBebas({
+            videoId: s.video_id,
+            kunciSumber: (s as any).source_sha256 || null,
+            rentangEvent: rentang,
+            durasi: Math.min(s.durasi, minNeeded),
+            terpakai: slots.map((lain, j) => (j === i ? null : jendelaAuditSlot(lain, j))).filter(Boolean) as JendelaSumber[],
+            mulaiDiinginkan: Math.max(rentang.mulai, rentang.akhir - minNeeded),
+            slotIndeks: i,
+          })
+        : null;
+      if (bebas && bebasAudit({ ...s, sumber_mulai: bebas.mulai, sumber_durasi: bebas.durasi }, i, slots)) {
+        s.sumber_mulai = Number(bebas.mulai.toFixed(3));
+        s.sumber_durasi = Number(bebas.durasi.toFixed(3));
+        s.faktor_slowmo = Number(Math.min(1.12, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
+        fixesApplied.push(`Adegan #${i + 1} digeser di dalam event layak agar durasi cukup tanpa freeze.`);
       } else {
-        s.sumber_mulai = 0;
-        s.sumber_durasi = Number(Math.max(0.3, vidDur).toFixed(3));
-        s.boomerang = true;
-        fixesApplied.push(`Adegan #${i + 1} diaktifkan boomerang halus agar bebas freeze pada klip pendek.`);
+        (s as any).footage_kurang = true;
+        extraIssues.push({
+          kode: 'FRAME_FREEZE_RISK',
+          tingkat: 'kritis',
+          slot_idx: i,
+          pesan: `Adegan #${i + 1} jendela bersihnya lebih pendek dari slot (${s.durasi.toFixed(1)}s vs klip ${clipSpan.toFixed(1)}s); tambah footage adegan lain.`,
+        });
       }
     } else if (freezeRisk) {
       extraIssues.push({
@@ -634,13 +773,14 @@ export function auditAndAutoFixLocalRencana(params: {
         }
         return (
           (roleClass.preferredMode === 'demo' ? c.kategori_media === 'demo' : c.kategori_media === 'detail') &&
-          Number(c.video_id) !== Number(s.video_id)
+          Number(c.video_id) !== Number(s.video_id) &&
+          bebasAudit(c, i, slots)
         );
       });
       const fallbackPoolVid =
         candidateAlt ||
         usableVideoSources.find((v) => {
-          if (v.role !== roleClass.preferredMode || v.id === s.video_id || usedRanges.has(v.id)) {
+          if (v.role !== roleClass.preferredMode || v.id === s.video_id) {
             return false;
           }
           const vEntry = entryByVideoId.get(Number(v.id));
@@ -654,6 +794,45 @@ export function auditAndAutoFixLocalRencana(params: {
         const nextVid = videoById.get(Number(nextVidId));
         const nextEntry = entryByVideoId.get(Number(nextVidId));
         if (nextVid && isEntryUsableForAudit(nextEntry)) {
+          const nextSpanAwal = Math.min(nextVid.durasi, Math.max(0.5, s.durasi));
+          const bestAwal = pickBestMomentOffsetForClip({
+            entry: nextEntry,
+            vidDur: nextVid.durasi,
+            clipSpan: nextSpanAwal,
+            preferredMode: roleClass.preferredMode,
+            affiliatePillar: s.affiliate_pillar,
+            usedRanges: usedRangesSemuaSlot(slots, nextVid.id, i),
+          });
+          if (!bebasAudit({ ...s, video_id: nextVid.id, sumber_mulai: bestAwal.offset, sumber_durasi: nextSpanAwal, unit: null, sceneKey: null, rangkaian_lengkap: false, source_sha256: (nextEntry as any)?.source_sha256 || (nextEntry as any)?.sha256 || null, visual_dhash: nextEntry?.visual_dhash || null }, i, slots)) {
+            // Pasangan mismatch berlawanan (demo<->detail) ditukar
+            // sumbernya: kedua slot unik dan sesuai narasi, bukan
+            // salah satu digeser ke wilayah tak berlabel.
+            const partnerIdx = slots.findIndex((lain: any, j: number) => {
+              if (j <= i || lain.terkunci) return false;
+              const lainRole = classifyNarrativeRoleDetailed(lain.teks_asli || lain.teks_terjemahan || '', lain.peran_alur, lain.arahan_visual);
+              const lainMode = lain.kategori_media === 'demo' ? 'demo' : lain.kategori_media === 'detail' ? 'detail' : 'hybrid';
+              return lainRole.preferredMode === currentMode && lainMode === roleClass.preferredMode;
+            });
+            if (partnerIdx > i) {
+              const partner: any = slots[partnerIdx];
+              const fields = ['video_id','video_file','video_path','kategori_media','sumber_mulai','unit','sceneKey','rangkaian_lengkap','source_sha256','visual_dhash','dhash','event_mulai','event_akhir','jenis_bidikan','isi_utama','event_label','visible_text_ocr','brand_visibility_score','is_packaging_hero','brand_focus_box','roi_box'];
+              const aVals: any = {}; const bVals: any = {};
+              for (const f of fields) { aVals[f] = (s as any)[f]; bVals[f] = partner[f]; }
+              Object.assign(s, bVals); Object.assign(partner, aVals);
+              const capDur = (slot: any) => {
+                const vid = videoById.get(Number(slot.video_id));
+                const maxEnd = Number.isFinite(Number(slot.event_akhir)) ? Number(slot.event_akhir) : Number(vid?.durasi || slot.sumber_mulai + slot.durasi);
+                slot.sumber_durasi = Number(Math.max(0.3, Math.min(Number(slot.durasi || 1), maxEnd - Number(slot.sumber_mulai || 0))).toFixed(3));
+                slot.hold_with_prev = false; slot.visual_hold_group_id = null;
+              };
+              capDur(s); capDur(partner);
+              s.alasan = `${roleClass.reasonLabel} · ${s.video_file}`;
+              fixesApplied.push(`Adegan #${i + 1} dan #${partnerIdx + 1} ditukar demo/detail agar sesuai narasi tanpa mengulang adegan.`);
+              vid = videoById.get(Number(s.video_id)); entry = entryByVideoId.get(Number(s.video_id));
+            } else {
+              demoDetailMismatches++;
+            }
+          } else {
           const nextSpan = Math.min(nextVid.durasi, Math.max(0.5, s.durasi));
           const best = pickBestMomentOffsetForClip({
             entry: nextEntry,
@@ -661,7 +840,7 @@ export function auditAndAutoFixLocalRencana(params: {
             clipSpan: nextSpan,
             preferredMode: roleClass.preferredMode,
             affiliatePillar: s.affiliate_pillar,
-            usedRanges: usedRanges.get(nextVid.id) || [],
+            usedRanges: usedRangesSemuaSlot(slots, nextVid.id, i),
           });
           s.video_id = nextVid.id;
           s.video_file = nextVid.file;
@@ -670,9 +849,11 @@ export function auditAndAutoFixLocalRencana(params: {
           s.sumber_mulai = best.offset;
           s.sumber_durasi = Number(nextSpan.toFixed(3));
           s.alasan = `${roleClass.reasonLabel} · ${nextVid.file}`;
+          Object.assign(s, { unit: null, sceneKey: null, rangkaian_lengkap: false, source_sha256: (nextEntry as any)?.source_sha256 || (nextEntry as any)?.sha256 || undefined, visual_dhash: nextEntry?.visual_dhash || null, event_mulai: null, event_akhir: null });
           fixesApplied.push(
             `Adegan #${i + 1} diselaraskan ke klip ${roleClass.preferredMode.toUpperCase()} (${nextVid.file}) sesuai kalimat narasi.`
           );
+          }
         } else {
           demoDetailMismatches++;
         }
@@ -714,11 +895,12 @@ export function auditAndAutoFixLocalRencana(params: {
         clipSpan,
         preferredMode: roleClass.preferredMode,
         affiliatePillar: s.affiliate_pillar,
-        usedRanges: usedRanges.get(Number(s.video_id)) || [],
+        usedRanges: usedRangesSemuaSlot(slots, Number(s.video_id), i),
       });
-      const existingR = usedRanges.get(Number(s.video_id)) || [];
-      const collidesBetter = existingR.some(
-        ([ra, rb]) => !(pickedBetter.offset + clipSpan <= ra - 0.35 || pickedBetter.offset >= rb + 0.35)
+      const collidesBetter = !bebasAudit(
+        { ...s, sumber_mulai: pickedBetter.offset, sumber_durasi: clipSpan },
+        i,
+        slots
       );
       if (pickedBetter.offset >= 0.45 && !collidesBetter && pickedBetter.score >= 58) {
         s.sumber_mulai = pickedBetter.offset;
@@ -745,6 +927,95 @@ export function auditAndAutoFixLocalRencana(params: {
     const curRanges = usedRanges.get(Number(s.video_id)) || [];
     curRanges.push([Number(s.sumber_mulai || 0), Number(s.sumber_mulai || 0) + Number(s.sumber_durasi || s.durasi || 0.6)]);
     usedRanges.set(Number(s.video_id), curRanges);
+  }
+
+  // Gerbang final anti-ulang sesudah audit (idempoten).
+  if (applyFix && antiUlangAktif()) {
+    const hasil = tegakkanAntiUlang(
+      slots.map((sl: any, idx) => ({
+        indeks: idx,
+        jendela: jendelaAuditSlot(sl, idx),
+        terkunci: Boolean(sl.terkunci),
+        krusial: idx === 0 || sl.pengenalan_peran === 'pengenalan_utama' || sl.anchor_type === 'DETAIL_PRODUK' || sl.anchor_type === 'CTA',
+        alternatif: (Array.isArray(sl.kandidat_alternatif) ? sl.kandidat_alternatif : [])
+          .filter((cand: any) => !cand.is_unusable && !cand.scene_forbidden && !/momen kosong|tidak layak|unusable|tanpa aktivitas/i.test(String(cand.alasan || '')) && (bebasAudit(cand, idx, slots) || !cand.rangkaian_lengkap))
+          .map((cand: any) => ({ jendela: jendelaAuditSlot(cand, idx), skor: Number(cand.skor_bukti_klaim ?? cand.skor_kecocokan ?? 50), data: cand })),
+        rentangEvent:
+          Number.isFinite(Number(sl.event_mulai)) && Number.isFinite(Number(sl.event_akhir))
+            ? { mulai: Number(sl.event_mulai), akhir: Number(sl.event_akhir), sceneKey: sl.sceneKey || null, dhash: sl.visual_dhash || null }
+            : null,
+        callbackEksplisit: Boolean(sl.callback_eksplisit),
+      })),
+      { aktif: true }
+    );
+    for (const [idx, pengganti] of hasil.diganti) {
+      const cand: any = pengganti.data;
+      const sl: any = slots[idx];
+      sl.video_id = Number(cand.video_id);
+      if (cand.video_file) sl.video_file = cand.video_file;
+      if (cand.video_path) sl.video_path = cand.video_path;
+      sl.sumber_mulai = Number(cand.sumber_mulai || 0);
+      sl.sumber_durasi = Number(cand.sumber_durasi || sl.durasi || 1);
+      if (cand.kategori_media) sl.kategori_media = cand.kategori_media;
+      Object.assign(sl, {
+        unit: cand.unit ?? null,
+        sceneKey: cand.sceneKey || null,
+        rangkaian_lengkap: Boolean(cand.rangkaian_lengkap),
+        source_sha256: cand.source_sha256 || undefined,
+        visual_dhash: cand.visual_dhash || cand.dhash || null,
+        event_mulai: cand.event_mulai ?? null,
+        event_akhir: cand.event_akhir ?? null,
+        hold_with_prev: false,
+        visual_hold_group_id: null,
+      });
+      fixesApplied.push(`Adegan #${idx + 1} diganti kandidat bebas agar tidak mengulang adegan slot lain.`);
+    }
+    for (const [idx, geser] of hasil.digeser) {
+      const sl: any = slots[idx];
+      if (!sl.terkunci) {
+        sl.sumber_mulai = Number(geser.mulai.toFixed(3));
+        sl.sumber_durasi = Number(geser.durasi.toFixed(3));
+      }
+    }
+    for (const flag of hasil.flagPakaiUlang) {
+      const sl: any = slots[flag.slotIndeks];
+      if (!sl) continue;
+      sl.pakai_ulang_slot = flag.pakaiUlang;
+      sl.adegan_berulang_dengan = flag.berulangDengan;
+      if (flag.pakaiUlang) {
+        sl.footage_kurang = true;
+        sl.missing_reason = sl.missing_reason || pesanKekuranganAdeganUnik(hasil.kekurangan) || undefined;
+        sl.suggested_shot_to_record = sl.suggested_shot_to_record || hasil.kekurangan.saran || undefined;
+      }
+    }
+    rencana.ringkasan = {
+      ...(rencana.ringkasan || {}),
+      kekurangan_adegan_unik: hasil.kekurangan,
+      ...(pesanKekuranganAdeganUnik(hasil.kekurangan)
+        ? { kekurangan_adegan_unik_pesan: pesanKekuranganAdeganUnik(hasil.kekurangan) }
+        : {}),
+    };
+    if (!hasil.kekurangan.ada) delete (rencana.ringkasan as any).kekurangan_adegan_unik_pesan;
+    if (hasil.kekurangan.ada) {
+      extraIssues.push({
+        kode: 'OVERLAP_KLIP',
+        tingkat: 'peringatan',
+        slot_idx: hasil.kekurangan.pasangan[0]?.slotB,
+        pesan: pesanKekuranganAdeganUnik(hasil.kekurangan) || 'Kekurangan adegan unik.',
+      });
+    }
+  } else if (antiUlangAktif()) {
+    const pasangan = auditJendelaFinal(slots.map((sl: any, idx) => jendelaAuditSlot(sl, idx)));
+    const kekurangan = bentukKekuranganAdeganUnik(pasangan);
+    const flags = hitungFlagPakaiUlang(slots.map((sl: any, idx) => jendelaAuditSlot(sl, idx)));
+    flags.forEach((flag) => {
+      const sl: any = slots[flag.slotIndeks];
+      if (sl) {
+        sl.pakai_ulang_slot = flag.pakaiUlang;
+        sl.adegan_berulang_dengan = flag.berulangDengan;
+      }
+    });
+    rencana.ringkasan = { ...(rencana.ringkasan || {}), kekurangan_adegan_unik: kekurangan };
   }
 
   if (rencana.overlay) {

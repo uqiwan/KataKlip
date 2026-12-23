@@ -23,6 +23,22 @@ import {
   shouldMergeSameVisualIdea,
   splitIntoVisualIdeaSentences,
 } from "../../src/utils/clipcutProEditorRules.ts";
+import { deriveSegmentSubtype } from "../../shared/clipcutBlueprintSync.ts";
+import {
+  revealAwalAktif,
+  tandaiPeranPengenalanSlot,
+} from "../../shared/clipcutProductIntro.ts";
+import {
+  adaJedaNapasDiBatas,
+  pecahSlotPerJedaDanInformasi,
+} from "../../shared/clipcutBreathSlots.ts";
+import {
+  ekstrakKataKunci,
+  pecahSubSlotKataKunci,
+  pilihKataKunciUtama,
+  type KataKunciTerdeteksi,
+} from "../../shared/clipcutKataKunci.ts";
+import { ekstrakMerekDariNamaProduk } from "./project.ts";
 import {
   generateStoryBeatSheetWithGemini,
   isGeminiConfigured,
@@ -34,6 +50,7 @@ import type {
   FasePacing,
   GagaswaraScriptBlueprint,
   InfoProyek,
+  KataKunciSlotRingkas,
   KonfigurasiData,
   NarrativeGenre,
   PeranAlur,
@@ -1189,6 +1206,368 @@ function mergeTwoNarrationSlots(
   };
 }
 
+/**
+ * Kill-switch pemotongan per jeda napas/informasi (Gelombang 5 irisan B).
+ * KATAKLIP_BREATH_CUTS=0 mengembalikan perilaku lama persis: guard merge
+ * mati dan splitter tidak diterapkan.
+ */
+export function breathCutsAktifServer(): boolean {
+  return String(process.env.KATAKLIP_BREATH_CUTS ?? "").trim() !== "0";
+}
+
+function ambangJedaKlausa(cfg: KonfigurasiData): number {
+  const v = Number(cfg.jeda_klausa_min);
+  return Number.isFinite(v) && v > 0 ? v : 0.22;
+}
+
+/**
+ * Guard anti-menyeberang jeda napas untuk merge slot: dua slot yang
+ * dipisahkan jeda akustik >= jeda_klausa_min tidak digabung menjadi satu
+ * shot, kecuali salah satu sisi < 0.9 dtk (pecahan terlalu pendek untuk
+ * berdiri sendiri) atau teks sisi kiri menggantung (jeda ragu di tengah
+ * frasa, selaras pengecualian dangling pada splitter shared).
+ */
+function bolehMergeMelewatiJeda(
+  prev: Record<string, any>,
+  curr: Record<string, any>,
+  cfg: KonfigurasiData,
+  silences?: Array<{ start: number; end: number }>
+): boolean {
+  if (!breathCutsAktifServer() || !silences?.length) return true;
+  const ambang = ambangJedaKlausa(cfg);
+  const adaJeda =
+    adaJedaNapasDiBatas(silences, Number(prev.akhir), ambang) ||
+    adaJedaNapasDiBatas(silences, Number(curr.mulai), ambang);
+  if (!adaJeda) return true;
+  const prevDur = Number(prev.akhir) - Number(prev.mulai);
+  const currDur = Number(curr.akhir) - Number(curr.mulai);
+  if (Math.min(prevDur, currDur) < 0.9) return true;
+  const prevWords = String(prev.teks_asli || "").trim().split(/\s+/).filter(Boolean);
+  const prevLastWord = prevWords[prevWords.length - 1] || "";
+  if (prevLastWord && !/[.!?]["']?$/.test(prevLastWord) && isDanglingTailWord(prevLastWord)) {
+    return true;
+  }
+  return false;
+}
+
+
+/** Gelombang 13: kill-switch kata kunci visual-audio server. */
+export function kataKunciAktifServer(): boolean {
+  return String(process.env.KATAKLIP_KATA_KUNCI ?? "").trim() !== "0";
+}
+
+export interface OpsiKataKunciSlot {
+  kategori?: string | null;
+  /** Nama produk brief atau nama merek; merek diekstrak darinya. */
+  merek?: string | null;
+  indeksSlot?: number;
+}
+
+/** Bentuk ringkas kata kunci untuk disimpan di slot/rencana/QC. */
+export function ringkasKataKunci(k: KataKunciTerdeteksi): KataKunciSlotRingkas {
+  return {
+    id: k.id,
+    kategori: k.kategori,
+    kelompok: k.kelompok,
+    label: k.label,
+    kekuatan: k.kekuatan,
+    prioritas: k.prioritas,
+    teks_cocok: k.teksCocok,
+    teks: k.teksCocok,
+    detik_jangkar:
+      k.detikJangkar != null ? Number(k.detikJangkar.toFixed(3)) : null,
+    sumber: k.sumber,
+    diperkuat_panduan: k.diperkuatPanduan,
+    dinamis: k.dinamis,
+    merek: k.merek,
+    warna: k.warna,
+    kunci_segmen: k.kunciSegmen,
+    masalah: k.masalah,
+    label_bukti: [...k.labelBukti],
+    label_pendukung: [...k.labelPendukung],
+    visual_wajib: k.visualWajib,
+    saran_shot: k.saranShot,
+  };
+}
+
+/**
+ * Gelombang 13: ekstrak kata kunci satu slot dari teks VO + timing
+ * kata + panduan visual tahap 4 + kategori/merek brief, lalu simpan
+ * kata_kunci[] ringkas, kata_kunci_utama (merek > keras terakhir >
+ * keras pertama > lunak) dan detik jangkar kata utamanya di slot.
+ * Mengembalikan deteksi mentah untuk pemecahan sub-slot.
+ */
+export function anotasiKataKunciSlot(
+  slot: Record<string, any>,
+  opsi: OpsiKataKunciSlot = {}
+): KataKunciTerdeteksi[] {
+  if (!kataKunciAktifServer()) {
+    slot.kata_kunci = [];
+    slot.kata_kunci_utama = null;
+    slot.kata_kunci_jangkar_detik = null;
+    return [];
+  }
+  const teks = String(slot.teks_asli || slot.teks || "");
+  const kataTiming = (Array.isArray(slot.kata) ? slot.kata : [])
+    .filter((k: any) => k && Number.isFinite(Number(k.mulai)))
+    .map((k: any) => ({
+      kata: String(k.kata || ""),
+      mulai: Number(k.mulai),
+      selesai: Number(k.akhir ?? k.selesai ?? k.mulai),
+    }));
+  const segmen = String(
+    slot.segmen_nama || slot.struktur_asli?.nama_segmen || slot.peran_alur || ""
+  );
+  const hasil = ekstrakKataKunci({
+    teks,
+    kataTiming: kataTiming.length ? kataTiming : null,
+    rentangSlot: { mulai: Number(slot.mulai || 0), selesai: Number(slot.akhir || 0) },
+    kategori: opsi.kategori || slot.kategori_produk || null,
+    merek: ekstrakMerekDariNamaProduk(opsi.merek) || null,
+    panduanVisual: String(slot.arahan_visual || slot.visual_cue || "") || null,
+    segmen: segmen || null,
+    sertakanHook:
+      opsi.indeksSlot === 0 ||
+      slot.fase_pacing === "opening" ||
+      /hook/i.test(segmen),
+  });
+  const utama = pilihKataKunciUtama(hasil);
+  slot.kata_kunci = hasil.map(ringkasKataKunci);
+  slot.kata_kunci_utama = utama ? ringkasKataKunci(utama) : null;
+  slot.kata_kunci_jangkar_detik =
+    utama?.detikJangkar != null ? Number(utama.detikJangkar.toFixed(3)) : null;
+  return hasil;
+}
+
+/**
+ * Gelombang 13: anotasi kata kunci semua slot + pecah slot multi
+ * kata kunci keras menjadi sub-slot berurutan mengikuti urutan ucapan
+ * (minChild 0,9 dtk). Gagal pecah (sub-slot terlalu pendek) -> slot
+ * utuh dengan kata kunci utama aturan kekuatan + flag jujur
+ * kata_kunci_flag, bukan diam-diam mengabaikan kata kunci kedua.
+ * Wajib dipanggil SEBELUM penandaan peran reveal agar sub-slot merek
+ * menjadi slot reveal utama yang benar.
+ */
+export function terapkanKataKunciSlot(
+  slots: Array<Record<string, any>>,
+  opsi: OpsiKataKunciSlot & {
+    cfg?: KonfigurasiData;
+    kataKunciJson?: Record<string, any> | null;
+    daftarBuktiProyek?: string[] | null;
+  } = {}
+): Array<Record<string, any>> {
+  if (!kataKunciAktifServer() || !slots.length) return slots;
+  const hasil: Array<Record<string, any>> = [];
+  slots.forEach((slot, idx) => {
+    const deteksi = anotasiKataKunciSlot(slot, { ...opsi, indeksSlot: idx });
+    const kerasVo = deteksi.filter(
+      (k) => k.sumber === "vo" && k.kekuatan === "keras"
+    );
+    const unikKeras = new Set(kerasVo.map((k) => `${k.id}|${k.warna ?? ""}`));
+    if (unikKeras.size < 2) {
+      hasil.push(slot);
+      return;
+    }
+    const mulai = Number(slot.mulai || 0);
+    const akhir = Number(slot.akhir || 0);
+    const subSlots = pecahSubSlotKataKunci({
+      kataKunci: deteksi,
+      rentangSlot: { mulai, selesai: akhir },
+      durasiMinimum: 0.9,
+    });
+    if (subSlots.length < 2) {
+      slot.kata_kunci_flag = `multi_keras_tidak_terpecah:${[...new Set(kerasVo.map((k) => k.id))].join("+")}`;
+      hasil.push(slot);
+      return;
+    }
+    // Iris kata menurut batas sub-slot (timing kata bila ada).
+    const kataSlot: WordTiming[] = Array.isArray(slot.kata) ? slot.kata : [];
+    const kataTeks = String(slot.teks_asli || "").split(/\s+/).filter(Boolean);
+    const anak: Array<Record<string, any>> = [];
+    let kataMulaiIdx = 0;
+    for (let si = 0; si < subSlots.length; si++) {
+      const sub = subSlots[si];
+      const batasAkhir = si === subSlots.length - 1 ? Infinity : sub.selesai;
+      let kataAnak: WordTiming[] = [];
+      let teksAnak = "";
+      if (kataSlot.length) {
+        kataAnak = kataSlot.filter((k) => {
+          const tengah = (Number(k.mulai) + Number(k.akhir)) / 2;
+          return tengah >= sub.mulai - 1e-6 && tengah < batasAkhir;
+        });
+        teksAnak = kataAnak.map((k) => k.kata).join(" ");
+      } else if (kataTeks.length) {
+        const fraksiAkhir =
+          si === subSlots.length - 1
+            ? 1
+            : (sub.selesai - mulai) / Math.max(1e-6, akhir - mulai);
+        const kataAkhirIdx =
+          si === subSlots.length - 1
+            ? kataTeks.length
+            : Math.max(
+                kataMulaiIdx + 1,
+                Math.min(kataTeks.length - (subSlots.length - si - 1), Math.round(fraksiAkhir * kataTeks.length))
+              );
+        teksAnak = kataTeks.slice(kataMulaiIdx, kataAkhirIdx).join(" ");
+        kataMulaiIdx = kataAkhirIdx;
+      }
+      if (!teksAnak.trim()) {
+        anak.length = 0;
+        break;
+      }
+      const durAnak = Math.max(1e-6, sub.selesai - sub.mulai);
+      const kataAnakFinal =
+        kataAnak.length && kataAnak.length === teksAnak.split(/\s+/).filter(Boolean).length
+          ? kataAnak
+          : bangunWordTimingsSilabel(teksAnak, sub.mulai, sub.selesai, []);
+      const visualCue = String(slot.arahan_visual || slot.visual_cue || "");
+      const labelBuktiAnak = opsi.kataKunciJson
+        ? ekstrakLabelBukti(teksAnak, opsi.kataKunciJson, opsi.daftarBuktiProyek)
+        : [...(slot.label_bukti || [])];
+      const child: Record<string, any> = {
+        ...slot,
+        mulai: Number(sub.mulai.toFixed(4)),
+        akhir: Number(sub.selesai.toFixed(4)),
+        durasi: Number(durAnak.toFixed(4)),
+        teks: teksAnak,
+        teks_asli: teksAnak,
+        teks_terjemahan: teksAnak,
+        kata: kataAnakFinal,
+        kepadatan_kata: Number(
+          (teksAnak.split(/\s+/).filter(Boolean).length / durAnak).toFixed(2)
+        ),
+        padat:
+          teksAnak.split(/\s+/).filter(Boolean).length / durAnak >=
+          (opsi.cfg?.ambang_padat ?? 2.2),
+        label_bukti: labelBuktiAnak,
+        kata_visual: ekstrakKataVisualNarasi(teksAnak, visualCue),
+        intent_visual: extractBlueprintIntent(
+          teksAnak,
+          visualCue,
+          (slot.fase_pacing || "body") as FasePacing,
+          labelBuktiAnak
+        ),
+        kata_kunci_sub_indeks: si,
+        ...(typeof slot.sub_indeks === "number"
+          ? { sub_indeks: slot.sub_indeks + si }
+          : {}),
+        ...(si > 0 ? { transition_in: "hard_cut" } : {}),
+        sentence_complete:
+          si === subSlots.length - 1
+            ? Boolean(slot.sentence_complete)
+            : /[.!?]["']?$/.test(teksAnak.trim()),
+        dramatic_pause_after:
+          si === subSlots.length - 1 ? Boolean(slot.dramatic_pause_after) : false,
+      };
+      if (
+        child.vocal_stress_time != null &&
+        (Number(child.vocal_stress_time) < sub.mulai ||
+          Number(child.vocal_stress_time) > sub.selesai)
+      ) {
+        delete child.vocal_stress_time;
+        delete child.vocal_stress_word;
+      }
+      // Anotasi ulang dari teks anak; utama dipaksa kata kunci
+      // penentu sub-slot ini (urutan ucap), bukan panduan saudara.
+      anotasiKataKunciSlot(child, { ...opsi, indeksSlot: idx });
+      if (sub.kataKunciUtama) {
+        const utamaRingkas = ringkasKataKunci(sub.kataKunciUtama);
+        child.kata_kunci_utama = utamaRingkas;
+        child.kata_kunci_jangkar_detik = utamaRingkas.detik_jangkar;
+        if (!child.kata_kunci.some((k: any) => k.id === utamaRingkas.id)) {
+          child.kata_kunci = [utamaRingkas, ...child.kata_kunci];
+        }
+      }
+      delete child.kata_kunci_flag;
+      anak.push(child);
+    }
+    if (anak.length < 2) {
+      slot.kata_kunci_flag = `multi_keras_tidak_terpecah:${[...new Set(kerasVo.map((k) => k.id))].join("+")}`;
+      hasil.push(slot);
+      return;
+    }
+    hasil.push(...anak);
+  });
+  return hasil;
+}
+
+/**
+ * Terapkan splitter jeda napas/informasi pada slot hasil analisisNarasi
+ * (pasca-merge, sebelum kontrak/seleksi di pipeline). Pecahan mewarisi
+ * segmen_indeks, pilar, dan arahan_visual/visual_direction induk lewat
+ * metadata yang diteruskan splitter; intent/label/kata_visual dihitung
+ * ulang per sub-klausa agar visual mengikuti informasi yang diucapkan.
+ * KATAKLIP_BREATH_CUTS=0 = slot dikembalikan apa adanya.
+ */
+export function terapkanPecahSlotNapas(
+  slots: Array<Record<string, any>>,
+  cfg: KonfigurasiData,
+  silences: Array<{ start: number; end: number }>,
+  kataKunci: Record<string, any>,
+  daftarBuktiProyek?: string[] | null
+): Array<Record<string, any>> {
+  if (!breathCutsAktifServer() || slots.length === 0) return slots;
+  const hasil = pecahSlotPerJedaDanInformasi(slots, silences, {
+    ambangJeda: ambangJedaKlausa(cfg),
+    minChild: 0.9,
+    maxHold: 4.0,
+  });
+  const jumlahPerParent = new Map<number, number>();
+  hasil.forEach((h) => {
+    jumlahPerParent.set(h.parent_indeks, (jumlahPerParent.get(h.parent_indeks) || 0) + 1);
+  });
+  const dariSatuSlot = slots.length === 1 && hasil.length > 1;
+
+  hasil.forEach((h, idx) => {
+    const teksSub = String(h.teks_asli ?? h.teks ?? "");
+    const dur = Math.max(Number(h.akhir) - Number(h.mulai), 1e-6);
+    const words = teksSub.split(/\s+/).filter(Boolean);
+    h.teks = teksSub;
+    h.teks_asli = teksSub;
+    h.teks_terjemahan = teksSub;
+    h.kepadatan_kata = Number((words.length / dur).toFixed(2));
+    h.padat = words.length / dur >= cfg.ambang_padat;
+    // Kata teriris splitter bila selaras; selain itu bangun ulang per sub-klausa.
+    const kataCocok =
+      Array.isArray(h.kata) &&
+      h.kata.length === words.length &&
+      h.kata.every((k: WordTiming, ki: number) => bersihkanKata(k.kata) === bersihkanKata(words[ki]));
+    if (!kataCocok) {
+      h.kata = bangunWordTimingsSilabel(teksSub, Number(h.mulai), Number(h.akhir), silences);
+    }
+    const visualCue = String(h.arahan_visual || h.visual_cue || "").trim();
+    h.label_bukti = ekstrakLabelBukti(teksSub, kataKunci, daftarBuktiProyek);
+    h.kata_visual = ekstrakKataVisualNarasi(teksSub, visualCue);
+    h.intent_visual = extractBlueprintIntent(
+      teksSub,
+      visualCue,
+      (h.fase_pacing || "body") as FasePacing,
+      h.label_bukti
+    );
+    h.sentence_complete =
+      /[.!?]["']?$/.test(teksSub.trim()) || Boolean(h.dramatic_pause_after);
+    const terakhirDariParent = h.sub_indeks === (jumlahPerParent.get(h.parent_indeks) || 1) - 1;
+    if (!terakhirDariParent) {
+      // Jeda dramatis & penekanan vokal induk hanya milik pecahan yang memuatnya.
+      h.dramatic_pause_after = false;
+      h.sentence_complete = /[.!?]["']?$/.test(teksSub.trim());
+    }
+    if (
+      h.vocal_stress_time != null &&
+      (Number(h.vocal_stress_time) < Number(h.mulai) || Number(h.vocal_stress_time) > Number(h.akhir))
+    ) {
+      delete h.vocal_stress_time;
+      delete h.vocal_stress_word;
+    }
+    if (h.sub_indeks > 0) h.transition_in = "hard_cut";
+    if (dariSatuSlot) {
+      // Blueprint/skrip satu segmen: fase mengikuti posisi pecahan.
+      h.fase_pacing = idx === 0 ? "opening" : idx === hasil.length - 1 ? "closing" : "body";
+    }
+  });
+  return hasil;
+}
+
 export function gabungkanSlotKontinuitasVisual(
   inputSlots: Array<Record<string, any>>,
   cfg: KonfigurasiData,
@@ -1212,7 +1591,10 @@ export function gabungkanSlotKontinuitasVisual(
     const dangling = !endsSentence && isDanglingTailWord(prevLastWord);
     const combinedDur = Number(curr.akhir) - Number(prev.mulai);
 
-    if ((!endsSentence && sameSeg && combinedDur <= 7.2) || (dangling && combinedDur <= 7.8)) {
+    if (
+      ((!endsSentence && sameSeg && combinedDur <= 7.2) || (dangling && combinedDur <= 7.8)) &&
+      bolehMergeMelewatiJeda(prev, curr, cfg, silences)
+    ) {
       sentenceBlocks[sentenceBlocks.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
     } else {
       sentenceBlocks.push({ ...curr });
@@ -1242,7 +1624,11 @@ export function gabungkanSlotKontinuitasVisual(
     const combinedDur = Number(curr.akhir) - Number(prev.mulai);
 
     if (specPrev.bucket === "hook" || specCurr.bucket === "hook") {
-      if ((prevDur < 0.85 || currDur < 0.85) && combinedDur <= 2.6) {
+      if (
+        (prevDur < 0.85 || currDur < 0.85) &&
+        combinedDur <= 2.6 &&
+        bolehMergeMelewatiJeda(prev, curr, cfg, silences)
+      ) {
         merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
       } else {
         merged.push({ ...curr });
@@ -1290,11 +1676,12 @@ export function gabungkanSlotKontinuitasVisual(
     }
 
     const shouldMerge =
-      (hasExplicitSeg && sameSeg) ||
-      prevDur < specPrev.minHold ||
-      currDur < 1.15 ||
-      unfinishedSentence ||
-      sameVisualIdea;
+      ((hasExplicitSeg && sameSeg) ||
+        prevDur < specPrev.minHold ||
+        currDur < 1.15 ||
+        unfinishedSentence ||
+        sameVisualIdea) &&
+      bolehMergeMelewatiJeda(prev, curr, cfg, silences);
 
     if (shouldMerge) {
       merged[merged.length - 1] = mergeTwoNarrationSlots(prev, curr, cfg, silences);
@@ -1317,12 +1704,14 @@ export function gabungkanSlotKontinuitasVisual(
       prev &&
       prev.fase_pacing === s.fase_pacing &&
       (prev.segmen_indeks == null || s.segmen_indeks == null || prev.segmen_indeks === s.segmen_indeks) &&
-      Number(s.akhir) - Number(prev.mulai) <= Math.max(getRolePacingSpec(prev, ritme).maxHold + 0.9, 5.5);
+      Number(s.akhir) - Number(prev.mulai) <= Math.max(getRolePacingSpec(prev, ritme).maxHold + 0.9, 5.5) &&
+      bolehMergeMelewatiJeda(prev, s, cfg, silences);
     const canNext =
       next &&
       next.fase_pacing === s.fase_pacing &&
       (next.segmen_indeks == null || s.segmen_indeks == null || next.segmen_indeks === s.segmen_indeks) &&
-      Number(next.akhir) - Number(s.mulai) <= Math.max(getRolePacingSpec(next, ritme).maxHold + 0.9, 5.5);
+      Number(next.akhir) - Number(s.mulai) <= Math.max(getRolePacingSpec(next, ritme).maxHold + 0.9, 5.5) &&
+      bolehMergeMelewatiJeda(s, next, cfg, silences);
 
     if (canPrev && prev) {
       merged[idx - 1] = mergeTwoNarrationSlots(prev, s, cfg, silences);
@@ -1365,8 +1754,8 @@ export async function analisisNarasi(params: {
   const audioBersih = await preprosesAudioUntukTranskrip(fileAudio, folderCache);
 
   const [silences, vocalPeaks] = await Promise.all([
-    deteksiJedaMikroDanEnergi(audioBersih, durAudio),
-    deteksiPuncakEnergiVo(audioBersih),
+    deteksiJedaMikroDanEnergi(audioBersih, durAudio, folderCache),
+    deteksiPuncakEnergiVo(audioBersih, folderCache),
   ]);
 
   let rawSlots: Array<{
@@ -1905,6 +2294,30 @@ export async function analisisNarasi(params: {
       kata,
       peran_alur: peranSlot,
       metode_peran: metodePeran,
+      // Struktur asli tahap 4 dipertahankan di samping pilar kanonis:
+      // nama segmen + subtype + nama struktur tidak ditimpa classifier.
+      segmen_subtype: bpSeg
+        ? bpSeg.segment_subtype ||
+          deriveSegmentSubtype({
+            segmentName: bpSeg.original_segment_name || bpSeg.segment_name,
+            visualDirection: bpSeg.visual_direction,
+            spokenDialogue: bpSeg.spoken_dialogue,
+          })
+        : deriveSegmentSubtype({ segmentName: peranSlot }),
+      struktur_asli: {
+        nama_segmen: bpSeg
+          ? bpSeg.original_segment_name || bpSeg.segment_name
+          : null,
+        subtype: bpSeg
+          ? bpSeg.segment_subtype ||
+            deriveSegmentSubtype({
+              segmentName: bpSeg.original_segment_name || bpSeg.segment_name,
+              visualDirection: bpSeg.visual_direction,
+              spokenDialogue: bpSeg.spoken_dialogue,
+            })
+          : deriveSegmentSubtype({ segmentName: peranSlot }),
+        nama_struktur: blueprint?.structure_name || null,
+      },
       ...(bpSeg
         ? {
             segmen_nama: bpSeg.segment_name,
@@ -2033,8 +2446,16 @@ export async function analisisNarasi(params: {
     }
   }
 
-  // Assign 4-Pillar Affiliate Story role & sentence completeness metadata
+  // Assign 4-Pillar Affiliate Story role & sentence completeness metadata.
+  // Blueprint pillar (tahap 4) adalah sumber kebenaran: classifier berbasis
+  // narasi hanya mengisi slot yang belum punya pilar dari blueprint.
   slots.forEach((s, idx) => {
+    if (s.affiliate_pillar) {
+      s.affiliate_pillar_source = s.affiliate_pillar_source || "blueprint";
+      const trimmedTeks = String(s.teks_asli || "").trim();
+      s.sentence_complete = /[.!?]["']?$/.test(trimmedTeks) || Boolean(s.dramatic_pause_after);
+      return;
+    }
     const pillarRes = classifyAffiliateStoryPillar({
       text: String(s.teks_asli || ""),
       roleOrSegment: String(s.segmen_nama || s.peran_alur || ""),
@@ -2045,6 +2466,7 @@ export async function analisisNarasi(params: {
       indexRatio: slots.length > 1 ? idx / (slots.length - 1) : 0,
     });
     s.affiliate_pillar = pillarRes.pillar;
+    s.affiliate_pillar_source = "classifier";
     const trimmedTeks = String(s.teks_asli || "").trim();
     s.sentence_complete = /[.!?]["']?$/.test(trimmedTeks) || Boolean(s.dramatic_pause_after);
   });
@@ -2124,8 +2546,13 @@ export async function analisisNarasi(params: {
   if (slots.length >= 2) {
     const mergedSlots = gabungkanSlotKontinuitasVisual(slots, cfg, silences);
     slots.splice(0, slots.length, ...mergedSlots);
-    // Re-classify 4 Affiliate Pillars cleanly after sentence blocks are finalized
+    // Isi pilar yang masih kosong setelah merge; pilar blueprint tetap dipertahankan.
     slots.forEach((s, idx) => {
+      if (s.affiliate_pillar) {
+        s.affiliate_pillar_source = s.affiliate_pillar_source || "blueprint";
+        s.sentence_complete = /[.!?]["']?$/.test(String(s.teks_asli || "").trim()) || Boolean(s.dramatic_pause_after);
+        return;
+      }
       const pillarRes = classifyAffiliateStoryPillar({
         text: String(s.teks_asli || ""),
         roleOrSegment: String(s.segmen_nama || s.peran_alur || ""),
@@ -2136,8 +2563,21 @@ export async function analisisNarasi(params: {
         indexRatio: slots.length > 1 ? idx / (slots.length - 1) : 0,
       });
       s.affiliate_pillar = pillarRes.pillar;
+      s.affiliate_pillar_source = "classifier";
       s.sentence_complete = /[.!?]["']?$/.test(String(s.teks_asli || "").trim()) || Boolean(s.dramatic_pause_after);
     });
+  }
+
+  // Pecah slot per jeda napas & informasi baru (Gelombang 5 irisan B):
+  // pasca-merge agar merge kontinuitas tidak menyatukan lagi sub-klausa
+  // yang baru dipisah, sebelum kontrak/seleksi visual di pipeline.
+  // Guard di gabungkanSlotKontinuitasVisual mencegah merge menyeberangi
+  // jeda; splitter menangani jeda interior, klausa multi-informasi, dan
+  // shot monoton > 4 dtk di dalam satu slot hasil merge. Slot tunggal
+  // (blueprint/skrip 1 segmen) ikut dipecah per kalimat/klausa.
+  if (slots.length >= 1) {
+    const pecahan = terapkanPecahSlotNapas(slots, cfg, silences, kataKunci, daftarBuktiProyek);
+    if (pecahan !== slots) slots.splice(0, slots.length, ...pecahan);
   }
 
   // Opening Hook Micro-Cuts (Action-First candidate prep):
@@ -2276,6 +2716,55 @@ export async function analisisNarasi(params: {
       }
     }
   });
+
+  // Gelombang 13: kata kunci per slot + pecah sub-slot multi-keras
+  // SEBELUM penandaan peran reveal (sub-slot merek = reveal utama).
+  {
+    const denganKataKunci = terapkanKataKunciSlot(slots, {
+      kategori: infoProyek?.kategori_produk || infoProyek?.preset || null,
+      merek: infoProyek?.nama_produk || null,
+      cfg,
+      kataKunciJson: kataKunci,
+      daftarBuktiProyek,
+    });
+    if (denganKataKunci !== slots) {
+      slots.splice(0, slots.length, ...denganKataKunci);
+    }
+  }
+
+  // Gelombang 10: peran reveal dari segmen_indeks + nama/subtype +
+  // sub_indeks per segmen (bukan indeks global; hook boleh multi-slot).
+  {
+    const hitungSub = new Map<string, number>();
+    const subPerSlot = slots.map((s: any, i: number) => {
+      if (typeof s.sub_indeks === "number") return s.sub_indeks;
+      const kunci = String(s.segmen_indeks ?? s.segmen_nama ?? s.peran_alur ?? i);
+      const sub = hitungSub.get(kunci) || 0;
+      hitungSub.set(kunci, sub + 1);
+      return sub;
+    });
+    const peran = tandaiPeranPengenalanSlot(
+      slots.map((s: any, i: number) => ({
+        segmen_indeks: typeof s.segmen_indeks === "number" ? s.segmen_indeks : null,
+        segmen_nama: s.segmen_nama || s.struktur_asli?.nama_segmen || s.peran_alur || null,
+        segmen_subtype: s.segmen_subtype || s.struktur_asli?.subtype || null,
+        pillar: s.affiliate_pillar || null,
+        sub_indeks: subPerSlot[i],
+        indeks: i,
+        teks: String(s.teks_asli || ""),
+        visualDirection: String(s.arahan_visual || s.visual_cue || ""),
+        // Gelombang 12: paritas dengan pipeline agar peran reveal
+        // utama (VO solusi/nama merek) tidak hilang di narration.
+        anchorType: s.anchor_type || null,
+        maksud: s.maksud_klausa || null,
+      })),
+      { aktif: revealAwalAktif() }
+    );
+    slots.forEach((s: any, i: number) => {
+      s.pengenalan_peran = peran[i].peran;
+      if (typeof s.sub_indeks !== "number") s.sub_indeks = subPerSlot[i];
+    });
+  }
 
   try {
     onTranskripInfo?.(transkripMeta);

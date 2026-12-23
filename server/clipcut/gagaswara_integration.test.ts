@@ -207,7 +207,9 @@ test("Gagaswara dynamic structures pass analisisNarasi, overlay, and validasiSin
       folderCache: path.join(tmpDir, "_cache"),
     });
 
-    assert.equal(slots.length, 3);
+    // Gelombang 5: klausa multi-informasi/jeda napas menjadi sub-slot,
+    // jadi jumlah slot bisa melebihi jumlah segmen blueprint.
+    assert.ok(slots.length >= 3, `slots ${slots.length}`);
     assert.equal(slots[0].peran_alur, "Teaser Outfit");
     assert.equal(slots[0].segmen_nama, "Teaser Outfit");
     assert.equal(slots[0].fase_pacing, "opening");
@@ -218,8 +220,8 @@ test("Gagaswara dynamic structures pass analisisNarasi, overlay, and validasiSin
     assert.equal(slots[1].overlay_segmen, "KATUN BAMBU ADEM");
     assert.ok(slots[1].arahan_visual.includes("serat kain katun bambu"));
 
-    assert.equal(slots[2].peran_alur, "Ajakan Simpan");
-    assert.equal(slots[2].fase_pacing, "closing");
+    assert.equal(slots[slots.length - 1].peran_alur, "Ajakan Simpan");
+    assert.equal(slots[slots.length - 1].fase_pacing, "closing");
 
     const overlayInfo = hitungRencanaOverlay(infoProyek, slots, 7.5, cfg);
     assert.equal(overlayInfo.hook_text, "MASIH GERAH PAKAI TUNIK TEBAL?");

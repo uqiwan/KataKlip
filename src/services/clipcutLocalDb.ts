@@ -58,6 +58,9 @@ export interface LocalVisualEvent {
   avg_luma?: number;
   warmth_score?: number;
   luma_histogram?: number[];
+  /** G19 penanda piksel lokal: ketajaman tengah + densitas tepi. */
+  center_sharpness?: number;
+  edge_density?: number;
   motion_curve?: Array<{ t: number; motion: number }>;
   has_clean_diegetic_audio?: boolean;
   is_black?: boolean;
@@ -77,6 +80,14 @@ export interface LocalVisualEvent {
   human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
   emotion_mood?: string;
   has_talking_head?: boolean;
+  /** Keadaan produk event ini saja (Gelombang 11, dari vision). */
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+  /** Label bukti visual event ini (Gelombang 13, dari vision). */
+  label_bukti_visual?: string[];
 }
 
 export interface LocalLedgerRecord extends LedgerEntry {
@@ -97,6 +108,8 @@ export interface LocalLedgerRecord extends LedgerEntry {
   visible_parts?: string[];
   is_unboxing_reveal?: boolean;
   is_packing_hero?: boolean;
+  is_product_in_use?: boolean;
+  unboxing_stage?: UnboxingStage;
   macro_detail_quality?: number;
   affiliate_pillar?: AffiliateStoryPillar;
   is_frozen?: boolean;
@@ -125,6 +138,15 @@ export interface LocalLedgerRecord extends LedgerEntry {
   best_moments?: BestMomentSegment[];
   ai_vision_done?: boolean;
   vision_schema_version?: number;
+  /** Stempel field vision lokal (keadaan/merek/warna/varian per event). */
+  vision_local_version?: number;
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+  /** Label bukti visual tingkat klip (Gelombang 13, dari vision). */
+  label_bukti_visual?: string[];
   human_presence?: 'none' | 'hands_or_fingers_only' | 'half_body' | 'full_body' | string;
   emotion_mood?: string;
   visual_tags?: string[];
@@ -151,6 +173,369 @@ export interface LocalRencanaRecord {
   rencana: Rencana;
   validasi: ValidasiResult | null;
   updated_at: string;
+}
+
+/**
+ * Versi lokal Gelombang 13 (konstanta src sendiri). Rencana lama tanpa
+ * stempel versi ini wajib dibangun ulang sekali agar kata kunci terucap
+ * (bahan/jahitan/merek/kaki jenjang) + label bukti visual per event
+ * benar-benar terpakai, bukan rencana basi yang dikembalikan apa
+ * adanya. Hash input
+ * di bawah membuat generate ulang proyek yang sama membangun ulang
+ * bila footage/skrip/SRT/blueprint/versi vision berubah.
+ */
+export const LOCAL_PLANNER_VERSION = 21; // G21: rombak pakem, gerbang reveal + keseimbangan demo/detail
+export const LOCAL_VISION_FIELD_VERSION = 3;
+
+export interface StempelVersiRencanaLokal {
+  planner_local_version?: number | null;
+  vision_local_version?: number | null;
+  vision_schema_version?: number | null;
+  planner_input_hash?: string | null;
+}
+
+/**
+ * Hash input rencana lokal (FNV-1a 32-bit, deterministik): identitas +
+ * peran + stempel vision tiap footage, skrip/SRT, blueprint (segmen +
+ * cue map), dan nama produk. Generate ulang dengan input berubah tidak
+ * boleh mengembalikan rencana lama versi sama.
+ */
+export function hashInputRencanaLokal(input: {
+  footage?: Array<Record<string, any>> | null;
+  scriptText?: string | null;
+  srtText?: string | null;
+  blueprint?: Record<string, any> | null;
+  namaProduk?: string | null;
+  versiVisionBersama?: number | null;
+  /** Diabaikan (selalu baru); rencana mesin lama hash-nya beda. */
+  mesinPerencana?: 'lama' | 'baru' | null;
+}): string {
+  const footage = (input.footage || [])
+    .map((e) =>
+      [
+        e.id || e.media_key || e.filename || '',
+        e.sha256 || e.source_sha256 || '',
+        e.bucket || e.media_role || e.role || '',
+        e.durasi ?? '',
+        e.ai_vision_done ? 1 : 0,
+        e.vision_schema_version ?? '',
+        e.vision_local_version ?? '',
+        Array.isArray(e.visual_events) ? e.visual_events.length : 0,
+      ].join(':')
+    )
+    .join('|');
+  const bp = input.blueprint || null;
+  const bpTeks = bp
+    ? JSON.stringify({
+        segments: (bp.segments || []).map((sg: any) => [
+          sg.segment_name || sg.original_segment_name || '',
+          sg.segment_subtype || '',
+          sg.spoken_dialogue || '',
+          sg.visual_direction || '',
+          sg.pillar || '',
+        ]),
+        cue_segment_map: bp.cue_segment_map || [],
+      })
+    : '';
+  const bahan = [
+    `planner:${LOCAL_PLANNER_VERSION}`,
+    `visionLokal:${LOCAL_VISION_FIELD_VERSION}`,
+    `visionBersama:${input.versiVisionBersama ?? ''}`,
+    `produk:${input.namaProduk || ''}`,
+    `mesin:baru`,
+    `footage:${footage}`,
+    `skrip:${input.scriptText || ''}`,
+    `srt:${input.srtText || ''}`,
+    `blueprint:${bpTeks}`,
+  ].join('\n');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bahan.length; i++) {
+    h ^= bahan.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `g21-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
+}
+
+/** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */
+export function rencanaLokalPerluDibangunUlang(
+  rencana: { ringkasan?: Record<string, any> | null } | null | undefined,
+  versiVisionBersamaSaatIni?: number | null,
+  hashInputSaatIni?: string | null
+): boolean {
+  const r = (rencana?.ringkasan || {}) as StempelVersiRencanaLokal;
+  if (Number(r.planner_local_version || 0) < LOCAL_PLANNER_VERSION) return true;
+  if (Number(r.vision_local_version || 0) < LOCAL_VISION_FIELD_VERSION) return true;
+  if (
+    typeof versiVisionBersamaSaatIni === 'number' &&
+    Number(r.vision_schema_version || 0) < versiVisionBersamaSaatIni
+  ) {
+    return true;
+  }
+  // Hash input diberikan pemanggil: rencana tanpa hash (lama) atau
+  // hash beda (footage/skrip/SRT/vision berubah) wajib dibangun ulang
+  // walau nomor versi planner-nya sama.
+  if (hashInputSaatIni && r.planner_input_hash !== hashInputSaatIni) {
+    return true;
+  }
+  return false;
+}
+
+/** Stempel versi yang ditulis ke ringkasan rencana hasil bangun lokal. */
+export function stempelVersiRencanaLokal(
+  versiVisionBersamaSaatIni?: number | null,
+  hashInput?: string | null
+): Required<StempelVersiRencanaLokal> {
+  return {
+    planner_local_version: LOCAL_PLANNER_VERSION,
+    vision_local_version: LOCAL_VISION_FIELD_VERSION,
+    vision_schema_version: Number(versiVisionBersamaSaatIni || 0),
+    planner_input_hash: hashInput || null,
+  };
+}
+
+/**
+ * Entry perlu vision (ulang) bila belum pernah, event kosong, versi
+ * vision bersama tertinggal, atau field keadaan lokal belum tersimpan.
+ */
+export function entryPerluVisionLokal(
+  entry:
+    | {
+        ai_vision_done?: boolean;
+        visual_events?: unknown[] | null;
+        vision_schema_version?: number | null;
+        vision_local_version?: number | null;
+        media_key?: string | null;
+      }
+    | null
+    | undefined,
+  versiVisionBersamaSaatIni: number
+): boolean {
+  if (!entry || !entry.media_key) return false;
+  return (
+    !entry.ai_vision_done ||
+    !entry.visual_events?.length ||
+    Number(entry.vision_schema_version || 0) < versiVisionBersamaSaatIni ||
+    Number(entry.vision_local_version || 0) < LOCAL_VISION_FIELD_VERSION
+  );
+}
+
+const KEADAAN_PRODUK_VISION_LOKAL = new Set([
+  'terbungkus',
+  'dikeluarkan',
+  'baru_dibuka',
+  'merek_ditunjukkan',
+  'dipakai_model',
+  'detail_bahan',
+  'lainnya',
+]);
+
+/**
+ * Gelombang 12: label keadaan Inggris dari vision tidak boleh gugur.
+ * Petakan alias Inggris (sealed_package, brand_shown, in_use, dst.)
+ * ke keadaan lokal; nilai tak dikenal tetap dibuang, bukan ditebak.
+ */
+const ALIAS_KEADAAN_INGGRIS_LOKAL: Record<string, string> = {
+  sealed: 'terbungkus',
+  sealed_package: 'terbungkus',
+  unopened: 'terbungkus',
+  in_packaging: 'terbungkus',
+  packaged: 'terbungkus',
+  packaging_hero: 'terbungkus',
+  still_wrapped: 'terbungkus',
+  wrapped: 'terbungkus',
+  opening: 'baru_dibuka',
+  opening_process: 'baru_dibuka',
+  just_opened: 'baru_dibuka',
+  being_opened: 'baru_dibuka',
+  unboxing: 'baru_dibuka',
+  full_unboxing_sequence: 'baru_dibuka',
+  taken_out: 'dikeluarkan',
+  removed_from_packaging: 'dikeluarkan',
+  product_reveal: 'dikeluarkan',
+  reveal: 'dikeluarkan',
+  unboxed: 'dikeluarkan',
+  brand_shown: 'merek_ditunjukkan',
+  brand_reveal: 'merek_ditunjukkan',
+  showing_brand: 'merek_ditunjukkan',
+  nametag: 'merek_ditunjukkan',
+  name_tag: 'merek_ditunjukkan',
+  label_shown: 'merek_ditunjukkan',
+  in_use: 'dipakai_model',
+  worn: 'dipakai_model',
+  wearing: 'dipakai_model',
+  on_model: 'dipakai_model',
+  try_on: 'dipakai_model',
+  being_used: 'dipakai_model',
+  fabric_detail: 'detail_bahan',
+  material_detail: 'detail_bahan',
+  macro_detail: 'detail_bahan',
+  other: 'lainnya',
+  unknown: 'lainnya',
+};
+
+export function normalisasiKeadaanVisionLokal(
+  raw: unknown
+): string | undefined {
+  const t = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (!t) return undefined;
+  if (KEADAAN_PRODUK_VISION_LOKAL.has(t)) return t;
+  return ALIAS_KEADAAN_INGGRIS_LOKAL[t];
+}
+
+export interface FieldKeadaanVisionLokal {
+  keadaan_produk?: string;
+  keadaan_produk_keyakinan?: number;
+  merek_terbaca?: string;
+  warna_dominan_produk?: string;
+  varian_label?: string;
+  label_bukti_visual?: string[];
+}
+
+/**
+ * Normalisasi label bukti visual dari vision (Gelombang 13): hanya
+ * id snake_case bersih yang dipertahankan, dedupe, maks 8. Label
+ * bebas/ngawur dibuang, bukan ditebak menjadi bukti.
+ */
+export function normalisasiLabelBuktiVisualLokal(
+  raw: unknown
+): string[] | undefined {
+  const daftar = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[;,]/)
+      : [];
+  const bersih = Array.from(
+    new Set(
+      daftar
+        .map((x) =>
+          String(x ?? '')
+            .trim()
+            .toLowerCase()
+            .replace(/[\s-]+/g, '_')
+        )
+        .filter((x) => /^[a-z][a-z0-9_]{2,60}$/.test(x))
+    )
+  ).slice(0, 8);
+  return bersih.length > 0 ? bersih : undefined;
+}
+
+/**
+ * Petakan field keadaan produk dari respons vision (klip maupun
+ * sub_event) ke bentuk tersimpan lokal. Nilai tak dikenal/kosong
+ * dibuang, bukan ditebak.
+ */
+export function petakanFieldKeadaanVisionLokal(
+  raw: Record<string, any> | null | undefined
+): FieldKeadaanVisionLokal {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: FieldKeadaanVisionLokal = {};
+  const keadaan = normalisasiKeadaanVisionLokal(
+    raw.keadaan_produk ?? raw.keadaanProduk ?? raw.product_state
+  );
+  if (keadaan) out.keadaan_produk = keadaan;
+  const keyakinan = Number(
+    raw.keadaan_produk_keyakinan ?? raw.keadaanProdukKeyakinan
+  );
+  if (out.keadaan_produk && Number.isFinite(keyakinan)) {
+    out.keadaan_produk_keyakinan = Math.max(
+      0,
+      Math.min(1, Number(keyakinan.toFixed(2)))
+    );
+  }
+  const teks = (v: unknown, maks: number) => {
+    const s = typeof v === 'string' ? v.trim().slice(0, maks) : '';
+    return s || undefined;
+  };
+  const merek = teks(raw.merek_terbaca ?? raw.merekTerbaca, 60);
+  if (merek) out.merek_terbaca = merek;
+  const warna = teks(raw.warna_dominan_produk ?? raw.warnaDominanProduk, 40);
+  if (warna) out.warna_dominan_produk = warna;
+  const varian = teks(raw.varian_label ?? raw.varianLabel, 60);
+  if (varian) out.varian_label = varian;
+  const labelBukti = normalisasiLabelBuktiVisualLokal(
+    raw.label_bukti_visual ?? raw.labelBuktiVisual
+  );
+  if (labelBukti) out.label_bukti_visual = labelBukti;
+  return out;
+}
+
+/**
+ * Gelombang 12: parser vision smart import. Field reveal tidak boleh
+ * dibuang parser: unboxing_stage/is_unboxing_reveal/is_product_in_use/
+ * human_presence/visible_parts dipertahankan per klip dan per
+ * sub_event, dan is_packaging_hero false eksplisit tidak ditimpa
+ * skor merek.
+ */
+const ALIAS_UNBOXING_STAGE_LOKAL: Record<string, string> = {
+  sealed: 'sealed_package',
+  sealed_package: 'sealed_package',
+  unopened: 'sealed_package',
+  opening: 'opening_process',
+  opening_process: 'opening_process',
+  product_reveal: 'product_reveal',
+  reveal: 'product_reveal',
+  full_unboxing: 'full_unboxing_sequence',
+  full_unboxing_sequence: 'full_unboxing_sequence',
+  none: 'none',
+};
+
+export function normalisasiUnboxingStageLokal(
+  raw: unknown
+): string | undefined {
+  const t = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  return t ? ALIAS_UNBOXING_STAGE_LOKAL[t] : undefined;
+}
+
+export interface FieldVisionSmartLokal {
+  is_packaging_hero?: boolean;
+  human_presence?: string;
+  visible_parts?: string[];
+  unboxing_stage?: string;
+  is_unboxing_reveal?: boolean;
+  is_product_in_use?: boolean;
+  has_color_variants?: boolean;
+}
+
+export function petakanFieldVisionSmartLokal(
+  raw: Record<string, any> | null | undefined,
+  brandVisibilityScore?: number | null
+): FieldVisionSmartLokal {
+  if (!raw || typeof raw !== 'object') return {};
+  const out: FieldVisionSmartLokal = {};
+  if (typeof raw.is_packaging_hero === 'boolean') {
+    out.is_packaging_hero = raw.is_packaging_hero;
+  } else if (Number(brandVisibilityScore ?? raw.brand_visibility_score ?? 0) >= 0.72) {
+    out.is_packaging_hero = true;
+  }
+  if (raw.human_presence) {
+    out.human_presence = String(raw.human_presence).trim();
+  }
+  if (Array.isArray(raw.visible_parts)) {
+    out.visible_parts = raw.visible_parts
+      .map((x: unknown) => String(x).trim().toLowerCase())
+      .filter(Boolean)
+      .slice(0, 6);
+  }
+  const stage = normalisasiUnboxingStageLokal(
+    raw.unboxing_stage ?? raw.unboxingStage
+  );
+  if (stage && stage !== 'none') out.unboxing_stage = stage;
+  if (typeof raw.is_unboxing_reveal === 'boolean') {
+    out.is_unboxing_reveal = raw.is_unboxing_reveal;
+  }
+  if (typeof raw.is_product_in_use === 'boolean') {
+    out.is_product_in_use = raw.is_product_in_use;
+  }
+  if (typeof raw.has_color_variants === 'boolean') {
+    out.has_color_variants = raw.has_color_variants;
+  }
+  return out;
 }
 
 export interface LocalMediaRecord {

@@ -95,11 +95,12 @@ test('applyOptimisticTrim adjusts left sumber_mulai and right durasi cleanly', (
   assert.equal(leftTrim.sumberMulai, 2.5);
   assert.equal(leftTrim.nextRencana.slot[0].sumber_mulai, 2.5);
 
+  // G19: trim kanan dibatasi jendela bersih 2 dtk x 1,12.
   const rightTrim = applyOptimisticTrim(ren, 0, 'right', 0.8);
-  assert.equal(rightTrim.durasi, 2.8);
-  assert.equal(rightTrim.nextRencana.slot[0].akhir, 2.8);
-  assert.equal(rightTrim.nextRencana.slot[1].mulai, 2.8);
-  assert.equal(rightTrim.nextRencana.slot[1].durasi, 1.2);
+  assert.equal(rightTrim.durasi, 2.24);
+  assert.equal(rightTrim.nextRencana.slot[0].akhir, 2.24);
+  assert.equal(rightTrim.nextRencana.slot[1].mulai, 2.24);
+  assert.ok(Math.abs(rightTrim.nextRencana.slot[1].durasi - 1.76) < 0.001);
 });
 
 test('applyOptimisticReorder, Lock, and Delete maintain contiguous timings', () => {
@@ -304,54 +305,42 @@ test('applyOptimisticFraming and clampManualFraming clamp zoom/pan and reset cle
   assert.equal(reset.slot[1].manual_pan_y, undefined);
 });
 
-test('findSlotAtTime flags source tail hold and right-extend backfills sumber_mulai cleanly', () => {
+test('G19 findSlotAtTime maju slow-mo terbatas dan trim kanan dibatasi jendela bersih', () => {
   const ren = makeRencana();
   // clip_1 is 10s total, slot 0 starts at 8.5s for 2.0s -> last 0.5s holds tail cleanly
   ren.slot[0].sumber_mulai = 8.5;
   ren.slot[0].sumber_durasi = 1.5;
   const tailPos = findSlotAtTime(ren.slot, 1.8);
   assert.ok(tailPos);
-  assert.equal(tailPos.isAtSourceTail, true);
   assert.ok(tailPos.sourceTime <= tailPos.maxSourceTime + 0.001);
+  assert.ok(tailPos.sourceTime > 8.5, 'pemetaan tetap maju di dalam jendela');
 
-  // Extending slot 1 (clip_2 has 8s total) from sumber_mulai=6.5, durasi=2.0 -> 3.0 backfills sumber_mulai with slowmoMaks=1.35 (8 - 3/1.35 ≈ 5.778)
+  // Memperpanjang slot 1 tidak menggeser sumber_mulai masuk
+  // footage di luar jendela bersih; durasi dibatasi
+  // sumber_durasi x 1,12 dan sisanya tetap di tetangga.
   ren.slot[1].sumber_mulai = 6.5;
   ren.slot[1].sumber_durasi = 1.5;
   const ext = applyOptimisticTrim(ren, 1, 'right', 1.0);
-  assert.equal(ext.durasi, 3.0);
-  assert.ok(ext.sumberMulai < 6.5 && ext.sumberMulai >= 5.75 && ext.sumberMulai <= 5.82, `Expected sumberMulai shifted backward around 5.778, got ${ext.sumberMulai}`);
-  assert.ok((ext.nextRencana.slot[1].faktor_slowmo || 1) <= 1.36);
+  assert.ok(ext.durasi <= 1.5 * 1.12 + 0.001, `durasi ${ext.durasi}`);
+  assert.equal(ext.sumberMulai, 6.5);
+  assert.ok((ext.nextRencana.slot[1].faktor_slowmo || 1) <= 1.13);
 });
 
-test('findSlotAtTime maps boomerang long scene seamlessly across forward and reverse phases', () => {
+test('G19 findSlotAtTime selalu maju, tidak pernah mundur', () => {
   const ren = makeRencana();
-  // Slot 0 has 1.5s source (sumber_durasi=1.5 -> maxSrcOffset=1.46s) stretched to 4.5s duration with boomerang=true
   ren.slot[0].sumber_mulai = 1.0;
   ren.slot[0].sumber_durasi = 1.5;
   ren.slot[0].durasi = 4.5;
   ren.slot[0].akhir = 4.5;
   ren.slot[0].faktor_slowmo = 1;
-  ren.slot[0].boomerang = true;
-
-  // At t=0.8s -> forward phase (no reverse, no tail hold)
-  const fwd = findSlotAtTime(ren.slot, 0.8);
-  assert.ok(fwd);
-  assert.equal(fwd.boomerangReverse, false);
-  assert.equal(fwd.isAtSourceTail, false);
-  assert.ok(Math.abs(fwd.sourceTime - 1.8) < 0.01);
-
-  // At t=2.0s -> past maxSrcOffset (1.46s) -> reverse phase (boomerangReverse=true, sourceTime moves back from 2.46s)
-  const rev = findSlotAtTime(ren.slot, 2.0);
-  assert.ok(rev);
-  assert.equal(rev.boomerangReverse, true);
-  assert.equal(rev.isAtSourceTail, false);
-  assert.ok(Math.abs(rev.sourceTime - (1.0 + (1.46 * 2 - 2.0))) < 0.02);
-
-  // At t=3.2s -> second forward bounce
-  const fwd2 = findSlotAtTime(ren.slot, 3.2);
-  assert.ok(fwd2);
-  assert.equal(fwd2.boomerangReverse, false);
-  assert.equal(fwd2.isAtSourceTail, false);
+  let prev = -Infinity;
+  for (const t of [0, 0.8, 2.0, 3.2, 4.4]) {
+    const pos = findSlotAtTime(ren.slot, t);
+    assert.ok(pos);
+    assert.ok(pos.sourceTime >= prev, `t=${t} mundur: ${pos.sourceTime} < ${prev}`);
+    assert.ok(pos.sourceTime <= 2.5 + 0.001);
+    prev = pos.sourceTime;
+  }
 });
 
 test('timeline height helpers clamp, cycle presets, and scale tracks smoothly', async () => {

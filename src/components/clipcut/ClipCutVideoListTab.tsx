@@ -13,7 +13,6 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
-  ChevronRight,
   Clock,
   Copy,
   Download,
@@ -21,12 +20,9 @@ import {
   FileEdit,
   FileText,
   Film,
-  FolderKanban,
   HardDriveDownload,
-  Layers,
   Loader2,
   MoreHorizontal,
-  Package,
   Pause,
   Play,
   Plus,
@@ -77,6 +73,7 @@ import {
   type ClipCutLivePreviewHandle,
 } from './ClipCutLivePreviewPlayer';
 import { InfoUploadModal } from './ClipCutExportModals';
+import { outputVersionTabs } from './clipcutResultsUi';
 import {
   ConfirmModal,
   SectionCard,
@@ -532,7 +529,9 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         videoIds ?? null,
         true,
         prioritize,
-        qualityOverride
+        qualityOverride,
+        false,
+        'baru'
       );
       if (res.added.length === 0) {
         notify(
@@ -698,7 +697,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         setPreviewVideo(updated);
       }
       onRefresh();
-      notify(`Versi aktif diubah ke v${targetVersion}.`, 'info');
     } catch (err: any) {
       notify(err?.message || `Gagal mengganti ke versi v${targetVersion}.`, 'error');
     } finally {
@@ -1105,7 +1103,7 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
     <div ref={containerRef} className="flex-1 flex flex-col gap-4">
       <div className="space-y-4">
         <SectionCard
-        title={`Hasil & Render (${readyVideos.length})`}
+        title={`Hasil (${readyVideos.length})`}
         right={
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap" data-clipcut-menu-root="true">
             {approvedUnrenderedIds.length > 0 && (
@@ -1207,46 +1205,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           </div>
         }
       >
-        {/* Clean Unboxed Typographic Breadcrumb */}
-        <div
-          data-testid="clipcut-results-breadcrumb"
-          className="mb-3 flex items-center gap-1.5 flex-wrap text-[11px] font-medium text-slate-500 dark:text-zinc-400"
-        >
-          <span className="inline-flex items-center gap-1 font-semibold text-[#0F1E45] dark:text-zinc-200 min-w-0 max-w-[160px] truncate">
-            <FolderKanban className="w-3 h-3 shrink-0 opacity-70" />
-            <span className="truncate">{campaign.project_name || campaign.title}</span>
-          </span>
-          {(campaign.nama_produk || campaign.title) &&
-            (campaign.nama_produk || campaign.title).toLowerCase() !==
-              (campaign.project_name || campaign.title).toLowerCase() && (
-              <>
-                <ChevronRight className="w-3 h-3 text-slate-300 dark:text-zinc-600 shrink-0" />
-                <span className="inline-flex items-center gap-1 min-w-0 max-w-[160px] truncate">
-                  <Package className="w-3 h-3 shrink-0 opacity-70" />
-                  <span className="truncate">{campaign.nama_produk || campaign.title}</span>
-                </span>
-              </>
-            )}
-          {campaign.wave_code && (
-            <>
-              <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
-              <span className={`font-bold tabular-nums shrink-0 ${accentTextClass}`}>
-                {campaign.wave_code}
-              </span>
-            </>
-          )}
-          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
-          <span className="tabular-nums shrink-0">{videos.length} Skrip</span>
-          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
-          <span className="tabular-nums shrink-0">
-            {videos.filter((v) => v.has_vo).length} VO
-          </span>
-          <span aria-hidden="true" className="text-slate-300 dark:text-zinc-600">·</span>
-          <span className="tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
-            {completedOutputsCount} Video
-          </span>
-        </div>
-
         {/* Unified Live Render Queue Monitor (directly inside Hasil & Render — no separate page) */}
         {showQueueBar && (
           <div
@@ -1433,8 +1391,8 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           <div className="py-10 px-4 text-center space-y-3 border border-dashed border-slate-200 dark:border-zinc-800 rounded-2xl">
             <p className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
               {pendingVideos.length > 0
-                ? `${pendingVideos.length} video sedang diproses atau menunggu selesai. Progresnya langsung terpantau di atas — begitu selesai, video MP4 siap diputar & diunduh di sini.`
-                : 'Belum ada video yang selesai dirender.'}
+                ? `${pendingVideos.length} video belum selesai dirender.`
+                : 'Belum ada video selesai dirender.'}
             </p>
             <div className="flex items-center justify-center gap-2 flex-wrap">
               <button
@@ -1487,7 +1445,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                     : 'text-slate-500 dark:text-zinc-400 font-medium';
 
               const isRecentlyUpdated = recentUpdatedId === v.id;
-              const resolvedVersionNum = activeVersionNum ?? (v.has_output ? 1 : null);
               const codeInfo = extractScriptCodeInfo(v.title, v.order || idx + 1);
               const displayTitle = formatConsistentScriptTitle({
                 order: codeInfo.order || idx + 1,
@@ -1601,31 +1558,47 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                       {/* Row 2: Compact Version Icon Below Title (or Live Queue Status) + Symmetrical Quick Actions */}
                       <div className="flex items-center justify-between gap-1.5 sm:gap-2 min-w-0" data-video-row-menu="true">
                         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                          {v.has_output && resolvedVersionNum ? (
-                            <span
-                              data-testid={`clipcut-video-version-badge-${v.id}`}
-                              title={
-                                versions.length > 1
-                                  ? `Versi aktif V${resolvedVersionNum} dari ${versions.length} versi`
-                                  : `Versi output V${resolvedVersionNum}`
-                              }
-                              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 tabular-nums leading-none shrink-0 ${
-                                isRecentlyUpdated
-                                  ? 'bg-emerald-600 text-white text-xs font-extrabold shadow-xs px-2'
-                                  : versions.length > 1
-                                    ? isCreator
-                                      ? 'bg-violet-600/15 dark:bg-violet-500/25 text-violet-700 dark:text-violet-300 border border-violet-300/70 dark:border-violet-700/70 text-[11.5px] font-extrabold'
-                                      : 'bg-blue-600/15 dark:bg-sky-500/25 text-blue-700 dark:text-sky-300 border border-blue-300/70 dark:border-sky-700/70 text-[11.5px] font-extrabold'
-                                    : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-200 border border-slate-200/80 dark:border-zinc-700/80 text-[11px] font-extrabold'
-                              }`}
+                          {v.has_output && (
+                            <div
+                              data-testid={`clipcut-version-tabs-${v.id}`}
+                              role="group"
+                              aria-label={`Versi output ${displayTitle}`}
+                              className="flex items-center gap-1 flex-wrap"
                             >
-                              <Layers className="w-3 h-3 shrink-0" />
-                              <span>V{resolvedVersionNum}</span>
-                              {isRecentlyUpdated && (
-                                <span className="text-[10px] font-bold opacity-95">· Baru</span>
+                              {outputVersionTabs(versions, activeVersionNum, v.has_output).map(
+                                (tab) => (
+                                  <button
+                                    key={tab.version}
+                                    type="button"
+                                    data-testid={`clipcut-version-tab-${v.id}-v${tab.version}`}
+                                    aria-pressed={tab.active}
+                                    title={
+                                      tab.active
+                                        ? `Versi aktif V${tab.version}`
+                                        : `Pakai versi V${tab.version}`
+                                    }
+                                    disabled={switchingVersionId === v.id}
+                                    onClick={() => void handleSwitchVersion(v, tab.version)}
+                                    className={`interactive-press h-7 px-2.5 rounded-lg text-[11px] font-extrabold tabular-nums inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                                      tab.active
+                                        ? isCreator
+                                          ? 'bg-violet-600 text-white shadow-xs'
+                                          : 'bg-blue-600 text-white shadow-xs'
+                                        : 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 hover:bg-slate-200 dark:hover:bg-zinc-700'
+                                    }`}
+                                  >
+                                    <span>{tab.label}</span>
+                                    {tab.active && isRecentlyUpdated && (
+                                      <span className="text-[10px] font-bold opacity-95">· Baru</span>
+                                    )}
+                                  </button>
+                                )
                               )}
-                            </span>
-                          ) : null}
+                              {switchingVersionId === v.id && (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
+                              )}
+                            </div>
+                          )}
 
                           {(!v.has_output || isRunning || isQueued || isFailed) && (
                             <span className={`inline-flex items-center gap-1 text-[11px] truncate ${statusTextClass}`}>
@@ -1686,23 +1659,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                               </button>
                             ))}
 
-                          {(v.has_output || v.has_rencana) &&
-                            v.status !== 'menunggu_bahan' &&
-                            !isRunning &&
-                            !isQueued && (
-                              <button
-                                type="button"
-                                data-testid={`clipcut-reroll-btn-${v.id}`}
-                                disabled={busyMode !== null}
-                                title="Render Variasi Baru dari susunan klip berbeda"
-                                onClick={() => void enqueue('reroll_auto', [v.id], true)}
-                                className={`interactive-press h-8 px-2 sm:px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 whitespace-nowrap`}
-                              >
-                                <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
-                                <span>Variasi</span>
-                              </button>
-                            )}
-
                           <button
                             type="button"
                             data-testid={`clipcut-edit-video-btn-${v.id}`}
@@ -1747,6 +1703,70 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                         </div>
                       </div>
 
+                      {/* Aksi tujuan akhir (Selesai): putar, unduh MP4, caption, variasi */}
+                      {v.has_output && (
+                        <div
+                          data-testid={`clipcut-final-actions-${v.id}`}
+                          className="flex items-center gap-1.5 flex-wrap"
+                        >
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-play-btn-${v.id}`}
+                            aria-label={`Putar video final ${displayTitle}`}
+                            onClick={() => void openPreviewModal(v)}
+                            className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap`}
+                          >
+                            <Play className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                            <span>Putar</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-download-btn-${v.id}`}
+                            disabled={downloadingMap[v.id] !== undefined}
+                            title="Unduh video MP4 final"
+                            onClick={() => void handleDownloadVideoMp4(v)}
+                            className="interactive-press h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {downloadingMap[v.id] !== undefined ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                            ) : (
+                              <Download className="w-3.5 h-3.5 shrink-0" />
+                            )}
+                            <span>
+                              {downloadingMap[v.id] !== undefined
+                                ? `Mengunduh ${downloadingMap[v.id]}%`
+                                : 'Unduh MP4'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`clipcut-final-caption-btn-${v.id}`}
+                            title="Salin caption & hashtag untuk unggahan"
+                            onClick={() => void handleQuickCopyCaption(v)}
+                            className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap`}
+                          >
+                            <Copy className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                            <span>Caption</span>
+                          </button>
+                          {(v.has_output || v.has_rencana) &&
+                            v.status !== 'menunggu_bahan' &&
+                            !isRunning &&
+                            !isQueued && (
+                              <button
+                                type="button"
+                                data-testid={`clipcut-reroll-btn-${v.id}`}
+                                disabled={busyMode !== null}
+                                title="Buat variasi baru dari susunan klip berbeda (versi ini tetap tersimpan)"
+                                onClick={() => void enqueue('reroll_auto', [v.id], true)}
+                                className={`interactive-press h-8 px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] sm:text-[11.5px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-45 whitespace-nowrap`}
+                              >
+                                <RotateCcw className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                                <span>Buat Variasi</span>
+                              </button>
+                            )}
+                        </div>
+                      )}
+
                       {/* Compact Error Strip Only */}
                       {isFailed && job?.error && (
                         <div className="px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/60 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
@@ -1769,17 +1789,11 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
         data-testid="clipcut-results-sticky-bottom-bar"
         className={GLOBAL_THEME_SURFACES.stickyBottomBar}
       >
-        <div className="min-w-0 flex items-center gap-2 text-[11px] font-semibold text-slate-600 dark:text-zinc-300 tabular-nums truncate">
-          <span>
-            {selectMode && selectedDeletableVideos.length > 0
-              ? `${selectedDeletableVideos.length} video terpilih`
-              : videos.length === 0
-                ? 'Belum ada video'
-                : completedOutputsCount > 0
-                  ? `${completedOutputsCount}/${videos.length} video siap unduh`
-                  : `${videos.length} video dalam daftar`}
-          </span>
-        </div>
+        {selectMode && selectedDeletableVideos.length > 0 && (
+          <div className="min-w-0 text-[11px] font-semibold text-slate-600 dark:text-zinc-300 tabular-nums truncate">
+            {selectedDeletableVideos.length} video terpilih
+          </div>
+        )}
 
         <div className="flex items-center gap-2 shrink-0 ml-auto">
           {selectMode && selectedDeletableVideos.length > 0 ? (
@@ -1895,41 +1909,31 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                       rawTitle: previewVideo.title,
                     })}
                   </div>
-                  <div className="text-[11px] text-zinc-400 flex items-center gap-2 flex-wrap">
-                    <span>
-                      {previewVideo.has_output
-                        ? previewVideo.active_version
-                          ? `Video Final v${previewVideo.active_version} Siap Unduh`
-                          : 'Video Final Siap Unduh'
-                        : previewVideo.has_rencana
-                          ? 'Live Preview Draft Timeline'
-                          : 'Pratinjau Klip Awal'}
-                    </span>
-                    {Array.isArray(previewVideo.output_versions) &&
-                      previewVideo.output_versions.length > 1 && (
-                        <div className="flex items-center gap-1">
-                          {previewVideo.output_versions.map((ver) => {
-                            const active =
-                              Number(ver.version) === Number(previewVideo.active_version);
-                            return (
-                              <button
-                                key={ver.version}
-                                type="button"
-                                disabled={switchingVersionId === previewVideo.id}
-                                onClick={() => void handleSwitchVersion(previewVideo, ver.version)}
-                                className={`h-5 px-2 rounded text-[10px] font-extrabold cursor-pointer transition-colors ${
-                                  active
-                                    ? 'bg-blue-600 text-white'
-                                    : 'bg-white/15 text-zinc-200 hover:bg-white/25'
-                                }`}
-                              >
-                                v{ver.version}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                  </div>
+                  {Array.isArray(previewVideo.output_versions) &&
+                    previewVideo.output_versions.length > 1 && (
+                      <div className="mt-1 flex items-center gap-1">
+                        {outputVersionTabs(
+                          previewVideo.output_versions,
+                          previewVideo.active_version,
+                          previewVideo.has_output
+                        ).map((tab) => (
+                          <button
+                            key={tab.version}
+                            type="button"
+                            aria-pressed={tab.active}
+                            disabled={switchingVersionId === previewVideo.id}
+                            onClick={() => void handleSwitchVersion(previewVideo, tab.version)}
+                            className={`h-6 px-2.5 rounded-lg text-[11px] font-extrabold tabular-nums cursor-pointer transition-colors disabled:opacity-50 ${
+                              tab.active
+                                ? 'bg-blue-600 text-white'
+                                : 'bg-white/15 text-zinc-400 hover:bg-white/25'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </div>
                 <button
                   type="button"
@@ -2407,9 +2411,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
           const v = openRowMenuState.video;
           const job = jobByVideoId.get(v.id);
           const isQueued = job?.status === 'queued';
-          const versions = Array.isArray(v.output_versions) ? v.output_versions : [];
-          const activeVersionNum =
-            v.active_version ?? (versions.length > 0 ? versions[versions.length - 1].version : null);
           return createPortal(
             <div
               ref={rowMenuPanelRef}
@@ -2500,37 +2501,6 @@ export const ClipCutVideoListTab: React.FC<ClipCutVideoListTabProps> = ({
                 <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 <span>Info Upload &amp; Caption</span>
               </button>
-
-              {versions.length > 1 && (
-                <div className="px-3 py-1.5 border-t border-slate-100 dark:border-zinc-800 mt-1">
-                  <div className="text-[10px] font-bold text-slate-400 dark:text-zinc-500 uppercase tracking-wide mb-1">
-                    Pilih Versi Output
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {versions.map((ver) => {
-                      const isActiveVer = Number(ver.version) === Number(activeVersionNum);
-                      return (
-                        <button
-                          key={ver.version}
-                          type="button"
-                          disabled={switchingVersionId === v.id}
-                          onClick={() => {
-                            closeRowMenu();
-                            void handleSwitchVersion(v, ver.version);
-                          }}
-                          className={`h-6 px-2 rounded text-[11px] font-bold cursor-pointer tabular-nums ${
-                            isActiveVer
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300'
-                          }`}
-                        >
-                          V{ver.version}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
 
               {isQueued && job && (
                 <button

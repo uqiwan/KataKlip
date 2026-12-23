@@ -9,6 +9,19 @@ import {
   EKSTENSI_AUDIO,
   FOLDER_SFX_DEFAULT,
   FOLDER_UTAMA,
+  memoriTersediaGb,
+} from "./config.ts";
+
+// Helper memori tersedia (S1) didefinisikan di config.ts untuk menghindari
+// siklus impor config <-> ffmpeg; diekspor ulang dari sini agar pemanggil
+// gerbang konkurensi (termasuk edl.ts/studio_manager.ts) cukup mengimpor
+// dari ffmpeg.ts. Di darwin nilainya dari vm_stat (free+inactive+
+// speculative), bukan os.freemem() mentah. Kill-switch
+// KATAKLIP_MEM_GATE_LAMA=1 mengembalikan perilaku lama.
+export {
+  clearMemoriTersediaCache,
+  memoriTersediaGb,
+  parseVmStatMemoriGb,
 } from "./config.ts";
 import {
   computeFileContentSha256,
@@ -137,6 +150,30 @@ async function waitForUploadIdle(maxWaitMs = 45_000): Promise<void> {
   const deadline = Date.now() + maxWaitMs;
   while (isUploadInProgress() && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 600));
+  }
+}
+
+let activeRenderOps = 0;
+
+/** Tandai pipeline/render final aktif agar pekerjaan latar (proxy/normalisasi) mengalah. */
+export function beginRenderActivity(): () => void {
+  activeRenderOps++;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    activeRenderOps = Math.max(0, activeRenderOps - 1);
+  };
+}
+
+export function isRenderInProgress(): boolean {
+  return activeRenderOps > 0;
+}
+
+async function waitForBackgroundIdle(maxWaitMs = 30 * 60_000): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  while ((isRenderInProgress() || isUploadInProgress()) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 800));
   }
 }
 
@@ -276,7 +313,7 @@ export function setFfmpegMaxConcurrency(limit: number): void {
 
 export function computeOptimalFfmpegConcurrency(requestedWorkers = 2): number {
   const cpuCount = Math.max(1, os.cpus()?.length || 2);
-  const freeMemGb = os.freemem() / (1024 * 1024 * 1024);
+  const freeMemGb = memoriTersediaGb();
   const memCapped = freeMemGb < 2.2 ? 1 : freeMemGb < 3.6 ? 2 : Math.max(2, Math.floor(freeMemGb / 1.4));
   const cpuCapped = Math.max(1, Math.min(4, Math.floor(cpuCount / 2) || 1));
   const reqCapped = Math.max(1, Math.min(4, Math.round(requestedWorkers) + 1));
@@ -580,7 +617,144 @@ function parseFfmpegDurationFromStderr(stderr: string): number | null {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Cache probe in-memory (S5) + dedup in-flight analisis (S2)
+//
+// Probe ffprobe yang sama (path+size+mtime identik) tidak perlu di-spawn
+// berulang dalam satu proses: validasi, normalisasi, dan render sering
+// menanyakan durasi/info file yang sama. Kunci menyertakan size+mtime
+// sehingga file yang berubah otomatis miss. Hanya hasil yang benar-benar
+// terbaca yang disimpan (probe gagal/default tidak di-cache, agar tidak
+// meracuni panggilan berikutnya). Nilai yang dikembalikan selalu salinan
+// agar mutasi pemanggil tidak mengubah isi cache.
+// Kill-switch: KATAKLIP_PROBE_CACHE=0.
+// ---------------------------------------------------------------------------
+
+export function probeCacheDinonaktifkan(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return String(env.KATAKLIP_PROBE_CACHE || "").trim() === "0";
+}
+
+const PROBE_CACHE_MAKS_ENTRI = 512;
+const probeCache = new Map<string, unknown>();
+const probeInFlight = new Map<string, Promise<unknown>>();
+
+export function clearProbeCache(): void {
+  probeCache.clear();
+}
+
+export function statistikProbeCache(): { entri: number; inFlight: number } {
+  return { entri: probeCache.size, inFlight: probeInFlight.size };
+}
+
+function kunciProbe(jenis: string, filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    return `${jenis}|${path.resolve(filePath)}|${st.size}|${st.mtimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+function simpanProbeCache(kunci: string, hasil: unknown): void {
+  probeCache.delete(kunci);
+  probeCache.set(kunci, hasil);
+  while (probeCache.size > PROBE_CACHE_MAKS_ENTRI) {
+    const tertua = probeCache.keys().next().value;
+    if (tertua === undefined) break;
+    probeCache.delete(tertua);
+  }
+}
+
+async function denganCacheProbe<T>(
+  jenis: string,
+  filePath: string,
+  kerja: () => Promise<T>,
+  layakSimpan: (hasil: T) => boolean,
+  salin: (hasil: T) => T
+): Promise<T> {
+  if (probeCacheDinonaktifkan()) return kerja();
+  const kunci = kunciProbe(jenis, filePath);
+  if (!kunci) return kerja();
+  const tersimpan = probeCache.get(kunci);
+  if (tersimpan !== undefined) {
+    // Segarkan urutan LRU.
+    probeCache.delete(kunci);
+    probeCache.set(kunci, tersimpan);
+    return salin(tersimpan as T);
+  }
+  const berjalan = probeInFlight.get(kunci);
+  if (berjalan) return salin((await berjalan) as T);
+  const janji = (async () => {
+    const hasil = await kerja();
+    if (layakSimpan(hasil)) simpanProbeCache(kunci, hasil);
+    return hasil;
+  })();
+  probeInFlight.set(kunci, janji);
+  try {
+    return salin(await janji);
+  } finally {
+    if (probeInFlight.get(kunci) === janji) probeInFlight.delete(kunci);
+  }
+}
+
+// Dedup in-flight untuk analisis berat (frame metrics / deteksi adegan):
+// panggilan paralel untuk file+parameter yang sama berbagi satu pekerjaan
+// ffmpeg. Kunci memakai kunci cache konten yang sudah ada bila cache disk
+// aktif, selain itu path+size+mtime. Folder cache ikut kunci agar efek
+// samping penulisan cache disk tiap pemanggil tidak hilang. Hasil tiap
+// pemanggil disalin agar mutasi satu pemanggil tidak menular ke pemanggil
+// lain yang berbagi janji yang sama.
+const analisisInFlight = new Map<string, Promise<unknown>>();
+
+function dedupAnalisisInFlight<T>(
+  kunci: string,
+  kerja: () => Promise<T>,
+  salin: (hasil: T) => T
+): Promise<T> {
+  const berjalan = analisisInFlight.get(kunci);
+  if (berjalan) return berjalan.then((hasil) => salin(hasil as T));
+  const janji = (async () => kerja())();
+  analisisInFlight.set(kunci, janji);
+  const bersihkan = () => {
+    if (analisisInFlight.get(kunci) === janji) analisisInFlight.delete(kunci);
+  };
+  janji.then(bersihkan, bersihkan);
+  return janji.then((hasil) => salin(hasil));
+}
+
+function kunciDedupAnalisis(
+  jenis: string,
+  videoPath: string,
+  suffixCache: string,
+  cfg: KonfigurasiData,
+  folderCache: string | undefined,
+  ekstra = ""
+): string {
+  let identitas: string;
+  try {
+    if (cfg.gunakan_cache) {
+      identitas = computeFastContentCacheKey(videoPath, suffixCache);
+    } else {
+      const st = fs.statSync(videoPath);
+      identitas = `${path.resolve(videoPath)}|${st.size}|${st.mtimeMs}`;
+    }
+  } catch {
+    identitas = path.resolve(videoPath);
+  }
+  const folder =
+    folderCache && cfg.gunakan_cache ? path.resolve(folderCache) : "-";
+  return `${jenis}|${identitas}|cache=${folder}|${ekstra}`;
+}
+
 export function durasiFileSync(filePath: string): number {
+  const kunci = probeCacheDinonaktifkan() ? null : kunciProbe("durasi", filePath);
+  if (kunci) {
+    const tersimpan = probeCache.get(kunci);
+    if (typeof tersimpan === "number" && tersimpan > 0) return tersimpan;
+  }
   const { stdout } = jalankanPerintahSync("ffprobe", [
     "-v",
     "error",
@@ -595,11 +769,24 @@ export function durasiFileSync(filePath: string): number {
     filePath,
   ]);
   const val = parseFfprobeDurationOutput(stdout);
-  if (val !== null) return val;
+  if (val !== null) {
+    if (kunci) simpanProbeCache(kunci, val);
+    return val;
+  }
   throw new Error(`Durasi media tidak terbaca untuk ${path.basename(filePath)}`);
 }
 
 export async function durasiFile(filePath: string): Promise<number> {
+  return denganCacheProbe(
+    "durasi",
+    filePath,
+    () => durasiFileTanpaCache(filePath),
+    (durasi) => Number.isFinite(durasi) && durasi > 0,
+    (durasi) => durasi
+  );
+}
+
+async function durasiFileTanpaCache(filePath: string): Promise<number> {
   try {
     const { stdout } = await jalankanPerintah("ffprobe", [
       "-v",
@@ -687,6 +874,21 @@ export async function hasValidVideoStream(videoPath: string): Promise<boolean> {
 }
 
 export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
+  return denganCacheProbe(
+    "info",
+    videoPath,
+    () => deteksiInfoVideoTanpaCache(videoPath),
+    // Hanya cache bila stream benar-benar terbaca (codec_name ada);
+    // hasil default 1080x1920 dari probe gagal tidak boleh di-cache.
+    (info) =>
+      info.lebar >= 16 &&
+      info.tinggi >= 16 &&
+      Boolean((info as unknown as Record<string, unknown>).codec_name),
+    (info) => ({ ...info })
+  );
+}
+
+async function deteksiInfoVideoTanpaCache(videoPath: string): Promise<InfoVideo> {
   let data: any;
   try {
     const { stdout } = await jalankanPerintah("ffprobe", [
@@ -699,7 +901,7 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
       "-select_streams",
       "v:0",
       "-show_entries",
-      "stream=width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation",
+      "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation",
       "-of",
       "json",
       videoPath,
@@ -717,7 +919,7 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_tags=rotate",
+        "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_tags=rotate",
         "-of",
         "json",
         videoPath,
@@ -789,6 +991,9 @@ export async function deteksiInfoVideo(videoPath: string): Promise<InfoVideo> {
   const fpsVal = parseRate(st.avg_frame_rate) || parseRate(st.r_frame_rate) || 30;
 
   return {
+    // codec_name tidak ada di tipe InfoVideo; ditempel untuk keputusan
+    // normalisasi sumber (codec bermasalah) tanpa mengubah tipe bersama.
+    ...({ codec_name: String(st.codec_name || "").trim().toLowerCase() } as Record<string, string>),
     lebar: w,
     tinggi: h,
     fps: Number(Math.max(1, Math.min(240, fpsVal)).toFixed(2)),
@@ -920,10 +1125,69 @@ export async function deteksiJedaAudio(
  * Combines FFmpeg silencedetect (-32dB / 0.08s micro-breath pauses) with 25ms PCM RMS
  * energy valleys so fast natural narration still reveals safe inter-phrase breath dips.
  */
+/**
+ * Gelombang 23: cache analisis audio VO per identitas file
+ * (path+ukuran+mtime). Hasil deteksi jeda/puncak deterministik dari isi
+ * file yang sama, jadi generate/variasi berikutnya tidak perlu spawn
+ * empat ffmpeg audio lagi. Hanya hasil tidak kosong yang di-cache agar
+ * kegagalan sesaat tidak terkunci sebagai "tidak ada jeda".
+ */
+function pathCacheAnalisisAudioVo(
+  audioPath: string,
+  jenis: string,
+  folderCache?: string
+): string | null {
+  if (!folderCache) return null;
+  try {
+    const st = fs.statSync(audioPath);
+    const key = crypto
+      .createHash("sha256")
+      .update(`${path.resolve(audioPath)}:${st.size}:${st.mtimeMs}:${jenis}_g23_v1`)
+      .digest("hex")
+      .slice(0, 20);
+    fs.mkdirSync(folderCache, { recursive: true });
+    return path.join(folderCache, `${jenis}_${key}.json`);
+  } catch {
+    return null;
+  }
+}
+
+function bacaCacheAnalisisAudioVo<T>(cacheFile: string | null): T | null {
+  if (!cacheFile) return null;
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (Array.isArray(cached) && cached.length) return cached as T;
+    }
+  } catch {
+    // cache rusak: analisis ulang
+  }
+  return null;
+}
+
+function tulisCacheAnalisisAudioVo(cacheFile: string | null, hasil: unknown[]): void {
+  if (!cacheFile || !hasil.length) return;
+  try {
+    fs.writeFileSync(cacheFile, JSON.stringify(hasil), "utf8");
+  } catch {
+    // ignore cache write failure
+  }
+}
+
 export async function deteksiJedaMikroDanEnergi(
   audioPath: string,
-  durAudio: number
+  durAudio: number,
+  folderCache?: string
 ): Promise<Array<{ start: number; end: number }>> {
+  const cacheFileVo = pathCacheAnalisisAudioVo(
+    audioPath,
+    `jeda_vo_${durAudio.toFixed(3)}`,
+    folderCache
+  );
+  const jedaCache = bacaCacheAnalisisAudioVo<Array<{ start: number; end: number }>>(
+    cacheFileVo
+  );
+  if (jedaCache) return jedaCache;
   const [macroSilences, microSilences] = await Promise.all([
     deteksiJedaAudio(audioPath, durAudio, { noiseDb: -32, minDur: 0.22 }),
     deteksiJedaAudio(audioPath, durAudio, { noiseDb: -28, minDur: 0.075 }),
@@ -1005,6 +1269,7 @@ export async function deteksiJedaMikroDanEnergi(
       merged.push({ start: s.start, end: s.end });
     }
   }
+  tulisCacheAnalisisAudioVo(cacheFileVo, merged);
   return merged;
 }
 
@@ -1065,6 +1330,66 @@ export interface ThreePointCheckResult {
   reason: string | null;
 }
 
+/** Statistik luma/kontras satu frame gray 48x48 pada offset buffer. */
+export function statistikFrameGray48(
+  buf: Buffer,
+  offset = 0
+): { luma: number; contrast: number } | null {
+  if (buf.length - offset < 48 * 48) return null;
+  let sum = 0;
+  let sq = 0;
+  const n = 48 * 48;
+  for (let i = 0; i < n; i++) {
+    const v = buf[offset + i] / 255;
+    sum += v;
+    sq += v * v;
+  }
+  const mean = sum / n;
+  const variance = Math.max(0, sq / n - mean * mean);
+  return { luma: mean, contrast: Math.sqrt(variance) };
+}
+
+function hasilTigaTitik(
+  startSec: number,
+  endSec: number,
+  dur: number,
+  sStat: { luma: number; contrast: number } | null,
+  mStat: { luma: number; contrast: number } | null,
+  eStat: { luma: number; contrast: number } | null
+): ThreePointCheckResult {
+  const isPointBad = (pt: { luma: number; contrast: number } | null) =>
+    pt != null && (pt.luma < 0.08 || pt.luma > 0.94 || pt.contrast < 0.035);
+  const startBad = isPointBad(sStat);
+  const midBad = isPointBad(mStat);
+  const endBad = isPointBad(eStat);
+  if (!startBad && !midBad && !endBad) {
+    return {
+      passed: true,
+      startBad: false,
+      midBad: false,
+      endBad: false,
+      trimStartSec: startSec,
+      trimEndSec: endSec,
+      reason: null,
+    };
+  }
+  const trimStartSec = startBad && !midBad ? Number(Math.min(endSec - 0.5, startSec + dur * 0.18).toFixed(3)) : startSec;
+  const trimEndSec = endBad && !midBad ? Number(Math.max(trimStartSec + 0.5, endSec - dur * 0.18).toFixed(3)) : endSec;
+  const reasons: string[] = [];
+  if (startBad) reasons.push("awal gelap/kosong");
+  if (midBad) reasons.push("tengah gelap/kosong");
+  if (endBad) reasons.push("akhir gelap/kosong");
+  return {
+    passed: !midBad && (!startBad || !endBad),
+    startBad,
+    midBad,
+    endBad,
+    trimStartSec,
+    trimEndSec,
+    reason: reasons.join(", "),
+  };
+}
+
 /**
  * Fast 3-point edge verification (12%, 50%, 88%) over a candidate slice using raw gray frames
  * to detect black frames, blown-out flashes, or sudden blank/empty-wall dips at slice edges.
@@ -1107,18 +1432,7 @@ export async function verifikasiTigaTitikKlip(
         ],
         6_000
       );
-      if (buf.length < 48 * 48) return null;
-      let sum = 0;
-      let sq = 0;
-      const n = 48 * 48;
-      for (let i = 0; i < n; i++) {
-        const v = buf[i] / 255;
-        sum += v;
-        sq += v * v;
-      }
-      const mean = sum / n;
-      const variance = Math.max(0, sq / n - mean * mean);
-      return { luma: mean, contrast: Math.sqrt(variance) };
+      return statistikFrameGray48(buf);
     } catch {
       return null;
     }
@@ -1133,32 +1447,209 @@ export async function verifikasiTigaTitikKlip(
     sampleAt(tEnd),
   ]);
 
-  const isPointBad = (p: { luma: number; contrast: number } | null) =>
-    p != null && (p.luma < 0.08 || p.luma > 0.94 || p.contrast < 0.035);
+  return hasilTigaTitik(startSec, endSec, dur, sStat, mStat, eStat);
+}
 
-  const startBad = isPointBad(sStat);
-  const midBad = isPointBad(mStat);
-  const endBad = isPointBad(eStat);
-
-  if (!startBad && !midBad && !endBad) return defaultOk;
-
-  const trimStartSec = startBad && !midBad ? Number(Math.min(endSec - 0.5, startSec + dur * 0.18).toFixed(3)) : startSec;
-  const trimEndSec = endBad && !midBad ? Number(Math.max(trimStartSec + 0.5, endSec - dur * 0.18).toFixed(3)) : endSec;
-
-  const reasons: string[] = [];
-  if (startBad) reasons.push("awal gelap/kosong");
-  if (midBad) reasons.push("tengah gelap/kosong");
-  if (endBad) reasons.push("akhir gelap/kosong");
-
+/**
+ * Gelombang 17: verifikasi tiga titik untuk banyak jendela pada file
+ * yang sama dalam SATU pass decode.
+ *
+ * Cara lama memanggil verifikasiTigaTitikKlip per slot: 10 slot = 30
+ * proses ffmpeg yang masing-masing seek+decode dari keyframe terdekat,
+ * dan itu mendominasi Auto-QC sesudah render 1080p. Di sini frame yang
+ * sama persis (indeks frame dari waktu titik yang sama: awal+10%,
+ * tengah, akhir-10%) dipilih dengan filter select dalam satu decode,
+ * diskala 48x48 gray yang sama, dan dinilai dengan ambang yang sama.
+ * Melempar error bila jumlah frame hasil tidak persis sejumlah titik
+ * unik yang diminta, agar pemanggil jatuh ke cara per slot lama.
+ */
+/**
+ * Gelombang 23: expr select + indeks frame titik tiga (awal+10%, tengah,
+ * akhir-10%) untuk banyak jendela. Dipakai batch tiga titik dan scan QC
+ * gabungan satu decode; indeks frame persis sama dengan jalur lama.
+ */
+export function bangunExprSelectTigaTitik(
+  windows: Array<{ startSec: number; endSec: number }>,
+  fps: number
+): { exprSelect: string; indeksUnik: number[] } {
+  const fpsAman = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const titikPerJendela = titikTigaTitikPerJendela(windows, fpsAman);
+  const indeksUnik = [...new Set(titikPerJendela.flatMap((t) => t || []))].sort(
+    (a, b) => a - b
+  );
   return {
-    passed: !midBad && (!startBad || !endBad),
-    startBad,
-    midBad,
-    endBad,
-    trimStartSec,
-    trimEndSec,
-    reason: reasons.join(", "),
+    exprSelect: indeksUnik.map((n) => `eq(n\\,${n})`).join("+"),
+    indeksUnik,
   };
+}
+
+function titikTigaTitikPerJendela(
+  windows: Array<{ startSec: number; endSec: number }>,
+  fpsAman: number
+): Array<[number, number, number] | null> {
+  return windows.map((w) => {
+    const dur = Math.max(0.25, w.endSec - w.startSec);
+    if (dur < 0.45) return null;
+    const idx = (t: number) => Math.max(0, Math.round(t * fpsAman));
+    return [
+      idx(w.startSec + dur * 0.1),
+      idx(w.startSec + dur * 0.5),
+      idx(w.startSec + dur * 0.9),
+    ];
+  });
+}
+
+/**
+ * Nilai buffer frame gray 48x48 hasil select titik tiga. Null bila
+ * jumlah frame tidak persis sejumlah titik unik (pemanggil fallback).
+ */
+export function hasilTigaTitikDariBuffer(
+  buf: Buffer,
+  windows: Array<{ startSec: number; endSec: number }>,
+  fps: number
+): ThreePointCheckResult[] | null {
+  const fpsAman = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const hasil: ThreePointCheckResult[] = windows.map((w) => ({
+    passed: true,
+    startBad: false,
+    midBad: false,
+    endBad: false,
+    trimStartSec: w.startSec,
+    trimEndSec: w.endSec,
+    reason: null,
+  }));
+  const titikPerJendela = titikTigaTitikPerJendela(windows, fpsAman);
+  const indeksUnik = [...new Set(titikPerJendela.flatMap((t) => t || []))].sort(
+    (a, b) => a - b
+  );
+  const ukuranFrame = 48 * 48;
+  if (buf.length !== indeksUnik.length * ukuranFrame) return null;
+  const statPerIndeks = new Map<number, { luma: number; contrast: number } | null>();
+  indeksUnik.forEach((n, i) => {
+    statPerIndeks.set(n, statistikFrameGray48(buf, i * ukuranFrame));
+  });
+  windows.forEach((w, i) => {
+    const titik = titikPerJendela[i];
+    if (!titik) return;
+    const dur = Math.max(0.25, w.endSec - w.startSec);
+    hasil[i] = hasilTigaTitik(
+      w.startSec,
+      w.endSec,
+      dur,
+      statPerIndeks.get(titik[0]) ?? null,
+      statPerIndeks.get(titik[1]) ?? null,
+      statPerIndeks.get(titik[2]) ?? null
+    );
+  });
+  return hasil;
+}
+
+export async function verifikasiTigaTitikBatch(
+  videoPath: string,
+  windows: Array<{ startSec: number; endSec: number }>,
+  fps: number
+): Promise<ThreePointCheckResult[]> {
+  const fpsAman = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const hasil: ThreePointCheckResult[] = windows.map((w) => ({
+    passed: true,
+    startBad: false,
+    midBad: false,
+    endBad: false,
+    trimStartSec: w.startSec,
+    trimEndSec: w.endSec,
+    reason: null,
+  }));
+  if (!videoPath || !fs.existsSync(videoPath) || !windows.length) return hasil;
+
+  const { exprSelect, indeksUnik } = bangunExprSelectTigaTitik(windows, fpsAman);
+  if (!indeksUnik.length) return hasil;
+  const jalan = (inputArgs: string[]) =>
+    jalankanPerintahBuffer(
+      "ffmpeg",
+      [
+        "-v",
+        "error",
+        ...inputArgs,
+        "-i",
+        videoPath,
+        "-an",
+        "-vf",
+        `select='${exprSelect}',scale=48:48:flags=area,format=gray`,
+        "-fps_mode",
+        "vfr",
+        "-f",
+        "rawvideo",
+        "-",
+      ],
+      60_000
+    );
+  const hwArgs = await argumenDecodeAnalisisHwaccel();
+  let buf: Buffer;
+  try {
+    buf = await jalan(hwArgs);
+  } catch (hwErr) {
+    if (!hwArgs.length) throw hwErr;
+    tandaiDecodeAnalisisHwaccelGagal();
+    buf = await jalan([]);
+  }
+  const dariBuffer = hasilTigaTitikDariBuffer(buf, windows, fpsAman);
+  if (!dariBuffer) {
+    throw new Error(
+      `Batch tiga titik: ${buf.length / (48 * 48)} frame diterima, ${indeksUnik.length} diminta.`
+    );
+  }
+  return dariBuffer;
+}
+
+/**
+ * Gelombang 23: batch tiga titik dengan cache hasil per identitas file +
+ * daftar jendela. Jendela kandidat event vision sama pada generate
+ * berikutnya (event vision sendiri ter-cache), jadi verifikasi tidak
+ * perlu decode ulang footage panjang tiap generate. Hasil yang di-cache
+ * persis hasil batch; kegagalan batch tetap melempar agar pemanggil
+ * jatuh ke cara per klip lama dan tidak ikut ter-cache.
+ */
+export async function verifikasiTigaTitikBatchTerCache(
+  videoPath: string,
+  windows: Array<{ startSec: number; endSec: number }>,
+  fps: number,
+  folderCache?: string
+): Promise<ThreePointCheckResult[]> {
+  let cacheFile: string | null = null;
+  if (folderCache && windows.length) {
+    try {
+      const st = fs.statSync(videoPath);
+      const sigJendela = windows
+        .map((w) => `${w.startSec.toFixed(3)}-${w.endSec.toFixed(3)}`)
+        .join(",");
+      const key = crypto
+        .createHash("sha256")
+        .update(
+          `${path.resolve(videoPath)}:${st.size}:${st.mtimeMs}:fps=${fps}:${sigJendela}:tiga_titik_g23_v1`
+        )
+        .digest("hex")
+        .slice(0, 20);
+      fs.mkdirSync(folderCache, { recursive: true });
+      cacheFile = path.join(folderCache, `tiga_titik_${key}.json`);
+      if (fs.existsSync(cacheFile)) {
+        const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+        if (Array.isArray(cached) && cached.length === windows.length) {
+          return cached as ThreePointCheckResult[];
+        }
+      }
+    } catch {
+      cacheFile = null;
+    }
+  }
+  const hasil = await verifikasiTigaTitikBatch(videoPath, windows, fps);
+  if (cacheFile) {
+    try {
+      fs.writeFileSync(cacheFile, JSON.stringify(hasil), "utf8");
+    } catch {
+      // ignore cache write failure
+    }
+  }
+  return hasil;
 }
 
 function computeFastContentCacheKey(filePath: string, suffix: string): string {
@@ -1189,66 +1680,117 @@ function computeFastContentCacheKey(filePath: string, suffix: string): string {
   return hash.digest("hex").slice(0, 20);
 }
 
-export async function deteksiAdeganVideo(
+// ---------------------------------------------------------------------------
+// Gelombang 23 (efektivitas render): analisis video gabungan satu decode.
+//
+// Sebelumnya tiap footage dingin di-decode penuh tiga kali: deteksi adegan
+// (scale 320 + select scene, fps penuh), metrik gray 6fps, dan warmth RGB
+// 3fps — ketiganya paralel sehingga berebut CPU/thread decode. Kini satu
+// proses ffmpeg dengan split=3 menghasilkan ketiga keluaran dari satu
+// decode: filter tiap cabang persis sama, buffer gray/RGB identik byte per
+// byte, dan pts_time showinfo yang sama (terverifikasi di test G23).
+// File cache adegan/frame yang ditulis sama persis dengan jalur lama,
+// jadi cache lama tetap terbaca dan sebaliknya. Kegagalan jalur gabungan
+// jatuh ke jalur lama terpisah; kill-switch KATAKLIP_ANALISIS_GABUNGAN=0.
+// ---------------------------------------------------------------------------
+
+export function analisisGabunganDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_ANALISIS_GABUNGAN || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+function pathCacheAdegan(
   videoPath: string,
-  durasi: number,
   cfg: KonfigurasiData,
   folderCache?: string
-): Promise<Array<[number, number]>> {
-  let cacheFile: string | null = null;
-  if (folderCache && cfg.gunakan_cache) {
-    try {
-      const key = computeFastContentCacheKey(videoPath, `${cfg.batas_adegan_panjang}:adegan_v3`);
-      fs.mkdirSync(folderCache, { recursive: true });
-      cacheFile = path.join(folderCache, `adegan_${key}.json`);
-      if (fs.existsSync(cacheFile)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (Array.isArray(cached) && cached.length) return cached;
-      }
-    } catch {
-      cacheFile = null;
-    }
-  }
-
-  const trimStart = durasi > 3.0 ? 0.25 : 0;
-  const trimEnd = durasi > 3.0 ? Math.max(trimStart + 1.2, durasi - 0.25) : durasi;
-
-  const hardCuts: number[] = [trimStart];
+): string | null {
+  if (!folderCache || !cfg.gunakan_cache) return null;
   try {
-    const { stderr } = await jalankanPerintah(
-      "ffmpeg",
-      [
-        "-v",
-        "info",
-        "-i",
-        videoPath,
-        "-an",
-        "-vf",
-        "scale=320:-2,select='gt(scene,0.20)',showinfo",
-        "-f",
-        "null",
-        "-",
-      ],
-      undefined,
-      { timeoutMs: Math.max(90000, Math.round(durasi * 4500)) }
-    );
-    const reTime = /pts_time:([0-9.]+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = reTime.exec(stderr || "")) !== null) {
-      const t = parseFloat(m[1]);
-      if (Number.isFinite(t) && t > trimStart + 0.7 && t < trimEnd - 0.7) {
-        if (t - hardCuts[hardCuts.length - 1] >= 1.0) {
-          hardCuts.push(t);
-        }
-      }
+    const key = computeFastContentCacheKey(videoPath, `${cfg.batas_adegan_panjang}:adegan_v3`);
+    fs.mkdirSync(folderCache, { recursive: true });
+    return path.join(folderCache, `adegan_${key}.json`);
+  } catch {
+    return null;
+  }
+}
+
+function bacaCacheAdegan(cacheFile: string | null): Array<[number, number]> | null {
+  if (!cacheFile) return null;
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (Array.isArray(cached) && cached.length) return cached;
     }
   } catch {
-    // Fallback cleanly to signal-based or uniform splits below
+    // cache rusak: analisis ulang
+  }
+  return null;
+}
+
+function pathCacheFrameMetrics(
+  videoPath: string,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): string | null {
+  if (!folderCache || !cfg.gunakan_cache) return null;
+  try {
+    const key = computeFastContentCacheKey(videoPath, "frames160_v8_g19");
+    fs.mkdirSync(folderCache, { recursive: true });
+    return path.join(folderCache, `frames_${key}.json`);
+  } catch {
+    return null;
+  }
+}
+
+function bacaCacheFrameMetrics(cacheFile: string | null): FrameVisualMetric[] | null {
+  if (!cacheFile) return null;
+  try {
+    if (fs.existsSync(cacheFile)) {
+      const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+      if (Array.isArray(cached) && cached.length) return cached;
+    }
+  } catch {
+    // cache rusak: analisis ulang
+  }
+  return null;
+}
+
+/** Parse hard cut dari stderr showinfo; aturan persis jalur lama. */
+function parseHardCutsAdegan(
+  stderr: string,
+  trimStart: number,
+  trimEnd: number
+): number[] {
+  const hardCuts: number[] = [trimStart];
+  const reTime = /pts_time:([0-9.]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = reTime.exec(stderr || "")) !== null) {
+    const t = parseFloat(m[1]);
+    if (Number.isFinite(t) && t > trimStart + 0.7 && t < trimEnd - 0.7) {
+      if (t - hardCuts[hardCuts.length - 1] >= 1.0) {
+        hardCuts.push(t);
+      }
+    }
   }
   hardCuts.push(trimEnd);
+  return hardCuts;
+}
 
-  // Use 48x48 visual signal metrics to split long continuous takes on natural motion valleys
-  const frameMetrics = await ekstrakFrameMetricsVideo(videoPath, cfg, folderCache).catch(() => []);
+/**
+ * Susun segmen adegan dari hard cut + metrik frame (lembah gerak).
+ * Logika persis deteksiAdeganVideoInternal lama, diekstrak agar jalur
+ * gabungan memakai penyusunan yang sama persis.
+ */
+function susunSegmenAdegan(
+  hardCuts: number[],
+  trimStart: number,
+  trimEnd: number,
+  durasi: number,
+  cfg: KonfigurasiData,
+  frameMetrics: FrameVisualMetric[]
+): Array<[number, number]> {
   const maxUnitSpan = Math.min(Math.max(cfg.batas_adegan_panjang || 5.0, cfg.durasi_maks || 4.0), 5.2);
   const refinedSegs: Array<[number, number]> = [];
 
@@ -1274,9 +1816,8 @@ export async function deteksiAdeganVideo(
         let bestValleyScore = Infinity;
         for (const fm of frameMetrics) {
           if (fm.t < minCut || fm.t > maxCut) continue;
-          // Prefer low motion (pause between actions) & clear non-blurred frames near target
           const distPenalty = Math.abs(fm.t - target) * 0.14;
-          const blurPenalty = fm.sharpness < 0.2 ? -0.15 : 0; // cutting out blurry frame is okay
+          const blurPenalty = fm.sharpness < 0.2 ? -0.15 : 0;
           const valleyScore = fm.motion + distPenalty + blurPenalty;
           if (valleyScore < bestValleyScore) {
             bestValleyScore = valleyScore;
@@ -1310,6 +1851,85 @@ export async function deteksiAdeganVideo(
     }
     hasil = segs.length ? segs : [[0, Math.max(0.5, durasi)]];
   }
+  return hasil;
+}
+
+export async function deteksiAdeganVideo(
+  videoPath: string,
+  durasi: number,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<Array<[number, number]>> {
+  // Parameter yang memengaruhi hasil ikut kunci: dua panggilan paralel
+  // dengan durasi/batas berbeda tidak boleh berbagi hasil.
+  const kunci = kunciDedupAnalisis(
+    "adegan",
+    videoPath,
+    `${cfg.batas_adegan_panjang}:adegan_v3`,
+    cfg,
+    folderCache,
+    `dur=${durasi}|batas=${cfg.batas_adegan_panjang}|maks=${cfg.durasi_maks}`
+  );
+  return dedupAnalisisInFlight(
+    kunci,
+    () => deteksiAdeganVideoInternal(videoPath, durasi, cfg, folderCache),
+    (segs) => segs.map((s) => [s[0], s[1]] as [number, number])
+  );
+}
+
+async function deteksiAdeganVideoInternal(
+  videoPath: string,
+  durasi: number,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<Array<[number, number]>> {
+  const cacheFile = pathCacheAdegan(videoPath, cfg, folderCache);
+  const cached = bacaCacheAdegan(cacheFile);
+  if (cached) return cached;
+
+  const trimStart = durasi > 3.0 ? 0.25 : 0;
+  const trimEnd = durasi > 3.0 ? Math.max(trimStart + 1.2, durasi - 0.25) : durasi;
+
+  let hardCuts: number[] = [trimStart, trimEnd];
+  try {
+    // Gelombang 17: decode VideoToolbox di macOS (hasil eksak, filter
+    // analisis CPU sama); kegagalan jatuh ke retry decode CPU sekali.
+    const jalankanDeteksi = (inputArgs: string[]) =>
+      jalankanPerintah(
+        "ffmpeg",
+        [
+          "-v",
+          "info",
+          ...inputArgs,
+          "-i",
+          videoPath,
+          "-an",
+          "-vf",
+          "scale=320:-2,select='gt(scene,0.20)',showinfo",
+          "-f",
+          "null",
+          "-",
+        ],
+        undefined,
+        { timeoutMs: Math.max(90000, Math.round(durasi * 4500)) }
+      );
+    const hwArgs = await argumenDecodeAnalisisHwaccel();
+    let stderr = "";
+    try {
+      ({ stderr } = await jalankanDeteksi(hwArgs));
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      ({ stderr } = await jalankanDeteksi([]));
+    }
+    hardCuts = parseHardCutsAdegan(stderr, trimStart, trimEnd);
+  } catch {
+    // Fallback cleanly to signal-based or uniform splits below
+  }
+
+  // Use 48x48 visual signal metrics to split long continuous takes on natural motion valleys
+  const frameMetrics = await ekstrakFrameMetricsVideo(videoPath, cfg, folderCache).catch(() => []);
+  const hasil = susunSegmenAdegan(hardCuts, trimStart, trimEnd, durasi, cfg, frameMetrics);
 
   if (cacheFile) {
     try {
@@ -1319,6 +1939,174 @@ export async function deteksiAdeganVideo(
     }
   }
   return hasil;
+}
+
+/**
+ * Gelombang 23: deteksi adegan + metrik frame dalam satu decode.
+ * Hasil, file cache, dan semantik kegagalan sama dengan memanggil
+ * deteksiAdeganVideo + ekstrakFrameMetricsVideo terpisah:
+ * - kedua cache hit: nol ffmpeg;
+ * - satu cache hit: hanya yang miss yang dikerjakan (jalur lama);
+ * - kedua miss: satu proses ffmpeg split=3 (scene/gray/rgb), buffer
+ *   identik dengan pass terpisah; gagal -> fallback jalur lama.
+ * frameMetrics kosong hanya bila jalur lama pun kosong.
+ */
+export async function deteksiAdeganDanFrameMetrics(
+  videoPath: string,
+  durasi: number,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<{ adegan: Array<[number, number]>; frameMetrics: FrameVisualMetric[] }> {
+  const kunci = kunciDedupAnalisis(
+    "gabungan",
+    videoPath,
+    `${cfg.batas_adegan_panjang}:adegan_v3`,
+    cfg,
+    folderCache,
+    `dur=${durasi}|batas=${cfg.batas_adegan_panjang}|maks=${cfg.durasi_maks}`
+  );
+  return dedupAnalisisInFlight(
+    kunci,
+    () => deteksiAdeganDanFrameMetricsInternal(videoPath, durasi, cfg, folderCache),
+    (hasil) => ({
+      adegan: hasil.adegan.map((seg) => [seg[0], seg[1]] as [number, number]),
+      frameMetrics: hasil.frameMetrics.map((m) => ({ ...m })),
+    })
+  );
+}
+
+async function deteksiAdeganDanFrameMetricsInternal(
+  videoPath: string,
+  durasi: number,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<{ adegan: Array<[number, number]>; frameMetrics: FrameVisualMetric[] }> {
+  const cacheAdegan = pathCacheAdegan(videoPath, cfg, folderCache);
+  const cacheFrames = pathCacheFrameMetrics(videoPath, cfg, folderCache);
+  const adeganCache = bacaCacheAdegan(cacheAdegan);
+  const framesCache = bacaCacheFrameMetrics(cacheFrames);
+  if (adeganCache && framesCache) {
+    return { adegan: adeganCache, frameMetrics: framesCache };
+  }
+
+  const jalurLama = async () => {
+    const [adegan, frameMetrics] = await Promise.all([
+      adeganCache
+        ? Promise.resolve(adeganCache)
+        : deteksiAdeganVideo(videoPath, durasi, cfg, folderCache),
+      framesCache
+        ? Promise.resolve(framesCache)
+        : ekstrakFrameMetricsVideo(videoPath, cfg, folderCache).catch(
+            () => [] as FrameVisualMetric[]
+          ),
+    ]);
+    return { adegan, frameMetrics };
+  };
+
+  // Satu sisi sudah ter-cache: kerjakan sisi lain saja lewat jalur lama
+  // (decode gabungan tidak menghemat apa pun di sini).
+  if (adeganCache || framesCache) return jalurLama();
+  if (analisisGabunganDinonaktifkanDariEnv()) return jalurLama();
+
+  const trimStart = durasi > 3.0 ? 0.25 : 0;
+  const trimEnd = durasi > 3.0 ? Math.max(trimStart + 1.2, durasi - 0.25) : durasi;
+  let folderTmp: string | null = null;
+  try {
+    const basisTmp = folderCache && cfg.gunakan_cache ? folderCache : os.tmpdir();
+    fs.mkdirSync(basisTmp, { recursive: true });
+    folderTmp = fs.mkdtempSync(path.join(basisTmp, ".tmp-analisis-g23-"));
+    const grayPath = path.join(folderTmp, "gray.raw");
+    const rgbPath = path.join(folderTmp, "rgb.raw");
+    const graf =
+      "[0:v]split=3[vs][vg][vr];" +
+      // eq(n,0): cabang scene tanpa cut sama sekali menghasilkan nol
+      // frame dan ffmpeg menggagalkan seluruh proses (encoder null
+      // tidak pernah terbuka); frame pertama wajib lolos, pts_time=0
+      // disaring parseHardCutsAdegan (t <= trimStart+0,7).
+      "[vs]scale=320:-2,select='gt(scene,0.20)+eq(n,0)',showinfo[vscene];" +
+      "[vg]fps=6,scale=160:284:flags=bilinear,format=gray[vgray];" +
+      "[vr]fps=3,scale=24:24:flags=area,format=rgb24[vrgb]";
+    const jalankanGabungan = (inputArgs: string[]) =>
+      jalankanPerintah(
+        "ffmpeg",
+        [
+          "-y",
+          "-v",
+          "info",
+          ...inputArgs,
+          "-i",
+          videoPath,
+          "-filter_complex",
+          graf,
+          "-map",
+          "[vscene]",
+          "-an",
+          "-f",
+          "null",
+          "-",
+          "-map",
+          "[vgray]",
+          "-an",
+          "-f",
+          "rawvideo",
+          grayPath,
+          "-map",
+          "[vrgb]",
+          "-an",
+          "-f",
+          "rawvideo",
+          rgbPath,
+        ],
+        undefined,
+        { timeoutMs: Math.max(90000, Math.round(durasi * 4500)) }
+      );
+    const hwArgs = await argumenDecodeAnalisisHwaccel();
+    let stderr = "";
+    try {
+      ({ stderr } = await jalankanGabungan(hwArgs));
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      ({ stderr } = await jalankanGabungan([]));
+    }
+    const buf = fs.readFileSync(grayPath);
+    const rgbBuf = fs.readFileSync(rgbPath);
+    const frameMetrics = hitungFrameMetricsDariBuffer(buf, rgbBuf);
+    if (!frameMetrics.length) {
+      throw new Error("Analisis gabungan tidak menghasilkan metrik frame.");
+    }
+    const hardCuts = parseHardCutsAdegan(stderr, trimStart, trimEnd);
+    const adegan = susunSegmenAdegan(hardCuts, trimStart, trimEnd, durasi, cfg, frameMetrics);
+    if (cacheFrames) {
+      try {
+        fs.writeFileSync(cacheFrames, JSON.stringify(frameMetrics), "utf8");
+      } catch {
+        // ignore cache write failure
+      }
+    }
+    if (cacheAdegan) {
+      try {
+        fs.writeFileSync(cacheAdegan, JSON.stringify(adegan), "utf8");
+      } catch {
+        // ignore cache write failure
+      }
+    }
+    return { adegan, frameMetrics };
+  } catch (gabunganErr) {
+    console.warn(
+      "[ffmpeg] Analisis gabungan gagal, fallback jalur terpisah:",
+      (gabunganErr as Error)?.message || gabunganErr
+    );
+    return jalurLama();
+  } finally {
+    if (folderTmp) {
+      try {
+        fs.rmSync(folderTmp, { recursive: true, force: true });
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
+  }
 }
 
 export async function ukurLoudnessEbur128(mediaPath: string): Promise<LoudnessInfo> {
@@ -1782,7 +2570,14 @@ export function daftarSemuaBgm(folderProyek: string, cfg: KonfigurasiData): stri
   return hasil;
 }
 
-let cachedCaps: FfmpegCapabilities | null = null;
+/** Kapabilitas tambahan lokal (filter scale GPU) tanpa mengubah tipe bersama. */
+export interface FfmpegCapabilitiesExt extends FfmpegCapabilities {
+  hasScaleVt: boolean;
+  hasScaleCuda: boolean;
+  hasScaleVaapi: boolean;
+}
+
+let cachedCaps: FfmpegCapabilitiesExt | null = null;
 
 export function markHardwareEncoderUnavailable(
   codec: "videotoolbox" | "nvenc" | "vaapi" = "videotoolbox"
@@ -1801,7 +2596,28 @@ export function markVideoToolboxUnavailable(): void {
   markHardwareEncoderUnavailable("videotoolbox");
 }
 
-export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilities> {
+/**
+ * VideoToolbox tidak boleh diam-diam jatuh ke encode software (S9):
+ * dengan -allow_sw 1, sesi hardware yang gagal tetap "berhasil" lewat
+ * jalur software yang lambat dan fallback libx264 yang sudah ada tidak
+ * pernah terpicu. Default sekarang -allow_sw 0 pada probe kapabilitas
+ * maupun encode, sehingga kegagalan hardware terlihat sebagai error dan
+ * pemanggil beralih ke libx264. Bitrate/preset tidak berubah.
+ * Kill-switch: KATAKLIP_VT_ALLOW_SW=1 mengembalikan -allow_sw 1.
+ */
+export function vtAllowSwDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return String(env.KATAKLIP_VT_ALLOW_SW || "").trim() === "1";
+}
+
+export function argumenAllowSwVideoToolbox(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  return ["-allow_sw", vtAllowSwDariEnv(env) ? "1" : "0"];
+}
+
+export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilitiesExt> {
   if (cachedCaps) return cachedCaps;
   const ffmpegBin = resolveMediaBinary("ffmpeg");
   let encOut = "";
@@ -1837,8 +2653,7 @@ export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilities> {
           "1",
           "-c:v",
           "h264_videotoolbox",
-          "-allow_sw",
-          "1",
+          ...argumenAllowSwVideoToolbox(),
           "-f",
           "null",
           "-",
@@ -1921,6 +2736,9 @@ export async function deteksiKapabilitasFfmpeg(): Promise<FfmpegCapabilities> {
     hasLibrsvg: dmxOut.includes("svg_pipe") || dmxOut.includes("librsvg"),
     hasAfftdn: fltOut.includes("afftdn"),
     hasSignalstats: fltOut.includes("signalstats"),
+    hasScaleVt: /\bscale_vt\b/.test(fltOut),
+    hasScaleCuda: /\bscale_cuda\b/.test(fltOut),
+    hasScaleVaapi: /\bscale_vaapi\b/.test(fltOut),
   };
   return cachedCaps;
 }
@@ -2057,8 +2875,7 @@ export async function pilihEncoderVideo(
         "h264_videotoolbox",
         "-b:v",
         bitrate,
-        "-allow_sw",
-        "1",
+        ...argumenAllowSwVideoToolbox(),
         "-pix_fmt",
         "yuv420p",
       ],
@@ -2131,6 +2948,295 @@ export async function pilihEncoderVideo(
   return buildLibx264EncoderConfig(cfg, activeWorkers);
 }
 
+/**
+ * Ringkasan encoder + konkurensi + memori untuk dicatat koordinator di
+ * benchmark meta (S8), tanpa mengubah pipeline/edl. Bila pilihan encoder
+ * sudah ada di tangan pemanggil, pakai infoDariPilihanEncoder agar tidak
+ * mem-probe ulang; infoEncoderTerpilih memilih encoder lebih dulu.
+ */
+export interface InfoEncoderTerpilih {
+  /** Label encoder persis seperti VideoEncoderSelection.label. */
+  label: string;
+  hwCodec: "videotoolbox" | "nvenc" | "vaapi" | null;
+  useVideoToolbox: boolean;
+  isHardware: boolean;
+  /** Nilai -allow_sw pada argumen encode; null bila bukan VideoToolbox. */
+  allowSwVideoToolbox: boolean | null;
+  /** Memori tersedia sebenarnya (GiB, vm_stat di darwin). */
+  memoriTersediaGb: number;
+  /** Konkurensi ffmpeg optimal menurut computeOptimalFfmpegConcurrency. */
+  konkurensiFfmpegOptimal: number;
+  jumlahWorkerDiminta: number;
+  jumlahCpu: number;
+}
+
+export function infoDariPilihanEncoder(
+  enc: VideoEncoderSelection,
+  requestedWorkers = 2
+): InfoEncoderTerpilih {
+  const idxAllowSw = enc.videoCodecArgs.indexOf("-allow_sw");
+  return {
+    label: enc.label,
+    hwCodec: enc.hwCodec ?? null,
+    useVideoToolbox: enc.useVideoToolbox,
+    isHardware: Boolean(enc.isHardware),
+    allowSwVideoToolbox:
+      idxAllowSw >= 0 ? enc.videoCodecArgs[idxAllowSw + 1] === "1" : null,
+    memoriTersediaGb: Number(memoriTersediaGb().toFixed(2)),
+    konkurensiFfmpegOptimal: computeOptimalFfmpegConcurrency(requestedWorkers),
+    jumlahWorkerDiminta: requestedWorkers,
+    jumlahCpu: Math.max(1, os.cpus()?.length || 1),
+  };
+}
+
+export async function infoEncoderTerpilih(
+  cfg: KonfigurasiData,
+  activeWorkers = 1
+): Promise<InfoEncoderTerpilih> {
+  const enc = await pilihEncoderVideo(cfg, activeWorkers);
+  return infoDariPilihanEncoder(enc, cfg.jumlah_worker_render || activeWorkers);
+}
+
+// ---------------------------------------------------------------------------
+// Hardware decode + scale GPU terjaga (Gelombang 3)
+//
+// Decode GPU (-hwaccel) dan scale GPU (scale_vt/scale_cuda/scale_vaapi)
+// HANYA dipakai bila encoder hardware memang terpilih DAN graf filter
+// potongan sederhana (scale/crop statis). Graf kompleks — overlay ASS/
+// drawtext, blur, PiP/split, tonemap HDR, crop animasi, eq warna,
+// transisi — tetap CPU persis seperti sebelumnya, karena filter-filter itu
+// tidak punya padanan GPU yang setara di semua platform dan memaksakannya
+// berisiko mengubah tampilan. Bitrate/preset encoder final tidak berubah.
+//
+// Bila proses GPU gagal, pemanggil mengulang potongan yang sama dengan
+// decode/filter CPU (encoder hardware yang sama); kegagalan dicatat di sini
+// agar potongan berikutnya tidak mencoba GPU lagi dalam proses yang sama.
+// Kill-switch: KATAKLIP_HWACCEL=0.
+// ---------------------------------------------------------------------------
+
+export type HwCodec = "videotoolbox" | "nvenc" | "vaapi";
+
+export function hwaccelDinonaktifkanDariEnv(
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const v = String(env.KATAKLIP_HWACCEL || "").trim().toLowerCase();
+  return v === "0" || v === "false" || v === "off" || v === "no";
+}
+
+const hwaccelDecodeGagal = new Set<HwCodec>();
+
+export function markHwaccelDecodeUnavailable(codec: HwCodec): void {
+  hwaccelDecodeGagal.add(codec);
+}
+
+export function isHwaccelDecodeUnavailable(codec: HwCodec): boolean {
+  return hwaccelDecodeGagal.has(codec);
+}
+
+/** Argumen input decode GPU (sebelum -i). Kosong bila kill-switch aktif. */
+export function bangunArgumenDecodeHwaccel(
+  codec: HwCodec | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  if (!codec || hwaccelDinonaktifkanDariEnv(env)) return [];
+  switch (codec) {
+    case "videotoolbox":
+      return ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"];
+    case "nvenc":
+      return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"];
+    case "vaapi":
+      return [
+        "-vaapi_device",
+        "/dev/dri/renderD128",
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "/dev/dri/renderD128",
+        "-hwaccel_output_format",
+        "vaapi",
+      ];
+  }
+}
+
+export function namaFilterScaleGpu(codec: HwCodec): string {
+  return codec === "videotoolbox"
+    ? "scale_vt"
+    : codec === "nvenc"
+      ? "scale_cuda"
+      : "scale_vaapi";
+}
+
+export interface KeputusanHwaccelPotongan {
+  pakai: boolean;
+  alasan: string;
+  /** Argumen input decode GPU; kosong bila CPU. */
+  inputArgs: string[];
+  /** Nama filter scale GPU bila pakai, selain itu null. */
+  filterScale: string | null;
+}
+
+/**
+ * Keputusan murni (dapat diuji unit tanpa GPU): bolehkah potongan ini
+ * memakai decode + scale GPU? Semua syarat harus lolos; satu saja gagal
+ * berarti jalur CPU lama yang sudah teruji.
+ */
+export function putuskanHwaccelPotongan(params: {
+  hwCodec: HwCodec | null | undefined;
+  isHardware: boolean;
+  env?: Record<string, string | undefined>;
+  /** Overlay (ASS/drawtext/CTA/progress) dibakar di potongan ini. */
+  adaOverlay: boolean;
+  hdr: boolean;
+  blur: boolean;
+  pipAtauSplit: boolean;
+  /** Crop animasi/eq warna/transisi/minterpolate/whip dsb. */
+  grafKompleks: boolean;
+  codecSumber: string;
+  bitDepth: number;
+  pixFmt: string;
+  /** Filter scale GPU tersedia di build ffmpeg ini (undefined = belum tahu, anggap ada; kegagalan proses jatuh ke fallback CPU). */
+  filterScaleTersedia?: boolean;
+  /** Decode GPU codec ini sudah pernah gagal dalam proses ini. */
+  decodePernahGagal?: boolean;
+}): KeputusanHwaccelPotongan {
+  const cpu = (alasan: string): KeputusanHwaccelPotongan => ({
+    pakai: false,
+    alasan,
+    inputArgs: [],
+    filterScale: null,
+  });
+  if (!params.isHardware || !params.hwCodec) return cpu("encoder_cpu");
+  if (hwaccelDinonaktifkanDariEnv(params.env ?? process.env)) return cpu("kill_switch_env");
+  if (params.decodePernahGagal ?? isHwaccelDecodeUnavailable(params.hwCodec)) {
+    return cpu("decode_gpu_pernah_gagal");
+  }
+  if (params.adaOverlay) return cpu("overlay_di_potongan");
+  if (params.hdr) return cpu("hdr_tonemap_cpu");
+  if (params.blur) return cpu("blur_cpu");
+  if (params.pipAtauSplit) return cpu("pip_split_cpu");
+  if (params.grafKompleks) return cpu("graf_kompleks_cpu");
+  const codec = String(params.codecSumber || "").toLowerCase();
+  if (codec !== "h264" && codec !== "hevc") return cpu(`codec_sumber_${codec || "tak_dikenal"}`);
+  if (params.bitDepth > 8) return cpu("bit_depth_di_atas_8");
+  const pix = String(params.pixFmt || "").toLowerCase();
+  if (pix && pix !== "yuv420p" && pix !== "yuvj420p" && pix !== "nv12") {
+    return cpu(`pix_fmt_${pix}`);
+  }
+  if (params.filterScaleTersedia === false) return cpu("filter_scale_gpu_tidak_ada");
+  return {
+    pakai: true,
+    alasan: "graf_sederhana_scale_crop",
+    inputArgs: bangunArgumenDecodeHwaccel(params.hwCodec, params.env ?? process.env),
+    filterScale: namaFilterScaleGpu(params.hwCodec),
+  };
+}
+
+/**
+ * Gelombang 17: decode hardware SAJA (tanpa scale GPU) untuk graf kompleks.
+ *
+ * Jalur satu-encode membakar overlay/crop animasi/eq warna di potongan,
+ * sehingga putuskanHwaccelPotongan menolak decode GPU dan sumber
+ * 1080p/4K HEVC/H.264 di-decode CPU penuh sebelum filter CPU + encode
+ * VideoToolbox. Padahal decode adalah pekerjaan media engine yang
+ * hasilnya eksak: tanpa -hwaccel_output_format, FFmpeg mengunduh frame
+ * hasil decode hardware ke memori sistem, lalu seluruh graf filter CPU
+ * dan encoder/bitrate/preset final berjalan persis seperti sebelumnya.
+ * Kualitas final tidak berubah; yang berpindah hanya siapa yang decode.
+ *
+ * VAAPI dikecualikan: frame-nya tetap surface VAAPI dan butuh
+ * hwdownload eksplisit di awal tiap graf filter_complex, jadi graf
+ * kompleks VAAPI tetap CPU seperti sebelumnya. Kegagalan proses decode
+ * hardware jatuh ke retry CPU per potongan (runEncodeWithFallback di
+ * edl.ts) dan mematikan decode hardware untuk sisa proses.
+ */
+export function bangunArgumenDecodeSajaHwaccel(
+  codec: HwCodec | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  if (!codec || codec === "vaapi" || hwaccelDinonaktifkanDariEnv(env)) return [];
+  return codec === "videotoolbox"
+    ? ["-hwaccel", "videotoolbox"]
+    : ["-hwaccel", "cuda"];
+}
+
+export interface KeputusanDecodeSajaHwaccel {
+  pakai: boolean;
+  alasan: string;
+  inputArgs: string[];
+}
+
+/**
+ * Keputusan murni decode-saja: overlay/graf kompleks BOLEH (filter tetap
+ * CPU), tetapi sumber harus cukup besar agar biaya transfer frame
+ * sepadan, 8-bit, dan codec yang didukung media engine. HDR/10-bit
+ * tetap CPU agar jalur tonemap tidak berubah sama sekali.
+ */
+export function putuskanDecodeSajaHwaccel(params: {
+  hwCodec: HwCodec | null | undefined;
+  isHardware: boolean;
+  env?: Record<string, string | undefined>;
+  hdr: boolean;
+  codecSumber: string;
+  bitDepth: number;
+  pixFmt: string;
+  lebarSumber: number;
+  tinggiSumber: number;
+  decodePernahGagal?: boolean;
+}): KeputusanDecodeSajaHwaccel {
+  const cpu = (alasan: string): KeputusanDecodeSajaHwaccel => ({
+    pakai: false,
+    alasan,
+    inputArgs: [],
+  });
+  if (!params.isHardware || !params.hwCodec) return cpu("encoder_cpu");
+  if (params.hwCodec === "vaapi") return cpu("vaapi_perlu_hwdownload");
+  if (hwaccelDinonaktifkanDariEnv(params.env ?? process.env)) return cpu("kill_switch_env");
+  if (params.decodePernahGagal ?? isHwaccelDecodeUnavailable(params.hwCodec)) {
+    return cpu("decode_gpu_pernah_gagal");
+  }
+  if (params.hdr) return cpu("hdr_tonemap_cpu");
+  const codec = String(params.codecSumber || "").toLowerCase();
+  if (codec !== "h264" && codec !== "hevc") return cpu(`codec_sumber_${codec || "tak_dikenal"}`);
+  if (params.bitDepth > 8) return cpu("bit_depth_di_atas_8");
+  const pix = String(params.pixFmt || "").toLowerCase();
+  if (pix && pix !== "yuv420p" && pix !== "yuvj420p" && pix !== "nv12") {
+    return cpu(`pix_fmt_${pix}`);
+  }
+  const sisiPanjang = Math.max(Number(params.lebarSumber || 0), Number(params.tinggiSumber || 0));
+  if (sisiPanjang < 1280) return cpu("sumber_kecil_transfer_tidak_sepadan");
+  return {
+    pakai: true,
+    alasan: "decode_hardware_filter_cpu",
+    inputArgs: bangunArgumenDecodeSajaHwaccel(params.hwCodec, params.env ?? process.env),
+  };
+}
+
+/**
+ * Argumen decode VideoToolbox untuk pass analisis/QC (deteksi adegan,
+ * frame metrics, freeze/black scan): decode eksak di media engine,
+ * filter analisis CPU sesudahnya tidak berubah. Hanya darwin dengan
+ * VideoToolbox terbukti jalan (probe kapabilitas yang sama dengan
+ * encoder); platform lain dan kill-switch KATAKLIP_HWACCEL=0 kembali
+ * ke decode CPU persis seperti sebelumnya. Pemanggil wajib retry CPU
+ * bila proses dengan argumen ini gagal, lalu memanggil
+ * tandaiDecodeAnalisisHwaccelGagal() agar pass berikutnya tidak
+ * mencoba lagi dalam proses yang sama.
+ */
+export async function argumenDecodeAnalisisHwaccel(
+  env: Record<string, string | undefined> = process.env
+): Promise<string[]> {
+  if (process.platform !== "darwin") return [];
+  if (hwaccelDinonaktifkanDariEnv(env)) return [];
+  if (isHwaccelDecodeUnavailable("videotoolbox")) return [];
+  const caps = await deteksiKapabilitasFfmpeg().catch(() => null);
+  if (!caps?.hasVideoToolbox) return [];
+  return ["-hwaccel", "videotoolbox"];
+}
+
+export function tandaiDecodeAnalisisHwaccelGagal(): void {
+  markHwaccelDecodeUnavailable("videotoolbox");
+}
+
 export function jalankanPerintahBuffer(
   cmd: string,
   args: string[],
@@ -2151,6 +3257,70 @@ export function jalankanPerintahBuffer(
         resolve(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || ""));
       }
     );
+  });
+}
+
+/**
+ * G19: varian streaming tanpa maxBuffer execFile. Akar layar
+ * kosong yang tidak pernah terdeteksi di footage detail arufi:
+ * metrik frame gray 6fps 160x284 = 54,5 MB untuk detail 199,83
+ * dtk, melewati maxBuffer 24 MB — execFile membunuh proses,
+ * catch mengembalikan buffer kosong, dan SELURUH sinyal piksel
+ * footage >~92 dtk hilang diam-diam (deteksi kosong piksel G18
+ * tidak pernah melihat satu frame pun). Streaming spawn
+ * mengumpulkan chunk dengan batas pengaman eksplisit yang jauh
+ * lebih besar; kegagalan tetap reject, bukan buffer kosong palsu
+ * yang disamarkan sebagai "tidak ada frame".
+ */
+export function jalankanPerintahBufferStream(
+  cmd: string,
+  args: string[],
+  timeoutMs = 300000,
+  maksByte = 512 * 1024 * 1024
+): Promise<Buffer> {
+  const execCmd =
+    cmd === "ffmpeg" || cmd === "ffprobe" ? resolveMediaBinary(cmd) : cmd;
+  return new Promise((resolve, reject) => {
+    const anak = spawn(execCmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const potongan: Buffer[] = [];
+    let total = 0;
+    let selesai = false;
+    const timer = setTimeout(() => {
+      if (selesai) return;
+      selesai = true;
+      anak.kill("SIGKILL");
+      reject(new Error(`Perintah ${cmd} melewati batas waktu ${timeoutMs}ms`));
+    }, timeoutMs);
+    anak.stdout.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maksByte) {
+        if (!selesai) {
+          selesai = true;
+          clearTimeout(timer);
+          anak.kill("SIGKILL");
+          reject(new Error(`Keluaran ${cmd} melewati batas ${maksByte} byte`));
+        }
+        return;
+      }
+      potongan.push(chunk);
+    });
+    anak.stderr.on("data", () => {});
+    anak.on("error", (err) => {
+      if (selesai) return;
+      selesai = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    anak.on("close", (kode) => {
+      if (selesai) return;
+      selesai = true;
+      clearTimeout(timer);
+      if (kode !== 0) {
+        reject(new Error(`Perintah ${cmd} gagal dengan kode ${kode}`));
+        return;
+      }
+      resolve(Buffer.concat(potongan, total));
+    });
   });
 }
 
@@ -2264,66 +3434,22 @@ export function hammingDistanceHex64(a?: string | null, b?: string | null): numb
   }
 }
 
-export async function ekstrakFrameMetricsVideo(
-  videoPath: string,
-  cfg: KonfigurasiData,
-  folderCache?: string
-): Promise<FrameVisualMetric[]> {
-  let cacheFile: string | null = null;
-  if (folderCache && cfg.gunakan_cache) {
-    try {
-      const key = computeFastContentCacheKey(videoPath, "frames160_v7");
-      fs.mkdirSync(folderCache, { recursive: true });
-      cacheFile = path.join(folderCache, `frames_${key}.json`);
-      if (fs.existsSync(cacheFile)) {
-        const cached = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-        if (Array.isArray(cached) && cached.length) return cached;
-      }
-    } catch {
-      cacheFile = null;
-    }
-  }
-
+/**
+ * Gelombang 23: perhitungan metrik frame murni dari buffer gray 6fps
+ * 160x284 + RGB 3fps 24x24. Dipakai jalur lama (dua pass terpisah) dan
+ * jalur gabungan satu decode; rumus dan pembulatan persis sama sehingga
+ * metrik yang masuk perencana tidak berubah sedikit pun.
+ */
+function hitungFrameMetricsDariBuffer(buf: Buffer, rgbBuf: Buffer): FrameVisualMetric[] {
   const W = 160;
   const H = 284;
   const FPS = 6;
   const frameSize = W * H;
-  let buf: Buffer;
-
-  try {
-    buf = await jalankanPerintahBuffer("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      videoPath,
-      "-an",
-      "-vf",
-      `fps=${FPS},scale=${W}:${H}:flags=bilinear,format=gray`,
-      "-f",
-      "rawvideo",
-      "-",
-    ]);
-  } catch {
-    buf = Buffer.alloc(0);
-  }
-
+  const rw = 24;
+  const rh = 24;
   // Lightweight 3fps 24x24 RGB warmth pass (-1 cool to +1 warm)
   const warmthByRgbFrame: number[] = [];
   try {
-    const rw = 24;
-    const rh = 24;
-    const rgbBuf = await jalankanPerintahBuffer("ffmpeg", [
-      "-v",
-      "error",
-      "-i",
-      videoPath,
-      "-an",
-      "-vf",
-      `fps=3,scale=${rw}:${rh}:flags=area,format=rgb24`,
-      "-f",
-      "rawvideo",
-      "-",
-    ]);
     const rgbFrameBytes = rw * rh * 3;
     const totalRgbFrames = Math.floor(rgbBuf.length / rgbFrameBytes);
     for (let rf = 0; rf < totalRgbFrames; rf++) {
@@ -2509,6 +3635,83 @@ export async function ekstrakFrameMetricsVideo(
       }
     }
   }
+
+  return frameMetrics;
+}
+
+export async function ekstrakFrameMetricsVideo(
+  videoPath: string,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<FrameVisualMetric[]> {
+  const kunci = kunciDedupAnalisis(
+    "frames",
+    videoPath,
+    "frames160_v8_g19",
+    cfg,
+    folderCache
+  );
+  return dedupAnalisisInFlight(
+    kunci,
+    () => ekstrakFrameMetricsVideoInternal(videoPath, cfg, folderCache),
+    (metrics) => metrics.map((m) => ({ ...m }))
+  );
+}
+
+async function ekstrakFrameMetricsVideoInternal(
+  videoPath: string,
+  cfg: KonfigurasiData,
+  folderCache?: string
+): Promise<FrameVisualMetric[]> {
+  const cacheFile = pathCacheFrameMetrics(videoPath, cfg, folderCache);
+  const cachedFrames = bacaCacheFrameMetrics(cacheFile);
+  if (cachedFrames) return cachedFrames;
+
+  const W = 160;
+  const H = 284;
+  const FPS = 6;
+  const frameSize = W * H;
+
+  // Gelombang 17: pass gray 6fps dan warmth RGB 3fps sama-sama decode
+  // penuh sumber yang sama; jalankan paralel (dulu berurutan) dengan
+  // decode VideoToolbox di macOS dan retry CPU per pass bila gagal.
+  // Nilai metrik tidak berubah: filter dan urutan frame persis sama.
+  const hwArgs = await argumenDecodeAnalisisHwaccel();
+  const ambilBufferAnalisis = async (vf: string): Promise<Buffer> => {
+    const jalan = (inputArgs: string[]) =>
+      jalankanPerintahBufferStream("ffmpeg", [
+        "-v",
+        "error",
+        ...inputArgs,
+        "-i",
+        videoPath,
+        "-an",
+        "-vf",
+        vf,
+        "-f",
+        "rawvideo",
+        "-",
+      ]);
+    try {
+      return await jalan(hwArgs);
+    } catch (hwErr) {
+      if (!hwArgs.length) throw hwErr;
+      tandaiDecodeAnalisisHwaccelGagal();
+      return jalan([]);
+    }
+  };
+  const rw = 24;
+  const rh = 24;
+  const [buf, rgbBuf] = await Promise.all([
+    ambilBufferAnalisis(`fps=${FPS},scale=${W}:${H}:flags=bilinear,format=gray`).catch(
+      () => Buffer.alloc(0)
+    ),
+    ambilBufferAnalisis(`fps=3,scale=${rw}:${rh}:flags=area,format=rgb24`).catch(() =>
+      Buffer.alloc(0)
+    ),
+  ]);
+
+  const frameMetrics = hitungFrameMetricsDariBuffer(buf, rgbBuf);
 
   if (cacheFile && frameMetrics.length) {
     try {
@@ -3450,12 +4653,38 @@ export async function stripAudioFromVideoLossless(
 
 const STANDARD_RENDER_VIDEO_EXT = new Set([".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"]);
 
-async function probeVideoFastSummary(videoPath: string): Promise<{
+export interface ProbeVideoFastSummary {
   durasi: number | null;
   validStream: boolean;
   audioCount: number;
   info: InfoVideo | null;
-}> {
+}
+
+/**
+ * Satu probe ffprobe untuk durasi + validitas stream + info video +
+ * jumlah audio (setara durasiFile + hasValidVideoStream +
+ * deteksiInfoVideo untuk file yang sehat). Diekspor agar validasiVideo
+ * di project.ts tidak men-spawn tiga probe terpisah per file. Hasil
+ * sehat di-cache in-memory (path+size+mtime, lihat denganCacheProbe);
+ * hasil tidak valid tidak di-cache agar jalur perbaikan tetap segar.
+ * Pemanggil yang butuh fallback decode (durasi dari ffmpeg, cek 1 frame)
+ * tetap harus melakukannya sendiri bila ringkasan ini tidak lengkap.
+ */
+export async function probeVideoFastSummary(
+  videoPath: string
+): Promise<ProbeVideoFastSummary> {
+  return denganCacheProbe(
+    "fast",
+    videoPath,
+    () => probeVideoFastSummaryTanpaCache(videoPath),
+    (hasil) => hasil.validStream && hasil.durasi !== null && hasil.info !== null,
+    (hasil) => ({ ...hasil, info: hasil.info ? { ...hasil.info } : null })
+  );
+}
+
+async function probeVideoFastSummaryTanpaCache(
+  videoPath: string
+): Promise<ProbeVideoFastSummary> {
   try {
     const { stdout } = await jalankanPerintah(
       "ffprobe",
@@ -3467,7 +4696,7 @@ async function probeVideoFastSummary(videoPath: string): Promise<{
         "-probesize",
         "20M",
         "-show_entries",
-        "format=duration:stream=codec_type,duration,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation:stream_tags=rotate",
+        "format=duration:stream=codec_type,codec_name,duration,width,height,avg_frame_rate,r_frame_rate,color_transfer,color_primaries,color_space,color_range,pix_fmt,bits_per_raw_sample:stream_side_data=side_data_type,rotation:stream_tags=rotate",
         "-of",
         "json",
         videoPath,
@@ -3544,6 +4773,8 @@ async function probeVideoFastSummary(videoPath: string): Promise<{
       validStream: true,
       audioCount,
       info: {
+        // Sama seperti deteksiInfoVideo: codec_name ditempel di luar tipe.
+        ...({ codec_name: String(videoStream.codec_name || "").trim().toLowerCase() } as Record<string, string>),
         lebar: w,
         tinggi: h,
         fps: Number(Math.max(1, Math.min(240, fpsVal)).toFixed(2)),
@@ -3979,7 +5210,13 @@ export async function ekstrakProfilProsodiVo(
   });
 }
 
-export async function deteksiPuncakEnergiVo(audioPath: string): Promise<number[]> {
+export async function deteksiPuncakEnergiVo(
+  audioPath: string,
+  folderCache?: string
+): Promise<number[]> {
+  const cacheFileVo = pathCacheAnalisisAudioVo(audioPath, "puncak_vo", folderCache);
+  const puncakCache = bacaCacheAnalisisAudioVo<number[]>(cacheFileVo);
+  if (puncakCache) return puncakCache;
   try {
     const rate = 2000;
     const pcm = await jalankanPerintahBuffer("ffmpeg", [
@@ -4022,6 +5259,7 @@ export async function deteksiPuncakEnergiVo(audioPath: string): Promise<number[]
         }
       }
     }
+    tulisCacheAnalisisAudioVo(cacheFileVo, peaks);
     return peaks;
   } catch {
     return [];
@@ -4363,6 +5601,22 @@ export async function ukurLoudnessTwoPass(
 
 const activeProxyJobs = new Map<string, Promise<string>>();
 
+/**
+ * Gelombang 17: folder cache proxy bersama. Struktur campaign
+ * `<campaign>/videos/<video>` memakai `<campaign>/_cache/web_proxies`
+ * (pola yang sama dengan normalized_sources), sehingga footage yang
+ * sama tidak di-encode proxy ulang untuk tiap folder video dalam batch
+ * 20-30. Kunci file tetap hash konten, jadi berbagi folder aman.
+ * Proyek tunggal di luar struktur videos tetap memakai _cache lokal.
+ */
+export function resolveSourceProxyCacheDir(folderProyek: string): string {
+  const resolved = path.resolve(folderProyek);
+  const parent = path.dirname(resolved);
+  const cacheRoot =
+    path.basename(parent) === "videos" ? path.dirname(parent) : resolved;
+  return path.join(cacheRoot, "_cache", "web_proxies");
+}
+
 function computeSourceProxyCachePath(videoPath: string, folderProyek: string): {
   cacheDir: string;
   proxyPath: string;
@@ -4372,7 +5626,7 @@ function computeSourceProxyCachePath(videoPath: string, folderProyek: string): {
     if (!videoPath || !folderProyek || !fs.existsSync(videoPath)) return null;
     const st = fs.statSync(videoPath);
     if (!st.isFile() || st.size < 256) return null;
-    const cacheDir = path.join(path.resolve(folderProyek), "_cache", "web_proxies");
+    const cacheDir = resolveSourceProxyCacheDir(folderProyek);
     const contentHash = computeFileContentSha256(videoPath, cacheDir);
     const key = crypto
       .createHash("sha256")
@@ -4491,6 +5745,9 @@ export function jadwalkanProxyVideoProyek(
     void (async () => {
       for (const vp of unique) {
         if (getSourceProxyPathIfReady(vp, folderProyek)) continue;
+        // Proxy adalah pekerjaan latar: jangan berebut CPU dengan render/upload.
+        await waitForBackgroundIdle();
+        if (getSourceProxyPathIfReady(vp, folderProyek)) continue;
         await ensureSourceVideoProxy(vp, folderProyek).catch(() => null);
       }
     })();
@@ -4502,13 +5759,37 @@ const activeNormalizedSourceJobs = new Map<
   Promise<{ path: string; info: InfoVideo; normalized: boolean }>
 >();
 
-export async function ensureNormalizedSourceForRender(
-  videoPath: string,
+export interface PemakaianSumberRender {
+  jumlahSlot: number;
+  totalDurasiSlotDetik: number;
+  durasiSumberDetik: number;
+}
+
+const CODEC_BERMASALAH_NORMALISASI = new Set([
+  "av1", "vp9", "prores", "dnxhd", "mjpeg", "mpeg2video", "vc1", "wmv3",
+  "theora", "huffyuv", "ffv1", "rawvideo",
+]);
+
+/**
+ * Keputusan normalisasi penuh satu sumber sebelum render potongan.
+ * Sumber besar/fps tinggi TIDAK lagi dinormalisasi penuh secara default:
+ * filter potongan sudah menurunkan fps + skala saat encode potongan.
+ * Normalisasi hanya untuk HDR/10-bit, codec/pix_fmt bermasalah, atau bila
+ * menguntungkan karena sumber yang sama dipakai banyak slot berulang
+ * (total durasi slot jauh melebihi durasi sumber).
+ */
+export function putuskanNormalisasiSumber(
   infoVideo: InfoVideo,
-  folderProyek: string,
-  cfg: KonfigurasiData
-): Promise<{ path: string; info: InfoVideo; normalized: boolean }> {
-  const absV = path.resolve(videoPath);
+  cfg: KonfigurasiData,
+  pemakaian?: PemakaianSumberRender | null
+): {
+  normalisasi: boolean;
+  alasan: string;
+  needsDownscale: boolean;
+  needsFpsCap: boolean;
+  needsHdrFix: boolean;
+  codecBermasalah: boolean;
+} {
   const srcFps = Number(infoVideo.fps || 30);
   const targetLong = Math.max(cfg.tinggi || 1280, cfg.lebar || 720);
   const targetShort = Math.min(cfg.tinggi || 1280, cfg.lebar || 720);
@@ -4519,11 +5800,53 @@ export async function ensureNormalizedSourceForRender(
   const needsDownscale = longSide > maxDimTarget * 1.15 || shortSide > maxShortTarget * 1.15;
   const needsFpsCap = srcFps > Math.max(35, (cfg.fps || 30) + 5);
   const needsHdrFix = Boolean(infoVideo.is_hdr && cfg.hdr_ke_sdr) || (infoVideo.bit_depth || 8) > 8;
-  const forceDenseKeyframe = false;
+  const codec = String(
+    (infoVideo as unknown as Record<string, unknown>).codec_name || ""
+  ).toLowerCase();
+  const pixFmt = String(infoVideo.pix_fmt || "").toLowerCase();
+  const pixBermasalah =
+    pixFmt !== "" &&
+    !/^(yuv420p|yuvj420p|nv12|nv21|yuv420p10le|yuv420p10be|p010le|p010be)$/.test(pixFmt);
+  const codecBermasalah = CODEC_BERMASALAH_NORMALISASI.has(codec) || pixBermasalah;
 
-  if (!needsDownscale && !needsFpsCap && !needsHdrFix && !forceDenseKeyframe) {
-    return { path: absV, info: infoVideo, normalized: false };
+  if (needsHdrFix) {
+    return { normalisasi: true, alasan: "hdr_10bit", needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
   }
+  if (codecBermasalah) {
+    return { normalisasi: true, alasan: `codec_bermasalah:${codec || pixFmt}`, needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
+  }
+  const jumlahSlot = Number(pemakaian?.jumlahSlot || 0);
+  const totalSlot = Number(pemakaian?.totalDurasiSlotDetik || 0);
+  const durSumber = Number(pemakaian?.durasiSumberDetik || 0);
+  const rasioPakaiUlang = durSumber > 0 ? totalSlot / durSumber : 0;
+  if ((needsDownscale || needsFpsCap) && jumlahSlot >= 4 && rasioPakaiUlang >= 1.25) {
+    return { normalisasi: true, alasan: "menguntungkan_banyak_slot", needsDownscale, needsFpsCap, needsHdrFix, codecBermasalah };
+  }
+  return {
+    normalisasi: false,
+    alasan: needsDownscale || needsFpsCap ? "besar_fps_ditangani_filter_potongan" : "sudah_sesuai",
+    needsDownscale,
+    needsFpsCap,
+    needsHdrFix,
+    codecBermasalah,
+  };
+}
+
+export async function ensureNormalizedSourceForRender(
+  videoPath: string,
+  infoVideo: InfoVideo,
+  folderProyek: string,
+  cfg: KonfigurasiData,
+  pemakaian?: PemakaianSumberRender | null
+): Promise<{ path: string; info: InfoVideo; normalized: boolean }> {
+  const absV = path.resolve(videoPath);
+  const targetLong = Math.max(cfg.tinggi || 1280, cfg.lebar || 720);
+  const targetShort = Math.min(cfg.tinggi || 1280, cfg.lebar || 720);
+  const maxDimTarget = Math.max(720, targetLong);
+  const maxShortTarget = Math.max(480, targetShort);
+  const keputusan = putuskanNormalisasiSumber(infoVideo, cfg, pemakaian);
+  const { needsDownscale, needsFpsCap, needsHdrFix } = keputusan;
+  const forceDenseKeyframe = false;
 
   let st: fs.Stats;
   try {
@@ -4570,6 +5893,12 @@ export async function ensureNormalizedSourceForRender(
     } catch {
       // rebuild below
     }
+  }
+
+  // Cache normalisasi yang sudah ada tetap dipakai (sudah terlanjur dibayar);
+  // yang dihindari adalah membuat normalisasi penuh baru yang tak perlu.
+  if (!keputusan.normalisasi) {
+    return { path: absV, info: infoVideo, normalized: false };
   }
 
   const inflight = activeNormalizedSourceJobs.get(key);
@@ -4673,9 +6002,9 @@ export function jadwalkanNormalisasiSumberProyek(
   if (!unique.length || !folderProyek) return;
   setTimeout(() => {
     void (async () => {
-      await waitForUploadIdle(45_000);
+      await waitForBackgroundIdle();
       for (const vp of unique) {
-        await waitForUploadIdle(45_000);
+        await waitForBackgroundIdle();
         try {
           const info = await deteksiInfoVideo(vp);
           await ensureNormalizedSourceForRender(vp, info, folderProyek, cfg);

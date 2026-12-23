@@ -15,18 +15,25 @@ import {
   getThemeByKey,
 } from '../components/creator/creatorUiTokens.ts';
 
-test('COLORFUL_CHOICE_THEMES pairs distinct colorful borders with matching colored text on unified blue bg', () => {
+test('COLORFUL_CHOICE_THEMES uses the intentional unified neutral/violet design', () => {
   assert.ok(COLORFUL_CHOICE_THEMES.length >= 6);
   const seenIds = new Set<string>();
+  const [first] = COLORFUL_CHOICE_THEMES;
   for (const theme of COLORFUL_CHOICE_THEMES) {
     assert.ok(!seenIds.has(theme.id));
     seenIds.add(theme.id);
-    assert.ok(theme.border.includes(`border-${theme.id}-`), `border should use ${theme.id}`);
-    assert.ok(theme.text.includes(`text-${theme.id}-`), `text should use ${theme.id}`);
-    assert.ok(theme.activeText.includes(`text-${theme.id}-`), `activeText should use ${theme.id}`);
+    // Desain sekarang sengaja seragam dan tenang: netral saat tidak aktif,
+    // aksen violet saat aktif/hover, tanpa border warna-warni per tema.
+    assert.equal(theme.border, first.border);
+    assert.equal(theme.text, first.text);
+    assert.equal(theme.activeText, first.activeText);
+    assert.ok(theme.border.includes('border-slate-200'));
+    assert.ok(theme.border.includes('hover:border-violet-'));
+    assert.ok(theme.activeText.includes('text-violet-'));
+    assert.ok(theme.checkBg.includes('bg-violet-'));
   }
-  assert.ok(UNIFIED_BLUE_BG_INACTIVE.includes('bg-blue-500/'));
-  assert.ok(UNIFIED_BLUE_BG_ACTIVE.includes('bg-blue-500/'));
+  assert.ok(UNIFIED_BLUE_BG_INACTIVE.includes('bg-white'));
+  assert.ok(UNIFIED_BLUE_BG_ACTIVE.includes('bg-violet-'));
 });
 
 test('getColorfulChoiceTheme wraps cleanly for negative, zero, and large indices', () => {

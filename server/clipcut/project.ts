@@ -16,6 +16,7 @@ import {
   durasiFile,
   ensureRenderableVideoFile,
   hasValidVideoStream,
+  probeVideoFastSummary,
 } from "./ffmpeg.ts";
 import type {
   GagaswaraScriptBlueprint,
@@ -27,6 +28,15 @@ import type {
   SlotRencana,
 } from "./types.ts";
 import { atomicWriteJsonSync } from "./utils/fs_safe.ts";
+import {
+  antiUlangAktif,
+  auditJendelaFinal,
+  bentukKekuranganAdeganUnik,
+  cariJendelaBebas,
+  hitungFlagPakaiUlang,
+  pesanKekuranganAdeganUnik,
+  type JendelaSumber,
+} from "../../shared/clipcutAntiUlangAdegan.ts";
 
 const ABAIKAN_FOLDER = new Set([
   "editor",
@@ -432,16 +442,19 @@ export function selesaikanAudio(
 export async function validasiVideo(
   videoList: string[]
 ): Promise<{ videoSah: string[]; durasiVideo: number[]; peringatan: string[] }> {
-  const videoSah: string[] = [];
-  const durasiVideo: number[] = [];
-  const peringatan: string[] = [];
-  for (const v of videoList) {
+  type HasilSatu =
+    | { sah: true; currentPath: string; durasi: number }
+    | { sah: false; peringatan: string };
+
+  const prosesSatu = async (v: string): Promise<HasilSatu> => {
     let currentPath = v;
     try {
       const stat = fs.statSync(currentPath);
       if (!stat.isFile() || stat.size < 256) {
-        peringatan.push(`${path.basename(currentPath)} berukuran kosong/terlalu kecil, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} berukuran kosong/terlalu kecil, dilewati`,
+        };
       }
 
       const ext = path.extname(currentPath).toLowerCase();
@@ -450,17 +463,30 @@ export async function validasiVideo(
       let iv: InfoVideo | null = null;
 
       if (EKSTENSI_VIDEO.has(ext)) {
-        try {
-          d = await durasiFile(currentPath);
-        } catch {
-          d = null;
-        }
-        hasStream = await hasValidVideoStream(currentPath);
-        if (hasStream) {
+        // Satu probe ringkas menggantikan durasiFile + hasValidVideoStream
+        // + deteksiInfoVideo (tiga spawn ffprobe) untuk file yang sehat.
+        // Fallback lama hanya dijalankan untuk bagian yang tidak terbaca,
+        // persis seperti pola di ensureRenderableVideoFile, agar keputusan
+        // perbaikan tidak berubah.
+        const fast = await probeVideoFastSummary(currentPath);
+        d = fast.durasi;
+        hasStream = fast.validStream;
+        iv = fast.info;
+        if (d === null || !Number.isFinite(d)) {
           try {
-            iv = await deteksiInfoVideo(currentPath);
+            d = await durasiFile(currentPath);
           } catch {
-            iv = null;
+            d = null;
+          }
+        }
+        if (!hasStream) {
+          hasStream = await hasValidVideoStream(currentPath);
+          if (hasStream && !iv) {
+            try {
+              iv = await deteksiInfoVideo(currentPath);
+            } catch {
+              iv = null;
+            }
           }
         }
       }
@@ -484,29 +510,71 @@ export async function validasiVideo(
           currentPath = repaired.finalPath;
           d = repaired.durasi;
           hasStream = true;
-          iv = await deteksiInfoVideo(currentPath);
+          const fastSesudah = await probeVideoFastSummary(currentPath);
+          iv = fastSesudah.info ?? (await deteksiInfoVideo(currentPath));
         } catch (repairErr: any) {
-          peringatan.push(
-            `${path.basename(v)} tidak valid (${repairErr?.message || "codec/header rusak"})`
-          );
-          continue;
+          return {
+            sah: false,
+            peringatan: `${path.basename(v)} tidak valid (${repairErr?.message || "codec/header rusak"})`,
+          };
         }
       }
 
       if (!Number.isFinite(d) || Number(d) < 0.15) {
-        peringatan.push(`${path.basename(currentPath)} berdurasi tidak valid, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} berdurasi tidak valid, dilewati`,
+        };
       }
       if (!hasStream || !iv || iv.lebar < 16 || iv.tinggi < 16) {
-        peringatan.push(`${path.basename(currentPath)} tidak memiliki stream video yang valid, dilewati`);
-        continue;
+        return {
+          sah: false,
+          peringatan: `${path.basename(currentPath)} tidak memiliki stream video yang valid, dilewati`,
+        };
       }
-      videoSah.push(currentPath);
-      durasiVideo.push(Number(d));
+      return { sah: true, currentPath, durasi: Number(d) };
     } catch (err: any) {
-      peringatan.push(
-        `${path.basename(currentPath)} tidak bisa dibaca atau rusak (${err?.message || "error"}), dilewati`
-      );
+      return {
+        sah: false,
+        peringatan: `${path.basename(currentPath)} tidak bisa dibaca atau rusak (${err?.message || "error"}), dilewati`,
+      };
+    }
+  };
+
+  // Paralel terbatas: probe ffprobe memang dibatasi semaphore ffmpeg,
+  // tetapi perbaikan (normalisasi) menulis file, jadi konkurensi dijaga
+  // kecil. Path duplikat diproses berurutan agar dua perbaikan file yang
+  // sama tidak balapan menulis target yang sama. Urutan hasil/peringatan
+  // selalu mengikuti urutan masukan.
+  // Stem sama di folder sama (a.mp4 + a.mov) juga berurutan: target
+  // normalisasi keduanya sama-sama a.mp4.
+  const kunciStem = videoList.map((v) => {
+    const abs = path.resolve(v);
+    return path.join(path.dirname(abs), path.basename(abs, path.extname(abs))).toLowerCase();
+  });
+  const adaDuplikat = new Set(kunciStem).size !== videoList.length;
+  const batasParalel = adaDuplikat ? 1 : 3;
+  const hasil: HasilSatu[] = new Array(videoList.length);
+  let indeksBerikut = 0;
+  const pekerja = async (): Promise<void> => {
+    while (indeksBerikut < videoList.length) {
+      const i = indeksBerikut++;
+      hasil[i] = await prosesSatu(videoList[i]);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(batasParalel, videoList.length) }, () => pekerja())
+  );
+
+  const videoSah: string[] = [];
+  const durasiVideo: number[] = [];
+  const peringatan: string[] = [];
+  for (const h of hasil) {
+    if (h.sah) {
+      videoSah.push(h.currentPath);
+      durasiVideo.push(h.durasi);
+    } else {
+      peringatan.push(h.peringatan);
     }
   }
   if (!videoSah.length) {
@@ -519,7 +587,6 @@ export async function validasiVideo(
   }
   return { videoSah, durasiVideo, peringatan };
 }
-
 export function simpanRencana(rencana: Rencana, rencanaPath: string): string {
   atomicWriteJsonSync(rencanaPath, rencana);
   return rencanaPath;
@@ -609,7 +676,23 @@ export function muatRencana(rencanaPath: string): Rencana {
     }
   }
 
-  for (const item of data.slot) {
+  const jendelaProyek = (item: any, idx: number): JendelaSumber => ({
+    videoId: item?.video_id ?? null,
+    kunciSumber: item?.source_sha256 || null,
+    mulai: Number(item?.sumber_mulai || 0),
+    durasi: Number(item?.sumber_durasi || item?.durasi || 0),
+    unitId: item?.unit ?? null,
+    sceneKey:
+      item?.sceneKey ||
+      (item?.rangkaian_lengkap ? `unboxing:${item?.video_id}:${item?.unit || "full"}` : null),
+    dhash: item?.visual_dhash || item?.dhash || null,
+    slotIndeks: idx,
+    terkunci: Boolean(item?.terkunci),
+    holdGroupId: item?.visual_hold_group_id || null,
+    callbackEksplisit: Boolean(item?.callback_eksplisit),
+  });
+  for (let idxSlot = 0; idxSlot < data.slot.length; idxSlot++) {
+    const item = data.slot[idxSlot];
     const resolvedVid = resolveSlotVideoPath(item);
     if (!resolvedVid) {
       throw new Error(`Video sumber pada slot ${item.indeks} tidak ditemukan: ${item.video_path}`);
@@ -620,7 +703,33 @@ export function muatRencana(rencanaPath: string): Rencana {
       repaired = true;
     }
     if (!Number.isFinite(Number(item.sumber_mulai)) || Number(item.sumber_mulai) < 0) {
-      item.sumber_mulai = 0;
+      const durSumber =
+        Number((data.video_sumber || []).find((v: any) => Number(v.id) === Number(item.video_id))?.durasi || 0) ||
+        Math.max(0.5, Number(item.sumber_durasi || item.durasi || 1));
+      const durJendela = Math.max(0.3, Math.min(Number(item.sumber_durasi || item.durasi || 1), durSumber));
+      const rentang =
+        Number.isFinite(Number((item as any).event_mulai)) && Number.isFinite(Number((item as any).event_akhir))
+          ? { mulai: Number((item as any).event_mulai), akhir: Number((item as any).event_akhir), sceneKey: (item as any).sceneKey || null, dhash: (item as any).visual_dhash || null }
+          : { mulai: 0, akhir: durSumber, sceneKey: (item as any).sceneKey || null, dhash: (item as any).visual_dhash || null };
+      const bebas = antiUlangAktif()
+        ? cariJendelaBebas({
+            videoId: item.video_id,
+            kunciSumber: (item as any).source_sha256 || null,
+            rentangEvent: rentang,
+            durasi: Math.min(durJendela, rentang.akhir - rentang.mulai),
+            terpakai: data.slot.map((lain: any, j: number) => (j === idxSlot ? null : jendelaProyek(lain, j))).filter(Boolean) as JendelaSumber[],
+            mulaiDiinginkan: rentang.mulai,
+            slotIndeks: idxSlot,
+          })
+        : { mulai: rentang.mulai, durasi: durJendela };
+      item.sumber_mulai = bebas ? Number(bebas.mulai.toFixed(3)) : rentang.mulai;
+      if (!bebas) {
+        (item as any).footage_kurang = true;
+        (item as any).missing_reason =
+          "Offset sumber tidak valid dan tidak ada jendela bebas dari adegan slot lain — tambah footage adegan lain.";
+        (item as any).suggested_shot_to_record =
+          "Tambahkan footage adegan lain (shot berbeda dari produk yang sama).";
+      }
       repaired = true;
     }
     if (!Number.isFinite(Number(item.sumber_durasi)) || Number(item.sumber_durasi) < 0.15) {
@@ -633,6 +742,31 @@ export function muatRencana(rencanaPath: string): Rencana {
     }
   }
 
+  if (antiUlangAktif() && Array.isArray(data.slot)) {
+    const jendela = data.slot.map((item: any, idx: number) => jendelaProyek(item, idx));
+    const kekurangan = bentukKekuranganAdeganUnik(auditJendelaFinal(jendela));
+    const flags = hitungFlagPakaiUlang(jendela);
+    flags.forEach((flag) => {
+      const item: any = data.slot[flag.slotIndeks];
+      if (!item) return;
+      item.pakai_ulang_slot = flag.pakaiUlang;
+      item.adegan_berulang_dengan = flag.berulangDengan;
+      if (flag.pakaiUlang) {
+        item.footage_kurang = true;
+        item.missing_reason = item.missing_reason || pesanKekuranganAdeganUnik(kekurangan) || undefined;
+        item.suggested_shot_to_record = item.suggested_shot_to_record || kekurangan.saran || undefined;
+      }
+    });
+    data.ringkasan = {
+      ...(data.ringkasan || {}),
+      kekurangan_adegan_unik: kekurangan,
+      ...(pesanKekuranganAdeganUnik(kekurangan)
+        ? { kekurangan_adegan_unik_pesan: pesanKekuranganAdeganUnik(kekurangan) }
+        : {}),
+    } as any;
+    if (!kekurangan.ada) delete (data.ringkasan as any).kekurangan_adegan_unik_pesan;
+  }
+
   if (repaired) {
     try {
       simpanRencana(data, rencanaPath);
@@ -641,6 +775,397 @@ export function muatRencana(rencanaPath: string): Rencana {
     }
   }
   return data;
+}
+
+/**
+ * Gelombang 12: versi logika pemilihan klip yang menghasilkan rencana.
+ * Naikkan setiap kali aturan pemilihan berubah material (pool reveal,
+ * kontrak pengenalan, anti-ulang) agar render_only tidak diam-diam
+ * merender ulang susunan lama yang dibuat logika usang. G12: tier
+ * reveal terbungkus-bermerek setara full-bermerek, unit jendela awal
+ * terbungkus, guard mutasi/reroll/anti-freeze tier-aware.
+ * G13: kata kunci visual-audio keras (bahan/jahitan/merek/kaki
+ * jenjang) hanya dijawab adegan pembukti selama tersedia, pool
+ * kedua sisi pasangan, guard mutasi bukti kata kunci, QC jujur.
+ * G14: saklar mesin perencana lama/baru (dihapuskan di G16).
+ * G16: perencana baru satu-satunya; rencana mesin lama / versi <16
+ * wajib replanning, permintaan "lama" dari klien lama diabaikan.
+ * G19: putar-mundur dihapus total, plastik kosong terlarang,
+ * anti-ulang berbasis jendela. G20: tempo kalimat — reveal satu
+ * unboxing berkesinambungan panjang, satu kalimat satu potongan,
+ * pecahan hanya di batas frasa/kalimat VO. Rencana versi <20
+ * (potongan fragmen 1-1,5 dtk, reveal terpisah-pisah) wajib
+ * replanning, tidak boleh render_only.
+ */
+export const VERSI_LOGIKA_PEMILIHAN = 21; // G21 rombak pakem: gerbang reveal kemasan + keseimbangan demo/detail
+
+export interface KeputusanRenderOnly {
+  aksi: "render_only" | "replanning";
+  versiRencana: number | null;
+  versiKini: number;
+  alasan: string;
+}
+
+/**
+ * Keputusan render_only vs replanning dari versi logika rencana.
+ * Rencana tanpa versi (dibuat sebelum Gelombang 11) atau versi lebih
+ * tua wajib replanning full pipeline; slot terkunci tetap dipertahankan
+ * pipeline. Versi lebih baru (rollback aplikasi) tetap render_only agar
+ * tidak memaksa downgrade susunan.
+ */
+export function keputusanRenderOnly(
+  rencana:
+    | {
+        versi_logika_pemilihan?: unknown;
+        pengaturan?: Record<string, any> | null;
+        ringkasan?: Record<string, any> | null;
+      }
+    | null
+    | undefined,
+  mesinDiminta?: "lama" | "baru" | null
+): KeputusanRenderOnly {
+  // Gelombang 16: mesin baru satu-satunya. Rencana yang bukan hasil
+  // mesin baru wajib replanning walau versinya tampak kini; nilai
+  // mesinDiminta ("lama" dari klien lama) tidak lagi memilih apa pun.
+  void mesinDiminta;
+  {
+    const mesinRencana =
+      rencana?.pengaturan?.mesin_perencana === "baru" ||
+      rencana?.ringkasan?.mesin_perencana === "baru"
+        ? "baru"
+        : "lama";
+    if (mesinRencana !== "baru") {
+      const mentahMesin = Number(rencana?.versi_logika_pemilihan);
+      return {
+        aksi: "replanning",
+        versiRencana:
+          Number.isFinite(mentahMesin) && mentahMesin > 0 ? mentahMesin : null,
+        versiKini: VERSI_LOGIKA_PEMILIHAN,
+        alasan: `rencana dibuat mesin ${mesinRencana}; susunan disusun ulang dengan perencana baru, slot terkunci dipertahankan.`,
+      };
+    }
+  }
+  const mentah = Number(rencana?.versi_logika_pemilihan);
+  const versiRencana = Number.isFinite(mentah) && mentah > 0 ? mentah : null;
+  if (versiRencana == null) {
+    return {
+      aksi: "replanning",
+      versiRencana: null,
+      versiKini: VERSI_LOGIKA_PEMILIHAN,
+      alasan:
+        "rencana.json belum membawa versi logika pemilihan (dibuat sebelum Gelombang 11); susunan disusun ulang dengan logika kini, slot terkunci dipertahankan.",
+    };
+  }
+  if (versiRencana < VERSI_LOGIKA_PEMILIHAN) {
+    return {
+      aksi: "replanning",
+      versiRencana,
+      versiKini: VERSI_LOGIKA_PEMILIHAN,
+      alasan: `rencana.json dibuat logika pemilihan v${versiRencana}, kini v${VERSI_LOGIKA_PEMILIHAN}; susunan disusun ulang, slot terkunci dipertahankan.`,
+    };
+  }
+  return {
+    aksi: "render_only",
+    versiRencana,
+    versiKini: VERSI_LOGIKA_PEMILIHAN,
+    alasan: `rencana.json sudah memakai logika pemilihan v${versiRencana}.`,
+  };
+}
+
+/**
+ * Gelombang 12 — tier reveal utama satu kandidat/slot/alternatif
+ * (server, selaras tier shared yang berubah di G12):
+ * 3 = terbungkus bermerek (kemasan utuh, teks merek pada bungkus
+ *     terbaca cocok) ATAU rangkaian unboxing lengkap bermerek;
+ * 2 = baru dibuka, nametag/merek ditunjukkan bermerek, terbungkus
+ *     tanpa merek terbaca, atau rangkaian lengkap tanpa merek;
+ * 1 = lolos pengenalan lain (dikeluarkan, merek ditunjukkan tanpa
+ *     merek cocok, pengenalan lolos tanpa keadaan tegas);
+ * 0 = tidak lolos / dipakai / detail / merek beda / tidak diketahui.
+ *
+ * Guard lama menyamakan terbungkus-bermerek, baru dibuka, dan nametag
+ * sebagai "lolos lemah" yang sama, sehingga swap/rescue/re-pick/QC
+ * bisa mengganti kemasan utuh bermerek dengan nametag produk yang
+ * sudah dikeluarkan tanpa terdeteksi penurunan. Tier ini membedakannya.
+ *
+ * Bentuk kandidat yang diterima beragam (kandidat beam, alternatif
+ * rencana, slot rencana): pengenalan_lolos boleh tidak ada pada
+ * alternatif lama — keadaan pengenalan tegas + merek tidak beda +
+ * tidak sedang dipakai cukup untuk menurunkan lolosnya. Tier numerik
+ * tersimpan (pengenalan_tier) hanya cadangan bila tidak ada bukti
+ * keadaan/rangkaian sama sekali, agar tier warisan pada jendela yang
+ * sudah diganti tidak menutupi bukti kini.
+ */
+export function tierRevealUtamaServer(c: any): number {
+  if (!c || typeof c !== "object") return 0;
+  const keadaan = String(c.keadaan_produk || c.keadaanProduk || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const stage = String(c.unboxing_stage || c.unboxingStage || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const rangkaian =
+    Boolean(c.rangkaian_lengkap ?? c.rangkaianLengkap) ||
+    stage === "full_unboxing_sequence" ||
+    stage === "full_sequence";
+  const merekStatus = String(c.merek_status || c.merekStatus || "")
+    .trim()
+    .toLowerCase();
+  if (merekStatus === "beda") return 0;
+  const sedangDipakai =
+    c.is_product_in_use === true || c.isProductInUse === true;
+  // Rangkaian lengkap adalah satu-satunya pengecualian is_product_in_use:
+  // jendela mikro berhenti sesudah reveal, sebelum produk dipakai.
+  if (sedangDipakai && !rangkaian) return 0;
+  const keadaanPengenalan = [
+    "terbungkus",
+    "dikeluarkan",
+    "baru_dibuka",
+    "merek_ditunjukkan",
+  ].includes(keadaan);
+  const lolosEksplisit =
+    typeof c.pengenalan_lolos === "boolean"
+      ? c.pengenalan_lolos
+      : typeof c.pengenalanLolos === "boolean"
+        ? c.pengenalanLolos
+        : null;
+  if (lolosEksplisit === false) return 0;
+  const lolos =
+    lolosEksplisit === true ||
+    keadaanPengenalan ||
+    rangkaian ||
+    stage === "sealed_package" ||
+    stage === "opening_process" ||
+    c.jendela_awal_terbungkus === true;
+  if (!lolos) {
+    const tierTersimpan = Number(c.pengenalan_tier ?? c.tier_pengenalan);
+    return Number.isFinite(tierTersimpan)
+      ? Math.max(0, Math.min(3, Math.round(tierTersimpan)))
+      : 0;
+  }
+  const merekDisebut = String(c.merek_disebut || c.merekDisebut || "").trim();
+  const merekTerbaca = String(c.merek_terbaca || c.merekTerbaca || "").trim();
+  const ocr = Array.isArray(c.visible_text_ocr)
+    ? c.visible_text_ocr.map((t: unknown) => String(t || "").trim()).filter(Boolean)
+    : [];
+  // Bermerek = merek cocok dengan yang disebut VO, atau (tanpa merek
+  // disebut) teks merek benar-benar terbaca pada kemasan/nametag.
+  // OCR asing tanpa status cocok tidak dihitung bermerek.
+  const bermerek =
+    merekStatus === "cocok" ||
+    (!merekDisebut && merekStatus !== "tidak_terbaca" && Boolean(merekTerbaca || ocr.length));
+  const terbungkus =
+    keadaan === "terbungkus" ||
+    stage === "sealed_package" ||
+    c.jendela_awal_terbungkus === true;
+  if ((terbungkus || rangkaian) && bermerek) return 3;
+  if (
+    keadaan === "baru_dibuka" ||
+    stage === "opening_process" ||
+    terbungkus ||
+    rangkaian ||
+    (keadaan === "merek_ditunjukkan" && bermerek)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Tingkat kontrak pengenalan kandidat (nama lama, semantik tier G12
+ * di atas). Dipertahankan sebagai alias agar pemanggil lama ikut
+ * tier-aware tanpa definisi kedua yang bisa menyimpang.
+ */
+export function tingkatKontrakPengenalanKandidat(c: any): number {
+  return tierRevealUtamaServer(c);
+}
+
+function slotRevealUtama(kini: any, pengganti: any, peranSlot?: string | null): boolean {
+  const peran =
+    peranSlot || kini?.pengenalan_peran || pengganti?.pengenalan_peran || null;
+  return peran === "pengenalan_utama" || Boolean(kini?.slot_pengenalan_produk);
+}
+
+/** Gelombang 13: tingkat bukti kata kunci kandidat (terbukti 2 > pendukung 1 > belum_ada 0). */
+export function tingkatBuktiKataKunciKandidat(c: any): number {
+  if (!c || typeof c !== "object") return 0;
+  const status = String(
+    c.kata_kunci_status || c.kataKunciStatus || ""
+  ).trim().toLowerCase();
+  if (status === "terbukti") return 2;
+  if (status === "pendukung") return 1;
+  if (status === "belum_ada") return 0;
+  const tingkat = Number(c.kata_kunci_tingkat ?? c.kataKunciTingkat);
+  return Number.isFinite(tingkat) ? Math.max(0, Math.min(2, Math.round(tingkat))) : 0;
+}
+
+function kekuatanKataKunciKandidat(kini: any, pengganti: any): string | null {
+  const dari = (c: any) =>
+    c?.kata_kunci_kekuatan ||
+    c?.kataKunciKekuatan ||
+    c?.kata_kunci_utama?.kekuatan ||
+    c?.kataKunciUtama?.kekuatan ||
+    null;
+  return dari(kini) || dari(pengganti);
+}
+
+/**
+ * Gelombang 13: pengganti slot kata kunci KERAS tidak boleh
+ * menurunkan bukti yang sudah dicapai (terbukti -> pendukung/
+ * belum_ada dilarang). Slot lunak tidak dibatasi (bonus saja).
+ */
+export function penggantiMenurunkanBuktiKataKunci(
+  kini: any,
+  pengganti: any
+): boolean {
+  if (kekuatanKataKunciKandidat(kini, pengganti) !== "keras") return false;
+  return (
+    tingkatBuktiKataKunciKandidat(pengganti) <
+    tingkatBuktiKataKunciKandidat(kini)
+  );
+}
+
+/**
+ * Guard mutasi pasca-beam: pengganti slot pengenalan_utama tidak boleh
+ * menurunkan tier reveal yang sudah dicapai pilihan kini (mis.
+ * terbungkus-bermerek/full-bermerek tier 3 diganti nametag tier 2 atau
+ * dikeluarkan tier 1 oleh swap/rescue/re-pick/QC/anti-ulang).
+ * Gelombang 13: guard yang sama juga melindungi bukti kata kunci
+ * keras di slot mana pun, sehingga semua titik mutasi yang sudah
+ * memakai guard ini (critique swap, rescue, re-pick verifier,
+ * anti-ulang final, auto-QC edl, post-render QC) otomatis terlindungi.
+ */
+export function penggantiMenurunkanKontrakUtama(
+  kini: any,
+  pengganti: any,
+  peranSlot?: string | null
+): boolean {
+  if (penggantiMenurunkanBuktiKataKunci(kini, pengganti)) return true;
+  if (!slotRevealUtama(kini, pengganti, peranSlot)) return false;
+  return tierRevealUtamaServer(pengganti) < tierRevealUtamaServer(kini);
+}
+
+/**
+ * Guard geser jendela slot utama tier 3 (terbungkus/full bermerek):
+ * reroll, anti-ulang, jangkar apex generik, dan anti-freeze tidak
+ * boleh menggeser awal jendela terpilih keluar momen kemasan utuh
+ * (geser maju melewati kemasan, atau mundur jauh ke sebelum kemasan
+ * terlihat). Geser kecil <=0,35 dtk untuk penyesuaian halus tetap
+ * boleh. Tier di bawah 3 tidak dibatasi guard ini.
+ */
+export function geserJendelaMenurunkanRevealUtama(
+  kini: any,
+  mulaiBaru: number,
+  peranSlot?: string | null
+): boolean {
+  if (!slotRevealUtama(kini, null, peranSlot)) return false;
+  if (tierRevealUtamaServer(kini) < 3) return false;
+  const mulaiKini = Number(kini?.mulai ?? kini?.sumber_mulai);
+  if (!Number.isFinite(mulaiKini) || !Number.isFinite(mulaiBaru)) return false;
+  return Math.abs(mulaiBaru - mulaiKini) > 0.35;
+}
+
+/**
+ * Alternatif separuh kedua split anti-freeze slot utama: hanya
+ * kandidat dengan tier reveal sama/lebih tinggi yang boleh mengganti
+ * separuh jendela utama; video sumber lain tanpa metadata pengenalan
+ * (tier 0) tidak pernah cukup. Mengembalikan alternatif terbaik
+ * (tier tertinggi, lalu skor bukti) atau null = jangan split.
+ */
+export function pilihAlternatifSplitAntiFreezeUtama(
+  kini: any,
+  alternatif: any[] | null | undefined,
+  peranSlot?: string | null
+): any | null {
+  const utama = slotRevealUtama(kini, null, peranSlot);
+  const tierKini = utama ? tierRevealUtamaServer(kini) : 0;
+  // Gelombang 13: slot kata kunci keras terbukti juga hanya boleh
+  // di-split ke alternatif berbukti setara/lebih tinggi.
+  const kerasTerbukti =
+    kekuatanKataKunciKandidat(kini, null) === "keras" &&
+    tingkatBuktiKataKunciKandidat(kini) >= 2;
+  if (tierKini <= 0 && !kerasTerbukti) return null;
+  const layak = (Array.isArray(alternatif) ? alternatif : []).filter(
+    (alt) =>
+      (tierKini <= 0 || tierRevealUtamaServer(alt) >= tierKini) &&
+      !penggantiMenurunkanBuktiKataKunci(kini, alt)
+  );
+  if (!layak.length) return null;
+  return [...layak].sort(
+    (a, b) =>
+      tierRevealUtamaServer(b) - tierRevealUtamaServer(a) ||
+      tingkatBuktiKataKunciKandidat(b) - tingkatBuktiKataKunciKandidat(a) ||
+      Number(b?.skor_bukti_klaim ?? b?.skor?.total ?? 0) -
+        Number(a?.skor_bukti_klaim ?? a?.skor?.total ?? 0)
+  )[0];
+}
+
+const KATA_UMUM_NAMA_PRODUK = new Set([
+  // kategori/jenis produk
+  "celana", "kulot", "baju", "kaos", "kemeja", "gamis", "dress", "rok",
+  "legging", "hijab", "jilbab", "kerudung", "mukena", "atasan", "bawahan",
+  "tunik", "outer", "jaket", "sweater", "hoodie", "blus", "blouse",
+  "sepatu", "sandal", "tas", "dompet", "jam", "kacamata", "topi",
+  "serum", "sunscreen", "toner", "krim", "cream", "lotion", "sabun",
+  "shampoo", "sampo", "parfum", "lipstik", "lipstick", "bedak",
+  "foundation", "masker", "moisturizer", "cleanser", "essence", "body",
+  "handphone", "hp", "ponsel", "laptop", "tablet", "earphone", "headset",
+  "charger", "kabel", "speaker", "kamera", "smartwatch", "powerbank",
+  "blender", "rice", "cooker", "air", "fryer", "kompor", "panci", "wajan",
+  "botol", "tumbler", "gelas", "piring", "sendok", "garpu",
+  "produk", "barang", "item", "paket", "set", "bundle", "original", "ori",
+  // sifat/pemasaran
+  "premium", "murah", "promo", "terbaru", "best", "seller", "viral",
+  "adem", "nyaman", "lembut", "halus", "tebal", "tipis", "panjang",
+  "pendek", "besar", "kecil", "wanita", "pria", "anak", "dewasa",
+  "muslim", "muslimah", "syari", "casual", "formal", "polos", "motif",
+  "kekinian", "elegan", "cantik", "bagus", "berkualitas", "awet", "kuat",
+  "ringan", "elastis", "melar", "stretch", "anti", "waterproof", "tahan",
+  "untuk", "dan", "dengan", "plus", "free", "gratis", "bonus",
+  // bahan
+  "katun", "rayon", "linen", "denim", "jeans", "kulit", "canvas", "kanvas",
+  "sifon", "ceruty", "crinkle", "jersey", "spandek", "polyester", "satin",
+  "brukat", "rajut", "flanel", "corduroy", "twill", "voal", "diamond",
+  // warna
+  "hitam", "putih", "merah", "biru", "hijau", "kuning", "pink", "ungu",
+  "coklat", "cokelat", "abu", "navy", "maroon", "cream", "krem", "beige",
+  "mocca", "moka", "olive", "sage", "lilac", "dusty", "muda", "tua",
+  // ukuran/satuan
+  "ukuran", "size", "allsize", "jumbo", "standar", "standart", "ml", "gr",
+  "gram", "kg", "cm", "mm", "inch", "inci", "liter", "pcs", "pack",
+]);
+
+/**
+ * Ekstrak merek dari nama produk polos, mis. "Riliza" -> "Riliza",
+ * "Celana Kulot Riliza" -> "Riliza", "Riliza Celana Kulot" -> "Riliza".
+ * Kata kategori/sifat/warna/bahan dibuang; sisa 1-2 token dianggap merek.
+ * Nama deskripsi panjang (>6 token) atau sisa >2 token -> null (tidak
+ * menebak merek dari kalimat pemasaran).
+ */
+export function ekstrakMerekDariNamaProduk(
+  namaProduk?: string | null
+): string | null {
+  const nama = String(namaProduk || "")
+    .replace(/[()[\]{}|/\\]+/g, " ")
+    .trim();
+  if (!nama) return null;
+  const token = nama
+    .split(/\s+/)
+    .map((t) => t.replace(/^[^\p{L}\p{N}&.'-]+|[^\p{L}\p{N}&.'-]+$/gu, ""))
+    .filter(Boolean);
+  if (!token.length || token.length > 6) return null;
+  const sisa = token.filter((t) => {
+    const rendah = t.toLowerCase();
+    if (KATA_UMUM_NAMA_PRODUK.has(rendah)) return false;
+    if (/^\d+(?:[.,]\d+)?$/.test(rendah)) return false;
+    if (/^(?:xs|s|m|l|xl|xxl|xxxl|all)$/.test(rendah) && token.length > 1) return false;
+    return /[\p{L}]/u.test(t);
+  });
+  if (!sisa.length || sisa.length > 2) return null;
+  const merek = sisa.join(" ").trim();
+  return merek.length >= 2 ? merek : null;
 }
 
 export function susunRencana(params: {
@@ -677,8 +1202,17 @@ export function susunRencana(params: {
     const totalVidDur = Number(durasiVideo[vidIdx] || 0);
     const srcStart = Math.max(0, Number(p.mulai) || 0);
     let srcDur = Math.max(0.25, Number(p.panjang) || 0.5);
-    const slowmoCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
-    if (totalVidDur > srcStart + srcDur + 0.05 && butuh > srcDur * slowmoCap) {
+    const slowmoCap = Math.min(1.12, Math.max(1.0, Number(cfg.slowmo_maks || 1.12)));
+    // Gelombang 14: jendela mesin baru terkunci pada keputusan
+    // prototipe; jangan diperpanjang mengejar durasi slot.
+    const jendelaTerkunci = Boolean(
+      p.jendela_terkunci || s.jendela_terkunci || cfg.mesin_perencana === "baru"
+    );
+    if (
+      !jendelaTerkunci &&
+      totalVidDur > srcStart + srcDur + 0.05 &&
+      butuh > srcDur * slowmoCap
+    ) {
       const availHeadroom = Math.max(srcDur, totalVidDur - srcStart - 0.03);
       srcDur = Math.min(availHeadroom, Math.max(srcDur, butuh));
     }
@@ -746,6 +1280,12 @@ export function susunRencana(params: {
       overlay: slotOverlay,
       terkunci: false,
       pakai_ulang_slot: Boolean(p.pakai_ulang_slot),
+      ...(Array.isArray(p.adegan_berulang_dengan) && p.adegan_berulang_dengan.length
+        ? { adegan_berulang_dengan: p.adegan_berulang_dengan }
+        : {}),
+      ...(p.pengenalan_peran && !p.slot_pengenalan_produk
+        ? { pengenalan_peran: p.pengenalan_peran }
+        : {}),
       ...(p.focus_x != null ? { focus_x: Number(p.focus_x) } : {}),
       ...(p.focus_y != null ? { focus_y: Number(p.focus_y) } : {}),
       ...(p.kecemerlangan != null ? { kecemerlangan: Number(p.kecemerlangan) } : {}),
@@ -763,8 +1303,116 @@ export function susunRencana(params: {
       ...(typeof p.brand_visibility_score === "number"
         ? { brand_visibility_score: Number(p.brand_visibility_score) }
         : {}),
-      ...(p.is_packaging_hero ? { is_packaging_hero: true } : {}),
+      // False eksplisit dari vision dipertahankan (bukan dibuang jadi
+      // tidak diketahui) agar mutasi/QC tidak mensintesis ulang hero.
+      ...(typeof p.is_packaging_hero === "boolean"
+        ? { is_packaging_hero: p.is_packaging_hero }
+        : {}),
+      ...(p.rangkaian_lengkap ? { rangkaian_lengkap: true } : {}),
       ...(p.brand_focus_box ? { brand_focus_box: p.brand_focus_box } : {}),
+      ...(p.keadaan_produk ? { keadaan_produk: p.keadaan_produk } : {}),
+      // Gelombang 12: bukti pengenalan ikut ke rencana agar guard
+      // mutasi/QC sesudah beam menilai tier dari bukti yang sama,
+      // bukan menebak ulang dari label keadaan saja.
+      ...(Array.isArray(p.visible_objects) && p.visible_objects.length
+        ? { visible_objects: p.visible_objects }
+        : {}),
+      ...(Array.isArray(p.visible_parts) && p.visible_parts.length
+        ? { visible_parts: p.visible_parts }
+        : {}),
+      ...(Array.isArray(p.visible_actions) && p.visible_actions.length
+        ? { visible_actions: p.visible_actions }
+        : {}),
+      ...(Array.isArray(p.visual_tags) && p.visual_tags.length
+        ? { visual_tags: p.visual_tags }
+        : {}),
+      ...(Array.isArray(p.fit_roles) && p.fit_roles.length
+        ? { fit_roles: p.fit_roles }
+        : {}),
+      ...(p.kategori_produk ? { kategori_produk: p.kategori_produk } : {}),
+      ...(p.unboxing_stage ? { unboxing_stage: p.unboxing_stage } : {}),
+      ...(typeof p.is_unboxing_reveal === "boolean"
+        ? { is_unboxing_reveal: p.is_unboxing_reveal }
+        : {}),
+      ...(typeof p.is_product_in_use === "boolean"
+        ? { is_product_in_use: p.is_product_in_use }
+        : {}),
+      ...(typeof p.pengenalan_tier === "number"
+        ? { pengenalan_tier: p.pengenalan_tier }
+        : {}),
+      ...(p.jendela_awal_terbungkus ? { jendela_awal_terbungkus: true } : {}),
+      ...(typeof p.awal_terbungkus === "number"
+        ? { awal_terbungkus: p.awal_terbungkus }
+        : {}),
+      ...(p.keadaan_produk_keyakinan != null
+        ? { keadaan_produk_keyakinan: Number(p.keadaan_produk_keyakinan) }
+        : {}),
+      ...(p.merek_terbaca ? { merek_terbaca: p.merek_terbaca } : {}),
+      ...(p.warna_dominan_produk ? { warna_dominan_produk: p.warna_dominan_produk } : {}),
+      ...(p.varian_label ? { varian_label: p.varian_label } : {}),
+      ...(p.slot_pengenalan_produk
+        ? {
+            slot_pengenalan_produk: true,
+            merek_disebut: p.merek_disebut || null,
+            merek_status: p.merek_status || null,
+            pengenalan_lolos: p.pengenalan_lolos ?? null,
+            pengenalan_skor: p.pengenalan_skor ?? null,
+            pengenalan_alasan: p.pengenalan_alasan || null,
+            ...(p.pengenalan_fallback ? { pengenalan_fallback: true } : {}),
+            ...(p.pengenalan_peran ? { pengenalan_peran: p.pengenalan_peran } : {}),
+            ...(p.pengenalan_tingkat ? { pengenalan_tingkat: p.pengenalan_tingkat } : {}),
+            ...(p.reveal_qc_flag ? { reveal_qc_flag: p.reveal_qc_flag } : {}),
+            ...(p.jangkar_kata ? { jangkar_kata: p.jangkar_kata } : {}),
+            ...(p.jangkar_merek ? { jangkar_merek: p.jangkar_merek } : {}),
+            ...(typeof p.jangkar_tercapai === "boolean"
+              ? { jangkar_tercapai: p.jangkar_tercapai }
+              : {}),
+          }
+        : {}),
+      // Gelombang 13: kata kunci slot + status bukti pilihan ikut
+      // rencana agar guard mutasi/QC/storyboard menilai bukti sama.
+      ...(Array.isArray(s.kata_kunci) && s.kata_kunci.length
+        ? { kata_kunci: s.kata_kunci }
+        : {}),
+      ...(s.kata_kunci_utama ? { kata_kunci_utama: s.kata_kunci_utama } : {}),
+      ...(typeof s.kata_kunci_jangkar_detik === "number"
+        ? { kata_kunci_jangkar_detik: s.kata_kunci_jangkar_detik }
+        : {}),
+      ...(s.kata_kunci_flag ? { kata_kunci_flag: s.kata_kunci_flag } : {}),
+      ...(p.kata_kunci_id || s.kata_kunci_utama?.id
+        ? { kata_kunci_id: p.kata_kunci_id || s.kata_kunci_utama.id }
+        : {}),
+      ...(p.kata_kunci_kekuatan || s.kata_kunci_utama?.kekuatan
+        ? {
+            kata_kunci_kekuatan:
+              p.kata_kunci_kekuatan || s.kata_kunci_utama.kekuatan,
+          }
+        : {}),
+      ...(p.kata_kunci_status ? { kata_kunci_status: p.kata_kunci_status } : {}),
+      ...(typeof p.kata_kunci_tingkat === "number"
+        ? { kata_kunci_tingkat: p.kata_kunci_tingkat }
+        : {}),
+      ...(typeof p.kata_kunci_skor === "number"
+        ? { kata_kunci_skor: p.kata_kunci_skor }
+        : {}),
+      ...(p.kata_kunci_alasan ? { kata_kunci_alasan: p.kata_kunci_alasan } : {}),
+      ...(p.kata_kunci_saran
+        ? {
+            kata_kunci_saran: p.kata_kunci_saran,
+            // Alias bentuk klien lokal.
+            kata_kunci_saran_shot: p.kata_kunci_saran,
+          }
+        : {}),
+      ...(Array.isArray(p.label_bukti_visual) && p.label_bukti_visual.length
+        ? { label_bukti_visual: p.label_bukti_visual }
+        : {}),
+      // Gelombang 14/19: identitas mesin baru + jendela terkunci
+      // ikut rencana agar QC/render menghormatinya.
+      ...(jendelaTerkunci ? { jendela_terkunci: true } : {}),
+      ...(p.mesin_perencana || s.mesin_perencana
+        ? { mesin_perencana: p.mesin_perencana || s.mesin_perencana }
+        : {}),
+      ...(s.perencana_baru ? { perencana_baru: s.perencana_baru } : {}),
       ...(s.emotion_tone ? { emotion_tone: s.emotion_tone } : {}),
       ...(s.energy_score != null ? { energy_score: Number(s.energy_score) } : {}),
       ...(s.vocal_stress_time != null ? { vocal_stress_time: Number(s.vocal_stress_time) } : {}),
@@ -807,6 +1455,9 @@ export function susunRencana(params: {
       ...(p.verifier_verdict ? { verifier_verdict: p.verifier_verdict } : {}),
       ...(p.verifier_score != null ? { verifier_score: p.verifier_score } : {}),
       ...(p.verifier_reason ? { verifier_reason: p.verifier_reason } : {}),
+      ...(p.qc_verifier_status ? { qc_verifier_status: p.qc_verifier_status } : {}),
+      ...(p.qc_verifier_skor != null ? { qc_verifier_skor: p.qc_verifier_skor } : {}),
+      ...(p.qc_verifier_alasan ? { qc_verifier_alasan: p.qc_verifier_alasan } : {}),
       availability_status: p.footage_kurang || p.unusable_fallback ? "footage_kurang" : "tersedia",
       ...(s.visual_hold_group_id ? { visual_hold_group_id: String(s.visual_hold_group_id) } : {}),
       ...(s.hold_with_prev ? { hold_with_prev: true } : {}),
@@ -822,6 +1473,22 @@ export function susunRencana(params: {
       ...(typeof s.must_show_product === "boolean" ? { must_show_product: s.must_show_product } : {}),
       ...(typeof s.target_duration_sec === "number" ? { target_duration_sec: s.target_duration_sec } : {}),
       ...(s.audio_note ? { audio_note: String(s.audio_note) } : {}),
+      ...((p.segmen_subtype || s.segmen_subtype)
+        ? { segmen_subtype: p.segmen_subtype || s.segmen_subtype }
+        : {}),
+      ...((p.struktur_asli || s.struktur_asli)
+        ? { struktur_asli: p.struktur_asli || s.struktur_asli }
+        : {}),
+      ...(p.skor_keselarasan ? { skor_keselarasan: p.skor_keselarasan } : {}),
+      ...(p.brief_klausa ? { brief_klausa: p.brief_klausa } : {}),
+      ...(p.repick_hasil ? { repick_hasil: p.repick_hasil } : {}),
+      ...(s.alasan_potong ? { alasan_potong: s.alasan_potong } : {}),
+      ...(typeof s.breath_before_sec === "number"
+        ? { breath_before_sec: s.breath_before_sec }
+        : {}),
+      ...(p.skor_keselarasan?.syarat_keras
+        ? { syarat_keras: p.skor_keselarasan.syarat_keras }
+        : {}),
       ...(typeof s.sentence_complete === "boolean"
         ? { sentence_complete: s.sentence_complete }
         : { sentence_complete: true }),
@@ -833,6 +1500,7 @@ export function susunRencana(params: {
   const pengaturan = { ...cfg } as Record<string, any>;
   return {
     versi_skema: VERSI_SKEMA_RENCANA,
+    versi_logika_pemilihan: VERSI_LOGIKA_PEMILIHAN,
     proyek: infoProyek.nama,
     dibuat_pada: new Date().toISOString().slice(0, 19),
     algoritma: cfg.algoritma,

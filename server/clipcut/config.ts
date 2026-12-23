@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -195,6 +196,92 @@ export const BOBOT_KRITERIA_PERAN: Record<string, Record<string, number>> = {
   CTA: BOBOT_FASE_PACING.closing,
 };
 
+/**
+ * Memori yang benar-benar tersedia untuk pekerjaan baru, dalam GiB
+ * (pembagi 1024^3, sama dengan gerbang lama berbasis os.freemem()).
+ *
+ * Di macOS os.freemem() hanya menghitung halaman "free" murni, padahal
+ * halaman inactive + speculative dapat dipakai ulang seketika oleh proses
+ * baru. Akibatnya gerbang konkurensi lama hampir selalu menganggap Mac
+ * kehabisan memori dan membatasi worker ke 1. Di darwin nilai ini dihitung
+ * dari `vm_stat`: (Pages free + Pages inactive + Pages speculative) x
+ * ukuran halaman. Hasil di-cache 30 detik agar gerbang yang dipanggil
+ * berulang tidak men-spawn vm_stat terus-menerus.
+ *
+ * Helper tinggal di config.ts (modul tingkat rendah) dan diekspor ulang
+ * dari ffmpeg.ts; menaruhnya di ffmpeg.ts lalu mengimpornya dari sini akan
+ * membuat siklus impor config <-> ffmpeg.
+ *
+ * Kill-switch: KATAKLIP_MEM_GATE_LAMA=1 memakai os.freemem() mentah
+ * persis seperti perilaku lama. Platform non-darwin dan kegagalan vm_stat
+ * juga jatuh ke os.freemem().
+ */
+export function parseVmStatMemoriGb(teks: string, pageSize?: number): number {
+  const dariHeader = /page size of (\d+) bytes/i.exec(String(teks || ""));
+  const ukuranHalaman =
+    pageSize && Number.isFinite(pageSize) && pageSize > 0
+      ? pageSize
+      : dariHeader
+        ? Number(dariHeader[1])
+        : 0;
+  if (!ukuranHalaman) return 0;
+  let totalHalaman = 0;
+  let ketemu = false;
+  for (const label of ["Pages free", "Pages inactive", "Pages speculative"]) {
+    const m = new RegExp(`${label}:\\s*([0-9]+)\\.?`).exec(String(teks || ""));
+    if (m) {
+      ketemu = true;
+      totalHalaman += Number(m[1]);
+    }
+  }
+  if (!ketemu || totalHalaman <= 0) return 0;
+  return (totalHalaman * ukuranHalaman) / (1024 * 1024 * 1024);
+}
+
+let cacheMemoriTersedia: { padaMs: number; gb: number } | null = null;
+
+/** Kosongkan cache memoriTersediaGb (untuk test / setelah perubahan env). */
+export function clearMemoriTersediaCache(): void {
+  cacheMemoriTersedia = null;
+}
+
+export function memoriTersediaGb(
+  env: Record<string, string | undefined> = process.env
+): number {
+  const bebasMentahGb = os.freemem() / (1024 * 1024 * 1024);
+  if (String(env.KATAKLIP_MEM_GATE_LAMA || "").trim() === "1") {
+    return bebasMentahGb;
+  }
+  if (process.platform !== "darwin") return bebasMentahGb;
+  const sekarang = Date.now();
+  if (cacheMemoriTersedia && sekarang - cacheMemoriTersedia.padaMs < 30_000) {
+    return cacheMemoriTersedia.gb;
+  }
+  let gb = 0;
+  try {
+    const teks = execFileSync("vm_stat", [], {
+      encoding: "utf8",
+      timeout: 2000,
+      maxBuffer: 256 * 1024,
+    });
+    gb = parseVmStatMemoriGb(teks);
+  } catch {
+    gb = 0;
+  }
+  if (!Number.isFinite(gb) || gb <= 0) {
+    // vm_stat gagal/tidak terbaca: perilaku lama, tanpa meng-cache kegagalan
+    // lama-lama agar percobaan berikutnya bisa berhasil.
+    return bebasMentahGb;
+  }
+  const totalGb = os.totalmem() / (1024 * 1024 * 1024);
+  if (totalGb > 0) gb = Math.min(gb, totalGb);
+  // Halaman free adalah subset dari hitungan vm_stat; jangan pernah
+  // melaporkan lebih kecil dari freemem mentah.
+  gb = Math.max(gb, bebasMentahGb);
+  cacheMemoriTersedia = { padaMs: sekarang, gb };
+  return gb;
+}
+
 export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): KonfigurasiData {
   const bgmFolder = fs.existsSync(FOLDER_BGM_DEFAULT)
     ? FOLDER_BGM_DEFAULT
@@ -216,7 +303,8 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     jeda_klausa_min: 0.22,
     bahasa: "id",
     terjemahkan: true,
-    volume_sfx_awal: 0.9,
+    // 0.3 (bukan 0.9): sfx pembuka tidak boleh masking voice over.
+    volume_sfx_awal: 0.3,
     volume_sfx_transisi: 0.5,
     sfx_maju: 0.08,
     zoom_maks: 0.12,
@@ -224,7 +312,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     step_sampel: 0.5,
     margin_transisi: 0.5,
     batas_adegan_panjang: 5.0,
-    slowmo_maks: 1.35,
+    slowmo_maks: 1.12, // G19: slow-mo tak-terlihat; slot pendek dipecah, bukan diperlambat jauh
     bobot_produk: 0.45,
     bobot_kualitas: 0.25,
     bobot_narasi: 0.3,
@@ -285,7 +373,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     skala_supersample_zoom: 1.25,
     mode_slowmo: "duplikat",
     jumlah_worker_render:
-      os.freemem() / (1024 * 1024 * 1024) < 2.2 || (os.cpus()?.length || 1) <= 2
+      memoriTersediaGb() < 2.2 || (os.cpus()?.length || 1) <= 2
         ? 1
         : Math.min(3, Math.max(1, Math.floor((os.cpus()?.length || 2) / 2))),
     cache_potongan: true,
@@ -346,6 +434,9 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     bgm_dynamic_envelope: true,
     director_critique_aktif: true,
     temporal_video_ai: true,
+    // Gelombang 16: perencana baru satu-satunya; field dipertahankan
+    // sebagai catatan rencana, selalu "baru".
+    mesin_perencana: "baru",
   };
 
   if (overrides) {
@@ -449,6 +540,9 @@ export function terapkanOverride(
         ) {
           cfg.motion_preset = mv;
         }
+      } else if (kn === "mesin_perencana") {
+        // Klien/proyek lama yang meminta "lama" dinormalisasi ke baru.
+        cfg.mesin_perencana = "baru";
       } else if (kn === "retention_micro_cuts") {
         cfg.retention_micro_cuts = false;
       } else {

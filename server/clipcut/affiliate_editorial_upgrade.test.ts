@@ -16,7 +16,6 @@ import {
 import {
   findAffiliateNoProductSlotIndices,
   findMidWordCutSlotIndices,
-  repairImpactedSlotsForPostQc,
 } from "./post_render_qc.ts";
 import type { Rencana, SlotRencana } from "./types.ts";
 
@@ -200,7 +199,7 @@ test("computeVisualCutBoundaries disables J/L-cut shifts when stt_confidence_hig
   assert.equal(bounds[1].visualStart, 2.0);
 });
 
-test("post_render_qc detects no-product slots, mid-word cuts, and avoids blind offset shifts", () => {
+test("post_render_qc detects no-product slots and mid-word cuts (audit, tanpa mutasi)", () => {
   const makeSlot = (overrides: Partial<SlotRencana>): SlotRencana => ({
     indeks: 0,
     mulai: 0,
@@ -247,43 +246,4 @@ test("post_render_qc detects no-product slots, mid-word cuts, and avoids blind o
   assert.deepEqual(findMidWordCutSlotIndices([s0, s1]), [1]);
   assert.deepEqual(findAffiliateNoProductSlotIndices([s0, s1]).noProductSlots, [0]);
 
-  const rencana = {
-    slot: [s0],
-    video_sumber: [{ id: 0, file: "a.mp4", path: "/tmp/a.mp4", durasi: 10 }],
-  } as unknown as Rencana;
-
-  // No safe alternative -> MUST NOT blindly shift sumber_mulai
-  const repaired = repairImpactedSlotsForPostQc(rencana, [0]);
-  assert.deepEqual(repaired, []);
-  assert.equal(s0.sumber_mulai, 0);
-
-  // When a product-visible alternative exists, pick it and skip no-product alt
-  s0.kandidat_alternatif = [
-    {
-      video_id: 1,
-      video_file: "empty.mp4",
-      video_path: "/tmp/empty.mp4",
-      sumber_mulai: 0,
-      sumber_durasi: 2,
-      faktor_slowmo: 1,
-      skor: { total: 0.9 },
-      alasan: "",
-      has_product_visible: false,
-    },
-    {
-      video_id: 2,
-      video_file: "product.mp4",
-      video_path: "/tmp/product.mp4",
-      sumber_mulai: 1,
-      sumber_durasi: 2,
-      faktor_slowmo: 1,
-      skor: { total: 0.8 },
-      alasan: "",
-      has_product_visible: true,
-    },
-  ];
-  const repairedWithAlt = repairImpactedSlotsForPostQc(rencana, [0]);
-  assert.deepEqual(repairedWithAlt, [0]);
-  assert.equal(s0.video_file, "product.mp4");
-  assert.equal(s0.has_product_visible, true);
 });

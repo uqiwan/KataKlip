@@ -2017,7 +2017,7 @@ export function createCampaignsRouter(): Router {
     audio_note: z.string().max(2000).optional(),
     pillar: z.enum(["hook", "solusi_produk", "penjelasan_produk", "penutup"]).optional(),
     required_shot_type: z.enum(["wide", "medium", "close-up", "action"]).optional(),
-    required_unboxing_stage: z.enum(["none", "sealed_package", "opening_process", "product_reveal"]).optional(),
+    required_unboxing_stage: z.enum(["none", "sealed_package", "opening_process", "product_reveal", "full_unboxing_sequence"]).optional(),
     must_show_product: z.boolean().optional(),
     target_emotion: z.string().trim().max(60).optional(),
     target_energy: z.enum(["low", "medium", "high"]).optional(),

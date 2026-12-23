@@ -4,6 +4,8 @@
  */
 
 import { apiUrl, fetchApiWithFallback, isMobileApp } from '../utils/api';
+// Gelombang 16: perencana baru satu-satunya; tidak ada saklar mesin.
+type MesinPerencana = 'baru';
 import { androidBackground } from '../utils/androidBackground';
 import { buildSafeApiKeyHeader } from '../utils/apiKeys';
 import {
@@ -1469,14 +1471,19 @@ export const clipcutApi = {
           segmen: Array<{ mulai: number; akhir: number; teks: string; peran_alur?: string }>;
         }>('/api/clipcut/vo/transkrip', { proyek: proyekKey }),
 
-  runAnalisis: async (proyekKey: string, eksporOtomatis: boolean) =>
+  runAnalisis: async (
+    proyekKey: string,
+    eksporOtomatis: boolean,
+    mesinPerencana: MesinPerencana = 'baru'
+  ) =>
     isLocalClipcutMode()
-      ? (await getLocalEngine()).runAnalisis(proyekKey, eksporOtomatis)
+      ? (await getLocalEngine()).runAnalisis(proyekKey, eksporOtomatis, mesinPerencana)
       : postJson<{ ok: boolean; waktu_detik: number; output_file: string | null }>(
           '/api/clipcut/analisis',
           {
             proyek: proyekKey,
             ekspor_otomatis: eksporOtomatis,
+            mesin_perencana: mesinPerencana,
           }
         ),
 
@@ -1548,7 +1555,6 @@ export const clipcutApi = {
     sumber_mulai?: number | null;
     durasi?: number | null;
     peran_alur?: string | null;
-    boomerang?: boolean | null;
   }) =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).ubahWaktuSlot(payload)
@@ -1623,7 +1629,7 @@ export const clipcutApi = {
     if (isLocalClipcutMode()) {
       return (await getLocalEngine()).auditAndAutoFixQuality(proyekKey, autoFix);
     }
-    const [renResp, { auditAndAutoFixLocalRencana }, { validateLocalRencana }] = await Promise.all([
+    const [renResp, { auditAndAutoFixLocalRencana }, { validateLocalRencana, tegakkanAntiUlangRencanaLokal }] = await Promise.all([
       requestJson<RencanaResponse>(`/api/clipcut/rencana?proyek=${encodeURIComponent(proyekKey)}`),
       import('../utils/clipcutQualityAudit'),
       import('../utils/clipcutLocalPlanner'),
@@ -1637,6 +1643,7 @@ export const clipcutApi = {
       voDuration: renResp.rencana.durasi_audio,
       applyFix: autoFix,
     });
+    tegakkanAntiUlangRencanaLokal(audited.rencana);
     const nextValidasi = validateLocalRencana(
       audited.rencana,
       audited.validasiPatch,
@@ -1851,9 +1858,12 @@ export const clipcutApi = {
     autoStart = true,
     prioritize = false,
     qualityOverride?: RenderQualityPreset | null,
-    allowPreflightOverride = false
-  ) =>
-    isLocalClipcutMode()
+    allowPreflightOverride = false,
+    mesinPerencana?: MesinPerencana
+  ) => {
+    void mesinPerencana;
+    const mesin: MesinPerencana = 'baru';
+    return isLocalClipcutMode()
       ? (await getLocalEngine()).enqueueCampaign(
           campaignId,
           mode,
@@ -1861,7 +1871,8 @@ export const clipcutApi = {
           autoStart,
           prioritize,
           qualityOverride,
-          allowPreflightOverride
+          allowPreflightOverride,
+          mesin
         )
       : postJson<{ added: any[]; skipped_duplicates: string[]; state: QueueState }>(
           '/api/clipcut/queue/enqueue',
@@ -1871,10 +1882,12 @@ export const clipcutApi = {
             video_ids: videoIds ?? null,
             auto_start: autoStart,
             prioritize,
+            mesin_perencana: mesin,
             ...(qualityOverride ? { quality_override: qualityOverride } : {}),
             ...(allowPreflightOverride ? { allow_preflight_override: true } : {}),
           }
-        ),
+        );
+  },
 
   enqueueSingle: async (
     proyekKey: string,
@@ -1886,20 +1899,25 @@ export const clipcutApi = {
       video_title: string;
       prioritize: boolean;
       quality_override: RenderQualityPreset | null;
+      mesin_perencana: MesinPerencana;
     }>
-  ) =>
-    isLocalClipcutMode()
-      ? (await getLocalEngine()).enqueueSingle(proyekKey, mode, meta)
+  ) => {
+    const mesin: MesinPerencana = 'baru';
+    const metaMesin = { ...meta, mesin_perencana: mesin };
+    return isLocalClipcutMode()
+      ? (await getLocalEngine()).enqueueSingle(proyekKey, mode, metaMesin)
       : postJson<{ added: any[]; skipped_duplicates: string[]; state: QueueState }>(
           '/api/clipcut/queue/enqueue',
           {
             mode,
             auto_start: true,
             prioritize: Boolean(meta?.prioritize),
+            mesin_perencana: mesin,
             ...(meta?.quality_override ? { quality_override: meta.quality_override } : {}),
-            items: [{ proyek_key: proyekKey, ...meta, mode }],
+            items: [{ proyek_key: proyekKey, ...metaMesin, mode }],
           }
-        ),
+        );
+  },
 
   startQueue: async () =>
     isLocalClipcutMode()

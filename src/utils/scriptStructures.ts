@@ -46,7 +46,7 @@ export const SCRIPT_STRUCTURES: ScriptStructureDefinition[] = [
         ratio: 0.18,
         purpose:
           'Memperkenalkan produk sekaligus membangun rasa penasaran terhadap detail, potongan, bahan, atau tampilannya.',
-        visualCue: 'Reveal produk secara natural sambil memancing fokus ke detail tampilan utama',
+        visualCue: 'Mulai dari kemasan utuh masih terbungkus, unboxing di depan kamera sampai teks merek pada bungkus terbaca, lalu lanjut ke detail tampilan utama',
         overlayHint: 'Detail bikin penasaran',
       },
       {

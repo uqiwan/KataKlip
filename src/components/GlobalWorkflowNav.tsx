@@ -23,6 +23,8 @@ export interface StepNavAction {
   step: StepNavNumber;
   onClick: () => void;
   disabled: boolean;
+  /** Tahap belum tercapai: tetap bisa diklik untuk umpan balik validasi, tanpa menjalankan aksi. */
+  locked?: boolean;
   title: string;
   isBusy?: boolean;
   busyLabel?: string;
@@ -146,7 +148,8 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
                   onClick={action.onClick}
                   disabled={action.disabled}
                   aria-current={isActive ? 'step' : undefined}
-                  aria-label={`${action.step}. ${theme.label}`}
+                  aria-disabled={action.locked || undefined}
+                  aria-label={`${action.step}. ${theme.label}${action.locked ? ' (terkunci)' : ''}`}
                   title={action.title}
                   className={`group min-h-[34px] rounded-xl px-1.5 sm:px-2.5 flex items-center justify-center gap-1.5 border transition-all duration-150 ${
                     isActive
@@ -157,9 +160,11 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
                   } ${
                     action.disabled
                       ? 'cursor-not-allowed opacity-45'
-                      : action.isBusy && isActive
-                        ? 'cursor-wait'
-                        : 'cursor-pointer active:scale-[0.98]'
+                      : action.locked
+                        ? 'opacity-55 cursor-pointer active:scale-[0.98]'
+                        : action.isBusy && isActive
+                          ? 'cursor-wait'
+                          : 'cursor-pointer active:scale-[0.98]'
                   }`}
                 >
                   <span
@@ -252,6 +257,7 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
                   onClick={action.onClick}
                   disabled={action.disabled}
                   aria-current={isActive ? 'step' : undefined}
+                  aria-disabled={action.locked || undefined}
                   title={action.title}
                   className={`group w-full min-h-[42px] px-2.5 py-2 rounded-xl border flex items-center gap-2.5 text-left transition-all duration-150 ${
                     isActive
@@ -260,7 +266,9 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
                   } ${
                     action.disabled
                       ? 'cursor-not-allowed opacity-45 hover:bg-transparent dark:hover:bg-transparent'
-                      : action.isBusy && isActive
+                      : action.locked
+                        ? 'opacity-55 cursor-pointer'
+                        : action.isBusy && isActive
                         ? 'cursor-wait'
                         : 'cursor-pointer active:scale-[0.99]'
                   }`}
@@ -320,7 +328,7 @@ export const GlobalWorkflowNav: React.FC<GlobalWorkflowNavProps> = ({
             >
               <span className="inline-flex items-center gap-2 min-w-0">
                 <History className="w-3.5 h-3.5 text-slate-400 dark:text-zinc-500 shrink-0" />
-                <span className="truncate whitespace-nowrap">Pusat Projek</span>
+                <span className="truncate whitespace-nowrap">Pusat Proyek</span>
               </span>
               <span className="text-[11px] font-bold text-slate-400 dark:text-zinc-500 tabular-nums shrink-0">
                 {historyCount}

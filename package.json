@@ -19,7 +19,8 @@
     "mac:tunnel": "bash scripts/mac-tunnel.sh",
     "tauri:prepare": "node scripts/prepare-tauri-resources.mjs",
     "tauri:dev": "npm run build && npm run tauri:prepare && npx @tauri-apps/cli@2 dev",
-    "tauri:build": "npm run build && npm run tauri:prepare && npx @tauri-apps/cli@2 build --bundles app,dmg"
+    "tauri:build": "npm run build && npm run tauri:prepare && npx @tauri-apps/cli@2 build --bundles app,dmg",
+    "benchmark:render": "tsx scripts/benchmark-render.ts"
   },
   "dependencies": {
     "@breezystack/lamejs": "^1.2.7",

@@ -36,7 +36,7 @@ export const WORKFLOW_NAV_CONTAINER_OPACITY = 0.2;
 export const STEP_NAV_ITEMS: readonly StepThemePalette[] = [
   {
     step: 1,
-    label: 'Scan Input',
+    label: 'Ide/Produk',
     fillLight: 'rgba(37, 99, 235, 0.13)',
     fillDark: 'rgba(59, 130, 246, 0.24)',
     borderColor: '#3B82F6',
@@ -47,7 +47,7 @@ export const STEP_NAV_ITEMS: readonly StepThemePalette[] = [
   },
   {
     step: 2,
-    label: 'Racik Brief',
+    label: 'Brief',
     fillLight: 'rgba(37, 99, 235, 0.13)',
     fillDark: 'rgba(59, 130, 246, 0.24)',
     borderColor: '#3B82F6',
@@ -58,7 +58,7 @@ export const STEP_NAV_ITEMS: readonly StepThemePalette[] = [
   },
   {
     step: 3,
-    label: 'Atur Skrip',
+    label: 'Skrip',
     fillLight: 'rgba(37, 99, 235, 0.13)',
     fillDark: 'rgba(59, 130, 246, 0.24)',
     borderColor: '#3B82F6',
@@ -69,7 +69,7 @@ export const STEP_NAV_ITEMS: readonly StepThemePalette[] = [
   },
   {
     step: 4,
-    label: 'Hasil Skrip',
+    label: 'Suara',
     fillLight: 'rgba(37, 99, 235, 0.13)',
     fillDark: 'rgba(59, 130, 246, 0.24)',
     borderColor: '#3B82F6',
@@ -80,7 +80,7 @@ export const STEP_NAV_ITEMS: readonly StepThemePalette[] = [
   },
   {
     step: 5,
-    label: 'Edit Video',
+    label: 'Visual & Render',
     fillLight: 'rgba(37, 99, 235, 0.13)',
     fillDark: 'rgba(59, 130, 246, 0.24)',
     borderColor: '#3B82F6',
@@ -132,12 +132,7 @@ export function isStepAnimated(
   return getStepVisualState(step, currentStep) === 'active';
 }
 
-export type WorkflowStepClickOutcome =
-  | 'navigate_back'
-  | 'run_current_step_action'
-  | 'advance_from_current'
-  | 'navigate_forward_unlocked'
-  | 'blocked_locked';
+export type WorkflowStepClickOutcome = 'navigate' | 'stay' | 'blocked_locked';
 
 export interface WorkflowStepClickInput {
   clickedStep: StepNavNumber;
@@ -146,48 +141,76 @@ export interface WorkflowStepClickInput {
 }
 
 /**
- * Resolves unified navigation + validation behavior when clicking any stage in GlobalWorkflowNav:
- * - Earlier stage (< currentStep): navigates back while preserving all form/session data.
- * - Current stage (=== currentStep): triggers primary step action / validation.
- * - Immediate next stage (=== currentStep + 1): triggers current stage validation/advance (never skips validation).
- * - Previously unlocked later stage (<= maxUnlockedStep): jumps forward cleanly without data loss.
- * - Locked future stage (> currentStep + 1 && > maxUnlockedStep): blocked to enforce step validation.
+ * Stepper satu jalur bersifat pasif: hanya penunjuk + navigasi.
+ * - Tahap yang sudah tercapai (<= maxUnlockedStep): klik = pindah layar saja.
+ * - Tahap aktif: klik = tidak melakukan apa-apa ('stay').
+ * - Tahap terkunci (> maxUnlockedStep): 'blocked_locked' — pemanggil boleh
+ *   memberi umpan balik validasi/toast, tetapi TIDAK menjalankan aksi
+ *   generate/render/resync tersembunyi. Kemajuan tahap hanya lewat CTA
+ *   primer di dalam layar tahap aktif.
+ * Nomor tahap tidak berubah dari skema lama (1..5) sehingga state proyek
+ * tersimpan tetap terbaca; yang berubah hanya label & semantik klik.
+ * Pemetaan label: 1 Ide/Produk, 2 Brief, 3 Skrip, 4 Suara, 5 Visual & Render.
  */
 export function resolveWorkflowStepClick(
   input: WorkflowStepClickInput
 ): WorkflowStepClickOutcome {
   const { clickedStep, currentStep, maxUnlockedStep } = input;
 
-  if (clickedStep < currentStep) {
-    return 'navigate_back';
-  }
-  if (clickedStep === currentStep) {
-    return 'run_current_step_action';
-  }
-  if (clickedStep === currentStep + 1) {
-    return 'advance_from_current';
-  }
-  if (clickedStep <= maxUnlockedStep) {
-    return 'navigate_forward_unlocked';
-  }
+  if (clickedStep === currentStep) return 'stay';
+  if (clickedStep <= maxUnlockedStep) return 'navigate';
   return 'blocked_locked';
 }
 
-/**
- * Helper to determine whether a step button in GlobalWorkflowNav should be clickable.
- * Immediate next step (currentStep + 1) stays enabled so clicking it runs validation & displays
- * actionable feedback if inputs are incomplete, while unreached steps beyond currentStep + 1 stay locked.
- */
-export function isWorkflowStepClickable(
+/** Tahap sudah tercapai/terbuka untuk navigasi stepper. */
+export function isWorkflowStepUnlocked(
   step: StepNavNumber,
-  currentStep: StepNavNumber,
   maxUnlockedStep: StepNavNumber
 ): boolean {
-  return resolveWorkflowStepClick({ clickedStep: step, currentStep, maxUnlockedStep }) !== 'blocked_locked';
+  return step <= maxUnlockedStep;
+}
+
+/**
+ * Semua tombol stepper dapat diklik: tahap terkunci tetap menerima klik
+ * agar pemanggil bisa menampilkan umpan balik validasi (toast), tanpa
+ * menjalankan aksi apa pun.
+ */
+export function isWorkflowStepClickable(
+  _step: StepNavNumber,
+  _currentStep: StepNavNumber,
+  _maxUnlockedStep: StepNavNumber
+): boolean {
+  return true;
 }
 
 export type ClipCutSubStage = 'setup' | 'results' | 'editor';
 export type ClipCutLegacyStep = 'setup' | 'results' | 'express' | 'bank' | 'videos' | 'editor';
+
+/**
+ * Label sub-tahap tahap Visual & Render. Sub-tahap hasil ('results') adalah
+ * tujuan akhir alur, jadi labelnya selalu memuat kata "Selesai" — termasuk
+ * label ringkas untuk layar sempit — agar terbaca sebagai tahap selesai,
+ * bukan sekadar daftar render. Nilai sub-tahap tersimpan tidak berubah
+ * ('setup' | 'results' | 'editor'), sehingga state proyek lama tetap terbaca.
+ */
+export function getClipCutSubStageLabel(
+  stage: ClipCutSubStage,
+  opts?: { compact?: boolean; readyCount?: number }
+): string {
+  const compact = Boolean(opts?.compact);
+  const readyCount = Math.max(0, Math.floor(opts?.readyCount || 0));
+  switch (stage) {
+    case 'results': {
+      const base = 'Hasil';
+      return readyCount > 0 ? `${base} (${readyCount})` : base;
+    }
+    case 'editor':
+      return compact ? 'Edit Manual' : 'Edit Manual Video';
+    case 'setup':
+    default:
+      return 'Siapkan';
+  }
+}
 
 /**
  * Normalizes legacy 4-tab ClipCut step identifiers ('express', 'bank', 'videos', 'editor')
@@ -248,7 +271,7 @@ export interface ClipCutStageAvailability {
 }
 
 /**
- * Enforces sequential progressive disclosure inside Step 5 (Edit Video):
+ * Enforces sequential progressive disclosure inside Step 5 (Visual & Render):
  * - Stage 1 ('setup') is always unlocked so users can add/manage footage.
  * - Stage 2 ('results') is locked until at least 1 renderable video (with paired footage)
  *   is assembled or an active render job exists.

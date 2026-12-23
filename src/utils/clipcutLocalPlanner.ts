@@ -5,10 +5,17 @@
 
 import type { LocalLedgerRecord, LocalVideoRecord } from '../services/clipcutLocalDb';
 import {
+  hashInputRencanaLokal,
+  normalisasiKeadaanVisionLokal,
+  normalisasiLabelBuktiVisualLokal,
+  stempelVersiRencanaLokal,
+} from '../services/clipcutLocalDb';
+import {
   assignCameraMotionToSlots,
   computeSlotColorContinuityAdjustments,
 } from '../../shared/clipcutCameraMotion';
 import {
+  deriveSegmentSubtype,
   detectOverlayTruncation,
   evaluateDurationAlignment,
   evaluatePanduanVisualPreflight,
@@ -19,7 +26,6 @@ import {
 import type {
   AffiliateStoryPillar,
   AlignSrtCue,
-  AssetBucket,
   AutoPairPlanItem,
   AutoPairPreview,
   BgmMood,
@@ -30,6 +36,7 @@ import type {
   ForcedFootageBucket,
   GagaswaraScriptBlueprint,
   KandidatItem,
+  KataKunciSlot,
   MediaRole,
   NarrativeGenre,
   OverlayInfo,
@@ -39,7 +46,6 @@ import type {
   TransitionHint,
   ValidasiResult,
   VideoUnitStatus,
-  VideoUnitSummary,
   VisualContrastRole,
 } from '../types/clipcut';
 import {
@@ -48,7 +54,6 @@ import {
   computeLocalWindowProsody,
 } from './clipcutLocalMedia';
 import {
-  assignVisualHoldGroups,
   buildAcousticWordTimings,
   buildEditingTelemetry,
   classifyAffiliateStoryPillar,
@@ -62,17 +67,30 @@ import {
   splitIntoVisualIdeaSentences,
 } from './clipcutProEditorRules';
 import { inferRecommendedFootageMode } from './clipcutAdapter';
+import { allocateFootage, type FootageCategory } from '../../shared/clipcutFootageAllocator';
+import {
+  adaJedaNapasDiBatas,
+  pecahSlotPerJedaDanInformasi,
+} from '../../shared/clipcutBreathSlots';
 import { recomputeSlotTimings } from './clipcutTimelineHelpers';
+import { bangunSlotMesinBaruLokal } from './clipcutPerencanaBaruLokal';
+import { normalisasiMesinPerencana } from '../../shared/clipcutPerencanaBaruAdapter';
 import {
   auditAndAutoFixLocalRencana,
   classifyNarrativeRoleDetailed,
-  pickBestMomentOffsetForClip,
   realignCuesToSpeechIntervals,
 } from './clipcutQualityAudit';
 import {
+  applyContinuityToAlignmentAudit,
   buildFourAnchorsAuditSummary,
+  buildSlotAlignmentAudit,
+  buildSlotSemanticContract,
   buildSuggestedShotForAnchor,
+  buildSuggestedShotForContract,
+  computeContinuityScore,
+  evaluateCoverageQc,
   computeAlignedSlotClipOffset,
+  CURRENT_EDITORIAL_VISION_VERSION,
   evaluateContractVisualMatch,
   evaluateNarrationVisualModalityMatch,
   evaluatePillarVisualAlignment,
@@ -85,12 +103,59 @@ import {
   runUnifiedEditorialBeamSearch,
   scoreCandidateWithManualFeedback,
   snapCutTimeToBgmBeats,
+  type CoverageQcCandidateInput,
+  type CoverageQcSlotInput,
   type FourAnchorType,
   type ManualSwapFeedbackRule,
+  type SlotAlignmentAudit,
   type UnifiedBeamCandidate,
   type UnifiedBeamSlotMeta,
   type VisualRequirementContract,
 } from '../../shared/clipcutEditorialBrain';
+import { computeSwapBias } from '../../shared/swapLearning';
+import { judgeClauseVisual } from '../../shared/clipcutSceneStructure';
+import {
+  klasifikasiMaksudKlausa,
+  skorBuktiAdegan,
+  fiturBuktiDariMetadata,
+  saranShotUntukKlausa,
+} from '../../shared/clipcutHumanEdit';
+import { loadSwapLearningState } from '../services/swapLearningStore';
+import {
+  bentukJendelaUnboxingMikro,
+  cekKesinambunganKemasan,
+  ekstrakMerekDisebut,
+  isSlotPengenalanProduk,
+  nilaiPengenalanProduk,
+  revealAwalAktif,
+  saranShotPengenalanProduk,
+  tandaiPeranPengenalanSlot,
+  type MetadataKeadaanProduk,
+  type NilaiPengenalanProduk,
+  type PeranPengenalanSlot,
+} from '../../shared/clipcutProductIntro';
+import {
+  antiUlangAktif,
+  auditJendelaFinal,
+  bentrokDenganTerpakai,
+  bentukKekuranganAdeganUnik,
+  cariJendelaBebas,
+  pesanKekuranganAdeganUnik,
+  tegakkanAntiUlang,
+  type JendelaSumber,
+  type KekuranganAdeganUnik,
+} from '../../shared/clipcutAntiUlangAdegan';
+import {
+  ekstrakKataKunci,
+  labelBuktiDariMetadata,
+  nilaiKandidatBuktiKataKunci,
+  normalisasiSegmenKataKunci,
+  pecahSubSlotKataKunci,
+  pilihKataKunciUtama,
+  type KataKunciTerdeteksi,
+  type LabelBuktiAdegan,
+  type StatusBuktiKataKunci,
+} from '../../shared/clipcutKataKunci';
 
 const MANUAL_FEEDBACK_STORAGE_KEY = 'clipcut_manual_feedback_v1';
 
@@ -406,157 +471,99 @@ export function buildLocalAutoPairPreview(
       ? Math.min(voPool.length, params.maks_video)
       : voPool.length;
 
+  // Gelombang 4: alokasi terkunci per skrip. Satu video hanya memakai sumber
+  // seragam miliknya; footage tidak pernah dipakai ulang antar-video dan
+  // kekurangan dilaporkan apa adanya (tidak ada share_pool/modulo lagi).
+  const allowPartial = Boolean((params as any)?.allow_partial);
+  const kategoriFootage: FootageCategory =
+    modeUsed === 'multi_demo_detail' && (usableDetailPool.length > 0 || usableDemoPool.length > 0)
+      ? 'paired_near_far'
+      : 'single_source';
+  const usableAll = [...usableDetailPool, ...usableDemoPool, ...usableUmumPool];
+  const entryById = new Map(usableAll.map((e) => [e.id, e]));
+  const semanticOfEntry = (e: LocalLedgerRecord): string =>
+    [
+      (e as any).visual_summary,
+      (e as any).content_category,
+      ...(((e as any).visible_actions as string[] | undefined) || []),
+      ...(((e as any).visible_objects as string[] | undefined) || []),
+      ...(((e as any).fit_roles as string[] | undefined) || []),
+    ]
+      .filter(Boolean)
+      .join(' ');
+  const merekKampanye = merekDisebutLokal(
+    campaign.nama_produk || campaign.title,
+    null,
+    extractBrandProperTokens(campaign.nama_produk || campaign.title)
+  );
+  const allocation = allocateFootage({
+    category: kategoriFootage,
+    scripts: voPool.map((vo) => ({
+      id: vo.id,
+      semanticText: [vo.filename, vo.script_file, campaign.nama_produk].filter(Boolean).join(' '),
+      targetDurationSec: Math.max(4, Number(vo.durasi || 15)),
+      // Cadangan shot perkenalan per video (Gelombang 8).
+      merekDisebut: merekKampanye,
+      butuhPengenalanProduk: true,
+    })),
+    sources: usableAll.map((e) => ({
+      id: e.id,
+      filename: e.filename,
+      bucket: e.bucket,
+      mediaRole: e.media_role,
+      distanceRole: (e as any).distance_role,
+      pairId: (e as any).pair_id,
+      sourceGroupId: (e as any).source_group_id,
+      durationSec: Number(e.durasi || 0) || undefined,
+      semanticText: semanticOfEntry(e),
+      keadaan_produk: (e as any).keadaan_produk ?? (e as any).product_state,
+      is_unboxing_reveal: e.is_unboxing_reveal,
+      is_packaging_hero: e.is_packaging_hero,
+      is_product_in_use: (e as any).is_product_in_use,
+      content_category: e.content_category,
+      visible_text_ocr: e.visible_text_ocr,
+      brand_visibility_score: e.brand_visibility_score,
+      visual_summary: e.visual_summary,
+      visualEvents: (e.visual_events || []).map((ev) =>
+        metaKeadaanLokal(e, ev)
+      ),
+    })),
+  });
   let sharedReuseCount = 0;
   let needDetailTotal = 0;
   let needDemoTotal = 0;
-  const detQueue = [...usableDetailPool];
-  const demQueue = [...usableDemoPool];
-
+  const planByVoId = new Map(allocation.plans.map((pl) => [pl.scriptId, pl]));
   for (let i = 0; i < maxVideos; i++) {
     const vo = voPool[i];
     const targetDur = Math.max(4, Number(vo.durasi || 15));
     const existing = existingByVoId.get(vo.id);
-
-    if (wajibKeduanya) {
-      if (usableDetailPool.length === 0 || usableDemoPool.length === 0) {
-        const kurangDet = usableDetailPool.length === 0 ? 1 : 0;
-        const kurangDem = usableDemoPool.length === 0 ? 1 : 0;
-        needDetailTotal += kurangDet;
-        needDemoTotal += kurangDem;
-        const reasonParts: string[] = [];
-        if (kurangDem > 0) {
-          reasonParts.push(
-            demoPool.length === 0 ? 'kurang 1 video Demo' : 'semua video Demo tidak layak (blur/gelap/freeze)'
-          );
-        }
-        if (kurangDet > 0) {
-          reasonParts.push(
-            detailPool.length === 0 ? 'kurang 1 video Detail' : 'semua video Detail tidak layak (blur/gelap/freeze)'
-          );
-        }
-        sisaVoKurang.push({
-          vo,
-          alasan: reasonParts.join(' & '),
-          kurang_detail: kurangDet,
-          kurang_demo: kurangDem,
-          kurang_footage: kurangDet + kurangDem,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-      if (strictUniquePerScript && (detQueue.length === 0 || demQueue.length === 0)) {
-        const kurangDet = detQueue.length === 0 ? 1 : 0;
-        const kurangDem = demQueue.length === 0 ? 1 : 0;
-        needDetailTotal += kurangDet;
-        needDemoTotal += kurangDem;
-        const reasonParts: string[] = [];
-        if (kurangDem > 0) reasonParts.push('stok video Demo unik habis');
-        if (kurangDet > 0) reasonParts.push('stok video Detail unik habis');
-        sisaVoKurang.push({
-          vo,
-          alasan: `${reasonParts.join(' & ')} (tambah klip atau ubah ke 1 Klip/Video)`,
-          kurang_detail: kurangDet,
-          kurang_demo: kurangDem,
-          kurang_footage: kurangDet + kurangDem,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-    } else if (modeUsed === 'single_per_video') {
-      const poolSingleAll = [
-        ...usableUmumPool,
-        ...usableDetailPool,
-        ...usableDemoPool,
-      ];
-      if (poolSingleAll.length === 0 || (strictUniquePerScript && i >= poolSingleAll.length)) {
-        sisaVoKurang.push({
-          vo,
-          alasan:
-            poolSingleAll.length === 0
-              ? 'Menunggu minimal 1 video footage (1-Shot Lengkap)'
-              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
-          kurang_detail: 0,
-          kurang_demo: 0,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
-    } else {
-      const poolAllMixed = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
-      if (strictUniquePerScript && !allowPreflightOverride && i >= poolAllMixed.length) {
-        sisaVoKurang.push({
-          vo,
-          alasan:
-            poolAllMixed.length === 0
-              ? 'Menunggu minimal 1 video footage layak pakai'
-              : 'Butuh 1 file video unik berbeda lagi (1 skrip = 1 video berbeda)',
-          kurang_detail: 0,
-          kurang_demo: 0,
-          kurang_footage: 1,
-          kurang_durasi_detik: targetDur,
-        });
-        continue;
-      }
+    const plan = planByVoId.get(vo.id);
+    if (!plan) {
+      const kurangDetail = kategoriFootage === 'paired_near_far' ? 1 : 0;
+      const kurangDemo = kategoriFootage === 'paired_near_far' ? 1 : 0;
+      needDetailTotal += kurangDetail;
+      needDemoTotal += kurangDemo;
+      sisaVoKurang.push({
+        vo,
+        alasan:
+          allocation.shortage?.message ||
+          'Footage unik tidak cukup; footage tidak dipakai ulang antar-video.',
+        kurang_detail: kurangDetail,
+        kurang_demo: kurangDemo,
+        kurang_footage: kategoriFootage === 'paired_near_far' ? 2 : 1,
+        kurang_durasi_detik: targetDur,
+      });
+      continue;
     }
-
-    const chosenDetail: LocalLedgerRecord[] = [];
-    const chosenDemo: LocalLedgerRecord[] = [];
-    const chosenUmum: LocalLedgerRecord[] = [];
-
-    if (modeUsed === 'single_per_video' || (hasHybridAvail && allFootage.length === 1)) {
-      const usableAll = [...usableUmumPool, ...usableDetailPool, ...usableDemoPool];
-      const poolSingle = usableAll.length > 0 ? usableAll : allFootage;
-      const clip = poolSingle[i % poolSingle.length];
-      if (clip.bucket === 'detail') chosenDetail.push(clip);
-      else if (clip.bucket === 'demo') chosenDemo.push(clip);
-      else chosenUmum.push(clip);
-    } else if (!strictUniquePerScript && (wajibKeduanya || usableDetailPool.length + usableDemoPool.length + usableUmumPool.length > 0)) {
-      // share_pool mode: give every script access to the combined Scene Library (demo + detail + umum)
-      const detSrc = usableDetailPool.slice(0, 12);
-      const demSrc = usableDemoPool.slice(0, 12);
-      const umSrc = (usableUmumPool.length > 0 ? usableUmumPool : umumPool).slice(0, 12);
-      chosenDetail.push(...detSrc);
-      chosenDemo.push(...demSrc);
-      chosenUmum.push(...umSrc);
-    } else if (wajibKeduanya) {
-      const detClip = detQueue.length > 0 ? detQueue.shift()! : usableDetailPool[i % usableDetailPool.length];
-      const demClip = demQueue.length > 0 ? demQueue.shift()! : usableDemoPool[i % usableDemoPool.length];
-      chosenDetail.push(detClip);
-      chosenDemo.push(demClip);
-    } else if (strictUniquePerScript && !allowPreflightOverride) {
-      const poolUnique = [...usableUmumPool, ...usableDemoPool, ...usableDetailPool];
-      const clip = poolUnique[i];
-      if (clip.bucket === 'detail') chosenDetail.push(clip);
-      else if (clip.bucket === 'demo') chosenDemo.push(clip);
-      else chosenUmum.push(clip);
-    } else {
-      const detSrc = usableDetailPool;
-      const demSrc = usableDemoPool;
-      if (detSrc.length > 0) chosenDetail.push(detSrc[i % detSrc.length]);
-      if (demSrc.length > 0) chosenDemo.push(demSrc[i % demSrc.length]);
-      const umSrc = usableUmumPool.length > 0 ? usableUmumPool : umumPool;
-      if (chosenDetail.length === 0 && chosenDemo.length === 0 && umSrc.length > 0) {
-        chosenUmum.push(umSrc[i % umSrc.length]);
-      } else if (umSrc.length > 0 && chosenDetail.length + chosenDemo.length < 2) {
-        chosenUmum.push(umSrc[i % umSrc.length]);
-      }
-    }
-
+    const pick = (ids: string[]) =>
+      ids.map((id) => entryById.get(id)).filter((e): e is LocalLedgerRecord => Boolean(e));
+    const chosenDetail = pick(plan.nearIds);
+    const chosenDemo = pick(plan.farIds);
+    const chosenUmum = pick(plan.singleIds);
     const totalFootageDur = [...chosenDetail, ...chosenDemo, ...chosenUmum].reduce(
       (acc, f) => acc + Math.max(1, Number(f.durasi || 4)),
       0
     );
-
-    const strategy: AutoPairPlanItem['pairing_strategy'] =
-      !strictUniquePerScript && maxVideos > 1 && allFootage.length < maxVideos
-        ? 'shared_master_slice'
-        : chosenDetail.length > 0 && chosenDemo.length > 0
-        ? 'balanced_demo_detail'
-        : allFootage.length === 1
-        ? 'shared_master_slice'
-        : 'single_shot';
-
     siapDibuat.push({
       vo,
       skrip_file: vo.script_file || null,
@@ -566,15 +573,31 @@ export function buildLocalAutoPairPreview(
       total_durasi_footage: Number(totalFootageDur.toFixed(2)),
       target_durasi: Number(targetDur.toFixed(2)),
       mode_used: modeUsed,
-      pairing_strategy: strategy,
+      pairing_strategy: plan.kind === 'pair' ? 'balanced_demo_detail' : 'single_shot',
       shared_entry_ids: undefined,
-      segment_slice_index: maxVideos > 1 ? i : undefined,
-      segment_slice_total: maxVideos > 1 ? maxVideos : undefined,
+      segment_slice_index: undefined,
+      segment_slice_total: undefined,
       virtual_punch_in_detail: false,
       existing_video_id: existing?.id,
       existing_video_title: existing?.title,
-    });
+      note:
+        [
+          plan.productIntroStatus === 'belum_ada_shot'
+            ? `Belum ada shot unboxing/merek untuk slot pengenalan produk video ini. ${saranShotPengenalanProduk(merekKampanye)}`
+            : null,
+          allocation.warnings.filter(
+            (w) => !w.includes('belum ada shot unboxing/merek')
+          ).length > 0
+            ? allocation.warnings
+                .filter((w) => !w.includes('belum ada shot unboxing/merek'))
+                .join(' ')
+            : null,
+        ]
+          .filter(Boolean)
+          .join(' ') || undefined,
+    } as AutoPairPlanItem);
   }
+  void allowPartial;
 
   // Compute exact per-entry usage across all plans so only truly shared clips are marked.
   const entryUseCount = new Map<string, number>();
@@ -628,7 +651,7 @@ export function buildLocalAutoPairPreview(
 
   const usableSingleTotal = usableUmumPool.length + usableDetailPool.length + usableDemoPool.length;
   const quotaBlockingReasons: string[] = [];
-  if (maxVideos > 0 && strictUniquePerScript && !allowPreflightOverride) {
+  if (maxVideos > 0 && !allowPreflightOverride) {
     if (modeUsed === 'single_per_video') {
       if (usableSingleTotal < maxVideos) {
         const missingSingle = maxVideos - usableSingleTotal;
@@ -662,6 +685,7 @@ export function buildLocalAutoPairPreview(
   }
 
   const gateBlocked =
+    (sisaVoKurang.length > 0 && !Boolean((params as any)?.allow_partial)) ||
     quotaBlockingReasons.length > 0 ||
     (dualRequiredCheck &&
       !allowPreflightOverride &&
@@ -707,7 +731,62 @@ export function buildLocalAutoPairPreview(
   };
 }
 
-function inferRoleFromIndex(
+/**
+ * Gelombang 12: teks VO reveal/solusi kuat (tanpa blueprint). Klausa
+ * awal yang memperkenalkan produk/merek sebagai jawaban masalah —
+ * "akhirnya nemu celana Riliza", "makanya aku pakai Riliza ini",
+ * "kenalin ...", "ini dia ...", kemasan/unboxing disebut — adalah
+ * reveal, bukan demo/masalah hasil inferensi posisi. Tanpa ini pillar
+ * demo/masalah memveto slot utama dan kemasan utuh bermerek kalah.
+ */
+export function teksRevealKuatLokal(
+  spokenText?: string | null,
+  idx?: number,
+  total?: number
+): boolean {
+  const teks = String(spokenText || '').trim();
+  if (!teks) return false;
+  // Reveal berada di awal-pertengahan, bukan CTA/demo penutup.
+  if (typeof idx === 'number' && idx <= 0) return false;
+  if (
+    typeof idx === 'number' &&
+    typeof total === 'number' &&
+    total >= 4 &&
+    idx >= total - 1
+  ) {
+    return false;
+  }
+  const low = teks.toLowerCase();
+  if (
+    /\b(kenalin|kenalkan|perkenalkan|ini dia|solusinya|jawabannya|unboxing|kemasannya|masih terbungkus|baru datang|paketnya datang)\b/.test(
+      low
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(akhirnya|makanya|sekarang|terus|jadinya)\b[^.!?]{0,60}\b(nemu|ketemu|dapat|pakai|pake|coba|ganti|beralih|pilih)\b/.test(
+      low
+    ) &&
+    /\b(ini|itu|dia|merek|brand)\b/.test(low)
+  ) {
+    return true;
+  }
+  // Kata proper (merek) di tengah kalimat + kata perkenalan/pemakaian
+  // pertama: "aku pakai celana Riliza ini".
+  const adaMerekProper = /(?:^|\s)(?:[a-z]+\s+){1,6}[A-Z][a-z]{2,}\b/.test(
+    teks.replace(/^[A-Z][a-z]+\s+/, 'x ')
+  );
+  if (
+    adaMerekProper &&
+    /\b(pakai|pake|coba|ganti|beralih|nemu|ketemu|pilih|rekomendasi|ini)\b/.test(low)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function inferRoleFromIndex(
   idx: number,
   total: number,
   segName?: string,
@@ -723,6 +802,8 @@ function inferRoleFromIndex(
   }
   if (idx === 0) return 'hook';
   if (idx >= total - 1) return 'cta';
+  // Teks reveal kuat menang atas tebakan demo/masalah/bukti posisi.
+  if (teksRevealKuatLokal(spokenText, idx, total)) return 'solusi';
   const textLower = String(spokenText || '').toLowerCase();
   if (/\b(cek|klik|tap|keranjang|checkout|order|beli|tautan|link|mumpung|promo)\b/.test(textLower) && idx >= total - 2) {
     return 'cta';
@@ -835,7 +916,7 @@ function normalizeLocalProductTokens(namaProduk?: string | null): Set<string> {
   return new Set(tokens);
 }
 
-function extractBrandProperTokens(namaProduk?: string | null): Set<string> {
+export function extractBrandProperTokens(namaProduk?: string | null): Set<string> {
   const tokens = String(namaProduk || '')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
@@ -884,11 +965,20 @@ function localRerollHash(input: string): number {
 
 export interface LocalRerollOptions {
   seed: string;
+  /** Indeks variasi berikutnya (2 = varian kedua); state UI/versi. */
+  indeksVariasi?: number;
   priorSignatures: Array<{
     slotIdx: number;
     videoId: number;
     sumberMulai: number;
     arahZoom?: 'in' | 'out';
+    /** Tanda variasi G17 dari slot rencana versi sebelumnya. */
+    peran?: string | null;
+    mulaiTimeline?: number | null;
+    adeganId?: string | null;
+    footageId?: string | null;
+    jendelaMulai?: number | null;
+    jendelaSelesai?: number | null;
   }>;
 }
 
@@ -917,11 +1007,1204 @@ interface ExpandedLocalUnit {
   shotType: string;
   dhash: string | null;
   isUnusable: boolean;
+  sceneForbidden: boolean;
+  sceneForbiddenReasons: string[];
+  evidenceScore: number;
+  peakInsideWindow: boolean;
+  tailRatio: number;
   isScrollStopper: boolean;
   isPackagingHero: boolean;
   brandVis: number;
   ocrList: string[];
   conceptSet: Set<string>;
+}
+
+/**
+ * ─── Pengenalan produk lokal (Gelombang 8) ───
+ * Konsisten dengan server lewat modul bersama clipcutProductIntro:
+ * metadata event lama diturunkan keadaan produknya, slot pengenalan
+ * menolak dipakai_model/detail/lainnya/merek-beda selama ada kandidat
+ * lolos, unit perkenalan dicadangkan untuk slot pengenalan video ini,
+ * dan ketiadaan shot ditandai eksplisit (bukan lolos diam-diam).
+ */
+
+type LocalVisualEvent = NonNullable<LocalLedgerRecord['visual_events']>[number];
+
+/**
+ * Gabung metadata entry + event; field event yang terisi menang.
+ * Gelombang 11: metadata tingkat klip (hero/OCR/brandVis/unboxing/
+ * visual_summary) TIDAK diwariskan ke event yang sudah dipakai model
+ * atau yang keadaan eksplisitnya bukan pengenalan — warisan itu yang
+ * menciptakan "merek_ditunjukkan" palsu untuk adegan produk mau/sudah
+ * dipakai, padahal kemasan utuh bermerek ada di event footage lain.
+ */
+export function metaKeadaanLokal(
+  entry: LocalLedgerRecord | undefined | null,
+  ev: LocalVisualEvent | undefined | null
+): MetadataKeadaanProduk {
+  const e: any = entry || {};
+  const v: any = ev || {};
+  const adaEvent = Boolean(ev);
+  // Label Inggris (sealed_package/in_use/brand_shown) dinormalisasi
+  // dulu agar tidak gugur atau salah kelas.
+  const keadaanEvent =
+    normalisasiKeadaanVisionLokal(
+      v.keadaan_produk ?? v.keadaanProduk ?? v.product_state
+    ) || '';
+  const teksEvent = [
+    v.event_label,
+    ...(Array.isArray(v.visible_actions) ? v.visible_actions : []),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const eventDipakai =
+    adaEvent &&
+    (v.is_product_in_use === true ||
+      keadaanEvent === 'dipakai_model' ||
+      /demo_pemakaian|try_on/.test(String(v.content_category || '')) ||
+      /\b(mau dipakai|siap dipakai|sedang dipakai|dipakai model|model (sedang )?(memakai|mengenakan)|memakai produk|mengenakan produk|try on|produk sudah dipakai|worn by|wearing|product in use|in use|on model|model wearing)\b/.test(
+        teksEvent
+      ));
+  const eventBukanPengenalan =
+    adaEvent &&
+    (eventDipakai ||
+      keadaanEvent === 'detail_bahan' ||
+      keadaanEvent === 'lainnya');
+  // Warisan entry hanya untuk event tanpa keadaan tegas (metadata lama).
+  const warisi = !eventBukanPengenalan;
+  const pick = (key: string) =>
+    v[key] != null && v[key] !== '' ? v[key] : warisi ? e[key] : undefined;
+  const ocrEvent = [
+    ...(Array.isArray(v.visible_text_ocr) ? v.visible_text_ocr : []),
+    ...(v.merek_terbaca ? [String(v.merek_terbaca)] : []),
+  ];
+  const ocrEntry = warisi
+    ? [
+        ...(Array.isArray(e.visible_text_ocr) ? e.visible_text_ocr : []),
+        ...(e.merek_terbaca ? [String(e.merek_terbaca)] : []),
+      ]
+    : [];
+  const ocr = Array.from(new Set([...ocrEvent, ...ocrEntry]));
+  // Hero false eksplisit pada event tidak ditimpa skor merek entry.
+  const heroEventEksplisitFalse = adaEvent && v.is_packaging_hero === false;
+  const brandVis = heroEventEksplisitFalse
+    ? Number(v.brand_visibility_score ?? 0)
+    : Math.max(
+        Number(v.brand_visibility_score ?? 0),
+        warisi ? Number(e.brand_visibility_score ?? 0) : 0
+      );
+  return {
+    keadaan_produk: eventDipakai
+      ? 'dipakai_model'
+      : normalisasiKeadaanVisionLokal(
+          pick('keadaan_produk') ?? pick('keadaanProduk') ?? pick('product_state')
+        ) ??
+        pick('keadaan_produk') ??
+        pick('keadaanProduk') ??
+        pick('product_state'),
+    keadaan_produk_keyakinan:
+      v.keadaan_produk_keyakinan ?? (warisi ? e.keadaan_produk_keyakinan : undefined),
+    unboxing_stage: pick('unboxing_stage'),
+    is_unboxing_reveal: pick('is_unboxing_reveal'),
+    is_packaging_hero: pick('is_packaging_hero'),
+    is_product_in_use: eventDipakai
+      ? true
+      : v.is_product_in_use ?? (warisi ? e.is_product_in_use : undefined),
+    content_category: pick('content_category'),
+    visible_text_ocr: ocr,
+    brand_visibility_score: brandVis || undefined,
+    event_label: v.event_label || undefined,
+    // Ringkasan klip tidak boleh menimpa keadaan event tertentu.
+    visual_summary: adaEvent ? undefined : e.visual_summary || undefined,
+    visible_actions:
+      v.visible_actions || (warisi ? e.visible_actions : undefined),
+    visible_parts: v.visible_parts || (warisi ? e.visible_parts : undefined),
+    human_presence: pick('human_presence'),
+    visible_objects: v.visible_objects || (warisi ? e.visible_objects : undefined),
+    visual_tags: v.visual_tags || (warisi ? e.visual_tags : undefined),
+    warna_dominan_produk:
+      pick('warna_dominan_produk') ?? pick('warnaDominanProduk'),
+    varian_label: pick('varian_label') ?? pick('varianLabel'),
+    has_color_variants:
+      v.has_color_variants ?? (warisi ? e.has_color_variants : undefined),
+    macro_detail_quality: pick('macro_detail_quality'),
+  };
+}
+
+/**
+ * Tier pengenalan slot utama halus (Gelombang 12, selaras tier shared):
+ * 3 = terbungkus bermerek cocok / full unboxing bermerek cocok
+ *     (kemasan plastik bening utuh teks merek besar + hangtag),
+ * 2 = baru dibuka bermerek cocok / nametag bermerek cocok /
+ *     terbungkus tanpa merek
+ *     terbaca / full tanpa merek terbaca,
+ * 1 = lolos pengenalan lain (dikeluarkan, nametag tanpa merek cocok),
+ * 0 = gagal (dipakai model/detail/merek beda/bukti lemah).
+ * Tier kasar lama menyamakan sealed bermerek dengan nametag demo,
+ * lalu saring role demo membuang detail sealed dari pool utama.
+ */
+export function tierPengenalanLokal(
+  nilai: NilaiPengenalanProduk | null | undefined
+): number {
+  if (!nilai || !nilai.lolos || nilai.merek.status === 'beda') return 0;
+  const bermerek =
+    nilai.merek.status === 'cocok' ||
+    (!nilai.merek.disebut && nilai.merek.teksTerbaca.length > 0);
+  if ((nilai.keadaan === 'terbungkus' || nilai.rangkaianLengkap) && bermerek) {
+    return 3;
+  }
+  if (
+    nilai.keadaan === 'terbungkus' ||
+    nilai.rangkaianLengkap ||
+    ((nilai.keadaan === 'baru_dibuka' ||
+      nilai.keadaan === 'merek_ditunjukkan') &&
+      bermerek)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Sub-rank keadaan di dalam tier yang sama: kemasan utuh terbungkus
+ * mengalahkan full/baru dibuka, yang mengalahkan nametag, yang
+ * mengalahkan dikeluarkan. Dipakai pass akhir/pool/cadangan/Director
+ * agar tier sama pun sealed bermerek tidak kalah nametag demo.
+ */
+export function subRankKeadaanPengenalanLokal(
+  nilai: NilaiPengenalanProduk | null | undefined
+): number {
+  if (!nilai || !nilai.lolos) return 0;
+  const bermerek =
+    nilai.merek.status === 'cocok' ||
+    (!nilai.merek.disebut && nilai.merek.teksTerbaca.length > 0);
+  if (nilai.keadaan === 'terbungkus') return bermerek ? 50 : 40;
+  if (nilai.rangkaianLengkap) return bermerek ? 45 : 35;
+  if (nilai.keadaan === 'baru_dibuka') return 30;
+  if (nilai.keadaan === 'merek_ditunjukkan') return bermerek ? 20 : 15;
+  if (nilai.keadaan === 'dikeluarkan') return 10;
+  return 0;
+}
+
+/** >0 bila a lebih baik dari b untuk slot utama (tier, lalu keadaan). */
+export function bandingkanNilaiPengenalanLokal(
+  a: NilaiPengenalanProduk | null | undefined,
+  b: NilaiPengenalanProduk | null | undefined
+): number {
+  return (
+    tierPengenalanLokal(a) - tierPengenalanLokal(b) ||
+    subRankKeadaanPengenalanLokal(a) - subRankKeadaanPengenalanLokal(b)
+  );
+}
+
+export interface KandidatPoolUtamaLokal {
+  role?: string | null;
+  isUnusable?: boolean;
+  nilaiPengenalan: NilaiPengenalanProduk;
+}
+
+/**
+ * Saring pool slot pengenalan utama: tier terbaik dulu, lalu jarak
+ * pasangan (roleJarak) di dalam tier itu. Tanpa kandidat lolos,
+ * kembalikan pool jarak semula (perilaku lama + flag QC di pass akhir).
+ */
+export function saringPoolUtamaPengenalanLokal<T extends KandidatPoolUtamaLokal>(
+  slotCands: T[],
+  poolJarak: T[],
+  roleJarak: string
+): T[] {
+  const lolos = slotCands.filter(
+    (c) => c.nilaiPengenalan.lolos && !c.isUnusable
+  );
+  if (lolos.length === 0) {
+    // Pool jarak yang seluruhnya tak layak tidak boleh mengunci
+    // kandidat layak dari jarak lain untuk slot utama.
+    if (
+      poolJarak.length > 0 &&
+      poolJarak.every((c) => c.isUnusable) &&
+      slotCands.some((c) => !c.isUnusable)
+    ) {
+      return slotCands.filter((c) => !c.isUnusable);
+    }
+    return poolJarak;
+  }
+  // Terbaik = tier + sub-rank keadaan; jarak pasangan hanya memilih
+  // di dalam kelompok terbaik itu, tidak membuang sealed detail
+  // tier tertinggi demi nametag demo.
+  const terbaik = lolos.reduce((acc, c) =>
+    bandingkanNilaiPengenalanLokal(c.nilaiPengenalan, acc.nilaiPengenalan) > 0
+      ? c
+      : acc
+  );
+  const tierPool = lolos.filter(
+    (c) =>
+      bandingkanNilaiPengenalanLokal(c.nilaiPengenalan, terbaik.nilaiPengenalan) ===
+      0
+  );
+  const jarakPool = tierPool.filter((c) => c.role === roleJarak);
+  return jarakPool.length > 0 ? jarakPool : tierPool;
+}
+
+/**
+ * Gerbang penyesuaian Director QA (Gelombang 11): slot utama tidak
+ * boleh diturunkan tier-nya (mis. full detail -> demo dipakai),
+ * slot lain tidak boleh mengambil full sequence selama utama belum
+ * terpenuhi. Anti-ulang tetap dicek terpisah oleh pemanggil.
+ */
+export function bolehPenyesuaianDirekturLokal(params: {
+  peran?: string | null;
+  nilaiSebelum?: NilaiPengenalanProduk | null;
+  nilaiKandidat?: NilaiPengenalanProduk | null;
+  utamaTerpenuhi?: boolean;
+  /** Gelombang 13: bukti kata kunci keras tidak boleh diturunkan. */
+  kataKunciKekuatan?: 'keras' | 'lunak' | null;
+  kataKunciStatusSebelum?: StatusBuktiKataKunci | null;
+  kataKunciStatusKandidat?: StatusBuktiKataKunci | null;
+}): boolean {
+  const { peran, nilaiSebelum, nilaiKandidat } = params;
+  if (params.kataKunciKekuatan === 'keras') {
+    const rank = (st?: StatusBuktiKataKunci | null) =>
+      st === 'terbukti' ? 2 : st === 'pendukung' ? 1 : 0;
+    if (
+      rank(params.kataKunciStatusKandidat) <
+      rank(params.kataKunciStatusSebelum)
+    ) {
+      return false;
+    }
+  }
+  if (!nilaiKandidat) return peran !== 'pengenalan_utama';
+  if (peran === 'pengenalan_utama') {
+    // Tidak boleh turun tier maupun keadaan (sealed bermerek ->
+    // nametag/dikeluarkan tier sama pun ditolak).
+    return bandingkanNilaiPengenalanLokal(nilaiKandidat, nilaiSebelum) >= 0;
+  }
+  if (
+    (nilaiKandidat.rangkaianLengkap ||
+      tierPengenalanLokal(nilaiKandidat) >= 3) &&
+    params.utamaTerpenuhi === false
+  ) {
+    return false;
+  }
+  return true;
+}
+
+
+/**
+ * ─── Kata kunci visual–audio lokal (Gelombang 13) ───
+ * Kata kunci terucap menentukan visual slot: bahan -> detail bahan,
+ * jahitan -> detail jahitan, merek -> kemasan utuh bermerek, kaki
+ * jenjang -> model kaki terlihat. Keras hanya terbukti oleh label
+ * bukti yang benar (pool dibatasi pembukti, kedua sisi pasangan);
+ * lunak hanya bonus. Jangkar detik kata lokal adalah estimasi timing
+ * kata (buildLocalWordTimings), ditandai jujur sebagai estimasi.
+ */
+
+export function ekstrakKataKunciSlotLokal(params: {
+  teks: string;
+  kataTimings?: Array<{ kata: string; mulai: number; akhir: number }> | null;
+  mulai: number;
+  akhir: number;
+  kategori?: string | null;
+  merek?: string | null;
+  panduan?: string | null;
+  segmen?: string | null;
+}): KataKunciTerdeteksi[] {
+  return ekstrakKataKunci({
+    teks: params.teks || '',
+    kataTiming: (params.kataTimings || []).map((k) => ({
+      kata: k.kata,
+      mulai: k.mulai,
+      selesai: k.akhir,
+    })),
+    rentangSlot: { mulai: params.mulai, selesai: params.akhir },
+    kategori: params.kategori || null,
+    merek: params.merek || null,
+    panduanVisual: params.panduan || null,
+    segmen: params.segmen || null,
+  });
+}
+
+export function kataKunciKeSlotLokal(
+  k: KataKunciTerdeteksi,
+  status?: StatusBuktiKataKunci | null
+): KataKunciSlot {
+  return {
+    id: k.id,
+    label: k.label,
+    teks: k.teksCocok,
+    kekuatan: k.kekuatan,
+    detik_jangkar:
+      k.detikJangkar != null ? Number(k.detikJangkar.toFixed(3)) : null,
+    sumber: k.sumber,
+    visual_wajib: k.visualWajib,
+    saran_shot: k.saranShot,
+    ...(status ? { status } : {}),
+  };
+}
+
+/** Field kata kunci siap ditempel ke slot rencana lokal. */
+export function fieldKataKunciSlotLokal(params: {
+  kataKunci: KataKunciTerdeteksi[];
+  utama: KataKunciTerdeteksi | null;
+  status: StatusBuktiKataKunci | null;
+  labelBuktiVisual?: string[] | null;
+  statusPerKataKunci?: Map<string, StatusBuktiKataKunci> | null;
+}): Partial<SlotRencana> {
+  const { kataKunci, utama, status } = params;
+  if (!utama) {
+    return {
+      kata_kunci: [],
+      kata_kunci_utama: null,
+      kata_kunci_jangkar_detik: null,
+      kata_kunci_jangkar_estimasi: false,
+      kata_kunci_status: null,
+      kata_kunci_flag: null,
+      kata_kunci_saran_shot: null,
+      ...(params.labelBuktiVisual?.length
+        ? { label_bukti_visual: params.labelBuktiVisual }
+        : {}),
+    };
+  }
+  const flag =
+    utama.kekuatan === 'keras' && status === 'belum_ada'
+      ? `kata_kunci_belum_ada_visual:${utama.id}`
+      : utama.kekuatan === 'keras' && status === 'pendukung'
+        ? `kata_kunci_baru_pendukung:${utama.id}`
+        : null;
+  return {
+    kata_kunci: kataKunci.map((k) =>
+      kataKunciKeSlotLokal(
+        k,
+        params.statusPerKataKunci?.get(k.id) ??
+          (k.id === utama.id ? status : null)
+      )
+    ),
+    kata_kunci_utama: kataKunciKeSlotLokal(utama, status),
+    kata_kunci_jangkar_detik:
+      utama.detikJangkar != null
+        ? Number(utama.detikJangkar.toFixed(3))
+        : null,
+    // Timing kata lokal selalu estimasi akustik/proporsional.
+    kata_kunci_jangkar_estimasi: utama.detikJangkar != null,
+    kata_kunci_status: status,
+    kata_kunci_flag: flag,
+    kata_kunci_saran_shot:
+      utama.kekuatan === 'keras' && status !== 'terbukti'
+        ? utama.saranShot
+        : null,
+    ...(params.labelBuktiVisual?.length
+      ? { label_bukti_visual: params.labelBuktiVisual }
+      : {}),
+  };
+}
+
+/**
+ * Label bukti satu unit lokal: label vision eksplisit event ini
+ * (label_bukti_visual) + heuristik metadata lama. Label tingkat klip
+ * tidak diwariskan ke event tertentu (pelajaran Gelombang 11).
+ */
+export function labelBuktiUnitLokal(params: {
+  entry?: LocalLedgerRecord | null;
+  ev?: LocalVisualEvent | null;
+  merek?: string | null;
+  kategori?: string | null;
+}): LabelBuktiAdegan[] {
+  const { entry, ev } = params;
+  const meta = metaKeadaanLokal(entry, ev);
+  const eksplisit = normalisasiLabelBuktiVisualLokal(
+    ev ? (ev as any).label_bukti_visual : (entry as any)?.label_bukti_visual
+  );
+  const heuristik = labelBuktiDariMetadata({
+    deskripsi: ev
+      ? `${ev.shot_type || ''} ${ev.human_presence || ''} ${ev.event_label || ''}`
+      : entry?.visual_summary || '',
+    visual_summary: ev ? undefined : entry?.visual_summary,
+    event_label: ev?.event_label,
+    content_category: ev?.content_category || entry?.content_category,
+    visual_tags: meta.visual_tags,
+    visible_objects: meta.visible_objects,
+    visible_actions: meta.visible_actions,
+    visible_parts: meta.visible_parts,
+    keadaanProduk: meta.keadaan_produk,
+    merekTerbaca: meta.visible_text_ocr,
+    merek: params.merek || null,
+    warnaDominan: meta.warna_dominan_produk,
+    kategori: params.kategori || null,
+  });
+  const hasil = new Map<string, LabelBuktiAdegan>();
+  for (const l of heuristik) hasil.set(l.label, l);
+  for (const label of eksplisit || []) {
+    hasil.set(label, {
+      label,
+      keyakinan: 1,
+      alasan: 'Label bukti visual dari vision event ini',
+    });
+  }
+  return [...hasil.values()].sort((a, b) => b.keyakinan - a.keyakinan);
+}
+
+export interface NilaiKataKunciLokal {
+  status: StatusBuktiKataKunci | null;
+  skor: number;
+  /** Delta skor skala beam lokal (kandidat swap memakai skala lebih kecil). */
+  delta: number;
+  alasan: string;
+  saranShot: string;
+  labelCocok: string[];
+}
+
+/**
+ * Nilai kandidat terhadap kata kunci slot: keras terbukti bonus besar,
+ * pendukung bonus kecil, belum ada penalti (flag jujur di pass akhir);
+ * lunak hanya bonus, tidak pernah menghukum. Hook tetap general:
+ * delta dibatasi agar scroll-stopper tidak dikalahkan kata kunci.
+ */
+export function nilaiKataKunciKandidatLokal(params: {
+  kataKunci: KataKunciTerdeteksi[];
+  utama?: KataKunciTerdeteksi | null;
+  labelBukti: LabelBuktiAdegan[];
+  segmen?: string | null;
+  hook?: boolean;
+}): NilaiKataKunciLokal {
+  const utama =
+    params.utama ?? pilihKataKunciUtama(params.kataKunci || []);
+  if (!utama) {
+    return {
+      status: null,
+      skor: 0,
+      delta: 0,
+      alasan: '',
+      saranShot: '',
+      labelCocok: [],
+    };
+  }
+  const nilaiUtama = nilaiKandidatBuktiKataKunci({
+    kataKunci: utama,
+    labelBuktiAdegan: params.labelBukti,
+    segmen: params.segmen || null,
+  });
+  let delta: number;
+  if (utama.kekuatan === 'keras') {
+    delta =
+      nilaiUtama.status === 'terbukti'
+        ? 420 * Math.max(0.75, nilaiUtama.skor)
+        : nilaiUtama.status === 'pendukung'
+          ? 90
+          : nilaiUtama.terlarangSegmen
+            ? -420
+            : -260;
+  } else {
+    delta =
+      nilaiUtama.status === 'terbukti'
+        ? 70
+        : nilaiUtama.status === 'pendukung'
+          ? 35
+          : 0;
+  }
+  // Kata kunci lain di sub-slot yang sama (hasil gabung pecahan):
+  // keras lain terbukti ikut menguatkan, lunak terbukti bonus kecil.
+  let bonusLain = 0;
+  for (const k of params.kataKunci || []) {
+    if (k.id === utama.id && k.teksCocok === utama.teksCocok) continue;
+    const n = nilaiKandidatBuktiKataKunci({
+      kataKunci: k,
+      labelBuktiAdegan: params.labelBukti,
+      segmen: params.segmen || null,
+    });
+    if (n.status !== 'terbukti') continue;
+    bonusLain += k.kekuatan === 'keras' ? 140 : 25;
+  }
+  delta += Math.min(280, bonusLain);
+  if (params.hook) delta = Math.max(-40, Math.min(80, delta));
+  return {
+    status: nilaiUtama.status,
+    skor: nilaiUtama.skor,
+    delta: Math.round(delta),
+    alasan: nilaiUtama.alasan,
+    saranShot: nilaiUtama.saranShot || utama.saranShot,
+    labelCocok: nilaiUtama.labelCocok,
+  };
+}
+
+/** Status kata kunci slot dari metadata entry/event terpilih. */
+export function statusKataKunciDariMetadataLokal(params: {
+  teks?: string | null;
+  panduan?: string | null;
+  segmen?: string | null;
+  kategori?: string | null;
+  merek?: string | null;
+  entry?: LocalLedgerRecord | null;
+  ev?: LocalVisualEvent | null;
+  kataTimings?: Array<{ kata: string; mulai: number; akhir: number }> | null;
+  mulai?: number;
+  akhir?: number;
+}): {
+  kataKunci: KataKunciTerdeteksi[];
+  utama: KataKunciTerdeteksi | null;
+  nilai: NilaiKataKunciLokal;
+  labelBukti: LabelBuktiAdegan[];
+} {
+  const kataKunci = ekstrakKataKunciSlotLokal({
+    teks: params.teks || '',
+    kataTimings: params.kataTimings,
+    mulai: params.mulai ?? 0,
+    akhir: params.akhir ?? (params.mulai ?? 0) + 1,
+    kategori: params.kategori,
+    merek: params.merek,
+    panduan: params.panduan,
+    segmen: params.segmen,
+  });
+  const utama = pilihKataKunciUtama(kataKunci);
+  const labelBukti = labelBuktiUnitLokal({
+    entry: params.entry,
+    ev: params.ev,
+    merek: params.merek || utama?.merek || null,
+    kategori: params.kategori,
+  });
+  const nilai = nilaiKataKunciKandidatLokal({
+    kataKunci,
+    utama,
+    labelBukti,
+    segmen: params.segmen,
+  });
+  return { kataKunci, utama, nilai, labelBukti };
+}
+
+export interface KandidatPoolKataKunciLokal {
+  role?: string | null;
+  isUnusable?: boolean;
+  dicadangkanPengenalan?: boolean;
+  kataKunciStatus?: StatusBuktiKataKunci | null;
+}
+
+/**
+ * Saring pool kata kunci keras: pembukti (terbukti) dari kedua sisi
+ * pasangan demo/detail; jarak pasangan hanya memilih di antara
+ * pembukti. Tanpa pembukti, pendukung terdekat; tanpa keduanya pool
+ * awal dipertahankan dan flag jujur dipasang pass akhir. Unit
+ * cadangan reveal tidak dicuri slot lain.
+ */
+export function saringPoolKataKunciLokal<T extends KandidatPoolKataKunciLokal>(
+  semua: T[],
+  poolAwal: T[],
+  roleJarak: string | null,
+  opts: { keras?: boolean; batasiKePoolAwal?: boolean } = {}
+): T[] {
+  if (!opts.keras) return poolAwal;
+  const sumber = opts.batasiKePoolAwal ? poolAwal : semua;
+  for (const status of ['terbukti', 'pendukung'] as const) {
+    const cocok = sumber.filter(
+      (c) =>
+        !c.isUnusable &&
+        !c.dicadangkanPengenalan &&
+        c.kataKunciStatus === status
+    );
+    if (cocok.length > 0) {
+      const jarak = roleJarak
+        ? cocok.filter((c) => c.role === roleJarak)
+        : [];
+      return jarak.length > 0 ? jarak : cocok;
+    }
+  }
+  return poolAwal;
+}
+
+export interface SubSlotPecahKataKunciLokal {
+  mulai: number;
+  akhir: number;
+  teks: string;
+  kataKunci: KataKunciTerdeteksi[];
+  utama: KataKunciTerdeteksi | null;
+}
+
+/**
+ * Rencana pecah multi kata kunci keras satu klausa menjadi sub-slot
+ * berurutan mengikuti urutan ucapan. Null bila tidak perlu pecah
+ * (satu/tanpa keras, atau Hook yang tetap general).
+ */
+export function rencanaPecahKataKunciLokal(params: {
+  teks: string;
+  mulai: number;
+  akhir: number;
+  kataTimings?: Array<{ kata: string; mulai: number; akhir: number }> | null;
+  kategori?: string | null;
+  merek?: string | null;
+  panduan?: string | null;
+  segmen?: string | null;
+}): SubSlotPecahKataKunciLokal[] | null {
+  if (normalisasiSegmenKataKunci(params.segmen) === 'hook') return null;
+  const kataKunci = ekstrakKataKunciSlotLokal(params);
+  const kerasVo = kataKunci.filter(
+    (k) => k.sumber === 'vo' && k.kekuatan === 'keras'
+  );
+  if (kerasVo.length < 2) return null;
+  const sub = pecahSubSlotKataKunci({
+    kataKunci,
+    rentangSlot: { mulai: params.mulai, selesai: params.akhir },
+    durasiMinimum: 0.35,
+  });
+  if (sub.length < 2) return null;
+  // Jangkar kata pertama di awal klausa membuat sub pertama sangat
+  // pendek; geser batas agar tiap sub-slot minimal 0,6 detik selama
+  // total rentang mencukupi (visual tidak berkedip).
+  const MIN_SUB = 0.6;
+  if (params.akhir - params.mulai >= MIN_SUB * sub.length) {
+    for (let i = 0; i < sub.length - 1; i++) {
+      if (sub[i].selesai - sub[i].mulai < MIN_SUB) {
+        const geser = sub[i].mulai + MIN_SUB;
+        sub[i].selesai = geser;
+        sub[i].durasi = geser - sub[i].mulai;
+        sub[i + 1].mulai = geser;
+        sub[i + 1].durasi = sub[i + 1].selesai - geser;
+      }
+    }
+    for (let i = sub.length - 1; i > 0; i--) {
+      if (sub[i].selesai - sub[i].mulai < MIN_SUB) {
+        const geser = sub[i].selesai - MIN_SUB;
+        sub[i].mulai = geser;
+        sub[i].durasi = MIN_SUB;
+        sub[i - 1].selesai = geser;
+        sub[i - 1].durasi = geser - sub[i - 1].mulai;
+      }
+    }
+  }
+  const kata = (params.teks || '').trim().split(/\s+/).filter(Boolean);
+  const timings = params.kataTimings || [];
+  const teksPerSub: string[] = sub.map(() => '');
+  if (kata.length > 0 && timings.length === kata.length) {
+    kata.forEach((w, wi) => {
+      const t = timings[wi].mulai;
+      let idx = sub.findIndex((x) => t >= x.mulai && t < x.selesai);
+      if (idx < 0) idx = t < sub[0].mulai ? 0 : sub.length - 1;
+      teksPerSub[idx] = teksPerSub[idx] ? `${teksPerSub[idx]} ${w}` : w;
+    });
+  } else if (kata.length > 0) {
+    // Proporsional terhadap posisi karakter kata kunci berikutnya.
+    let awalKata = 0;
+    sub.forEach((x, xi) => {
+      const fraksiAkhir =
+        (x.selesai - params.mulai) /
+        Math.max(0.01, params.akhir - params.mulai);
+      const akhirKata =
+        xi === sub.length - 1
+          ? kata.length
+          : Math.max(
+              awalKata + 1,
+              Math.min(kata.length - (sub.length - xi - 1), Math.round(fraksiAkhir * kata.length))
+            );
+      teksPerSub[xi] = kata.slice(awalKata, akhirKata).join(' ');
+      awalKata = akhirKata;
+    });
+  }
+  if (teksPerSub.some((t) => !t.trim())) return null;
+  return sub.map((x, xi) => ({
+    mulai: Number(x.mulai.toFixed(3)),
+    akhir: Number(x.selesai.toFixed(3)),
+    teks: teksPerSub[xi],
+    kataKunci: [...x.kataKunci, ...x.kataKunciPendukung],
+    utama: x.kataKunciUtama,
+  }));
+}
+
+/** Merek disebut dari klausa/panduan, cadangan token merek nama produk. */
+export function merekDisebutLokal(
+  teks: string | null | undefined,
+  panduan: string | null | undefined,
+  properBrandTokens: Set<string>
+): string | null {
+  const gabungan = `${teks || ''} ${panduan || ''}`.toLowerCase();
+  const tokenKampanye = Array.from(properBrandTokens).find(
+    (tok) => tok.length >= 3 && gabungan.includes(tok)
+  );
+  const bersihkan = (raw: string | null): string | null => {
+    if (!raw) return null;
+    // "merek Glowvita terbaca" tertangkap dua kata; kata ekor umum
+    // bukan bagian nama merek. Token merek kampanye di dalamnya menang.
+    if (
+      tokenKampanye &&
+      raw.toLowerCase().includes(tokenKampanye)
+    ) {
+      return tokenKampanye.charAt(0).toUpperCase() + tokenKampanye.slice(1);
+    }
+    const kata = raw
+      .split(/\s+/)
+      .filter(
+        (k) =>
+          !/^(terbaca|jelas|terlihat|ditunjukkan|ditunjuk|ini|itu|nya)$/i.test(k)
+      );
+    return kata.length ? kata.join(' ') : null;
+  };
+  const dariKlausa = bersihkan(ekstrakMerekDisebut(teks));
+  if (dariKlausa) return dariKlausa;
+  if (tokenKampanye) {
+    return tokenKampanye.charAt(0).toUpperCase() + tokenKampanye.slice(1);
+  }
+  return bersihkan(ekstrakMerekDisebut(panduan));
+}
+
+export function nilaiPengenalanLokal(params: {
+  entry?: LocalLedgerRecord | null;
+  ev?: LocalVisualEvent | null;
+  merekDisebut?: string | null;
+  panduanVisual?: string | null;
+  teksKlausa?: string | null;
+}): NilaiPengenalanProduk {
+  return nilaiPengenalanProduk({
+    meta: metaKeadaanLokal(params.entry, params.ev),
+    merekDisebut: params.merekDisebut || null,
+    panduanVisual: params.panduanVisual || null,
+    teksKlausa: params.teksKlausa || null,
+  });
+}
+
+interface CadanganPengenalanLokal {
+  /** unitId yang dicadangkan khusus slot utama reveal. */
+  unitIds: Set<number>;
+  /** Meta unit cadangan terbaik (untuk kesinambungan warna slot berikut). */
+  metaTerbaik: MetadataKeadaanProduk | null;
+  /** Ada kandidat lolos pengenalan di pool video ini. */
+  adaKandidatLolos: boolean;
+  adaFullBermerek: boolean;
+  adaFullSequence: boolean;
+}
+
+/**
+ * Cadangkan unit perkenalan terbaik sejumlah slot pengenalan video
+ * ini. Unit lain dari klip yang sama yang tumpang-tindih jendela
+ * cadangan ikut dicadangkan agar adegan yang sama tidak habis slot
+ * lain lewat irisan generik. Surplus unit perkenalan di luar N bebas
+ * dipakai slot lain.
+ */
+function siapkanCadanganPengenalan(params: {
+  units: ExpandedLocalUnit[];
+  jumlahSlotPengenalan: number;
+  merekDisebut: string | null;
+}): CadanganPengenalanLokal {
+  const { units, jumlahSlotPengenalan, merekDisebut } = params;
+  if (jumlahSlotPengenalan <= 0) {
+    return {
+      unitIds: new Set(),
+      metaTerbaik: null,
+      adaKandidatLolos: false,
+      adaFullBermerek: false,
+      adaFullSequence: false,
+    };
+  }
+  const dinilai = units
+    .filter((u) => !u.isUnusable)
+    .map((u) => ({
+      unit: u,
+      nilai: nilaiPengenalanLokal({
+        entry: u.entry,
+        ev: u.subEvent,
+        merekDisebut,
+      }),
+    }))
+    .filter((x) => x.nilai.lolos)
+    .sort((a, b) => {
+      // Tier halus + keadaan: sealed bermerek cadangan utama,
+      // mengalahkan nametag/dikeluarkan demo.
+      return (
+        bandingkanNilaiPengenalanLokal(b.nilai, a.nilai) ||
+        b.nilai.skor - a.nilai.skor ||
+        a.unit.unitId - b.unit.unitId
+      );
+    });
+  // Berbasis peran: hanya unit terbaik khusus slot utama reveal;
+  // surplus tidak dicadangkan kelompok, tetapi beam menghukum full
+  // di bukan-utama selama utama belum terpenuhi.
+  const terpilih = dinilai.slice(0, revealAwalAktif() ? 1 : jumlahSlotPengenalan);
+  const unitIds = new Set<number>();
+  for (const { unit } of terpilih) {
+    unitIds.add(unit.unitId);
+    for (const lain of units) {
+      if (lain.src.id !== unit.src.id || lain.unitId === unit.unitId) continue;
+      const ov =
+        Math.min(lain.endSec, unit.endSec) - Math.max(lain.startSec, unit.startSec);
+      if (ov > 0.12) unitIds.add(lain.unitId);
+    }
+  }
+  return {
+    unitIds,
+    metaTerbaik: terpilih[0]
+      ? metaKeadaanLokal(terpilih[0].unit.entry, terpilih[0].unit.subEvent)
+      : null,
+    adaKandidatLolos: dinilai.length > 0,
+    // Tier 3 (terbungkus/full bermerek) adalah stok terbaik reveal.
+    adaFullBermerek: dinilai.some((x) => tierPengenalanLokal(x.nilai) >= 3),
+    adaFullSequence: dinilai.some(
+      (x) => x.nilai.rangkaianLengkap || tierPengenalanLokal(x.nilai) >= 2
+    ),
+  };
+}
+
+/** Peran reveal slot lokal dari identitas segmen + sub_indeks. */
+export function tandaiPeranSlotLokal(
+  slots: Array<Record<string, any>>
+): PeranPengenalanSlot[] {
+  // Gelombang 12: sub_indeks dihitung ulang urut di dalam segmennya.
+  // Nilai tersimpan lama campur (indeks global / reset per group jeda
+  // napas) membuat slot reveal kedua terurut sebelum yang pertama.
+  const hitungSub = new Map<string, number>();
+  const subPerSlot = slots.map((s, i) => {
+    const kunci =
+      typeof s.segmen_indeks === 'number'
+        ? `seg:${s.segmen_indeks}`
+        : `run:${s.segmen_nama || s.struktur_asli?.nama_segmen || ''}:${
+            s.segmen_subtype || s.struktur_asli?.subtype || ''
+          }:${i}`;
+    const sub = hitungSub.get(kunci) || 0;
+    hitungSub.set(kunci, sub + 1);
+    return sub;
+  });
+  const namaGenerik = (nama: unknown): boolean =>
+    !nama ||
+    /^(hook|demo|masalah|bukti|cta|segmen\s*\d+|body|pendukung)$/i.test(
+      String(nama).trim()
+    );
+  const peran = tandaiPeranPengenalanSlot(
+    slots.map((s, i) => {
+      const teks = String(s.teks_asli || s.teks || '');
+      const namaSegmen =
+        s.segmen_nama || s.struktur_asli?.nama_segmen || null;
+      // Tanpa identitas segmen blueprint, teks VO reveal kuat tidak
+      // boleh diveto pillar demo/masalah hasil inferRole/classify:
+      // teruskan teksnya dan tandai pillar solusi hasil inferensi
+      // teks itu sendiri. Nama segmen eksplisit blueprint dihormati.
+      const panduanEksplisitLain =
+        /\b(model memakai|model mengenakan|sedang dipakai|dipakai model|demo pemakaian|detail bahan|detail jahitan|cta|checkout|keranjang)\b/i.test(
+          String(s.arahan_visual || s.visual_direction || s.visual || '')
+        );
+      const revealDariTeks =
+        namaGenerik(namaSegmen) &&
+        !panduanEksplisitLain &&
+        teksRevealKuatLokal(teks, i, slots.length);
+      return {
+        segmen_indeks:
+          typeof s.segmen_indeks === 'number' ? s.segmen_indeks : null,
+        segmen_nama: revealDariTeks
+          ? 'PRODUCT REVEAL + CURIOSITY'
+          : namaSegmen || s.peran_alur || null,
+        segmen_subtype: revealDariTeks
+          ? 'reveal_curiosity'
+          : s.segmen_subtype || s.struktur_asli?.subtype || null,
+        pillar: revealDariTeks
+          ? 'solusi_produk'
+          : s.affiliate_pillar || null,
+        anchorType: s.anchor_type || null,
+        sub_indeks: subPerSlot[i],
+        indeks: i,
+        maksud: s.maksud_klausa || null,
+        teks,
+        visualDirection: String(
+          s.arahan_visual || s.visual_direction || s.visual || ''
+        ),
+      };
+    }),
+    { aktif: revealAwalAktif() }
+  );
+  slots.forEach((s, i) => {
+    s.pengenalan_peran = peran[i].peran;
+    s.sub_indeks = subPerSlot[i];
+  });
+  return peran.map((h) => h.peran);
+}
+
+function kunciSumberLokal(obj: any): string | null {
+  return obj?.source_sha256 || obj?.sha256 || obj?.sourceSha256 || null;
+}
+
+function sceneKeyLokal(obj: any): string | null {
+  if (obj?.sceneKey) return String(obj.sceneKey);
+  if (typeof obj?.scene_id === 'string' && obj.scene_id.startsWith('unboxing:')) return obj.scene_id;
+  if (obj?.rangkaian_lengkap || obj?.rangkaianLengkap) {
+    const vid = obj?.video_id ?? obj?.videoId ?? 'tanpa-video';
+    const unit = obj?.unit ?? obj?.unitId;
+    if (unit != null && String(unit) !== '' && String(unit) !== 'undefined') {
+      return `unboxing:${vid}:${unit}`;
+    }
+    const evMulai = Number(obj?.event_mulai ?? obj?.eventMulai);
+    if (Number.isFinite(evMulai)) return `unboxing:${vid}:ev${evMulai.toFixed(2)}`;
+    // Tanpa identitas unit/event, konservatif: satu rangkaian penuh per
+    // file tidak boleh dipakai slot lain walau irisannya disjoint.
+    return `unboxing:${vid}:full`;
+  }
+  return null;
+}
+
+function callbackEksplisitLokal(obj: any): boolean {
+  if (obj?.callback_eksplisit || obj?.callbackEksplisit) return true;
+  const panduan = String(obj?.arahan_visual || obj?.visual_direction || obj?.visualDirection || '');
+  return /\b(callback|loop(?:ing)?|kembali ke (?:adegan|shot) (?:awal|pembuka)|ulang(?:i)? adegan (?:awal|pembuka))\b/i.test(panduan);
+}
+
+export function jendelaSumberSlotLokal(slot: any, idx: number): JendelaSumber {
+  return {
+    videoId: slot?.video_id ?? slot?.videoId ?? null,
+    kunciSumber: kunciSumberLokal(slot),
+    mulai: Number(slot?.sumber_mulai ?? slot?.startSec ?? slot?.start_sec ?? 0),
+    durasi: Number(slot?.sumber_durasi ?? slot?.durationSec ?? slot?.durasi ?? 0),
+    unitId: slot?.unit ?? slot?.unitId ?? null,
+    sceneKey: sceneKeyLokal(slot),
+    dhash: slot?.visual_dhash || slot?.dhash || null,
+    slotIndeks: idx,
+    terkunci: Boolean(slot?.terkunci),
+    holdGroupId: slot?.visual_hold_group_id || slot?.holdGroupId || null,
+    callbackEksplisit: callbackEksplisitLokal(slot),
+  };
+}
+
+function utamaRevealLokal(slots: any[]): { indeks: number; terpenuhi: boolean; sceneKey: string | null } {
+  const indeks = slots.findIndex((sl) => sl?.pengenalan_peran === 'pengenalan_utama');
+  if (indeks < 0) return { indeks: -1, terpenuhi: false, sceneKey: null };
+  const utama = slots[indeks];
+  return {
+    indeks,
+    // Tier 3 sealed bermerek sama terpenuhinya dengan full sequence.
+    terpenuhi: Boolean(
+      utama?.rangkaian_lengkap ||
+        Number(utama?.pengenalan_tier || 0) >= 3 ||
+        (utama?.keadaan_produk === 'terbungkus' &&
+          (utama?.status_merek === 'cocok' || utama?.merek_status === 'cocok'))
+    ),
+    sceneKey: sceneKeyLokal(utama),
+  };
+}
+
+/** Guard mutasi lokal: kandidat bebas dari semua slot lain. */
+export function kandidatBebasAntiUlangLokal(
+  cand: any,
+  idx: number,
+  slots: any[]
+): boolean {
+  if (!antiUlangAktif()) return true;
+  const peran = slots[idx]?.pengenalan_peran;
+  const candFull = Boolean(cand?.rangkaian_lengkap || cand?.rangkaianLengkap);
+  const candTier3 = Number(cand?.pengenalan_tier || 0) >= 3;
+  if ((candFull || candTier3) && peran && peran !== 'pengenalan_utama') {
+    const utama = utamaRevealLokal(slots);
+    // Surplus full hanya bebas sesudah utama terpenuhi dan adegannya
+    // berbeda dari rangkaian utama.
+    if (utama.indeks >= 0 && (!utama.terpenuhi || sceneKeyLokal(cand) === utama.sceneKey)) {
+      return false;
+    }
+  }
+  const terpakai = slots
+    .map((lain, j) => (j === idx || !lain ? null : jendelaSumberSlotLokal(lain, j)))
+    .filter(Boolean) as JendelaSumber[];
+  return !bentrokDenganTerpakai(jendelaSumberSlotLokal(cand, idx), terpakai);
+}
+
+function rentangEventSlotLokal(slot: any): { mulai: number; akhir: number; sceneKey?: string | null; dhash?: string | null } | null {
+  const mulai = Number(slot?.event_mulai ?? slot?.eventMulai);
+  const akhir = Number(slot?.event_akhir ?? slot?.eventAkhir);
+  if (!Number.isFinite(mulai) || !Number.isFinite(akhir) || akhir <= mulai) return null;
+  return {
+    mulai,
+    akhir,
+    sceneKey: sceneKeyLokal(slot),
+    dhash: slot?.visual_dhash || slot?.dhash || null,
+  };
+}
+
+function terapkanPenggantiAntiUlangLokal(slot: any, cand: any): void {
+  slot.video_id = Number(cand.video_id ?? cand.videoId);
+  if (cand.video_file) slot.video_file = cand.video_file;
+  if (cand.video_path) slot.video_path = cand.video_path;
+  slot.sumber_mulai = Number(cand.sumber_mulai ?? cand.startSec ?? 0);
+  slot.sumber_durasi = Number(cand.sumber_durasi ?? cand.durationSec ?? slot.durasi ?? 1);
+  if (cand.kategori_media) slot.kategori_media = cand.kategori_media;
+  if (cand.jenis_bidikan) slot.jenis_bidikan = cand.jenis_bidikan;
+  if (cand.isi_utama) slot.isi_utama = cand.isi_utama;
+  if (cand.event_label) slot.event_label = cand.event_label;
+  if (cand.visible_text_ocr) slot.visible_text_ocr = cand.visible_text_ocr;
+  if (cand.brand_visibility_score != null) slot.brand_visibility_score = cand.brand_visibility_score;
+  if (cand.is_packaging_hero != null) slot.is_packaging_hero = cand.is_packaging_hero;
+  if (cand.brand_focus_box) slot.brand_focus_box = cand.brand_focus_box;
+  if (cand.roi_box) slot.roi_box = cand.roi_box;
+  slot.unit = cand.unit ?? cand.unitId ?? null;
+  slot.rangkaian_lengkap = Boolean(cand.rangkaian_lengkap || cand.rangkaianLengkap);
+  slot.sceneKey = sceneKeyLokal(cand);
+  slot.source_sha256 = kunciSumberLokal(cand) || undefined;
+  slot.visual_dhash = cand.visual_dhash || cand.dhash || null;
+  slot.dhash = cand.dhash || cand.visual_dhash || null;
+  slot.event_mulai = cand.event_mulai ?? cand.eventMulai ?? null;
+  slot.event_akhir = cand.event_akhir ?? cand.eventAkhir ?? null;
+  if (cand.kata_kunci_status !== undefined) slot.kata_kunci_status = cand.kata_kunci_status;
+  if (cand.label_bukti_visual) slot.label_bukti_visual = cand.label_bukti_visual;
+  if (cand.pengenalan_tingkat) slot.pengenalan_tingkat = cand.pengenalan_tingkat;
+  if (cand.reveal_qc_flag !== undefined) slot.reveal_qc_flag = cand.reveal_qc_flag;
+  slot.hold_with_prev = false;
+  slot.visual_hold_group_id = null;
+  slot.scene_id = `v${slot.video_id}_${Number(slot.sumber_mulai).toFixed(1)}_${(Number(slot.sumber_mulai) + Number(slot.sumber_durasi)).toFixed(1)}`;
+  slot.alasan = `${cand.alasan || cand.video_file || 'Kandidat bebas'} · anti-ulang: diganti kandidat bebas`;
+}
+
+/** Urutkan/flag kandidat alternatif terhadap semua slot final. */
+export function saringKandidatAlternatifLokal(rencana: Rencana): void {
+  const slots = rencana.slot || [];
+  slots.forEach((slot: any, idx) => {
+    if (!Array.isArray(slot.kandidat_alternatif)) return;
+    const dinilai = slot.kandidat_alternatif.map((cand: any) => {
+      const bebas = kandidatBebasAntiUlangLokal(cand, idx, slots);
+      cand.bentrok_adegan = !bebas;
+      return { cand, bebas, skor: Number(cand.skor_bukti_klaim ?? cand.skor_kecocokan ?? cand.skor ?? 0) };
+    });
+    const rankKataKunci = (cand: any) =>
+      (slot as any).kata_kunci_utama?.kekuatan === 'keras'
+        ? cand.kata_kunci_status === 'terbukti'
+          ? 2
+          : cand.kata_kunci_status === 'pendukung'
+            ? 1
+            : 0
+        : 0;
+    dinilai.sort(
+      (a: any, b: any) =>
+        Number(b.bebas) - Number(a.bebas) ||
+        rankKataKunci(b.cand) - rankKataKunci(a.cand) ||
+        ((slot as any).pengenalan_peran === 'pengenalan_utama'
+          ? Number(b.cand.pengenalan_tier || 0) -
+            Number(a.cand.pengenalan_tier || 0)
+          : 0) ||
+        b.skor - a.skor
+    );
+    slot.kandidat_alternatif = dinilai.map((x: any) => x.cand);
+  });
+}
+
+/**
+ * Gerbang final anti-ulang lokal (idempoten) sebelum simpan/render:
+ * ganti slot bentrok dengan kandidat alternatif bebas terbaik,
+ * geser hanya rentang event layak, mustahil -> flag kekurangan.
+ */
+export function tegakkanAntiUlangRencanaLokal(
+  rencana: Rencana,
+  opsi: { sebabKekurangan?: 'stok_habis' | 'pool_gate' | 'terkunci' | 'post_qc' } = {}
+): KekuranganAdeganUnik {
+  const slots = rencana.slot || [];
+  if (!slots.length) return { ada: false, pasangan: [], saran: null };
+  if (slots.some((sl: any) => !sl.pengenalan_peran)) {
+    tandaiPeranSlotLokal(slots as any[]);
+  }
+  if (!antiUlangAktif()) {
+    slots.forEach((sl: any) => {
+      sl.pakai_ulang_slot = false;
+      sl.adegan_berulang_dengan = [];
+    });
+    rencana.ringkasan = {
+      ...(rencana.ringkasan || {}),
+      kekurangan_adegan_unik: { ada: false, pasangan: [], saran: null },
+    };
+    delete (rencana.ringkasan as any).kekurangan_adegan_unik_pesan;
+    return { ada: false, pasangan: [], saran: null };
+  }
+  const utama = utamaRevealLokal(slots as any[]);
+  const hasil = tegakkanAntiUlang(
+    slots.map((sl: any, idx) => ({
+      indeks: idx,
+      jendela: jendelaSumberSlotLokal(sl, idx),
+      terkunci: Boolean(sl.terkunci),
+      krusial:
+        idx === 0 ||
+        sl.pengenalan_peran === 'pengenalan_utama' ||
+        sl.anchor_type === 'DETAIL_PRODUK' ||
+        sl.anchor_type === 'CTA',
+      alternatif: (Array.isArray(sl.kandidat_alternatif) ? sl.kandidat_alternatif : [])
+        .filter((cand: any) => {
+          if (cand.is_unusable || cand.scene_forbidden) return false;
+          // Bukti kata kunci keras terpilih tidak diturunkan gerbang
+          // anti-ulang: pengganti wajib sama-sama terbukti.
+          if (
+            sl.kata_kunci_utama?.kekuatan === 'keras' &&
+            sl.kata_kunci_status === 'terbukti' &&
+            cand.kata_kunci_status !== 'terbukti'
+          ) {
+            return false;
+          }
+          if (/momen kosong|tidak layak|unusable|tanpa aktivitas/i.test(String(cand.alasan || ''))) return false;
+          const candFull = Boolean(cand.rangkaian_lengkap || cand.rangkaianLengkap);
+          if (sl.pengenalan_peran === 'pengenalan_utama') {
+            // Gerbang anti-ulang tidak boleh menurunkan utama penuh
+            // ke alternatif bukan-full / tidak lolos pengenalan.
+            if (sl.rangkaian_lengkap && !candFull) return false;
+            if (sl.pengenalan_lolos && cand.pengenalan_lolos === false) return false;
+            if (
+              typeof sl.pengenalan_tier === 'number' &&
+              typeof cand.pengenalan_tier === 'number' &&
+              cand.pengenalan_tier < sl.pengenalan_tier
+            ) {
+              return false;
+            }
+            return true;
+          }
+          if (!candFull && Number(cand.pengenalan_tier || 0) < 3) return true;
+          return utama.indeks < 0 || (utama.terpenuhi && sceneKeyLokal(cand) !== utama.sceneKey);
+        })
+        .map((cand: any) => ({
+          jendela: jendelaSumberSlotLokal(
+            {
+              ...cand,
+              sumber_durasi: Math.max(0.3, Number(cand.sumber_durasi || sl.durasi || 0.8)),
+            },
+            idx
+          ),
+          skor: Number(cand.skor_bukti_klaim ?? cand.skor_kecocokan ?? cand.skor ?? 50),
+          data: cand,
+        })),
+      rentangEvent: rentangEventSlotLokal(sl),
+      callbackEksplisit: callbackEksplisitLokal(sl),
+      sebabKekurangan: opsi.sebabKekurangan || sl.sebab_kekurangan || undefined,
+    })),
+    { aktif: true }
+  );
+  for (const [idx, pengganti] of hasil.diganti) {
+    terapkanPenggantiAntiUlangLokal(slots[idx] as any, pengganti.data);
+  }
+  for (const [idx, geser] of hasil.digeser) {
+    const sl: any = slots[idx];
+    if (sl.terkunci) continue;
+    sl.sumber_mulai = Number(geser.mulai.toFixed(3));
+    sl.sumber_durasi = Number(geser.durasi.toFixed(3));
+    sl.scene_id = `v${sl.video_id}_${sl.sumber_mulai.toFixed(1)}_${(sl.sumber_mulai + sl.sumber_durasi).toFixed(1)}`;
+  }
+  const pesan = pesanKekuranganAdeganUnik(hasil.kekurangan);
+  for (const flag of hasil.flagPakaiUlang) {
+    const sl: any = slots[flag.slotIndeks];
+    if (!sl) continue;
+    sl.pakai_ulang_slot = flag.pakaiUlang;
+    sl.adegan_berulang_dengan = flag.berulangDengan;
+    if (flag.pakaiUlang) {
+      sl.footage_kurang = true;
+      if (!sl.missing_reason || /adegan yang sama/i.test(String(sl.missing_reason))) {
+        sl.missing_reason = pesan || undefined;
+      }
+      sl.suggested_shot_to_record =
+        sl.suggested_shot_to_record || hasil.kekurangan.saran || undefined;
+    } else if (/adegan yang sama/i.test(String(sl.missing_reason || ''))) {
+      delete sl.missing_reason;
+      if (!sl.unmatched_visual_gap) delete sl.footage_kurang;
+    }
+  }
+  rencana.ringkasan = {
+    ...(rencana.ringkasan || {}),
+    kekurangan_adegan_unik: hasil.kekurangan,
+  };
+  if (pesan) {
+    (rencana.ringkasan as any).kekurangan_adegan_unik_pesan = pesan;
+  } else {
+    delete (rencana.ringkasan as any).kekurangan_adegan_unik_pesan;
+  }
+  saringKandidatAlternatifLokal(rencana);
+  return hasil.kekurangan;
+}
+
+/** Audit anti-ulang final lokal tanpa mutasi (untuk validate/QC). */
+export function auditAntiUlangLokal(rencana: Rencana): KekuranganAdeganUnik {
+  const slots = rencana.slot || [];
+  if (!antiUlangAktif() || !slots.length) return { ada: false, pasangan: [], saran: null };
+  const pasangan = auditJendelaFinal(slots.map((sl: any, idx) => jendelaSumberSlotLokal(sl, idx)));
+  return bentukKekuranganAdeganUnik(pasangan);
 }
 
 function buildExpandedLocalUnits(params: {
@@ -1057,6 +2340,32 @@ function buildExpandedLocalUnits(params: {
             (subEvent.motion_score ?? 0) >= 0.62)
       );
 
+      // Gelombang 6: struktur adegan lokal dari metadata event yang ada.
+      const evAny: any = subEvent || entry || {};
+      const spanUnit = Math.max(0.5, safeEnd - safeStart);
+      const tailSec = apexEndSec != null ? Math.max(0, safeEnd - (apexEndSec + 0.35)) : 0;
+      const tailRatio = Math.min(1, tailSec / spanUnit);
+      const emptyType = String(evAny.empty_moment_type || 'none');
+      const phase = String(evAny.activity_phase || '');
+      const noInfo =
+        evAny.has_product_visible === false &&
+        evAny.has_meaningful_activity === false &&
+        (!evAny.human_presence || evAny.human_presence === 'none');
+      const sceneForbiddenReasons: string[] = [];
+      if (emptyType !== 'none') sceneForbiddenReasons.push(`momen kosong/transisi (${emptyType})`);
+      if (phase === 'exit_winddown') sceneForbiddenReasons.push('ekor aksi: model selesai/keluar frame/mematikan kamera');
+      if (noInfo) sceneForbiddenReasons.push('tanpa produk/model/aktivitas bermakna');
+      if ((evAny.sharpness_score ?? 1) < 0.09) sceneForbiddenReasons.push('buram transisi (ketajaman runtuh)');
+      const sceneForbidden = isUnusable || sceneForbiddenReasons.length > 0;
+      const evidenceScore = Math.max(0, Math.min(1,
+        0.35 * Math.min(1, Number(evAny.motion_score ?? 0.3)) +
+        0.25 * Math.min(1, Number(evAny.sharpness_score ?? 0.5)) +
+        0.2 * (evAny.has_product_visible ? 1 : 0.3) +
+        0.2 * (isActionPeak ? 1 : 0.4) - tailRatio * 0.25));
+      const peakInsideWindow = apexPeakSec != null
+        ? apexPeakSec >= safeStart && apexPeakSec <= safeEnd
+        : isActionPeak;
+
       units.push({
         unitId: nextUnitId++,
         src,
@@ -1078,7 +2387,12 @@ function buildExpandedLocalUnits(params: {
           entry?.shot_type ||
           (src.role === 'detail' ? 'close-up' : 'medium'),
         dhash: subEvent?.dhash || entry?.visual_dhash || null,
-        isUnusable,
+        isUnusable: isUnusable || sceneForbidden,
+        sceneForbidden,
+        sceneForbiddenReasons,
+        evidenceScore,
+        peakInsideWindow,
+        tailRatio,
         isScrollStopper: isStopper,
         isPackagingHero: isPkgHero,
         brandVis,
@@ -1126,13 +2440,27 @@ function buildExpandedLocalUnits(params: {
           return ov > sliceFracLen * 0.14 || (midFrac >= ev.start_frac - 0.03 && midFrac <= ev.end_frac + 0.03);
         });
         if (touchesBad) continue;
+        // Irisan generik yang cukup banyak menumpang event terlabel tidak boleh
+        // bersaing dengan unit event itu sendiri: label generiknya mengencerkan
+        // keselarasan dan jendelanya mulai sebelum aksi yang dimaksud.
         const alreadyCovered = addedWindows.some(
-          ([a, b]) => Math.min(b, wEnd) - Math.max(a, t) > Math.min(wEnd - t, b - a) * 0.55
+          ([a, b]) => Math.min(b, wEnd) - Math.max(a, t) > Math.min(wEnd - t, b - a) * 0.3
         );
         if (alreadyCovered) continue;
         const nearMatch = usableEventsIndexed.find(
           ({ ev }) => midFrac >= ev.start_frac - 0.06 && midFrac <= ev.end_frac + 0.06
         );
+        // Bila klip sudah punya label event, irisan generik di luar
+        // event layak adalah wilayah tak dikenal/kosong: jangan
+        // jadikan kandidat bersih yang mengalahkan momen puncak.
+        if (rawEvents.length > 0) {
+          const overlapEventLayak = usableEventsIndexed.reduce((acc, { ev }) => {
+            const a = ev.start_frac * src.durasi;
+            const b = ev.end_frac * src.durasi;
+            return acc + Math.max(0, Math.min(wEnd, b) - Math.max(t, a));
+          }, 0);
+          if (!nearMatch || overlapEventLayak < (wEnd - t) * 0.7) continue;
+        }
         pushUnit(t, wEnd, nearMatch?.ev || null, clipLevelUnusable, nearMatch?.evIdx ?? null);
       }
     }
@@ -1146,6 +2474,14 @@ function buildExpandedLocalUnits(params: {
   }
 
   return units;
+}
+
+interface KandidatPengenalanPool {
+  entry: LocalLedgerRecord;
+  ev: LocalVisualEvent | null;
+  mulai: number;
+  akhir: number;
+  nilai: NilaiPengenalanProduk;
 }
 
 export function buildLocalRencanaForVideo(params: {
@@ -1175,6 +2511,13 @@ export function buildLocalRencanaForVideo(params: {
     visual_contract?: VisualRequirementContract;
   }> | null;
   narrativeGenre?: NarrativeGenre | null;
+  /**
+   * Pemotongan slot per jeda napas/informasi (Gelombang 5 irisan B).
+   * Default true; false = grouping/merge perilaku lama persis.
+   */
+  breathCutsEnabled?: boolean;
+  /** Diabaikan sejak Gelombang 16: perencana baru satu-satunya. */
+  mesinPerencana?: 'lama' | 'baru' | null;
 }): { rencana: Rencana; validasi: ValidasiResult } {
   const {
     campaign,
@@ -1194,7 +2537,10 @@ export function buildLocalRencanaForVideo(params: {
     bgmBeats = null,
     storyBeats = null,
     narrativeGenre: overrideNarrativeGenre = null,
+    breathCutsEnabled = true,
   } = params;
+  // Gelombang 16: selalu perencana baru, nilai apa pun yang diminta.
+  const mesinPerencana = normalisasiMesinPerencana(params.mesinPerencana);
   const rerollPriorMap = new Map<
     number,
     { videoId: number; sumberMulai: number; arahZoom?: 'in' | 'out' }
@@ -1232,8 +2578,12 @@ export function buildLocalRencanaForVideo(params: {
   const productBrandTokens = normalizeLocalProductTokens(campaign.nama_produk || campaign.title);
   const properBrandTokens = extractBrandProperTokens(campaign.nama_produk || campaign.title);
   const manualFeedbackRules = loadLocalManualSwapFeedback();
+  // Pembelajaran swap berpola struktur/bagian/aksi; kosong/nonaktif = bias 0.
+  const swapLearningState = loadSwapLearningState();
   const totalUniqueSourceDuration = videoSumber.reduce((acc, v) => acc + Math.max(0, Number(v.durasi || 0)), 0);
   let footageShortageReuse = false;
+  // Pool kandidat per segmen tahap 4 untuk QC coverage pra-render final.
+  const qcPoolBySegmentLocal = new Map<string, CoverageQcCandidateInput[]>();
 
   const slots: SlotRencana[] = [];
 
@@ -1243,7 +2593,12 @@ export function buildLocalRencanaForVideo(params: {
     // - Demo/Solusi/Bukti hold comfortably across related cues (2.6-5.0s) so video stays calm & legible
     const maxAudioEnd = Math.max(durAudio, cues[cues.length - 1].end);
     const segs = blueprint?.segments || [];
-    const cueSegMap = blueprint?.cue_segment_map || [];
+    // Cue map basi (panjang beda dari cue SRT saat ini) diabaikan,
+    // bukan diinterpolasi — interpolasi menggeser reveal ke segmen
+    // demo/masalah yang salah.
+    const cueSegMapMentah = blueprint?.cue_segment_map || [];
+    const cueSegMap =
+      cueSegMapMentah.length === cues.length ? cueSegMapMentah : [];
     const ritme = campaign.ritme_editing || 'standar';
     const hasPackagingAssets = sourceEntries.some(
       (e) =>
@@ -1265,6 +2620,12 @@ export function buildLocalRencanaForVideo(params: {
       contrastRole: VisualContrastRole;
       transitionIn: TransitionHint;
       isHookSubSlot?: boolean;
+      // Metadata splitter jeda napas/informasi (Gelombang 5 irisan B).
+      parent_indeks?: number;
+      sub_indeks?: number;
+      breath_before_sec?: number;
+      alasan_potong?: string;
+      breath_crossed?: boolean;
     }
 
     const groups: GroupedScene[] = [];
@@ -1274,22 +2635,7 @@ export function buildLocalRencanaForVideo(params: {
         segs.length > 0
           ? cueSegMap.length === cues.length && cueSegMap[i] != null
             ? Math.max(0, Math.min(segs.length - 1, Number(cueSegMap[i])))
-            : cueSegMap.length > 0
-              ? Math.max(
-                  0,
-                  Math.min(
-                    segs.length - 1,
-                    Number(
-                      cueSegMap[
-                        Math.min(
-                          cueSegMap.length - 1,
-                          Math.round((i * (cueSegMap.length - 1)) / Math.max(1, cues.length - 1))
-                        )
-                      ]
-                    ) || 0
-                  )
-                )
-              : Math.min(
+            : Math.min(
                   segs.length - 1,
                   Math.floor((i / cues.length) * segs.length)
                 )
@@ -1335,6 +2681,16 @@ export function buildLocalRencanaForVideo(params: {
         (s) => s.end > s.start + 0.075 && current.end >= s.start - 0.14 && current.end <= s.end + 0.14
       );
       const danglingTail = !endsSentence && !endsCommaPause && isDanglingTailWord(prevLastWord);
+      // Guard anti-menyeberang jeda napas: jeda akustik >= 0.22 dtk di batas
+      // mengalahkan keepWholeSentence/minHold, kecuali salah satu sisi
+      // < 0.9 dtk atau teks menggantung (jeda ragu di tengah frasa).
+      const breathBlocksMerge =
+        breathCutsEnabled &&
+        !danglingTail &&
+        currentDur >= 0.9 &&
+        cue.end - cue.start >= 0.9 &&
+        (adaJedaNapasDiBatas(silences, current.end, 0.22) ||
+          adaJedaNapasDiBatas(silences, cue.start, 0.22));
 
       const segChanged = segIdx >= 0 && current.segIdx >= 0 && segIdx !== current.segIdx;
       const roleChanged =
@@ -1372,16 +2728,17 @@ export function buildLocalRencanaForVideo(params: {
         combinedDur <= Math.max(6.8, budget.maxHold + 2.0);
 
       const shouldMerge =
-        isHookMerge ||
-        (danglingTail && combinedDur <= budget.maxHold + 1.5) ||
-        keepWholeSentence ||
-        (!segChanged &&
-          !roleChanged &&
-          current.role !== 'hook' &&
-          combinedDur <= budget.maxHold &&
-          (currentDur < budget.minHold ||
-            (!endsSentence && !hasSilenceAtBoundary) ||
-            cue.end - cue.start < 1.15));
+        !breathBlocksMerge &&
+        (isHookMerge ||
+          (danglingTail && combinedDur <= budget.maxHold + 1.5) ||
+          keepWholeSentence ||
+          (!segChanged &&
+            !roleChanged &&
+            current.role !== 'hook' &&
+            combinedDur <= budget.maxHold &&
+            (currentDur < budget.minHold ||
+              (!endsSentence && !hasSilenceAtBoundary) ||
+              cue.end - cue.start < 1.15)));
 
       if (!shouldMerge) {
         groups.push({
@@ -1525,13 +2882,71 @@ export function buildLocalRencanaForVideo(params: {
         prev.role !== 'hook' &&
         (prev.segIdx < 0 || g.segIdx < 0 || prev.segIdx === g.segIdx) &&
         prevBudget &&
-        g.end - prev.start <= prevBudget.maxHold + 1.0
+        g.end - prev.start <= prevBudget.maxHold + 1.0 &&
+        // Jangan satukan lagi melewati jeda napas bila kedua sisi >= 0.9 dtk.
+        !(
+          breathCutsEnabled &&
+          prev.end - prev.start >= 0.9 &&
+          g.end - g.start >= 0.9 &&
+          adaJedaNapasDiBatas(silences, prev.end, 0.22)
+        )
       ) {
         prev.end = g.end;
         prev.texts.push(...g.texts);
         prev.cues.push(...g.cues);
         groups.splice(idx, 1);
       }
+    }
+
+    // Pecah group per jeda napas & informasi baru sebelum beam search
+    // (Gelombang 5 irisan B): group yang menyeberangi jeda interior,
+    // memuat dua informasi, atau monoton > 4 dtk menjadi sub-slot yang
+    // mewarisi segmen/role induk. Timing kata dibangun ulang per sub-slot
+    // dari cue tunggal di bawah (buildLocalWordTimings per cue).
+    if (breathCutsEnabled && groups.length > 0) {
+      const units = groups.map((g) => ({
+        mulai: g.start,
+        akhir: g.end,
+        teks: g.texts.join(' ').trim(),
+        grp: g,
+      }));
+      const pecahan = pecahSlotPerJedaDanInformasi(units, silences, {
+        ambangJeda: 0.22,
+        minChild: 0.9,
+        maxHold: 4.0,
+        enabled: breathCutsEnabled,
+      });
+      const jumlahPerParent = new Map<number, number>();
+      pecahan.forEach((p) => {
+        jumlahPerParent.set(p.parent_indeks, (jumlahPerParent.get(p.parent_indeks) || 0) + 1);
+      });
+      const groupsBaru: GroupedScene[] = pecahan.map((p) => {
+        const induk = p.grp as GroupedScene;
+        const terakhir =
+          p.sub_indeks === (jumlahPerParent.get(p.parent_indeks) || 1) - 1;
+        return {
+          start: p.mulai,
+          end: p.akhir,
+          texts: [p.teks],
+          // Indeks cue asal dipertahankan agar cueSemanticSimByKey tetap
+          // memetakan sub-slot ke embedding cue induknya.
+          cues: [{ index: induk.cues[0]?.index ?? p.parent_indeks + 1, start: p.mulai, end: p.akhir, text: p.teks }],
+          segIdx: induk.segIdx,
+          role: induk.role,
+          emotionTone: induk.emotionTone,
+          energyScore: induk.energyScore,
+          dramaticPauseAfter: terakhir ? induk.dramaticPauseAfter : false,
+          contrastRole: induk.contrastRole,
+          transitionIn: p.sub_indeks > 0 ? 'hard_cut' : induk.transitionIn,
+          isHookSubSlot: induk.isHookSubSlot,
+          parent_indeks: p.parent_indeks,
+          sub_indeks: p.sub_indeks,
+          breath_before_sec: p.breath_before_sec,
+          alasan_potong: p.alasan_potong,
+          breath_crossed: p.breath_crossed,
+        };
+      });
+      groups.splice(0, groups.length, ...groupsBaru);
     }
 
     // Snap intermediate group boundaries to BGM beats (±0.22s) when BGM beats are present & active
@@ -1558,6 +2973,63 @@ export function buildLocalRencanaForVideo(params: {
       }
     }
 
+    // Pecah multi kata kunci keras (Gelombang 13) sebelum penandaan
+    // peran reveal: "bahannya adem, jahitannya rapi" menjadi dua
+    // sub-slot berurutan, masing-masing dibuktikan visualnya sendiri.
+    // Hook tetap general (tidak dipecah).
+    {
+      const kategoriKk =
+        blueprint?.product_category || campaign.nama_produk || campaign.title;
+      const groupsPecah: GroupedScene[] = [];
+      groups.forEach((grp, gi) => {
+        const segGrp = grp.segIdx >= 0 ? segs[grp.segIdx] : undefined;
+        const teksGrp = grp.texts.join(' ').trim();
+        const timingsGrp = grp.cues.flatMap((c) =>
+          buildLocalWordTimings(c.text, c.start, c.end, audioAnalysis?.silences, audioAnalysis?.intervals)
+        );
+        const pecah =
+          grp.role === 'hook' || gi === 0
+            ? null
+            : rencanaPecahKataKunciLokal({
+                teks: teksGrp,
+                mulai: grp.start,
+                akhir: grp.end,
+                kataTimings: timingsGrp,
+                kategori: kategoriKk,
+                merek: merekDisebutLokal(teksGrp, segGrp?.visual_direction, properBrandTokens),
+                panduan: segGrp?.visual_direction || null,
+                segmen: segGrp?.segment_name || grp.role,
+              });
+        if (!pecah) {
+          groupsPecah.push(grp);
+          return;
+        }
+        pecah.forEach((sub, si) => {
+          groupsPecah.push({
+            ...grp,
+            start: sub.mulai,
+            end: sub.akhir,
+            texts: [sub.teks],
+            cues: [
+              {
+                index: grp.cues[0]?.index ?? gi + 1,
+                start: sub.mulai,
+                end: sub.akhir,
+                text: sub.teks,
+              },
+            ],
+            parent_indeks: grp.parent_indeks ?? gi,
+            sub_indeks: si,
+            alasan_potong: 'kata_kunci_keras',
+            transitionIn: si > 0 ? 'hard_cut' : grp.transitionIn,
+            dramaticPauseAfter:
+              si === pecah.length - 1 ? grp.dramaticPauseAfter : false,
+          });
+        });
+      });
+      groups.splice(0, groups.length, ...groupsPecah);
+    }
+
     const SAFETY_BUFFER_SEC = 0.42;
     const avgSlotSpan = Math.max(1.8, durAudio / Math.max(2, groups.length));
     const expandedUnits = buildExpandedLocalUnits({
@@ -1575,6 +3047,62 @@ export function buildLocalRencanaForVideo(params: {
     );
     const hasBothDemoAndDetail =
       usableRoleSet.has('demo') && usableRoleSet.has('detail');
+
+    // Slot pengenalan produk + cadangan unitnya (Gelombang 8): panduan
+    // eksplisit lain (dipakai model/detail/CTA) dihormati modul A.
+    // Sub-indeks urut di dalam segmen blueprint (bukan indeks global
+    // / reset jeda napas); tanpa blueprint tiap group segmen sendiri.
+    const hitungSubGroup = new Map<string, number>();
+    const subPerGroup = groups.map((grp, i) => {
+      const kunci = grp.segIdx >= 0 ? `seg:${grp.segIdx}` : `grp:${i}`;
+      const sub = hitungSubGroup.get(kunci) || 0;
+      hitungSubGroup.set(kunci, sub + 1);
+      return sub;
+    });
+    const peranPerGroup = tandaiPeranPengenalanSlot(
+      groups.map((grp, i) => {
+        const seg = grp.segIdx >= 0 ? segs[grp.segIdx] : undefined;
+        const teksGrp = grp.texts.join(' ').trim();
+        // Tanpa blueprint: pillar/nama demo-masalah hasil inferRole
+        // tidak diteruskan sebagai identitas segmen (memveto reveal);
+        // teks VO diteruskan, reveal kuat jadi solusi dari teksnya.
+        const revealTeks =
+          !seg && teksRevealKuatLokal(teksGrp, i, groups.length);
+        return {
+          segmen_indeks: grp.segIdx >= 0 ? grp.segIdx : null,
+          segmen_nama:
+            seg?.original_segment_name ||
+            seg?.segment_name ||
+            (revealTeks ? 'PRODUCT REVEAL + CURIOSITY' : null),
+          segmen_subtype:
+            seg?.segment_subtype ||
+            (revealTeks ? 'reveal_curiosity' : null),
+          pillar: seg?.pillar || (revealTeks ? 'solusi_produk' : null),
+          sub_indeks: subPerGroup[i],
+          indeks: i,
+          teks: teksGrp,
+          visualDirection: seg?.visual_direction || null,
+        };
+      }),
+      { aktif: revealAwalAktif() }
+    ).map((h) => h.peran);
+    const slotPengenalanFlags = peranPerGroup.map(
+      (peran) => peran === 'pengenalan_utama'
+    );
+    const indeksPengenalanPertama = slotPengenalanFlags.indexOf(true);
+    const merekPengenalan =
+      indeksPengenalanPertama >= 0
+        ? merekDisebutLokal(
+            groups[indeksPengenalanPertama].texts.join(' '),
+            segs[groups[indeksPengenalanPertama].segIdx]?.visual_direction,
+            properBrandTokens
+          )
+        : null;
+    const cadanganPengenalan = siapkanCadanganPengenalan({
+      units: expandedUnits,
+      jumlahSlotPengenalan: slotPengenalanFlags.filter(Boolean).length,
+      merekDisebut: merekPengenalan,
+    });
 
     interface BeamSlotCand extends UnifiedBeamCandidate {
       unit: ExpandedLocalUnit;
@@ -1603,6 +3131,18 @@ export function buildLocalRencanaForVideo(params: {
       anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
       unmatchedVisualGap?: boolean;
       contractGapHint?: string | null;
+      contractReason?: string | null;
+      alignmentAudit: SlotAlignmentAudit;
+      segmenSubtype: string;
+      suggestedShot: string;
+      slotPengenalan: boolean;
+      nilaiPengenalan: NilaiPengenalanProduk;
+      dicadangkanPengenalan: boolean;
+      kataKunci: KataKunciTerdeteksi[];
+      kataKunciUtama: KataKunciTerdeteksi | null;
+      kataKunciStatus: StatusBuktiKataKunci | null;
+      kataKunciSkor: number;
+      labelBuktiVisual: string[];
     }
 
     const slotMetaList: UnifiedBeamSlotMeta[] = [];
@@ -1677,8 +3217,8 @@ export function buildLocalRencanaForVideo(params: {
           ? grp.segIdx
           : Math.max(0, Number(grp.cues[0]?.index || i + 1) - 1);
       const sbRow =
-        storyBeats?.find((b) => b.slot_idx === sbTargetIdx) ||
-        storyBeats?.find((b) => b.slot_idx === i);
+        storyBeats?.find((b) => b.slot_idx === i) ||
+        storyBeats?.find((b) => b.slot_idx === sbTargetIdx);
       if (sbRow) {
         if (sbRow.target_mood) grp.emotionTone = sbRow.target_mood;
         if (typeof sbRow.target_energy === 'number' && Number.isFinite(sbRow.target_energy)) {
@@ -1704,7 +3244,43 @@ export function buildLocalRencanaForVideo(params: {
         slotPillar === 'penutup' ||
         (slotPillar === 'penjelasan_produk' && (preferDetail || role === 'bukti'));
 
+      const segmenSubtype =
+        seg?.segment_subtype ||
+        deriveSegmentSubtype({
+          segmentName: seg?.original_segment_name || seg?.segment_name || role,
+          visualDirection: seg?.visual_direction,
+          spokenDialogue: seg?.spoken_dialogue || joinedText,
+        });
+      const groupAnchor = resolveFourAnchorType({
+        slotIdx: i,
+        totalSlots: groups.length,
+        pillar: slotPillar,
+        peranAlur: role,
+        segmenNama: seg?.segment_name || role,
+        fasePacing: faseInit,
+        teks: joinedText,
+      });
+      const merekDisebutSlotAwal = merekDisebutLokal(
+        joinedText,
+        seg?.visual_direction,
+        properBrandTokens
+      );
+      const kategoriKataKunciSlot =
+        blueprint?.product_category || campaign.nama_produk || campaign.title;
+      const kataKunciSlot = ekstrakKataKunciSlotLokal({
+        teks: joinedText,
+        kataTimings,
+        mulai: grp.start,
+        akhir: endSec,
+        kategori: kategoriKataKunciSlot,
+        merek: merekDisebutSlotAwal,
+        panduan: seg?.visual_direction || null,
+        segmen: seg?.segment_name || role,
+      });
+      const kataKunciUtamaSlot = pilihKataKunciUtama(kataKunciSlot);
       slotMetaList.push({
+        anchorType: groupAnchor,
+        hardGateStrict: groupAnchor !== 'PENDUKUNG',
         isPriorityHeroSlot: isHookBeat || isSolusiBeat || slotPillar === 'solusi_produk' || slotPillar === 'penutup',
         isOpeningMicroCut: i === 0 || Boolean(grp.isHookSubSlot),
         isSegmentSwitch: i > 0 && grp.segIdx >= 0 && groups[i - 1]?.segIdx !== grp.segIdx,
@@ -1716,13 +3292,99 @@ export function buildLocalRencanaForVideo(params: {
         allowProductAbsent:
           seg?.must_show_product === false ||
           /\b(masalah|problem|pain)\b/i.test(String(role || '')),
+        clauseIntent: clauseProfile.intent,
+        narrationText: joinedText,
+        visualDirection: seg?.visual_direction || null,
+        pengenalanPeran: peranPerGroup[i],
+        segmenNama: seg?.original_segment_name || seg?.segment_name || role,
+        segmenSubtype: segmenSubtype,
+        pengenalanSubIndeks: subPerGroup[i],
+        slotPengenalanProduk: peranPerGroup[i] === 'pengenalan_utama',
+        merekDisebut: merekDisebutSlotAwal,
+        slotIndex: i,
       });
+      // Field kata kunci untuk gerbang beam bersama (toleran: meta
+      // lama tanpa field ini tetap sah).
+      Object.assign(slotMetaList[slotMetaList.length - 1], {
+        kataKunci: kataKunciSlot.map((k) => k.id),
+        kataKunciUtama: kataKunciUtamaSlot?.id || null,
+        kataKunciUtamaId: kataKunciUtamaSlot?.id || null,
+        kataKunciLabel: kataKunciUtamaSlot?.teksCocok || null,
+        kataKunciKekuatan: kataKunciUtamaSlot?.kekuatan || null,
+        kataKunciSaran: kataKunciUtamaSlot?.saranShot || null,
+        kataKunciJangkarDetik: kataKunciUtamaSlot?.detikJangkar ?? null,
+        kataKunciLabelBukti: kataKunciUtamaSlot?.labelBukti || [],
+      });
+
+      const maksudKlausaSlot = klasifikasiMaksudKlausa({
+        teksKlausa: joinedText,
+        panduanVisual: seg?.visual_direction || '',
+        pilar: slotPillar,
+      }).maksud;
+      const slotPengenalan = slotPengenalanFlags[i];
+      const merekDisebutSlot = merekDisebutSlotAwal;
+      // Jangkar kata kunci keras menggantikan stres vokal sebagai
+      // titik mendarat puncak adegan (estimasi timing lokal).
+      const jangkarRelSlot =
+        kataKunciUtamaSlot?.kekuatan === 'keras' &&
+        kataKunciUtamaSlot.detikJangkar != null &&
+        !isHookBeat &&
+        !slotPengenalan
+          ? Math.max(
+              0.08,
+              Math.min(
+                slotDur - 0.08,
+                kataKunciUtamaSlot.detikJangkar - grp.start
+              )
+            )
+          : null;
 
       const slotCands: BeamSlotCand[] = expandedUnits.map((unit) => {
         const src = unit.src;
         const entry = unit.entry;
         const subEv = unit.subEvent;
-        const clipSpan = Math.min(src.durasi, Math.max(0.6, slotDur));
+        const nilaiPengenalan = nilaiPengenalanLokal({
+          entry,
+          ev: subEv,
+          merekDisebut: merekDisebutSlot,
+          panduanVisual: seg?.visual_direction || null,
+          teksKlausa: joinedText,
+        });
+        const dicadangkanPengenalan = cadanganPengenalan.unitIds.has(unit.unitId);
+        const labelBuktiKandidat = labelBuktiUnitLokal({
+          entry,
+          ev: subEv,
+          merek: merekDisebutSlot || kataKunciUtamaSlot?.merek || null,
+          kategori: kategoriKataKunciSlot,
+        });
+        const nilaiKataKunci = nilaiKataKunciKandidatLokal({
+          kataKunci: kataKunciSlot,
+          utama: kataKunciUtamaSlot,
+          labelBukti: labelBuktiKandidat,
+          segmen: seg?.segment_name || role,
+          hook: isHookBeat,
+        });
+        // Jendela mikro pengenalan: mulai di awal rangkaian event,
+        // berhenti di akhir event (sebelum dipakai) sebatas metadata.
+        const jendelaMikro =
+          slotPengenalan && nilaiPengenalan.lolos
+            ? bentukJendelaUnboxingMikro({
+                mulai: unit.startSec,
+                akhir: unit.endSec,
+                awalRangkaian: unit.startSec,
+                puncak: unit.apexPeakSec,
+                durasiTarget: slotDur,
+              })
+            : null;
+        const clipSpan = jendelaMikro
+          ? Math.max(
+              0.5,
+              Math.min(
+                Math.min(src.durasi, Math.max(0.6, slotDur)),
+                Math.max(0.5, jendelaMikro.akhir - jendelaMikro.mulai)
+              )
+            )
+          : Math.min(src.durasi, Math.max(0.6, slotDur));
         const maxVidStart = Math.max(0, src.durasi - clipSpan);
         const alignedOffset = computeAlignedSlotClipOffset({
           unitStart: unit.startSec,
@@ -1730,7 +3392,7 @@ export function buildLocalRencanaForVideo(params: {
           slotDuration: clipSpan,
           isOpeningHook: i === 0 || role === 'hook',
           prosodySyncEnabled: true,
-          vocalStressRel,
+          vocalStressRel: jangkarRelSlot ?? vocalStressRel,
           isActionPeak: unit.isActionPeak,
           apexStart: unit.apexStartSec,
           apexEnd: unit.apexEndSec,
@@ -1739,12 +3401,50 @@ export function buildLocalRencanaForVideo(params: {
           gerakAwal: subEv?.motion_score ?? entry?.motion_score ?? null,
           preferActionOrDemo: clauseProfile.requiresMotionAction || src.role === 'demo',
         });
-        const startOffset = Number(
-          Math.max(0, Math.min(maxVidStart, alignedOffset.startOffset)).toFixed(3)
-        );
+        const startOffset = jendelaMikro
+          ? Number(
+              Math.max(0, Math.min(maxVidStart, jendelaMikro.mulai)).toFixed(3)
+            )
+          : Number(
+              Math.max(0, Math.min(maxVidStart, alignedOffset.startOffset)).toFixed(3)
+            );
         const apexSyncOffsetMs = alignedOffset.apexSyncOffsetMs;
 
         let sc = unit.isUnusable ? -950 : 200;
+        // Kata kunci: keras hanya pembukti, lunak hanya bonus.
+        if (!unit.isUnusable) sc += nilaiKataKunci.delta;
+        // Pengenalan produk: kandidat lolos (terbungkus/dikeluarkan/
+        // baru dibuka/merek, merek cocok tertinggi) menang; kandidat
+        // gagal ditolak di filter akhir selama ada yang lolos. Unit
+        // cadangan tidak boleh habis slot lain. Slot sesudah
+        // pengenalan menjaga kesinambungan warna/varian kemasan.
+        if (slotPengenalan) {
+          sc += nilaiPengenalan.lolos
+            ? 260 +
+              nilaiPengenalan.skor * 2 +
+              tierPengenalanLokal(nilaiPengenalan) * 120 +
+              subRankKeadaanPengenalanLokal(nilaiPengenalan) * 2
+            : -320;
+        } else if (dicadangkanPengenalan) {
+          sc -= 420;
+        } else if (
+          (nilaiPengenalan.rangkaianLengkap ||
+            tierPengenalanLokal(nilaiPengenalan) >= 3) &&
+          revealAwalAktif()
+        ) {
+          sc -= peranPerGroup[i] === 'pengenalan_lanjutan' ? 380 : 320;
+        }
+        if (
+          indeksPengenalanPertama >= 0 &&
+          i === indeksPengenalanPertama + 1 &&
+          cadanganPengenalan.metaTerbaik &&
+          !cekKesinambunganKemasan(
+            cadanganPengenalan.metaTerbaik,
+            metaKeadaanLokal(entry, subEv)
+          ).lolos
+        ) {
+          sc -= 220;
+        }
         if (apexSyncOffsetMs != null && Math.abs(apexSyncOffsetMs) <= 180) {
           sc += 14;
         }
@@ -1790,6 +3490,12 @@ export function buildLocalRencanaForVideo(params: {
             });
             if (antiHits > 0) sc -= antiHits * 55;
           }
+          // Kontradiksi polaritas adalah sinyal semantik kuat: narasi demo tidak
+          // boleh dijawab visual "sebelum pakai", CTA tidak boleh adegan masalah.
+          if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'problem') sc -= 72;
+          else if (clauseProfile.intent === 'payoff_state' && subEv.polarity === 'problem') sc -= 72;
+          else if (clauseProfile.intent === 'pain_state' && (subEv.polarity === 'process' || subEv.polarity === 'payoff')) sc -= 110;
+          else if (clauseProfile.intent === 'macro_proof' && subEv.polarity === 'problem') sc -= 42;
           if (clauseProfile.intent === 'pain_state' && subEv.polarity === 'problem') sc += 38;
           else if (clauseProfile.intent === 'payoff_state' && subEv.polarity === 'payoff') sc += 32;
           else if (clauseProfile.intent === 'demonstration' && subEv.polarity === 'process') sc += 32;
@@ -1840,32 +3546,36 @@ export function buildLocalRencanaForVideo(params: {
           textBlob: `${subEv?.event_label || ''} ${entry?.visual_summary || ''} ${src.file}`,
           activityPhase: subEv?.activity_phase || null,
           unboxingStage: subEv?.unboxing_stage || null,
+          sceneClass: (subEv as any)?.scene_class || (entry as any)?.scene_class || null,
         });
         sc += Math.round(pillarAlign.score * 115);
 
-        const anchorType = resolveFourAnchorType({
+        const anchorType = groupAnchor;
+
+        const slotContract: VisualRequirementContract = buildSlotSemanticContract({
           slotIdx: i,
           totalSlots: groups.length,
           pillar: slotPillar,
           peranAlur: role,
           segmenNama: seg?.segment_name || role,
+          segmentSubtype: segmenSubtype,
+          structureName: blueprint?.structure_name || null,
           fasePacing: faseInit,
           teks: joinedText,
-        });
-
-        const slotContract: VisualRequirementContract = sbRow?.visual_contract || {
-          pillar: slotPillar,
-          strictness: anchorType !== 'PENDUKUNG' ? 'strict' : 'flexible',
-          required_parts: slotTokens.filter((t) =>
+          visualDirection: seg?.visual_direction || storyMetaphor || '',
+          requiredParts: slotTokens.filter((t) =>
             /jahitan|kerah|kancing|resleting|saku|tekstur|serat|bahan|pipet|tutup|label|logo|warna|ukuran|size|lengan|tali|sol/.test(
               t
             )
           ),
-          preferred_shot_scale: preferDetail || anchorType === 'DETAIL_PRODUK' ? 'close-up' : 'any',
-          unboxing_stage_needed: slotPillar === 'solusi_produk' ? 'full_unboxing_sequence' : 'none',
-          require_brand_visible: slotPillar === 'solusi_produk' || isSolusiBeat,
-        };
+          preferredShotScale:
+            preferDetail || anchorType === 'DETAIL_PRODUK' ? 'close-up' : null,
+          clauseIntent: clauseProfile.intent,
+          requireBrandVisible: slotPillar === 'solusi_produk' || isSolusiBeat,
+          aiContract: sbRow?.visual_contract || null,
+        });
         const contractEval = evaluateContractVisualMatch(slotContract, {
+          polarity: subEv?.polarity || null,
           shotType: unit.shotType,
           role: src.role,
           contentCategory: unitCategory,
@@ -1879,6 +3589,9 @@ export function buildLocalRencanaForVideo(params: {
           isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
           isProductInUse: Boolean(subEv?.is_product_in_use),
           hasColorVariants: Boolean(subEv?.has_color_variants),
+          variantKey: (subEv as any)?.variant_key || (entry as any)?.variant_key || null,
+          warnaDominanProduk: (subEv as any)?.warna_dominan_produk || null,
+          varianLabel: (subEv as any)?.varian_label || null,
           brandVisibilityScore: unit.brandVis,
           macroDetailQuality: subEv?.macro_detail_quality ?? entry?.macro_detail_quality,
           motionScore: subEv?.motion_score ?? entry?.motion_score,
@@ -1889,8 +3602,50 @@ export function buildLocalRencanaForVideo(params: {
           visualTags: [...(subEv?.visual_tags || []), ...(entry?.visual_tags || [])],
           eventLabel: subEv?.event_label,
           visualSummary: entry?.visual_summary,
+          emptyMomentType: subEv?.empty_moment_type || entry?.empty_moment_type || null,
+          hasProductVisible: subEv?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasMeaningfulActivity:
+            subEv?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+          visibleTextOcr: unit.ocrList,
+          sceneClass: (subEv as any)?.scene_class || (entry as any)?.scene_class || null,
+          unitPillar: subEv?.affiliate_pillar || null,
+          humanPresence: subEv?.human_presence || entry?.human_presence || null,
         });
         sc += Math.round(contractEval.score * 125);
+        // Gate menentukan: kegagalan syarat keras anchor tidak bisa ditebus
+        // bonus tajam/bergerak/OCR di jalur lokal ini.
+        if (contractEval.hardGate.strict && !contractEval.hardGate.pass) {
+          sc -= 150;
+        }
+        const alignmentAudit = buildSlotAlignmentAudit({
+          contract: slotContract,
+          contractEval,
+          pillarScore: pillarAlign.score,
+          panduanVisualScore: seg?.visual_direction
+            ? Math.min(1, conceptHits / 4)
+            : null,
+          narrationScore: Math.min(1, conceptHits / 5),
+          timingScore:
+            apexSyncOffsetMs != null
+              ? Math.max(0, 1 - Math.abs(apexSyncOffsetMs) / 600)
+              : unit.isActionPeak
+                ? 0.7
+                : null,
+          qualityScore: Math.max(
+            0,
+            Math.min(
+              1,
+              0.5 * (subEv?.sharpness_score ?? entry?.sharpness_score ?? 0.45) +
+                0.3 *
+                  (subEv?.macro_detail_quality ??
+                    entry?.macro_detail_quality ??
+                    subEv?.sharpness_score ??
+                    0.45) +
+                0.2 * Math.min(1, (subEv?.motion_score ?? entry?.motion_score ?? 0.35) / 0.6)
+            )
+          ),
+          extraReasons: [pillarAlign.reason],
+        });
 
         if (seg?.required_shot_type && unit.shotType === seg.required_shot_type) {
           sc += 28;
@@ -2067,6 +3822,27 @@ export function buildLocalRencanaForVideo(params: {
             sc += Math.round(fbRes.delta * 140);
           }
         }
+        if (swapLearningState.enabled && swapLearningState.events.length > 0) {
+          const swapBias = computeSwapBias(swapLearningState, {
+            pattern: {
+              anchor: slotContract.anchorType || null,
+              segmentName: slotContract.originalSegmentName || null,
+              segmentSubtype: slotContract.segmentSubtype || null,
+              structureName: slotContract.structureName || null,
+              peranAlur: role,
+            },
+            candidate: {
+              parts: subEv?.visible_parts || [],
+              actions: subEv?.visible_actions || [],
+              tags: unitTags,
+              shotType: unit.shotType,
+              videoFile: src.file,
+            },
+            hardGatePass: contractEval.hardGate.pass,
+            strict: contractEval.hardGate.strict,
+          });
+          if (swapBias !== 0) sc += Math.round(swapBias * 140);
+        }
 
         if (rerollOptions?.seed) {
           const priorSig = rerollPriorMap.get(i);
@@ -2091,6 +3867,15 @@ export function buildLocalRencanaForVideo(params: {
           lumaAvg: subEv?.avg_luma ?? entry?.avg_luma ?? null,
           proofScore: Math.max(25, Math.min(98, Math.round(60 + conceptHits * 8))),
           isUnusable: unit.isUnusable,
+          sceneForbidden: unit.sceneForbidden,
+          sceneForbiddenReasons: unit.sceneForbiddenReasons,
+          evidenceScore: unit.evidenceScore,
+          peakInsideWindow: unit.peakInsideWindow,
+          tailRatio: unit.tailRatio,
+          ...(() => {
+            const bukti = skorBuktiAdegan(maksudKlausaSlot, fiturBuktiDariMetadata({ ...(entry as any), ...(subEv as any), shotType: unit.shotType }));
+            return { maksudKlausa: maksudKlausaSlot, buktiMaksudSkor: bukti.skor, buktiMaksudLolos: bukti.lolos };
+          })(),
           isActionPeak: unit.isActionPeak,
           unitPillar: subEv?.affiliate_pillar || null,
           unboxingStage: subEv?.unboxing_stage || null,
@@ -2100,9 +3885,34 @@ export function buildLocalRencanaForVideo(params: {
           isUnboxingReveal: Boolean(subEv?.is_unboxing_reveal || entry?.is_unboxing_reveal),
           isProductInUse: Boolean(subEv?.is_product_in_use),
           hasColorVariants: Boolean(subEv?.has_color_variants),
+          variantKey: (subEv as any)?.variant_key || (entry as any)?.variant_key || null,
+          warnaDominanProduk:
+            (subEv as any)?.warna_dominan_produk ||
+            (entry as any)?.warna_dominan_produk ||
+            null,
+          varianLabel:
+            (subEv as any)?.varian_label || (entry as any)?.varian_label || null,
           isPackingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero),
+          keadaanProduk: nilaiPengenalan.keadaan,
+          keadaanKeyakinan: nilaiPengenalan.keyakinan,
+          merekTerbaca: nilaiPengenalan.merek.teksTerbaca.join(' ') || null,
+          pengenalanLolos: nilaiPengenalan.lolos,
+          pengenalanSkor: nilaiPengenalan.skor,
+          pengenalanGagal: nilaiPengenalan.gagal,
+          merekStatus: merekDisebutSlot ? nilaiPengenalan.merek.status : 'tidak_disebut',
+          rangkaianLengkap: nilaiPengenalan.rangkaianLengkap,
+          sceneKey: nilaiPengenalan.rangkaianLengkap
+            ? `unboxing:${src.id}:${unit.unitId}`
+            : null,
+          kunciSumber: (entry as any)?.source_sha256 || (entry as any)?.sha256 || null,
           pillarFitScore: pillarAlign.score,
-          isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
+          isPackagingHero:
+            metaKeadaanLokal(entry, subEv).is_packaging_hero ?? null,
+          kemasanUtuh: nilaiPengenalan.keadaan === 'terbungkus',
+          isBrandHero:
+            metaKeadaanLokal(entry, subEv).is_packaging_hero === false
+              ? false
+              : unit.isPackagingHero || unit.brandVis >= 0.6,
           isMacroDetail: (subEv?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
           isClosingHero: Boolean(subEv?.is_packing_hero || entry?.is_packing_hero || subEv?.is_product_in_use || subEv?.has_color_variants),
           unit,
@@ -2135,14 +3945,82 @@ export function buildLocalRencanaForVideo(params: {
                 ? 'valid'
                 : 'perlu_perbaikan',
           unmatchedVisualGap: !contractEval.meetsContract,
-          hardContradiction: Boolean(contradiction.hardReject),
+          hardContradiction: Boolean(contradiction.hardReject || contractEval.hardContradiction),
+          hardGatePass: contractEval.hardGate.pass,
+          hardGateFailures: contractEval.hardGate.failures.map((f) => f.code),
+          polarity: subEv?.polarity || null,
           contractGapHint: contractEval.gapHint || pillarAlign.missingRequirementHint || null,
           contractReason: contractEval.reason || null,
+          alignmentAudit,
+          segmenSubtype,
+          suggestedShot: buildSuggestedShotForContract(
+            slotContract,
+            contractEval.hardGate.failures
+          ),
+          slotPengenalan,
+          nilaiPengenalan,
+          dicadangkanPengenalan,
+          kataKunci: kataKunciSlot,
+          kataKunciUtama: kataKunciUtamaSlot,
+          kataKunciStatus: nilaiKataKunci.status,
+          kataKunciSkor: nilaiKataKunci.skor,
+          labelBuktiVisual: labelBuktiKandidat.map((l) => l.label),
         };
       });
 
-      slotCands.sort((a, b) => b.rawScore - a.rawScore);
-      scoredMatrix.push(slotCands);
+      // Pasangan dekat+jauh: Detail hanya dari dekat, slot lain hanya jauh.
+      const jarakCands = hasBothDemoAndDetail
+        ? slotCands.filter(
+            (c) => c.role === (c.anchorType === 'DETAIL_PRODUK' ? 'detail' : 'demo')
+          )
+        : slotCands;
+      let finalCands = jarakCands.length > 0 ? jarakCands : slotCands;
+      if (slotPengenalan) {
+        // Gelombang 11: tier dulu, jarak kemudian. Demo lolos lemah
+        // tidak lagi mengunci detail full unboxing bermerek keluar
+        // pool utama; jarak pasangan hanya memilih di dalam tier sama.
+        finalCands = saringPoolUtamaPengenalanLokal(
+          slotCands,
+          finalCands,
+          slotCands[0]?.anchorType === 'DETAIL_PRODUK' ? 'detail' : 'demo'
+        );
+      } else if (cadanganPengenalan.unitIds.size > 0) {
+        // Cadangan perkenalan tidak habis slot lain selama ada alternatif.
+        const tanpaCadangan = finalCands.filter(
+          (c) => !c.dicadangkanPengenalan
+        );
+        if (tanpaCadangan.length > 0) finalCands = tanpaCadangan;
+      }
+      // Pool kata kunci keras: pembukti kedua sisi pasangan (bahan di
+      // detail menang walau slot demo, dan sebaliknya); slot utama
+      // reveal dibatasi pool tier pengenalan agar tier tidak turun.
+      if (kataKunciUtamaSlot?.kekuatan === 'keras' && !isHookBeat) {
+        finalCands = saringPoolKataKunciLokal(
+          slotCands,
+          finalCands,
+          slotCands[0]?.anchorType === 'DETAIL_PRODUK' ? 'detail' : 'demo',
+          { keras: true, batasiKePoolAwal: slotPengenalan }
+        );
+      }
+      finalCands.sort((a, b) => b.rawScore - a.rawScore);
+      scoredMatrix.push(finalCands);
+    });
+
+    groups.forEach((grp, i) => {
+      const key = grp.segIdx >= 0 ? `segmen:${grp.segIdx}` : `slot:${i}`;
+      qcPoolBySegmentLocal.set(
+        key,
+        (scoredMatrix[i] || []).map((c) => ({
+          key: `unit:${c.unitId}`,
+          durationSec: Math.max(0, c.unit.endSec - c.unit.startSec),
+          hardGatePass: c.hardGatePass ?? null,
+          usable: !c.isUnusable,
+          ...({
+            kataKunciStatus: c.kataKunciStatus,
+            kata_kunci_status: c.kataKunciStatus,
+          } as any),
+        }))
+      );
     });
 
     const beamSelection = runUnifiedEditorialBeamSearch({
@@ -2151,7 +4029,7 @@ export function buildLocalRencanaForVideo(params: {
       videoCount: videoSumber.length,
       heroUnitIds: usableHeroIds,
       hasDetailAndDemo: hasBothDemoAndDetail,
-      enforceRoleQuota: hasBothDemoAndDetail && groups.length >= 3,
+      enforceRoleQuota: false, // Gelombang 4: filter jarak keras, bukan kuota campur
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
       strictAffiliateGate: true,
       enforceChronological: true,
@@ -2160,34 +4038,50 @@ export function buildLocalRencanaForVideo(params: {
       topBranch: 8,
     });
 
-    const usedOffsetsByVideo = new Map<number, Array<[number, number]>>();
-    const hasCleanWindow = (
-      vidId: number,
-      srcTotal: number,
-      clipSpan: number,
-      searchStart: number,
-      searchEnd: number
-    ): number | null => {
-      const existing = usedOffsetsByVideo.get(vidId) || [];
-      const step = Math.max(0.2, Math.min(0.45, Math.max(0.15, searchEnd - searchStart) / 14));
-      for (let cand = searchStart; cand <= searchEnd + 0.01; cand += step) {
-        const clamped = Math.min(searchEnd, cand);
-        const candEnd = clamped + clipSpan;
-        const collides = existing.some(
-          ([ra, rb]) => !(candEnd <= ra - SAFETY_BUFFER_SEC || clamped >= rb + SAFETY_BUFFER_SEC)
-        );
-        if (!collides && clamped + clipSpan <= srcTotal + 0.02) {
-          return Number(clamped.toFixed(3));
-        }
-      }
-      return null;
+    const slotTerpilihSementara: any[] = [];
+    const kandidatObjekBeam = (cand: any, mulai: number, span: number) => ({
+      video_id: cand.unit.src.id,
+      sumber_mulai: mulai,
+      sumber_durasi: span,
+      unit: cand.unit.unitId,
+      rangkaian_lengkap: Boolean(cand.rangkaianLengkap || cand.nilaiPengenalan?.rangkaianLengkap),
+      sceneKey: cand.sceneKey || null,
+      source_sha256: cand.kunciSumber || null,
+      visual_dhash: cand.dhash || cand.unit.dhash || null,
+      event_mulai: cand.unit.startSec,
+      event_akhir: cand.unit.endSec,
+      pengenalan_peran: peranPerGroup[slotTerpilihSementara.length],
+    });
+    const bebasTerhadapTerpilih = (cand: any, mulai: number, span: number, idx: number) => {
+      if (!antiUlangAktif()) return true;
+      const obj = { ...kandidatObjekBeam(cand, mulai, span), pengenalan_peran: peranPerGroup[idx] };
+      // Slot masa depan belum diketahui; beam sudah menjaga kolisi
+      // global, di sini jendela final dicek terhadap slot terpilih.
+      return kandidatBebasAntiUlangLokal(obj, idx, [...slotTerpilihSementara, obj] as any[]);
+    };
+    const cariOffsetBebasBeam = (cand: any, span: number, idx: number, diinginkan: number) => {
+      const bebas = cariJendelaBebas({
+        videoId: cand.unit.src.id,
+        kunciSumber: cand.kunciSumber || null,
+        rentangEvent: {
+          mulai: cand.unit.startSec,
+          akhir: cand.unit.endSec,
+          sceneKey: cand.sceneKey || null,
+          dhash: cand.dhash || cand.unit.dhash || null,
+        },
+        durasi: span,
+        terpakai: slotTerpilihSementara.map((sl, j) => jendelaSumberSlotLokal(sl, j)),
+        mulaiDiinginkan: diinginkan,
+        slotIndeks: idx,
+      });
+      return bebas && bebasTerhadapTerpilih(cand, bebas.mulai, span, idx) ? bebas.mulai : null;
     };
 
     beamSelection.chosenPerSlot.forEach((choice, i) => {
-      const picked = choice.candidate;
-      const unit = picked.unit;
-      const src = unit.src;
-      const entry = unit.entry;
+      let picked = choice.candidate;
+      let unit = picked.unit;
+      let src = unit.src;
+      let entry = unit.entry;
       const grp = picked.grp;
       const seg = picked.seg;
       const endSec = picked.endSec;
@@ -2201,49 +4095,41 @@ export function buildLocalRencanaForVideo(params: {
       const narrativeClass = picked.narrativeClass;
       const clauseProfile = picked.clauseProfile;
 
-      const srcTotal = src.durasi;
-      const maxStart = Math.max(0, srcTotal - clipSpan);
-      const existingRanges = usedOffsetsByVideo.get(src.id) || [];
-
+      let srcTotal = src.durasi;
+      let maxStart = Math.max(0, srcTotal - clipSpan);
       let sumberMulai = Math.max(0, Math.min(maxStart, picked.startSec));
       let usedEmergencyFallback = false;
 
-      const collidesCur = existingRanges.some(
-        ([ra, rb]) => !(sumberMulai + clipSpan <= ra - SAFETY_BUFFER_SEC || sumberMulai >= rb + SAFETY_BUFFER_SEC)
-      );
-      if (collidesCur) {
-        const unitSearchStart = Math.max(0, Math.min(maxStart, unit.startSec));
-        const unitSearchEnd = Math.max(unitSearchStart, Math.min(maxStart, unit.endSec - clipSpan));
-        const altInUnit = hasCleanWindow(src.id, srcTotal, clipSpan, unitSearchStart, unitSearchEnd);
+      if (!bebasTerhadapTerpilih(picked, sumberMulai, clipSpan, i)) {
+        const altInUnit = cariOffsetBebasBeam(picked, clipSpan, i, sumberMulai);
         if (altInUnit !== null) {
           sumberMulai = altInUnit;
         } else {
-          const altAnywhere = hasCleanWindow(src.id, srcTotal, clipSpan, 0, maxStart);
-          if (altAnywhere !== null) {
-            sumberMulai = altAnywhere;
-          } else if (maxStart > 0.1) {
-            usedEmergencyFallback = existingRanges.length > 0;
-            let bestOffset = 0;
-            let lowestPenalty = Infinity;
-            const step = Math.max(0.25, Math.min(0.6, Math.max(0.2, maxStart) / 10));
-            for (let cand = 0; cand <= maxStart + 0.01; cand += step) {
-              const clamped = Math.min(maxStart, cand);
-              const candEnd = clamped + clipSpan;
-              const ov = existingRanges.reduce(
-                (acc, [ra, rb]) =>
-                  acc +
-                  Math.max(0, Math.min(candEnd, rb + SAFETY_BUFFER_SEC) - Math.max(clamped, ra - SAFETY_BUFFER_SEC)) +
-                  calcLocalIntervalIoU(clamped, candEnd, ra, rb) * 2.0,
-                0
-              );
-              if (ov < lowestPenalty) {
-                lowestPenalty = ov;
-                bestOffset = clamped;
-              }
-            }
-            sumberMulai = Number(bestOffset.toFixed(3));
-          } else {
-            usedEmergencyFallback = existingRanges.length > 0;
+          let switched = false;
+          const altPool = [...(scoredMatrix[i] || [])].sort(
+            (a, b) =>
+              Number(b.hardGatePass !== false) - Number(a.hardGatePass !== false) ||
+              b.rawScore - a.rawScore
+          );
+          for (const alt of altPool) {
+            if (alt.unitId === picked.unitId || alt.isUnusable) continue;
+            const altWindow = cariOffsetBebasBeam(alt, clipSpan, i, alt.startSec);
+            if (altWindow === null) continue;
+            picked = alt;
+            unit = alt.unit;
+            src = alt.unit.src;
+            entry = alt.unit.entry;
+            srcTotal = src.durasi;
+            maxStart = Math.max(0, srcTotal - clipSpan);
+            sumberMulai = altWindow;
+            switched = true;
+            break;
+          }
+          if (!switched) {
+            // Tidak ada jendela bebas: pertahankan event semantik dan
+            // flag kekurangan; gerbang final akan mencoba alternatif
+            // terhadap semua slot atau menflag, bukan geser buta.
+            usedEmergencyFallback = true;
           }
         }
       }
@@ -2255,18 +4141,17 @@ export function buildLocalRencanaForVideo(params: {
         Math.abs(sumberMulai - priorSig.sumberMulai) < 1.1 &&
         maxStart >= 0.8
       ) {
-        const hShift = localRerollHash(`${rerollOptions!.seed}:offset:${i}:${src.id}`);
-        const altRatio = 0.22 + ((hShift % 6) * 0.13);
-        const candidateAlt = Number(Math.min(maxStart, Math.max(0, maxStart * altRatio)).toFixed(3));
-        const collides = existingRanges.some(
-          ([ra, rb]) => !(candidateAlt + clipSpan <= ra - SAFETY_BUFFER_SEC || candidateAlt >= rb + SAFETY_BUFFER_SEC)
+        // Reroll hanya di dalam rentang event layak yang sama.
+        const bebasReroll = cariOffsetBebasBeam(
+          picked,
+          clipSpan,
+          i,
+          unit.startSec + Math.max(0, unit.endSec - unit.startSec - clipSpan) * 0.65
         );
-        if (!collides && Math.abs(candidateAlt - priorSig.sumberMulai) >= 0.45) {
-          sumberMulai = candidateAlt;
+        if (bebasReroll !== null && Math.abs(bebasReroll - priorSig.sumberMulai) >= 0.45) {
+          sumberMulai = bebasReroll;
         }
       }
-
-      usedOffsetsByVideo.set(src.id, [...existingRanges, [sumberMulai, sumberMulai + clipSpan]]);
 
       const fase = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
       const kataTimings = picked.kataTimings;
@@ -2341,7 +4226,7 @@ export function buildLocalRencanaForVideo(params: {
         video_path: src.path,
         sumber_mulai: sumberMulai,
         sumber_durasi: Number(clipSpan.toFixed(3)),
-        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.12, Math.max(1, gentleRatio)).toFixed(3)),
         arah_zoom: (() => {
           const priorZoom = rerollPriorMap.get(i)?.arahZoom;
           if (rerollOptions?.seed && priorZoom) {
@@ -2371,7 +4256,18 @@ export function buildLocalRencanaForVideo(params: {
             : unit.subEvent?.event_label
               ? `${unit.subEvent.event_label} · ${narrativeClass.reasonLabel}`
               : `${narrativeClass.reasonLabel} · ${src.file}`,
-        label_bukti: blueprint?.daftar_bukti?.slice(0, 2) || [],
+        label_bukti: Array.from(
+          new Set([
+            ...(picked.kataKunci || []).map((k) => k.id),
+            ...(blueprint?.daftar_bukti?.slice(0, 2) || []),
+          ])
+        ).slice(0, 4),
+        ...fieldKataKunciSlotLokal({
+          kataKunci: picked.kataKunci || [],
+          utama: picked.kataKunciUtama || null,
+          status: picked.kataKunciStatus || null,
+          labelBuktiVisual: picked.labelBuktiVisual || [],
+        }),
         terkunci: false,
         kategori_media: src.role || 'umum',
         emotion_tone: moodMeta.emotion_tone,
@@ -2417,6 +4313,10 @@ export function buildLocalRencanaForVideo(params: {
         affiliate_pillar: slotPillar,
         anchor_type: picked.anchorType,
         anchor_status: picked.anchorStatus,
+        segmen_subtype: picked.segmenSubtype,
+        struktur_asli: picked.alignmentAudit.struktur_asli,
+        skor_keselarasan: picked.alignmentAudit,
+        syarat_keras: picked.alignmentAudit.syarat_keras,
         stt_confidence_high: audioConfidenceHigh,
         ...(seg?.required_shot_type ? { required_shot_type: seg.required_shot_type } : {}),
         ...(seg?.required_unboxing_stage ? { required_unboxing_stage: seg.required_unboxing_stage } : {}),
@@ -2424,6 +4324,17 @@ export function buildLocalRencanaForVideo(params: {
         ...(typeof seg?.target_duration_sec === 'number' ? { target_duration_sec: seg.target_duration_sec } : {}),
         ...(seg?.audio_note ? { audio_note: seg.audio_note } : {}),
         sentence_complete: !isDanglingTailWord(joinedText.trim().split(/\s+/).pop() || ''),
+        sub_indeks: subPerGroup[i],
+        pengenalan_peran: peranPerGroup[i],
+        rangkaian_lengkap: Boolean(picked.rangkaianLengkap || picked.nilaiPengenalan?.rangkaianLengkap),
+        unit: unit.unitId,
+        sceneKey: picked.sceneKey || null,
+        source_sha256: picked.kunciSumber || undefined,
+        visual_dhash: picked.dhash || unit.dhash || null,
+        dhash: picked.dhash || unit.dhash || null,
+        event_mulai: unit.startSec,
+        event_akhir: unit.endSec,
+        ...(usedEmergencyFallback ? { pakai_ulang_slot: true } : {}),
         ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
         ...(picked.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
         ...(picked.contractGapHint ? { gap_hint: picked.contractGapHint } : {}),
@@ -2436,10 +4347,39 @@ export function buildLocalRencanaForVideo(params: {
                 (picked as any).contractReason ||
                 `Visual belum memenuhi syarat struktur ${picked.anchorType}`,
               suggested_shot_to_record:
-                picked.contractGapHint || buildSuggestedShotForAnchor(picked.anchorType),
+                picked.suggestedShot ||
+                picked.contractGapHint ||
+                buildSuggestedShotForAnchor(picked.anchorType),
+            }
+          : {}),
+        ...(picked.kataKunciUtama?.kekuatan === 'keras' &&
+        picked.kataKunciStatus === 'belum_ada'
+          ? {
+              footage_kurang: true,
+              unmatched_visual_gap: true,
+              missing_reason: `Belum ada visual yang membuktikan kata kunci “${picked.kataKunciUtama.teksCocok}” (${picked.kataKunciUtama.label.toLowerCase()}). ${picked.kataKunciUtama.saranShot}`,
+              gap_hint: `Belum ada visual yang membuktikan kata kunci “${picked.kataKunciUtama.teksCocok}”. ${picked.kataKunciUtama.saranShot}`,
+              suggested_shot_to_record: picked.kataKunciUtama.saranShot,
+              status_bukti: 'perlu_cek' as const,
             }
           : {}),
       });
+      slotTerpilihSementara.push(slots[slots.length - 1]);
+    });
+
+    // Metadata splitter jeda napas diteruskan ke slot rencana untuk QC
+    // (SlotRencana belum punya field-nya; Object.assign menghindari ubah tipe).
+    slots.forEach((s, i) => {
+      const grp = groups[i];
+      if (grp && grp.alasan_potong) {
+        Object.assign(s, {
+          parent_indeks: grp.parent_indeks ?? i,
+          sub_indeks: grp.sub_indeks ?? 0,
+          breath_before_sec: grp.breath_before_sec ?? 0,
+          alasan_potong: grp.alasan_potong,
+          breath_crossed: Boolean(grp.breath_crossed),
+        });
+      }
     });
 
     // Persist chosen Hook moment to campaign Cross-Script Hook Ledger
@@ -2486,7 +4426,18 @@ export function buildLocalRencanaForVideo(params: {
       const sameVisual = dDist !== null && dDist <= 8;
       const closeTime = sameVideo && Math.abs((s0.sumber_mulai || 0) - (s1.sumber_mulai || 0)) < 1.8;
       const weakContrast = sameVideo && (s0.kategori_media === s1.kategori_media);
-      if (sameVisual || closeTime || weakContrast) {
+      const mergedSpanCalon = Number(
+        Math.min(
+          Math.max(0.5, (videoSumber.find((v) => v.id === s0.video_id)?.durasi || 6) - s0.sumber_mulai),
+          Number(((s1.akhir || s0.akhir) - s0.mulai).toFixed(3))
+        ).toFixed(3)
+      );
+      const mergeAman = kandidatBebasAntiUlangLokal(
+        { ...s0, sumber_durasi: mergedSpanCalon },
+        0,
+        [s0, ...slots.slice(2)] as any[]
+      );
+      if ((sameVisual || closeTime || weakContrast) && mergeAman) {
         const mergedText = [s0.teks_asli, s1.teks_asli].filter(Boolean).join(' ').trim();
         const mergedDur = Number(((s1.akhir || s0.akhir) - s0.mulai).toFixed(3));
         const vidDur = videoSumber.find((v) => v.id === s0.video_id)?.durasi || 6;
@@ -2505,10 +4456,12 @@ export function buildLocalRencanaForVideo(params: {
     const ritme = campaign.ritme_editing || 'standar';
     const rawSegs = blueprint?.segments?.length
       ? blueprint.segments.map((s) => ({
-          name: s.segment_name,
+          name: s.original_segment_name || s.segment_name,
           text: s.spoken_dialogue,
           visual: s.visual_direction,
           overlay: s.overlay_text,
+          subtype: s.segment_subtype || null,
+          pillar: s.pillar || null,
         }))
       : splitIntoVisualIdeaSentences(scriptText || 'Narasi video produk')
           .slice(0, 12)
@@ -2517,11 +4470,30 @@ export function buildLocalRencanaForVideo(params: {
             text: line,
             visual: '',
             overlay: '',
+            subtype: null as string | null,
+            pillar: null as string | null,
           }));
 
-    const safeSegs = rawSegs.length ? rawSegs : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '' }];
-    const weights = safeSegs.map((s, idx) => {
-      const role = inferRoleFromIndex(idx, safeSegs.length, s.name, s.text);
+    interface FbSeg {
+      name: string;
+      text: string;
+      visual: string;
+      overlay: string | undefined;
+      subtype: string | null;
+      pillar: string | null;
+      origIdx?: number;
+      origTotal?: number;
+      parent_indeks?: number;
+      sub_indeks?: number;
+      breath_before_sec?: number;
+      alasan_potong?: string;
+      breath_crossed?: boolean;
+    }
+    const safeSegsAwal: FbSeg[] = rawSegs.length
+      ? rawSegs
+      : [{ name: 'HOOK', text: scriptText || 'Produk pilihan', visual: '', overlay: '', subtype: null as string | null, pillar: null as string | null }];
+    const weights = safeSegsAwal.map((s, idx) => {
+      const role = inferRoleFromIndex(idx, safeSegsAwal.length, s.name, s.text);
       const budget = computeDynamicPacingBudget({
         roleOrSegment: s.name || role,
         fasePacing: role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body',
@@ -2533,11 +4505,11 @@ export function buildLocalRencanaForVideo(params: {
     const totalW = weights.reduce((a, b) => a + b, 0) || 1;
     const rawBounds: number[] = [0];
     let accW = 0;
-    for (let i = 0; i < safeSegs.length - 1; i++) {
+    for (let i = 0; i < safeSegsAwal.length - 1; i++) {
       accW += weights[i];
       const idealT = (accW / totalW) * durAudio;
       const minLeft = rawBounds[rawBounds.length - 1] + 0.95;
-      const maxRight = durAudio - (safeSegs.length - 1 - i) * 0.95;
+      const maxRight = durAudio - (safeSegsAwal.length - 1 - i) * 0.95;
       let chosenT = Math.max(minLeft, Math.min(maxRight, idealT));
       let bestSilDist = 0.75;
       for (const sil of silences) {
@@ -2564,6 +4536,98 @@ export function buildLocalRencanaForVideo(params: {
     }
     rawBounds.push(Number(durAudio.toFixed(3)));
 
+    // Pecah segmen fallback per jeda napas/kalimat/klausa sebelum beam
+    // (Gelombang 5 irisan B), termasuk blueprint 1 segmen yang sebelumnya
+    // menjadi satu slot sepanjang VO. Sub-segmen mewarisi nama/visual/
+    // pillar induk; origIdx menjaga pemetaan semantik/story-beat ke
+    // segmen blueprint asal. Splitter menjamin pecahan >= 0.9 dtk.
+    let safeSegs: FbSeg[] = safeSegsAwal.map((s, i) => ({
+      ...s,
+      origIdx: i,
+      origTotal: safeSegsAwal.length,
+    }));
+    let fbBounds: number[] = rawBounds;
+    if (breathCutsEnabled) {
+      const pecahanFb = pecahSlotPerJedaDanInformasi(
+        safeSegsAwal.map((s, i) => ({
+          mulai: rawBounds[i],
+          akhir: rawBounds[i + 1],
+          teks: s.text,
+          seg: s,
+        })),
+        silences,
+        { ambangJeda: 0.22, minChild: 0.9, maxHold: 4.0, enabled: breathCutsEnabled }
+      );
+      if (pecahanFb.length > 0) {
+        safeSegs = pecahanFb.map((p) => ({
+          ...(p.seg as FbSeg),
+          text: p.teks,
+          origIdx: p.parent_indeks,
+          origTotal: safeSegsAwal.length,
+          parent_indeks: p.parent_indeks,
+          sub_indeks: p.sub_indeks,
+          breath_before_sec: p.breath_before_sec,
+          alasan_potong: p.alasan_potong,
+          breath_crossed: p.breath_crossed,
+        }));
+        fbBounds = [
+          ...pecahanFb.map((p) => p.mulai),
+          pecahanFb[pecahanFb.length - 1].akhir,
+        ];
+      }
+    }
+
+    // Pecah multi kata kunci keras (Gelombang 13) sebelum penandaan
+    // peran; Hook tetap general.
+    {
+      const kategoriKkFb =
+        blueprint?.product_category || campaign.nama_produk || campaign.title;
+      const segsPecah: typeof safeSegs = [];
+      const boundsPecah: number[] = [];
+      safeSegs.forEach((seg, i) => {
+        const mulai = fbBounds[i];
+        const akhir = fbBounds[i + 1];
+        const timings = buildLocalWordTimings(
+          seg.text,
+          mulai,
+          akhir,
+          audioAnalysis?.silences,
+          audioAnalysis?.intervals
+        );
+        const pecah =
+          i === 0 || /hook/i.test(seg.name || '')
+            ? null
+            : rencanaPecahKataKunciLokal({
+                teks: seg.text,
+                mulai,
+                akhir,
+                kataTimings: timings,
+                kategori: kategoriKkFb,
+                merek: merekDisebutLokal(seg.text, seg.visual, properBrandTokens),
+                panduan: seg.visual || null,
+                segmen: seg.name,
+              });
+        if (!pecah) {
+          segsPecah.push(seg);
+          boundsPecah.push(mulai);
+          return;
+        }
+        pecah.forEach((sub, si) => {
+          segsPecah.push({
+            ...seg,
+            text: sub.teks,
+            parent_indeks: seg.parent_indeks ?? seg.origIdx ?? i,
+            sub_indeks: si,
+            alasan_potong: 'kata_kunci_keras',
+          });
+          boundsPecah.push(sub.mulai);
+        });
+      });
+      boundsPecah.push(fbBounds[fbBounds.length - 1]);
+      safeSegs = segsPecah;
+      fbBounds = boundsPecah;
+    }
+
     const SAFETY_FB = 0.42;
     const avgFbSpan = Math.max(1.8, durAudio / Math.max(2, safeSegs.length));
     const expandedFbUnits = buildExpandedLocalUnits({
@@ -2581,6 +4645,57 @@ export function buildLocalRencanaForVideo(params: {
     const hasPackagingAssetsFb = expandedFbUnits.some(
       (u) => !u.isUnusable && (u.isPackagingHero || u.brandVis >= 0.45)
     );
+    const hitungSubFb = new Map<string, number>();
+    const subPerFb = safeSegs.map((seg, i) => {
+      const kunci = `seg:${seg.origIdx ?? i}`;
+      const sub = hitungSubFb.get(kunci) || 0;
+      hitungSubFb.set(kunci, sub + 1);
+      return sub;
+    });
+    const fbPeranPerSeg = tandaiPeranPengenalanSlot(
+      safeSegs.map((seg, i) => {
+        const namaGenerikFb =
+          !seg.name ||
+          /^(hook|demo|masalah|bukti|cta|segmen\s*\d+)$/i.test(
+            String(seg.name).trim()
+          );
+        const revealTeksFb =
+          namaGenerikFb &&
+          !seg.pillar &&
+          teksRevealKuatLokal(seg.text, i, safeSegs.length);
+        return {
+          segmen_indeks: seg.origIdx ?? i,
+          segmen_nama: revealTeksFb
+            ? 'PRODUCT REVEAL + CURIOSITY'
+            : seg.name,
+          segmen_subtype:
+            seg.subtype || (revealTeksFb ? 'reveal_curiosity' : null),
+          pillar:
+            seg.pillar || (revealTeksFb ? 'solusi_produk' : null),
+          sub_indeks: subPerFb[i],
+          indeks: i,
+          teks: seg.text,
+          visualDirection: seg.visual || null,
+        };
+      }),
+      { aktif: revealAwalAktif() }
+    ).map((h) => h.peran);
+    const fbSlotPengenalanFlags = fbPeranPerSeg.map(
+      (peran) => peran === 'pengenalan_utama'
+    );
+    const fbIndeksPengenalan = fbSlotPengenalanFlags.indexOf(true);
+    const fbCadanganPengenalan = siapkanCadanganPengenalan({
+      units: expandedFbUnits,
+      jumlahSlotPengenalan: fbSlotPengenalanFlags.filter(Boolean).length,
+      merekDisebut:
+        fbIndeksPengenalan >= 0
+          ? merekDisebutLokal(
+              safeSegs[fbIndeksPengenalan].text,
+              safeSegs[fbIndeksPengenalan].visual,
+              properBrandTokens
+            )
+          : null,
+    });
 
     interface FbBeamCand extends UnifiedBeamCandidate {
       unit: ExpandedLocalUnit;
@@ -2593,7 +4708,18 @@ export function buildLocalRencanaForVideo(params: {
       clipSpan: number;
       slotRole: string;
       fase: 'opening' | 'body' | 'closing';
-      seg: { name: string; text: string; visual: string; overlay: string };
+      seg: {
+        name: string;
+        text: string;
+        visual: string;
+        overlay: string | undefined;
+        origIdx?: number;
+        parent_indeks?: number;
+        sub_indeks?: number;
+        breath_before_sec?: number;
+        alasan_potong?: string;
+        breath_crossed?: boolean;
+      };
       segWordCount: number;
       segProsody: ReturnType<typeof computeLocalWindowProsody>;
       moodMeta: ReturnType<typeof inferLocalSlotMood>;
@@ -2606,16 +4732,38 @@ export function buildLocalRencanaForVideo(params: {
       anchorStatus: 'valid' | 'perlu_perbaikan' | 'fleksibel';
       unmatchedVisualGap?: boolean;
       contractGapHint?: string | null;
+      alignmentAudit: SlotAlignmentAudit;
+      segmenSubtype: string;
+      suggestedShot: string;
+      slotPillarFb: string;
+      slotPengenalan: boolean;
+      nilaiPengenalan: NilaiPengenalanProduk;
+      dicadangkanPengenalan: boolean;
+      kataKunci: KataKunciTerdeteksi[];
+      kataKunciUtama: KataKunciTerdeteksi | null;
+      kataKunciStatus: StatusBuktiKataKunci | null;
+      kataKunciSkor: number;
+      labelBuktiVisual: string[];
     }
 
     const fbSlotMeta: UnifiedBeamSlotMeta[] = [];
     const fbScoredMatrix: FbBeamCand[][] = [];
 
     safeSegs.forEach((seg, i) => {
-      const segStart = rawBounds[i];
-      const segEnd = rawBounds[i + 1];
+      const segStart = fbBounds[i];
+      const segEnd = fbBounds[i + 1];
       const span = Math.max(0.8, segEnd - segStart);
-      const role = inferRoleFromIndex(i, safeSegs.length, seg.name, seg.text);
+      const origIdx = seg.origIdx ?? i;
+      // Blueprint 1 segmen yang dipecah: role mengikuti posisi pecahan,
+      // bukan nama segmen induk untuk semua pecahan.
+      const dariSatuSegmen = seg.origTotal === 1 && safeSegs.length > 1;
+      const role = dariSatuSegmen
+        ? i === 0
+          ? 'hook'
+          : i === safeSegs.length - 1
+            ? 'cta'
+            : inferRoleFromIndex(i, safeSegs.length, '', seg.text)
+        : inferRoleFromIndex(i, safeSegs.length, seg.name, seg.text);
       const fase: 'opening' | 'body' | 'closing' = role === 'hook' ? 'opening' : role === 'cta' ? 'closing' : 'body';
       const segTextLower = String(seg.text || '').toLowerCase();
       const clauseProfile = classifyClauseIllustration(seg.text, seg.name, seg.visual);
@@ -2635,7 +4783,7 @@ export function buildLocalRencanaForVideo(params: {
           role === 'solusi' ||
           (mentionsBrandFb && clauseProfile.intent !== 'demonstration'));
 
-      const sbRowFb = storyBeats?.find((b) => b.slot_idx === i);
+      const sbRowFb = storyBeats?.find((b) => b.slot_idx === origIdx);
       const storyMetaphorFb = sbRowFb?.visual_metaphor?.trim() || null;
       const slotTokens = tokenizeLocalText(`${seg.text} ${seg.visual || ''} ${storyMetaphorFb || ''}`);
       const slotConceptSet = expandSharedSemanticTokens([
@@ -2667,22 +4815,131 @@ export function buildLocalRencanaForVideo(params: {
       });
       const fbStressRel = Math.max(0.08, Math.min(span - 0.08, fbStress.vocalStressTime - segStart));
 
+      const slotPillarFb =
+        (dariSatuSegmen && i > 0 ? null : seg.pillar) ||
+        (isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk');
+      const segmenSubtypeFb =
+        seg.subtype ||
+        deriveSegmentSubtype({
+          segmentName: seg.name,
+          visualDirection: seg.visual,
+          spokenDialogue: seg.text,
+        });
+      const fbAnchor = resolveFourAnchorType({
+        slotIdx: i,
+        totalSlots: safeSegs.length,
+        pillar: slotPillarFb,
+        peranAlur: role,
+        segmenNama: seg.name,
+        fasePacing: fase,
+        teks: seg.text,
+      });
+      const fbMerekAwal = merekDisebutLokal(seg.text, seg.visual, properBrandTokens);
+      const fbKategoriKataKunci =
+        blueprint?.product_category || campaign.nama_produk || campaign.title;
+      const fbKataKunci = ekstrakKataKunciSlotLokal({
+        teks: seg.text,
+        kataTimings: fbKataTimings,
+        mulai: segStart,
+        akhir: segEnd,
+        kategori: fbKategoriKataKunci,
+        merek: fbMerekAwal,
+        panduan: seg.visual || null,
+        segmen: seg.name,
+      });
+      const fbKataKunciUtama = pilihKataKunciUtama(fbKataKunci);
       fbSlotMeta.push({
+        anchorType: fbAnchor,
+        hardGateStrict: fbAnchor !== 'PENDUKUNG',
         isPriorityHeroSlot: isHookFb || isSolusiFb || role === 'cta',
         isOpeningMicroCut: isHookFb,
         isSegmentSwitch: true,
         preferDetail: isSolusiFb || role === 'bukti' || role === 'cta',
         preferDemo: !isSolusiFb && role === 'demo',
-        pillar: isHookFb ? 'hook' : isSolusiFb ? 'solusi_produk' : role === 'cta' ? 'penutup' : 'penjelasan_produk',
-        segmentIndex: i,
+        pillar: slotPillarFb,
+        isCorePillar: fbAnchor !== 'PENDUKUNG',
+        segmentIndex: origIdx,
         allowProductAbsent: false,
+        clauseIntent: clauseProfile.intent,
+        narrationText: seg.text,
+        visualDirection: seg.visual || null,
+        pengenalanPeran: fbPeranPerSeg[i],
+        segmenNama: seg.name,
+        segmenSubtype: segmenSubtypeFb,
+        pengenalanSubIndeks: subPerFb[i],
+        slotPengenalanProduk: fbPeranPerSeg[i] === 'pengenalan_utama',
+        merekDisebut: fbMerekAwal,
+        slotIndex: i,
       });
+      Object.assign(fbSlotMeta[fbSlotMeta.length - 1], {
+        kataKunci: fbKataKunci.map((k) => k.id),
+        kataKunciUtama: fbKataKunciUtama?.id || null,
+        kataKunciUtamaId: fbKataKunciUtama?.id || null,
+        kataKunciLabel: fbKataKunciUtama?.teksCocok || null,
+        kataKunciKekuatan: fbKataKunciUtama?.kekuatan || null,
+        kataKunciSaran: fbKataKunciUtama?.saranShot || null,
+        kataKunciJangkarDetik: fbKataKunciUtama?.detikJangkar ?? null,
+        kataKunciLabelBukti: fbKataKunciUtama?.labelBukti || [],
+      });
+
+      const fbSlotPengenalan = fbSlotPengenalanFlags[i];
+      const fbMerekDisebut = fbMerekAwal;
+      const fbJangkarRel =
+        fbKataKunciUtama?.kekuatan === 'keras' &&
+        fbKataKunciUtama.detikJangkar != null &&
+        !isHookFb &&
+        !fbSlotPengenalan
+          ? Math.max(
+              0.08,
+              Math.min(span - 0.08, fbKataKunciUtama.detikJangkar - segStart)
+            )
+          : null;
 
       const fbCands: FbBeamCand[] = expandedFbUnits.map((unit) => {
         const src = unit.src;
         const entry = unit.entry;
         const ev = unit.subEvent;
-        const clipSpan = Math.min(src.durasi, Math.max(0.5, span));
+        const nilaiPengenalan = nilaiPengenalanLokal({
+          entry,
+          ev,
+          merekDisebut: fbMerekDisebut,
+          panduanVisual: seg.visual || null,
+          teksKlausa: seg.text,
+        });
+        const dicadangkanPengenalan =
+          fbCadanganPengenalan.unitIds.has(unit.unitId);
+        const fbLabelBukti = labelBuktiUnitLokal({
+          entry,
+          ev,
+          merek: fbMerekDisebut || fbKataKunciUtama?.merek || null,
+          kategori: fbKategoriKataKunci,
+        });
+        const fbNilaiKataKunci = nilaiKataKunciKandidatLokal({
+          kataKunci: fbKataKunci,
+          utama: fbKataKunciUtama,
+          labelBukti: fbLabelBukti,
+          segmen: seg.name,
+          hook: isHookFb,
+        });
+        const jendelaMikroFb =
+          fbSlotPengenalan && nilaiPengenalan.lolos
+            ? bentukJendelaUnboxingMikro({
+                mulai: unit.startSec,
+                akhir: unit.endSec,
+                awalRangkaian: unit.startSec,
+                puncak: unit.apexPeakSec,
+                durasiTarget: span,
+              })
+            : null;
+        const clipSpan = jendelaMikroFb
+          ? Math.max(
+              0.5,
+              Math.min(
+                Math.min(src.durasi, Math.max(0.5, span)),
+                Math.max(0.5, jendelaMikroFb.akhir - jendelaMikroFb.mulai)
+              )
+            )
+          : Math.min(src.durasi, Math.max(0.5, span));
         const maxStart = Math.max(0, src.durasi - clipSpan);
         const fbAligned = computeAlignedSlotClipOffset({
           unitStart: unit.startSec,
@@ -2690,7 +4947,7 @@ export function buildLocalRencanaForVideo(params: {
           slotDuration: clipSpan,
           isOpeningHook: isHookFb,
           prosodySyncEnabled: true,
-          vocalStressRel: fbStressRel,
+          vocalStressRel: fbJangkarRel ?? fbStressRel,
           isActionPeak: unit.isActionPeak,
           apexStart: unit.apexStartSec,
           apexEnd: unit.apexEndSec,
@@ -2699,7 +4956,9 @@ export function buildLocalRencanaForVideo(params: {
           gerakAwal: ev?.motion_score ?? entry?.motion_score ?? null,
           preferActionOrDemo: clauseProfile.requiresMotionAction || src.role === 'demo',
         });
-        const startOffset = Number(Math.max(0, Math.min(maxStart, fbAligned.startOffset)).toFixed(3));
+        const startOffset = jendelaMikroFb
+          ? Number(Math.max(0, Math.min(maxStart, jendelaMikroFb.mulai)).toFixed(3))
+          : Number(Math.max(0, Math.min(maxStart, fbAligned.startOffset)).toFixed(3));
 
         let hits = 0;
         unit.conceptSet.forEach((t) => {
@@ -2707,15 +4966,43 @@ export function buildLocalRencanaForVideo(params: {
         });
 
         let sc = unit.isUnusable ? -900 : 120 + hits * 12;
+        if (!unit.isUnusable) sc += fbNilaiKataKunci.delta;
+        if (fbSlotPengenalan) {
+          sc += nilaiPengenalan.lolos
+            ? 260 +
+              nilaiPengenalan.skor * 2 +
+              tierPengenalanLokal(nilaiPengenalan) * 120 +
+              subRankKeadaanPengenalanLokal(nilaiPengenalan) * 2
+            : -320;
+        } else if (dicadangkanPengenalan) {
+          sc -= 420;
+        } else if (
+          (nilaiPengenalan.rangkaianLengkap ||
+            tierPengenalanLokal(nilaiPengenalan) >= 3) &&
+          revealAwalAktif()
+        ) {
+          sc -= fbPeranPerSeg[i] === 'pengenalan_lanjutan' ? 380 : 320;
+        }
+        if (
+          fbIndeksPengenalan >= 0 &&
+          i === fbIndeksPengenalan + 1 &&
+          fbCadanganPengenalan.metaTerbaik &&
+          !cekKesinambunganKemasan(
+            fbCadanganPengenalan.metaTerbaik,
+            metaKeadaanLokal(entry, ev)
+          ).lolos
+        ) {
+          sc -= 220;
+        }
         if (fbAligned.apexSyncOffsetMs != null && Math.abs(fbAligned.apexSyncOffsetMs) <= 180) {
           sc += 14;
         }
 
-        const fbRowByKey = segmentSemanticSimByKey?.[i];
+        const fbRowByKey = segmentSemanticSimByKey?.[origIdx];
         const semSim =
           fbRowByKey?.[unit.simKey] ??
           fbRowByKey?.[unit.clipSimKey] ??
-          (Array.isArray(segmentSemanticSimMatrix) && unit.sIdx >= 0 ? segmentSemanticSimMatrix[i]?.[unit.sIdx] : undefined);
+          (Array.isArray(segmentSemanticSimMatrix) && unit.sIdx >= 0 ? segmentSemanticSimMatrix[origIdx]?.[unit.sIdx] : undefined);
         if (typeof semSim === 'number' && Number.isFinite(semSim)) {
           sc += Math.round((semSim - 0.35) * 140);
         }
@@ -2760,6 +5047,92 @@ export function buildLocalRencanaForVideo(params: {
           sc += Math.round(fbModality.deltaNorm * 135);
         }
 
+        // Kontrak semantik + syarat keras yang sama dengan jalur SRT/server.
+        const fbContract: VisualRequirementContract = buildSlotSemanticContract({
+          slotIdx: i,
+          totalSlots: safeSegs.length,
+          pillar: slotPillarFb,
+          peranAlur: role,
+          segmenNama: seg.name,
+          segmentSubtype: segmenSubtypeFb,
+          structureName: blueprint?.structure_name || null,
+          fasePacing: fase,
+          teks: seg.text,
+          visualDirection: seg.visual || storyMetaphorFb || '',
+          requiredParts: slotTokens.filter((t) =>
+            /jahitan|kerah|kancing|resleting|saku|tekstur|serat|bahan|pipet|tutup|label|logo|warna|ukuran|size|lengan|tali|sol/.test(
+              t
+            )
+          ),
+          preferredShotScale: fbAnchor === 'DETAIL_PRODUK' ? 'close-up' : null,
+          clauseIntent: clauseProfile.intent,
+          requireBrandVisible: slotPillarFb === 'solusi_produk' || isSolusiFb,
+          aiContract: sbRowFb?.visual_contract || null,
+        });
+        const fbContractEval = evaluateContractVisualMatch(fbContract, {
+          polarity: ev?.polarity || null,
+          shotType: unit.shotType,
+          role: src.role,
+          contentCategory: fbCategory,
+          activityPhase: ev?.activity_phase || null,
+          unboxingStage: ev?.unboxing_stage || null,
+          isScrollStopper: unit.isScrollStopper,
+          scrollStopScore: ev?.scroll_stop_score ?? null,
+          isActionPeak: unit.isActionPeak,
+          isPackagingHero: unit.isPackagingHero,
+          isUnboxingReveal: Boolean(ev?.is_unboxing_reveal || entry?.is_unboxing_reveal),
+          isPackingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero),
+          isProductInUse: Boolean(ev?.is_product_in_use),
+          hasColorVariants: Boolean(ev?.has_color_variants),
+          brandVisibilityScore: unit.brandVis,
+          macroDetailQuality: ev?.macro_detail_quality ?? entry?.macro_detail_quality,
+          motionScore: ev?.motion_score ?? entry?.motion_score,
+          sharpnessScore: ev?.sharpness_score ?? entry?.sharpness_score,
+          visibleParts: ev?.visible_parts,
+          visibleObjects: ev?.visible_objects || entry?.visible_objects,
+          visibleActions: ev?.visible_actions || entry?.visible_actions,
+          visualTags: fbTags,
+          eventLabel: ev?.event_label,
+          visualSummary: entry?.visual_summary,
+          emptyMomentType: ev?.empty_moment_type || entry?.empty_moment_type || null,
+          hasProductVisible: ev?.has_product_visible ?? entry?.has_product_visible ?? null,
+          hasMeaningfulActivity:
+            ev?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+          visibleTextOcr: unit.ocrList,
+          sceneClass: (ev as any)?.scene_class || (entry as any)?.scene_class || null,
+          unitPillar: ev?.affiliate_pillar || null,
+          humanPresence: ev?.human_presence || entry?.human_presence || null,
+        });
+        sc += Math.round(fbContractEval.score * 125);
+        if (fbContractEval.hardGate.strict && !fbContractEval.hardGate.pass) {
+          sc -= 150;
+        }
+        const fbAlignmentAudit = buildSlotAlignmentAudit({
+          contract: fbContract,
+          contractEval: fbContractEval,
+          panduanVisualScore: seg.visual ? Math.min(1, hits / 4) : null,
+          narrationScore: Math.min(1, hits / 5),
+          timingScore:
+            fbAligned.apexSyncOffsetMs != null
+              ? Math.max(0, 1 - Math.abs(fbAligned.apexSyncOffsetMs) / 600)
+              : unit.isActionPeak
+                ? 0.7
+                : null,
+          qualityScore: Math.max(
+            0,
+            Math.min(
+              1,
+              0.5 * (ev?.sharpness_score ?? entry?.sharpness_score ?? 0.45) +
+                0.3 *
+                  (ev?.macro_detail_quality ??
+                    entry?.macro_detail_quality ??
+                    ev?.sharpness_score ??
+                    0.45) +
+                0.2 * Math.min(1, (ev?.motion_score ?? entry?.motion_score ?? 0.35) / 0.6)
+            )
+          ),
+        });
+
         if (manualFeedbackRules.length > 0) {
           const fbManual = scoreCandidateWithManualFeedback({
             rules: manualFeedbackRules,
@@ -2774,6 +5147,27 @@ export function buildLocalRencanaForVideo(params: {
           if (fbManual.delta !== 0) {
             sc += Math.round(fbManual.delta * 135);
           }
+        }
+        if (swapLearningState.enabled && swapLearningState.events.length > 0) {
+          const swapBias = computeSwapBias(swapLearningState, {
+            pattern: {
+              anchor: fbContract.anchorType || null,
+              segmentName: fbContract.originalSegmentName || null,
+              segmentSubtype: fbContract.segmentSubtype || null,
+              structureName: fbContract.structureName || null,
+              peranAlur: role,
+            },
+            candidate: {
+              parts: ev?.visible_parts || entry?.visible_parts || [],
+              actions: ev?.visible_actions || entry?.visible_actions || [],
+              tags: fbTags,
+              shotType: unit.shotType,
+              videoFile: src.file,
+            },
+            hardGatePass: fbContractEval.hardGate.pass,
+            strict: fbContractEval.hardGate.strict,
+          });
+          if (swapBias !== 0) sc += Math.round(swapBias * 135);
         }
 
         if (isHookFb) {
@@ -2807,6 +5201,16 @@ export function buildLocalRencanaForVideo(params: {
           lumaAvg: ev?.avg_luma ?? entry?.avg_luma ?? null,
           proofScore: Math.max(25, Math.min(98, Math.round(60 + hits * 8))),
           isUnusable: unit.isUnusable,
+          sceneForbidden: unit.sceneForbidden,
+          sceneForbiddenReasons: unit.sceneForbiddenReasons,
+          evidenceScore: unit.evidenceScore,
+          peakInsideWindow: unit.peakInsideWindow,
+          tailRatio: unit.tailRatio,
+          ...(() => {
+            const maksud = klasifikasiMaksudKlausa({ teksKlausa: seg?.text || seg?.name || '', panduanVisual: seg?.visual || '', pilar: seg?.pillar }).maksud;
+            const bukti = skorBuktiAdegan(maksud, fiturBuktiDariMetadata({ ...(entry as any), ...(ev as any), shotType: unit.shotType }));
+            return { maksudKlausa: maksud, buktiMaksudSkor: bukti.skor, buktiMaksudLolos: bukti.lolos };
+          })(),
           isActionPeak: unit.isActionPeak,
           unitPillar: ev?.affiliate_pillar || null,
           unboxingStage: ev?.unboxing_stage || null,
@@ -2816,8 +5220,33 @@ export function buildLocalRencanaForVideo(params: {
           isUnboxingReveal: Boolean(ev?.is_unboxing_reveal || entry?.is_unboxing_reveal),
           isProductInUse: Boolean(ev?.is_product_in_use),
           hasColorVariants: Boolean(ev?.has_color_variants),
+          variantKey: (ev as any)?.variant_key || (entry as any)?.variant_key || null,
+          warnaDominanProduk:
+            (ev as any)?.warna_dominan_produk ||
+            (entry as any)?.warna_dominan_produk ||
+            null,
+          varianLabel:
+            (ev as any)?.varian_label || (entry as any)?.varian_label || null,
           isPackingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero),
-          isBrandHero: unit.isPackagingHero || unit.brandVis >= 0.6,
+          keadaanProduk: nilaiPengenalan.keadaan,
+          keadaanKeyakinan: nilaiPengenalan.keyakinan,
+          merekTerbaca: nilaiPengenalan.merek.teksTerbaca.join(' ') || null,
+          pengenalanLolos: nilaiPengenalan.lolos,
+          pengenalanSkor: nilaiPengenalan.skor,
+          pengenalanGagal: nilaiPengenalan.gagal,
+          merekStatus: fbMerekDisebut ? nilaiPengenalan.merek.status : 'tidak_disebut',
+          rangkaianLengkap: nilaiPengenalan.rangkaianLengkap,
+          sceneKey: nilaiPengenalan.rangkaianLengkap
+            ? `unboxing:${src.id}:${unit.unitId}`
+            : null,
+          kunciSumber: (entry as any)?.source_sha256 || (entry as any)?.sha256 || null,
+          isPackagingHero:
+            metaKeadaanLokal(entry, ev).is_packaging_hero ?? null,
+          kemasanUtuh: nilaiPengenalan.keadaan === 'terbungkus',
+          isBrandHero:
+            metaKeadaanLokal(entry, ev).is_packaging_hero === false
+              ? false
+              : unit.isPackagingHero || unit.brandVis >= 0.6,
           isMacroDetail: (ev?.macro_detail_quality ?? entry?.macro_detail_quality ?? 0) >= 0.55 || unit.shotType === 'close-up',
           isClosingHero: Boolean(ev?.is_packing_hero || entry?.is_packing_hero || ev?.is_product_in_use || ev?.has_color_variants),
           unit,
@@ -2839,11 +5268,80 @@ export function buildLocalRencanaForVideo(params: {
           vocalStressTime: fbStress.vocalStressTime,
           vocalStressWord: fbStress.vocalStressWord,
           apexSyncOffsetMs: fbAligned.apexSyncOffsetMs,
+          hardGatePass: fbContractEval.hardGate.pass,
+          hardGateFailures: fbContractEval.hardGate.failures.map((f) => f.code),
+          unmatchedVisualGap: !fbContractEval.meetsContract,
+          anchorType: fbAnchor,
+          anchorStatus:
+            fbAnchor === 'PENDUKUNG'
+              ? 'fleksibel'
+              : fbContractEval.meetsContract
+                ? 'valid'
+                : 'perlu_perbaikan',
+          contractGapHint: fbContractEval.gapHint,
+          alignmentAudit: fbAlignmentAudit,
+          segmenSubtype: segmenSubtypeFb,
+          suggestedShot: buildSuggestedShotForContract(
+            fbContract,
+            fbContractEval.hardGate.failures
+          ),
+          slotPillarFb,
+          slotPengenalan: fbSlotPengenalan,
+          nilaiPengenalan,
+          dicadangkanPengenalan,
+          kataKunci: fbKataKunci,
+          kataKunciUtama: fbKataKunciUtama,
+          kataKunciStatus: fbNilaiKataKunci.status,
+          kataKunciSkor: fbNilaiKataKunci.skor,
+          labelBuktiVisual: fbLabelBukti.map((l) => l.label),
         } as FbBeamCand;
       });
 
-      fbCands.sort((a, b) => b.rawScore - a.rawScore);
-      fbScoredMatrix.push(fbCands);
+      // Filter keras pengenalan/cadangan, sama seperti jalur SRT.
+      let fbFinalCands = fbCands;
+      if (fbSlotPengenalan) {
+        // Gelombang 11 jalur fallback: tier dulu, jarak kemudian
+        // (sama seperti jalur SRT).
+        const poolJarakFb = fbDualAvailable
+          ? fbCands.filter((c) => c.role === 'demo')
+          : fbCands;
+        fbFinalCands = saringPoolUtamaPengenalanLokal(
+          fbCands,
+          poolJarakFb.length > 0 ? poolJarakFb : fbCands,
+          'demo'
+        );
+      } else if (fbCadanganPengenalan.unitIds.size > 0) {
+        const tanpaCadangan = fbCands.filter(
+          (c) => !c.dicadangkanPengenalan
+        );
+        if (tanpaCadangan.length > 0) fbFinalCands = tanpaCadangan;
+      }
+      if (fbKataKunciUtama?.kekuatan === 'keras' && !isHookFb) {
+        fbFinalCands = saringPoolKataKunciLokal(
+          fbCands,
+          fbFinalCands,
+          fbAnchor === 'DETAIL_PRODUK' ? 'detail' : 'demo',
+          { keras: true, batasiKePoolAwal: fbSlotPengenalan }
+        );
+      }
+      fbFinalCands.sort((a, b) => b.rawScore - a.rawScore);
+      fbScoredMatrix.push(fbFinalCands);
+    });
+
+    fbScoredMatrix.forEach((cands, i) => {
+      qcPoolBySegmentLocal.set(
+        `segmen:${safeSegs[i]?.origIdx ?? i}`,
+        cands.map((c) => ({
+          key: `unit:${c.unitId}`,
+          durationSec: Math.max(0, c.unit.endSec - c.unit.startSec),
+          hardGatePass: c.hardGatePass ?? null,
+          usable: !c.isUnusable,
+          ...({
+            kataKunciStatus: c.kataKunciStatus,
+            kata_kunci_status: c.kataKunciStatus,
+          } as any),
+        }))
+      );
     });
 
     const fbBeamSelection = runUnifiedEditorialBeamSearch({
@@ -2852,7 +5350,7 @@ export function buildLocalRencanaForVideo(params: {
       videoCount: videoSumber.length,
       heroUnitIds: fbHeroIds,
       hasDetailAndDemo: fbDualAvailable,
-      enforceRoleQuota: fbDualAvailable && safeSegs.length >= 3,
+      enforceRoleQuota: false,
       strictNoReuse: Boolean(campaign.larang_pakai_ulang_ketat),
       strictAffiliateGate: true,
       enforceChronological: true,
@@ -2861,37 +5359,71 @@ export function buildLocalRencanaForVideo(params: {
       topBranch: 8,
     });
 
-    const usedOffsetsFb = new Map<number, Array<[number, number]>>();
+    const slotTerpilihFb: any[] = [];
     fbBeamSelection.chosenPerSlot.forEach((choice, i) => {
-      const chosen = choice.candidate;
-      const unit = chosen.unit;
-      const src = unit.src;
-      const entry = unit.entry;
-      const srcTotal = src.durasi;
+      let chosen = choice.candidate;
+      let unit = chosen.unit;
+      let src = unit.src;
+      let entry = unit.entry;
+      let srcTotal = src.durasi;
       const clipSpan = chosen.clipSpan;
-      const maxStart = Math.max(0, srcTotal - clipSpan);
-      const existing = usedOffsetsFb.get(src.id) || [];
-
+      let maxStart = Math.max(0, srcTotal - clipSpan);
       let sumberMulai = Math.max(0, Math.min(maxStart, chosen.startSec));
-      const collidesFb = existing.some(
-        ([ra, rb]) => !(sumberMulai + clipSpan <= ra - SAFETY_FB || sumberMulai >= rb + SAFETY_FB)
-      );
-      if (collidesFb && maxStart > 0.1) {
-        let placed = false;
-        for (let cand = 0; cand <= maxStart + 0.01; cand += 0.35) {
-          const c = Math.min(maxStart, cand);
-          const cEnd = c + clipSpan;
-          if (!existing.some(([ra, rb]) => !(cEnd <= ra - SAFETY_FB || c >= rb + SAFETY_FB))) {
-            sumberMulai = Number(c.toFixed(3));
-            placed = true;
+      const objekFb = (cand: any, mulai: number) => ({
+        video_id: cand.unit.src.id,
+        sumber_mulai: mulai,
+        sumber_durasi: clipSpan,
+        unit: cand.unit.unitId,
+        rangkaian_lengkap: Boolean(cand.rangkaianLengkap || cand.nilaiPengenalan?.rangkaianLengkap),
+        sceneKey: cand.sceneKey || null,
+        source_sha256: cand.kunciSumber || null,
+        visual_dhash: cand.dhash || cand.unit.dhash || null,
+        event_mulai: cand.unit.startSec,
+        event_akhir: cand.unit.endSec,
+        pengenalan_peran: fbPeranPerSeg[i],
+      });
+      const bebasFb = (cand: any, mulai: number) =>
+        !antiUlangAktif() ||
+        kandidatBebasAntiUlangLokal(objekFb(cand, mulai), i, [...slotTerpilihFb, objekFb(cand, mulai)] as any[]);
+      const offsetBebasFb = (cand: any, diinginkan: number) => {
+        const bebas = cariJendelaBebas({
+          videoId: cand.unit.src.id,
+          kunciSumber: cand.kunciSumber || null,
+          rentangEvent: {
+            mulai: cand.unit.startSec,
+            akhir: cand.unit.endSec,
+            sceneKey: cand.sceneKey || null,
+            dhash: cand.dhash || cand.unit.dhash || null,
+          },
+          durasi: clipSpan,
+          terpakai: slotTerpilihFb.map((sl, j) => jendelaSumberSlotLokal(sl, j)),
+          mulaiDiinginkan: diinginkan,
+          slotIndeks: i,
+        });
+        return bebas && bebasFb(cand, bebas.mulai) ? bebas.mulai : null;
+      };
+      if (!bebasFb(chosen, sumberMulai)) {
+        const altInUnit = offsetBebasFb(chosen, sumberMulai);
+        if (altInUnit !== null) {
+          sumberMulai = altInUnit;
+        } else {
+          for (const alt of [...(fbScoredMatrix[i] || [])].sort((a, b) => b.rawScore - a.rawScore)) {
+            if (alt.unitId === chosen.unitId || alt.isUnusable) continue;
+            const altWindow = offsetBebasFb(alt, alt.startSec);
+            if (altWindow === null) continue;
+            chosen = alt;
+            unit = alt.unit;
+            src = alt.unit.src;
+            entry = alt.unit.entry;
+            srcTotal = src.durasi;
+            maxStart = Math.max(0, srcTotal - clipSpan);
+            sumberMulai = altWindow;
             break;
           }
-        }
-        if (!placed) {
-          sumberMulai = Number(((existing.length * 1.45) % Math.max(0.2, maxStart)).toFixed(3));
+          // Tanpa alternatif bebas: pertahankan event + flag lewat
+          // gerbang final, bukan pindai file/modulo buta.
         }
       }
-      usedOffsetsFb.set(src.id, [...existing, [sumberMulai, sumberMulai + clipSpan]]);
 
       const gentleRatio = chosen.span / Math.max(0.3, clipSpan);
       const visualLeadSec =
@@ -2924,7 +5456,7 @@ export function buildLocalRencanaForVideo(params: {
         video_path: src.path,
         sumber_mulai: sumberMulai,
         sumber_durasi: Number(clipSpan.toFixed(3)),
-        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.12, Math.max(1, gentleRatio)).toFixed(3)),
         arah_zoom: i % 2 === 0 ? 'in' : 'out',
         kekuatan_zoom: i === 0 ? 0.04 : 0.022,
         jenis_bidikan: unit.subEvent?.shot_type || (src.role === 'detail' ? 'close_up' : 'medium'),
@@ -2932,7 +5464,7 @@ export function buildLocalRencanaForVideo(params: {
         event_label: unit.subEvent?.event_label || entry?.visual_summary || undefined,
         peran_alur: chosen.slotRole,
         segmen_nama: chosen.seg.name,
-        segmen_indeks: i,
+        segmen_indeks: chosen.seg.origIdx ?? i,
         arahan_visual: chosen.seg.visual || null,
         overlay_segmen: chosen.seg.overlay || null,
         fase_pacing: chosen.fase,
@@ -2941,7 +5473,18 @@ export function buildLocalRencanaForVideo(params: {
           : chosen.isHookFb && unit.isScrollStopper
             ? `Hook Scroll-Stopper (${src.file})`
             : unit.subEvent?.event_label || chosen.seg.visual || `Segmen ${chosen.seg.name}`,
-        label_bukti: blueprint?.daftar_bukti?.slice(0, 2) || [],
+        label_bukti: Array.from(
+          new Set([
+            ...(chosen.kataKunci || []).map((k) => k.id),
+            ...(blueprint?.daftar_bukti?.slice(0, 2) || []),
+          ])
+        ).slice(0, 4),
+        ...fieldKataKunciSlotLokal({
+          kataKunci: chosen.kataKunci || [],
+          utama: chosen.kataKunciUtama || null,
+          status: chosen.kataKunciStatus || null,
+          labelBuktiVisual: chosen.labelBuktiVisual || [],
+        }),
         terkunci: false,
         kategori_media: src.role || 'umum',
         emotion_tone: chosen.moodMeta.emotion_tone,
@@ -2949,8 +5492,8 @@ export function buildLocalRencanaForVideo(params: {
         dramatic_pause_after: Boolean(chosen.segProsody?.dramaticPauseAfter),
         contrast_role: chosen.moodMeta.contrast_role,
         transition_in: chosen.moodMeta.transition_in,
-        ...(storyBeats?.find((b) => b.slot_idx === i)?.visual_metaphor
-          ? { visual_metaphor: storyBeats.find((b) => b.slot_idx === i)!.visual_metaphor }
+        ...(storyBeats?.find((b) => b.slot_idx === (chosen.seg.origIdx ?? i))?.visual_metaphor
+          ? { visual_metaphor: storyBeats.find((b) => b.slot_idx === (chosen.seg.origIdx ?? i))!.visual_metaphor }
           : {}),
         ...(chosen.moodMeta.transition_in === 'j_cut' ? { j_cut_lead_sec: 0.2 } : {}),
         ...(chosen.moodMeta.transition_in === 'l_cut' ? { l_cut_tail_sec: 0.2 } : {}),
@@ -2977,18 +5520,64 @@ export function buildLocalRencanaForVideo(params: {
         vocal_stress_time: chosen.vocalStressTime,
         ...(chosen.vocalStressWord ? { vocal_stress_word: chosen.vocalStressWord } : {}),
         ...(chosen.apexSyncOffsetMs != null ? { apex_sync_offset_ms: chosen.apexSyncOffsetMs } : {}),
-        affiliate_pillar: classifyAffiliateStoryPillar({
-          text: chosen.seg.text,
-          roleOrSegment: chosen.seg.name || chosen.role,
-          fasePacing: chosen.fase,
-          isFirstSlot: i === 0,
-          isLastSlot: i === safeSegs.length - 1,
-          productName: campaign.nama_produk || campaign.title,
-          indexRatio: i / Math.max(1, safeSegs.length - 1),
-        }).pillar,
+        affiliate_pillar: chosen.slotPillarFb as AffiliateStoryPillar,
+        anchor_type: chosen.anchorType,
+        anchor_status: chosen.anchorStatus,
+        segmen_subtype: chosen.segmenSubtype,
+        struktur_asli: chosen.alignmentAudit.struktur_asli,
+        skor_keselarasan: chosen.alignmentAudit,
+        syarat_keras: chosen.alignmentAudit.syarat_keras,
         sentence_complete: !isDanglingTailWord(chosen.seg.text.trim().split(/\s+/).pop() || ''),
+        sub_indeks: subPerFb[i],
+        pengenalan_peran: fbPeranPerSeg[i],
+        rangkaian_lengkap: Boolean(chosen.rangkaianLengkap || chosen.nilaiPengenalan?.rangkaianLengkap),
+        unit: unit.unitId,
+        sceneKey: chosen.sceneKey || null,
+        source_sha256: chosen.kunciSumber || undefined,
+        visual_dhash: chosen.dhash || unit.dhash || null,
+        dhash: chosen.dhash || unit.dhash || null,
+        event_mulai: unit.startSec,
+        event_akhir: unit.endSec,
         ...(choice.overlapReuse ? { pakai_ulang_slot: true } : {}),
+        ...(chosen.unmatchedVisualGap ? { unmatched_visual_gap: true } : {}),
+        ...(chosen.contractGapHint ? { gap_hint: chosen.contractGapHint } : {}),
+        ...((chosen.unmatchedVisualGap && chosen.anchorType !== 'PENDUKUNG')
+          ? {
+              footage_kurang: true,
+              missing_reason:
+                chosen.contractGapHint ||
+                `Visual belum memenuhi syarat struktur ${chosen.anchorType}`,
+              suggested_shot_to_record:
+                chosen.suggestedShot || buildSuggestedShotForAnchor(chosen.anchorType),
+            }
+          : {}),
+        ...(chosen.kataKunciUtama?.kekuatan === 'keras' &&
+        chosen.kataKunciStatus === 'belum_ada'
+          ? {
+              footage_kurang: true,
+              unmatched_visual_gap: true,
+              missing_reason: `Belum ada visual yang membuktikan kata kunci “${chosen.kataKunciUtama.teksCocok}” (${chosen.kataKunciUtama.label.toLowerCase()}). ${chosen.kataKunciUtama.saranShot}`,
+              gap_hint: `Belum ada visual yang membuktikan kata kunci “${chosen.kataKunciUtama.teksCocok}”. ${chosen.kataKunciUtama.saranShot}`,
+              suggested_shot_to_record: chosen.kataKunciUtama.saranShot,
+              status_bukti: 'perlu_cek' as const,
+            }
+          : {}),
       });
+      slotTerpilihFb.push(slots[slots.length - 1]);
+    });
+
+    // Metadata splitter jeda napas diteruskan ke slot rencana untuk QC.
+    slots.forEach((s, i) => {
+      const seg = safeSegs[i];
+      if (seg && seg.alasan_potong) {
+        Object.assign(s, {
+          parent_indeks: seg.parent_indeks ?? seg.origIdx ?? i,
+          sub_indeks: seg.sub_indeks ?? 0,
+          breath_before_sec: seg.breath_before_sec ?? 0,
+          alasan_potong: seg.alasan_potong,
+          breath_crossed: Boolean(seg.breath_crossed),
+        });
+      }
     });
 
     footageShortageReuse = evaluateTrueFootageShortage({
@@ -3035,12 +5624,60 @@ export function buildLocalRencanaForVideo(params: {
         next.durasi = Number((Number(next.akhir) - next.mulai).toFixed(3));
         const vidDur = videoSumber.find((v) => v.id === s.video_id)?.durasi || s.durasi;
         const maxAvail = Math.max(Number(s.sumber_durasi || 0.5), vidDur - Number(s.sumber_mulai || 0));
-        s.sumber_durasi = Number(Math.min(maxAvail, s.durasi).toFixed(3));
+        const calonSpan = Number(Math.min(maxAvail, s.durasi).toFixed(3));
+        if (
+          calonSpan <= Number(s.sumber_durasi || 0) ||
+          kandidatBebasAntiUlangLokal({ ...s, sumber_durasi: calonSpan }, i, slots as any[])
+        ) {
+          s.sumber_durasi = calonSpan;
+        }
       }
     }
   }
 
-  let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.35) : [];
+  let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.12) : [];
+  let ringkasanMesinBaruLokal: Record<string, any> | null = null;
+  if (normalizedSlots.length > 0 && sourceEntries.length > 0) {
+    // Mesin baru: slot lama hanya templat segmentasi klausa (teks,
+    // timing, segmen tahap 4); pemilihan adegan sekali oleh
+    // prototipe bersama dari inventaris event lokal.
+    const adaptasi = bangunSlotMesinBaruLokal({
+      slotTemplat: normalizedSlots,
+      sourceEntries,
+      videoSumber,
+      durAudio,
+      merek:
+        merekDisebutLokal(scriptText, null, extractBrandProperTokens(campaign.nama_produk || campaign.title || '')) ||
+        null,
+      kategori: blueprint?.product_category || campaign.nama_produk || campaign.title || null,
+      // G22: mode pasangan pilihan pengguna (footage_mode),
+      // bukan dari adegan yang kebetulan layak.
+      modePasangan:
+        (video.footage_mode || campaign.footage_mode) ===
+        'multi_demo_detail',
+      labelBuktiUnit: labelBuktiUnitLokal,
+      metaKeadaan: metaKeadaanLokal as any,
+      // G17: benih/indeks/tanda reroll benar-benar masuk
+      // perencana baru (sebelumnya hanya memengaruhi templat lama
+      // yang keputusannya ditimpa adapter, jadi varian ≈ sama).
+      variasi: rerollOptions
+        ? {
+            benih: rerollOptions.seed,
+            indeks: rerollOptions.indeksVariasi ?? 2,
+            sebelumnya: (rerollOptions.priorSignatures || []).map((sig) => ({
+              peran: sig.peran ?? null,
+              mulaiTimeline: sig.mulaiTimeline ?? null,
+              adeganId: sig.adeganId ?? null,
+              footageId: sig.footageId ?? `v${sig.videoId}`,
+              jendelaMulai: sig.jendelaMulai ?? sig.sumberMulai,
+              jendelaSelesai: sig.jendelaSelesai ?? null,
+            })),
+          }
+        : null,
+    });
+    normalizedSlots = adaptasi.slots;
+    ringkasanMesinBaruLokal = adaptasi.ringkasanMesinBaru;
+  }
   const narrativeGenre =
     overrideNarrativeGenre ||
     inferLocalNarrativeGenre(
@@ -3049,81 +5686,6 @@ export function buildLocalRencanaForVideo(params: {
       blueprint
     );
   const vidDurLookup = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
-  for (let i = 0; i < normalizedSlots.length; i++) {
-    const s = normalizedSlots[i];
-    s.narrative_genre = narrativeGenre;
-    const fullVidDur = vidDurLookup.get(Number(s.video_id)) || 0;
-    const slotDur = Math.max(0.3, Number(s.durasi) || 1.5);
-    const minNeededSrc = slotDur / 1.35;
-    if (fullVidDur > 0.3) {
-      let sm = Math.max(0, Number(s.sumber_mulai || 0));
-      let sd = Math.max(0.3, Math.min(Number(s.sumber_durasi || slotDur), fullVidDur - sm));
-      if (sd < minNeededSrc) {
-        if (fullVidDur >= minNeededSrc) {
-          sm = Math.max(0, Math.min(sm, fullVidDur - minNeededSrc));
-          sd = Math.min(slotDur, fullVidDur - sm);
-        } else {
-          // Option A: If slotDur > 1.8s and another Bank Bahan clip is available, split into 2 consecutive sub-clips
-          const altSrc =
-            !s.terkunci && slotDur > 1.8
-              ? videoSumber.find((v) => Number(v.id) !== Number(s.video_id) && Number(v.durasi || 0) >= 0.6)
-              : undefined;
-          if (altSrc) {
-            const halfA = Number((slotDur * 0.5).toFixed(3));
-            const halfB = Number((slotDur - halfA).toFixed(3));
-            const words = String(s.teks_asli || '').trim().split(/\s+/).filter(Boolean);
-            const cutIdx = words.length >= 2 ? Math.max(1, Math.floor(words.length * 0.5)) : 0;
-            const srcDurA = Math.max(0.3, Math.min(halfA, fullVidDur));
-            const altDur = Math.max(0.3, Number(altSrc.durasi || halfB));
-            const srcDurB = Math.max(0.3, Math.min(halfB, altDur));
-            const slotA: SlotRencana = {
-              ...s,
-              akhir: Number((Number(s.mulai || 0) + halfA).toFixed(3)),
-              durasi: halfA,
-              teks_asli: cutIdx > 0 ? words.slice(0, cutIdx).join(' ') : s.teks_asli,
-              sumber_mulai: 0,
-              sumber_durasi: Number(srcDurA.toFixed(3)),
-              faktor_slowmo: Number(Math.min(1.35, Math.max(1.0, halfA / srcDurA)).toFixed(3)),
-              boomerang: srcDurA * 1.35 < halfA - 0.04,
-              hold_with_prev: false,
-              visual_hold_group_id: null,
-            };
-            const slotB: SlotRencana = {
-              ...s,
-              indeks: i + 1,
-              mulai: slotA.akhir,
-              akhir: Number((Number(s.mulai || 0) + slotDur).toFixed(3)),
-              durasi: halfB,
-              teks_asli: cutIdx > 0 ? words.slice(cutIdx).join(' ') : s.teks_asli,
-              video_id: Number(altSrc.id),
-              video_file: altSrc.file,
-              video_path: altSrc.path,
-              ...(altSrc.role ? { kategori_media: altSrc.role } : {}),
-              sumber_mulai: 0,
-              sumber_durasi: Number(srcDurB.toFixed(3)),
-              faktor_slowmo: Number(Math.min(1.35, Math.max(1.0, halfB / srcDurB)).toFixed(3)),
-              boomerang: srcDurB * 1.35 < halfB - 0.04,
-              hold_with_prev: false,
-              visual_hold_group_id: null,
-              alasan: `Sub-klip lanjutan anti-freeze (${altSrc.file})`,
-            };
-            normalizedSlots.splice(i, 1, slotA, slotB);
-            i++;
-            continue;
-          }
-          sd = Math.max(0.3, fullVidDur - sm);
-          s.boomerang = true;
-        }
-      }
-      s.sumber_mulai = Number(sm.toFixed(3));
-      s.sumber_durasi = Number(sd.toFixed(3));
-      s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / Math.max(0.25, sd))).toFixed(3));
-      if (sd * 1.35 < slotDur - 0.04 && sd >= 0.3) {
-        s.boomerang = true;
-      }
-    }
-  }
-  normalizedSlots = recomputeSlotTimings(normalizedSlots, durAudio, 1.35);
   normalizedSlots = assignCameraMotionToSlots(
     normalizedSlots,
     campaign.motion_preset || 'dynamic',
@@ -3218,63 +5780,8 @@ export function buildLocalRencanaForVideo(params: {
   };
   const usableDemoSrcs = demoSrcListLoc.filter(isSrcUsableForDual);
   const usableDetailSrcs = detailSrcListLoc.filter(isSrcUsableForDual);
-  if (normalizedSlots.length >= 2 && usableDemoSrcs.length > 0 && usableDetailSrcs.length > 0) {
-    const ensureLocalRole = (missingRole: 'demo' | 'detail', pool: typeof videoSumber) => {
-      if (normalizedSlots.some((s) => s.kategori_media === missingRole)) return;
-      const slotPriority = (s: SlotRencana, idx: number): number => {
-        const sEntry = entryByVideoId.get(Number(s.video_id));
-        const isHeroProtected = Boolean(
-          s.is_packaging_hero ||
-            sEntry?.is_packaging_hero ||
-            (s.brand_visibility_score ?? 0) >= 0.6 ||
-            sEntry?.is_scroll_stopper ||
-            (idx === 0 && normalizedSlots.length > 2)
-        );
-        let p = isHeroProtected ? -100 : 0;
-        if (missingRole === 'detail' && s.affiliate_pillar === 'penjelasan_produk') p += 30;
-        else if (missingRole === 'demo' && s.affiliate_pillar === 'penutup') p += 30;
-        else if (missingRole === 'demo' && s.affiliate_pillar === 'solusi_produk') p += 15;
-        else if (missingRole === 'detail' && s.affiliate_pillar === 'penutup') p += 15;
-        p -= Number(s.skor_bukti_klaim || 50) * 0.1;
-        return p;
-      };
-      const targetSlot = normalizedSlots
-        .map((s, idx) => ({ s, idx, p: slotPriority(s, idx) }))
-        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || normalizedSlots.length <= 2))
-        .sort((a, b) => b.p - a.p)[0]?.s;
-      const chosenSrc = pool[0];
-      if (!targetSlot || !chosenSrc) return;
-      const chosenEntry = entryByVideoId.get(chosenSrc.id);
-      const span = Math.min(chosenSrc.durasi, Math.max(0.5, Number(targetSlot.durasi || 1.5)));
-      const { offset: bestOff } = pickBestMomentOffsetForClip({
-        entry: chosenEntry,
-        vidDur: chosenSrc.durasi,
-        clipSpan: span,
-        preferredMode: missingRole,
-        affiliatePillar: targetSlot.affiliate_pillar,
-        usedRanges: [],
-      });
-      targetSlot.video_id = chosenSrc.id;
-      targetSlot.video_file = chosenSrc.file;
-      targetSlot.video_path = chosenSrc.path;
-      targetSlot.kategori_media = missingRole;
-      targetSlot.sumber_mulai = Number(bestOff.toFixed(3));
-      targetSlot.sumber_durasi = Number(span.toFixed(3));
-      targetSlot.variasi_ulang = 'normal';
-      targetSlot.alasan = `Distribusi Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${chosenSrc.file}`;
-    };
-    ensureLocalRole('demo', usableDemoSrcs);
-    ensureLocalRole('detail', usableDetailSrcs);
-  }
 
   // Multi-sentence continuous visual hold pass (keeps relevant Demo/Detail rolling across consecutive same-pillar sentences)
-  if (normalizedSlots.length >= 2) {
-    const durByVidId = new Map<number, number>(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)]));
-    assignVisualHoldGroups(normalizedSlots, {
-      sourceDurationsByVideoId: durByVidId,
-      productName: campaign.nama_produk || campaign.title,
-    });
-  }
 
   const effectiveMode =
     video.footage_mode || campaign.footage_mode || 'multi_demo_detail';
@@ -3312,17 +5819,32 @@ export function buildLocalRencanaForVideo(params: {
       bgm_aktif: campaign.bgm_aktif !== false,
       bgm_volume: campaign.bgm_volume ?? 0.14,
       bisukan_audio_footage: campaign.bisukan_audio_footage !== false,
-      slowmo_maks: 1.35,
+      slowmo_maks: 1.12,
       gaya_edit: overlay.gaya_edit,
       profil_warna: overlay.profil_warna,
       transisi_gaya: overlay.transisi_gaya,
       motion_preset: overlay.motion_preset,
       efek_vignette: overlay.efek_vignette,
+      mesin_perencana: mesinPerencana,
     },
     video_sumber: videoSumber,
     slot: normalizedSlots,
     overlay,
     ringkasan: {
+      ...stempelVersiRencanaLokal(
+        CURRENT_EDITORIAL_VISION_VERSION,
+        hashInputRencanaLokal({
+          footage: sourceEntries as any[],
+          scriptText,
+          srtText: srtText || '',
+          blueprint: (blueprint as any) || null,
+          namaProduk: campaign.nama_produk || campaign.title,
+          versiVisionBersama: CURRENT_EDITORIAL_VISION_VERSION,
+          mesinPerencana,
+        })
+      ),
+      mesin_perencana: mesinPerencana,
+      ...(ringkasanMesinBaruLokal ? { perencana_baru: ringkasanMesinBaruLokal } : {}),
       jumlah_slot: normalizedSlots.length,
       durasi_total: Number(durAudio.toFixed(3)),
       wajib_dua_kategori: isStrictDualLocal,
@@ -3363,19 +5885,13 @@ export function buildLocalRencanaForVideo(params: {
     struktur_nama: blueprint?.structure_name || null,
   };
 
-  // Pre-populate Top-5 MMR contextual alternatives per slot (passing sourceEntries for rich OCR/vision ranking)
-  rencana.slot.forEach((s, idx) => {
-    const ranked = generateLocalKandidatRanked(rencana, idx, sourceEntries);
-    s.kandidat_alternatif = ranked.alternatif;
-  });
-
-  // Jalankan pass Auto-Repair QC pra-simpan untuk mencegah overlap klip, frame hitam/blur, & memastikan VO utuh
-  repairLocalRencanaQC(rencana);
+  // Alternatif dibuat sesudah repair/audit/pass pengenalan agar tidak
+  // basi; repair awal tetap berjalan untuk menormalkan rencana.
   const audited = auditAndAutoFixLocalRencana({
     rencana,
     sourceEntries,
     voDuration: durAudio,
-    applyFix: true,
+    applyFix: false,
   });
 
   const contAdj = computeSlotColorContinuityAdjustments(audited.rencana.slot);
@@ -3493,211 +6009,209 @@ export function buildLocalRencanaForVideo(params: {
     warnings: syncWarningsLocal,
   };
 
+  // Kandidat alternatif dari slot final, lalu audit anti-ulang
+  // (flag saja, tanpa mengganti pilihan) dan saring alternatifnya.
+  audited.rencana.slot.forEach((slot, idx) => {
+    slot.kandidat_alternatif = generateLocalKandidatRanked(
+      audited.rencana,
+      idx,
+      sourceEntries
+    ).alternatif;
+  });
+  {
+    const auditUlang = auditAntiUlangLokal(audited.rencana);
+    if (auditUlang.ada && audited.rencana.ringkasan) {
+      audited.rencana.ringkasan.kekurangan_adegan_unik = auditUlang;
+      for (const pas of auditUlang.pasangan) {
+        for (const idx of [pas.slotA, pas.slotB]) {
+          const sl: any = audited.rencana.slot[idx];
+          if (!sl) continue;
+          sl.pakai_ulang_slot = true;
+          sl.adegan_berulang_dengan = Array.from(
+            new Set([...(sl.adegan_berulang_dengan || []), idx === pas.slotA ? pas.slotB : pas.slotA])
+          );
+        }
+      }
+    }
+  }
+  saringKandidatAlternatifLokal(audited.rencana);
+  // Flag kekurangan durasi dihitung ulang dari jendela final sesudah
+  // gerbang: irisan bersih satu footage panjang bukan kekurangan.
+  if (audited.rencana.ringkasan) {
+    const shortageFinal = evaluateTrueFootageShortage({
+      totalUniqueSourceDuration,
+      durAudio,
+      slots: audited.rencana.slot,
+      videoDurationsById: new Map(videoSumber.map((v) => [Number(v.id), Number(v.durasi || 0)])),
+    });
+    if (shortageFinal) audited.rencana.ringkasan.footage_lebih_pendek_dari_vo = true;
+    else delete audited.rencana.ringkasan.footage_lebih_pendek_dari_vo;
+  }
+
+  // Kontinuitas audit diisi setelah urutan slot final (termasuk auto-repair).
+  audited.rencana.slot.forEach((slot, idx) => {
+    if (slot.skor_keselarasan && idx > 0) {
+      const prev = audited.rencana.slot[idx - 1];
+      slot.skor_keselarasan = applyContinuityToAlignmentAudit(
+        slot.skor_keselarasan,
+        computeContinuityScore(
+          {
+            videoId: prev.video_id,
+            shotType: prev.jenis_bidikan,
+            lumaAvg: prev.luma_avg,
+          },
+          {
+            videoId: slot.video_id,
+            shotType: slot.jenis_bidikan,
+            lumaAvg: slot.luma_avg,
+          }
+        )
+      );
+      slot.syarat_keras = slot.skor_keselarasan.syarat_keras;
+    }
+  });
+  // QC coverage pra-render (tidak memblokir): per segmen tahap 4.
+  const adaFullBermerekLokal = audited.rencana.slot.some(
+    (slot: any) =>
+      Number(slot.pengenalan_tier || 0) >= 3 ||
+      (slot.rangkaian_lengkap && (slot.merek_status === 'cocok' || slot.status_merek === 'cocok' || !slot.merek_disebut))
+  ) || sourceEntries.some((entry: any) =>
+    (entry.visual_events || [null]).some((ev: any) => {
+      const nilai = nilaiPengenalanLokal({ entry, ev });
+      return tierPengenalanLokal(nilai) >= 3;
+    })
+  );
+  const kekuranganQcLokal = (audited.rencana.ringkasan as any)?.kekurangan_adegan_unik;
+  const qcCoveragePraRenderLocal = evaluateCoverageQc(
+    audited.rencana.slot.map((slot, idx): CoverageQcSlotInput => {
+      const segmentKey = slot.segmen_indeks ?? null;
+      const poolKey =
+        segmentKey != null ? `segmen:${segmentKey}` : `slot:${idx}`;
+      const pengenalanSlot = (slot as any).pengenalan_produk || null;
+      const pengenalanGagal =
+        Boolean(pengenalanSlot) && pengenalanSlot.lolos !== true;
+      return {
+        slotIndex: idx,
+        segmentKey,
+        segmentLabel:
+          slot.segmen_nama || slot.peran_alur || slot.anchor_type || `Slot ${idx + 1}`,
+        anchor: slot.anchor_type || null,
+        segmentSubtype: slot.segmen_subtype || null,
+        requiredDurationSec: Math.max(0, Number(slot.durasi || 0)),
+        chosenGatePass: pengenalanGagal
+          ? false
+          : (slot.syarat_keras?.lolos ??
+            (slot.unmatched_visual_gap ? false : null)),
+        chosenAlignment:
+          typeof (slot as any).skor_keselarasan?.total === 'number'
+            ? (slot as any).skor_keselarasan.total
+            : null,
+        candidates: qcPoolBySegmentLocal.get(poolKey) || [],
+        suggestedShot: slot.suggested_shot_to_record || null,
+        teksKlausa: (slot as any).teks_asli || null,
+        briefRingkasan: (slot as any).brief_klausa?.ringkasan || null,
+        ...(() => {
+          const judge = judgeClauseVisual({
+            productVisible: (slot as any).has_product_visible ?? null,
+            actionMatchesClause: slot.syarat_keras?.lolos ?? null,
+            variantCorrect: null,
+            isTailOrTransitionOrEmpty: (slot as any).scene_forbidden ? true : null,
+            peakInsideWindow: (slot as any).peak_inside_window ?? null,
+            evidenceScore: (slot as any).evidence_score ?? null,
+            maksudKlausa: (slot as any).maksud_klausa || klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+            buktiMaksudSkor: (slot as any).bukti_maksud_skor ?? null,
+            buktiMaksudLolos: (slot as any).bukti_maksud_lolos ?? null,
+          });
+          return {
+            judgeSkor: judge.score,
+            judgeGatePass: judge.hardGatePass,
+            judgeFailures: judge.failures,
+            judgeAnswers: judge.answers,
+            maksudKlausa: (slot as any).maksud_klausa || klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+            buktiAda: pengenalanGagal
+              ? false
+              : typeof (slot as any).bukti_maksud_lolos === 'boolean'
+                ? (slot as any).bukti_maksud_lolos
+                : null,
+            saranShot: slot.suggested_shot_to_record || saranShotUntukKlausa(
+              klasifikasiMaksudKlausa({ teksKlausa: (slot as any).teks_asli || '' }).maksud,
+              (slot as any).teks_asli || ''
+            ),
+            semuaKandidatTerlarang: Boolean((slot as any).scene_forbidden),
+            slotPengenalanProduk: Boolean(pengenalanSlot),
+            pengenalanLolos: pengenalanSlot ? pengenalanSlot.lolos === true : null,
+            pengenalanKeadaan: pengenalanSlot?.keadaan || null,
+            pengenalanMerekStatus: pengenalanSlot?.status_merek || null,
+            pengenalanAlasan: pengenalanGagal
+              ? slot.missing_reason ||
+                (pengenalanSlot.gagal || []).join('; ') ||
+                null
+              : (pengenalanSlot?.alasan || []).join('; ') || null,
+            pengenalanSaran: pengenalanSlot?.saran_shot || null,
+            adaKandidatPengenalanLolos: pengenalanSlot
+              ? !(slot as any).belum_ada_shot_pengenalan
+              : null,
+            pengenalanPeran: (slot as any).pengenalan_peran || null,
+            rangkaianLengkap: Boolean((slot as any).rangkaian_lengkap),
+            adaFullBermerek: adaFullBermerekLokal,
+            adeganBerulangDengan: (slot as any).adegan_berulang_dengan || [],
+            kekuranganSebab:
+              kekuranganQcLokal?.pasangan?.find((x: any) => x.slotA === idx || x.slotB === idx)?.sebab || null,
+            // Field kata kunci toleran untuk QC bersama.
+            ...({
+              kataKunci: (slot as any).kata_kunci || [],
+              kata_kunci: (slot as any).kata_kunci || [],
+              kataKunciUtama: (slot as any).kata_kunci_utama || null,
+              kata_kunci_utama: (slot as any).kata_kunci_utama || null,
+              kataKunciStatus: (slot as any).kata_kunci_status || null,
+              kata_kunci_status: (slot as any).kata_kunci_status || null,
+              kataKunciFlag: (slot as any).kata_kunci_flag || null,
+              kata_kunci_flag: (slot as any).kata_kunci_flag || null,
+              kataKunciSaranShot: (slot as any).kata_kunci_saran_shot || null,
+              kata_kunci_saran_shot: (slot as any).kata_kunci_saran_shot || null,
+              kataKunciJangkarDetik: (slot as any).kata_kunci_jangkar_detik ?? null,
+              kata_kunci_jangkar_detik: (slot as any).kata_kunci_jangkar_detik ?? null,
+              kataKunciId: (slot as any).kata_kunci_utama?.id || null,
+              kataKunciLabel: (slot as any).kata_kunci_utama?.teks || null,
+              kataKunciKekuatan: (slot as any).kata_kunci_utama?.kekuatan || null,
+              kataKunciSaran: (slot as any).kata_kunci_saran_shot || null,
+            } as any),
+          };
+        })(),
+      };
+    })
+  );
+
   audited.rencana.ringkasan = {
     ...(audited.rencana.ringkasan || {}),
     stt_confidence_high: audioConfidenceHigh,
     blueprint_sync_audit: blueprintSyncAuditLocal,
     panduan_visual_preflight: panduanVisualPreflightLocal,
+    qc_coverage_pra_render: qcCoveragePraRenderLocal,
+    ...(qcCoveragePraRenderLocal.pesan.length > 0
+      ? {
+          missing_clip_hints: Array.from(
+            new Set([
+              ...((audited.rencana.ringkasan?.missing_clip_hints as string[]) || []),
+              ...qcCoveragePraRenderLocal.pesan,
+            ])
+          ),
+        }
+      : {}),
     editing_telemetry: buildEditingTelemetry(
       audited.rencana.slot,
       audited.rencana.video_sumber
     ),
+    kekurangan_adegan_unik: kekuranganQcLokal || { ada: false, pasangan: [], saran: null },
+    ...((audited.rencana.ringkasan as any)?.kekurangan_adegan_unik_pesan
+      ? { kekurangan_adegan_unik_pesan: (audited.rencana.ringkasan as any).kekurangan_adegan_unik_pesan }
+      : {}),
   };
 
   const validasi = validateLocalRencana(audited.rencana, audited.validasiPatch, audited.extraIssues);
   return { rencana: audited.rencana, validasi };
 }
 
-function localIntervalOverlap(a1: number, d1: number, a2: number, d2: number): number {
-  return Math.max(0, Math.min(a1 + d1, a2 + d2) - Math.max(a1, a2));
-}
-
-export function repairLocalRencanaQC(rencana: Rencana): string[] {
-  const slots = rencana.slot || [];
-  if (!slots.length) return [];
-  const videoList = rencana.video_sumber || [];
-  const videoMap = new Map(videoList.map((v) => [Number(v.id), v] as const));
-  const log: string[] = [];
-
-  const collides = (skipIdx: number, vidId: number, start: number, dur: number): boolean => {
-    const safeBuf = 0.5;
-    for (let k = 0; k < slots.length; k++) {
-      if (k === skipIdx || Number(slots[k].video_id) !== Number(vidId)) continue;
-      const kStart = Number(slots[k].sumber_mulai || 0);
-      const kEnd = kStart + Math.max(0.3, Number(slots[k].sumber_durasi || slots[k].durasi || 0.8));
-      const cEnd = start + Math.max(0.3, dur);
-      if (!(cEnd <= kStart - safeBuf || start >= kEnd + safeBuf)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  for (let i = 0; i < slots.length; i++) {
-    const s = slots[i];
-    if (s.terkunci) continue;
-    const vid = videoMap.get(Number(s.video_id));
-    if (!vid) continue;
-    const vidDur = Math.max(0.35, Number(vid.durasi || 0));
-    if (s.sumber_mulai < 0 || s.sumber_mulai + s.sumber_durasi > vidDur + 0.05) {
-      const m = Math.max(0, Math.min(Number(s.sumber_mulai || 0), Math.max(0, vidDur - 0.35)));
-      const d = Math.max(0.3, Math.min(Number(s.sumber_durasi || s.durasi), Math.max(0.3, vidDur - m)));
-      s.sumber_mulai = Number(m.toFixed(3));
-      s.sumber_durasi = Number(d.toFixed(3));
-      log.push(`Adegan #${i + 1} dirapikan ke batas durasi ${vid.file}.`);
-    }
-    const slotDur = Math.max(0.3, Number(s.durasi || 1.0));
-    const minSrc = slotDur / 1.35;
-    const curStart = Math.max(0, Number(s.sumber_mulai || 0));
-    const curSpan = Math.max(0.3, Number(s.sumber_durasi || slotDur));
-    if (!s.boomerang && !s.hold_with_prev && curSpan < minSrc - 0.04 && vidDur < 990) {
-      if (vidDur - curStart >= minSrc) {
-        const exp = Math.min(slotDur, vidDur - curStart);
-        s.sumber_durasi = Number(exp.toFixed(3));
-        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / exp)).toFixed(3));
-        log.push(`Adegan #${i + 1} diperpanjang sumbernya agar bebas freeze.`);
-      } else if (vidDur >= minSrc) {
-        const sh = Math.max(0, vidDur - minSrc);
-        const exp = Math.min(slotDur, vidDur - sh);
-        s.sumber_mulai = Number(sh.toFixed(3));
-        s.sumber_durasi = Number(exp.toFixed(3));
-        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, slotDur / exp)).toFixed(3));
-        log.push(`Adegan #${i + 1} digeser awal sumbernya agar klip tidak berhenti di ujung.`);
-      } else {
-        s.sumber_mulai = 0;
-        s.sumber_durasi = Number(Math.max(0.3, vidDur).toFixed(3));
-        s.boomerang = true;
-        log.push(`Adegan #${i + 1} diaktifkan boomerang halus agar bebas freeze pada klip pendek.`);
-      }
-    }
-  }
-
-  for (let i = 0; i < slots.length; i++) {
-    for (let j = i + 1; j < slots.length; j++) {
-      if (Number(slots[i].video_id) !== Number(slots[j].video_id)) continue;
-      const vid = videoMap.get(Number(slots[i].video_id));
-      if (videoList.length <= 1 && Number(vid?.durasi || 99) < 2.6) continue;
-      const ov = localIntervalOverlap(
-        Number(slots[i].sumber_mulai || 0),
-        Math.max(0.3, Number(slots[i].sumber_durasi || slots[i].durasi || 0.8)),
-        Number(slots[j].sumber_mulai || 0),
-        Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
-      );
-      if (ov <= 0.38) continue;
-
-      const idx = !slots[j].terkunci ? j : !slots[i].terkunci ? i : -1;
-      if (idx < 0) continue;
-      const target = slots[idx];
-      const alts = target.kandidat_alternatif || [];
-      const alt = alts.find(
-        (c) => !collides(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
-      );
-      if (alt) {
-        const src = videoMap.get(Number(alt.video_id));
-        target.video_id = alt.video_id;
-        target.video_file = alt.video_file;
-        if (src) target.video_path = src.path;
-        target.sumber_mulai = alt.sumber_mulai;
-        target.sumber_durasi = alt.sumber_durasi;
-        target.jenis_bidikan = alt.jenis_bidikan || target.jenis_bidikan;
-        if (alt.kategori_media) target.kategori_media = alt.kategori_media;
-        target.alasan = `Auto-QC Anti-Ulang: ${alt.alasan}`;
-        log.push(`Anti-duplikat: adegan #${idx + 1} dipindah ke ${alt.video_file} [${alt.sumber_mulai.toFixed(1)}s].`);
-        continue;
-      }
-
-      const curVidDur = Number(videoMap.get(Number(target.video_id))?.durasi || 0);
-      const tDur = Math.max(0.4, Number(target.sumber_durasi || target.durasi || 1.0));
-      for (let off = 0; off + tDur <= curVidDur + 0.01; off += 0.5) {
-        if (!collides(idx, target.video_id, off, tDur)) {
-          target.sumber_mulai = Number(off.toFixed(3));
-          target.alasan = `Auto-QC: offset digeser ke ${off.toFixed(1)}s agar tidak berulang.`;
-          log.push(`Adegan #${idx + 1} digeser ke ${off.toFixed(1)}s agar tidak bertumpuk.`);
-          break;
-        }
-      }
-    }
-  }
-
-  for (let i = 1; i < slots.length; i++) {
-    const prev = slots[i - 1];
-    const cur = slots[i];
-    if (cur.hold_with_prev) continue;
-    if (
-      Number(prev.video_id) === Number(cur.video_id) &&
-      (prev.jenis_bidikan || 'medium') === (cur.jenis_bidikan || 'medium')
-    ) {
-      const idx = !cur.terkunci ? i : !prev.terkunci ? i - 1 : -1;
-      if (idx >= 0 && (!slots[idx].variasi_ulang || slots[idx].variasi_ulang === 'normal')) {
-        slots[idx].variasi_ulang = 'subklip_geser';
-        slots[idx].kekuatan_zoom = Math.max(0.045, Number(slots[idx].kekuatan_zoom || 0.03));
-        log.push(`Adegan #${idx + 1} diberi variasi sub-klip agar transisi tidak identik.`);
-      }
-    }
-  }
-
-  // Dual-Footage Balance Auto-Repair: ensure both Demo and Detail are used when both sources exist
-  const demoVids = videoList.filter((v) => v.role === 'demo');
-  const detailVids = videoList.filter((v) => v.role === 'detail');
-  if (demoVids.length > 0 && detailVids.length > 0 && slots.length >= 2) {
-    const ensureRole = (missingRole: 'demo' | 'detail', pool: typeof videoList) => {
-      if (slots.some((s) => (s.kategori_media || videoMap.get(Number(s.video_id))?.role) === missingRole)) {
-        return;
-      }
-      const candidates = slots
-        .map((s, idx) => ({
-          s,
-          idx,
-          prio:
-            (s.is_packaging_hero || (s.brand_visibility_score ?? 0) >= 0.6 ? -100 : 0) +
-            (missingRole === 'demo' && s.affiliate_pillar === 'penutup' ? 30 : 0) +
-            (missingRole === 'detail' && s.affiliate_pillar === 'penjelasan_produk' ? 30 : 0),
-        }))
-        .filter(({ s, idx }) => !s.terkunci && (idx > 0 || slots.length <= 2))
-        .sort((a, b) => b.prio - a.prio);
-      for (const { s, idx } of candidates) {
-        const alt = (s.kandidat_alternatif || []).find(
-          (c) =>
-            (c.kategori_media === missingRole || videoMap.get(Number(c.video_id))?.role === missingRole) &&
-            !collides(idx, c.video_id, c.sumber_mulai, c.sumber_durasi)
-        );
-        if (alt) {
-          const src = videoMap.get(Number(alt.video_id));
-          s.video_id = alt.video_id;
-          s.video_file = alt.video_file;
-          if (src) s.video_path = src.path;
-          s.sumber_mulai = alt.sumber_mulai;
-          s.sumber_durasi = alt.sumber_durasi;
-          s.kategori_media = missingRole;
-          s.variasi_ulang = 'normal';
-          s.alasan = `Auto-QC Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${alt.video_file}`;
-          log.push(`Adegan #${idx + 1} diarahkan ke klip ${missingRole} (${alt.video_file}).`);
-          return;
-        }
-        const vid = pool[0];
-        if (vid) {
-          const tDur = Math.max(0.4, Math.min(Number(vid.durasi || 1.2), Number(s.durasi || 1.5)));
-          s.video_id = vid.id;
-          s.video_file = vid.file;
-          s.video_path = vid.path;
-          s.kategori_media = missingRole;
-          s.sumber_mulai = 0;
-          s.sumber_durasi = Number(tDur.toFixed(3));
-          s.variasi_ulang = 'normal';
-          s.alasan = `Auto-QC Wajib ${missingRole === 'detail' ? 'Detail' : 'Demo'}: ${vid.file}`;
-          log.push(`Adegan #${idx + 1} memakai klip ${missingRole} (${vid.file}).`);
-          return;
-        }
-      }
-    };
-    ensureRole('demo', demoVids);
-    ensureRole('detail', detailVids);
-  }
-
-  rencana.ringkasan = rencana.ringkasan || {};
-  rencana.ringkasan.qc_perbaikan_otomatis = log;
-  return log;
-}
 
 export function validateLocalRencana(
   rencana: Rencana,
@@ -3766,9 +6280,8 @@ export function validateLocalRencana(
         }
       }
       if (
-        !s.boomerang &&
         !s.hold_with_prev &&
-        Number(s.durasi || 0) > Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0)) * 1.35 + 0.08 &&
+        Number(s.durasi || 0) > Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0)) * 1.12 + 0.08 &&
         isuTerdeteksi.length < 8
       ) {
         isuTerdeteksi.push({
@@ -3779,25 +6292,34 @@ export function validateLocalRencana(
         });
       }
     }
-    for (let j = i + 1; j < slots.length; j++) {
-      if (Number(s.video_id) !== Number(slots[j].video_id) || singleShort) continue;
-      const ov = localIntervalOverlap(
-        Number(s.sumber_mulai || 0),
-        Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0.8)),
-        Number(slots[j].sumber_mulai || 0),
-        Math.max(0.3, Number(slots[j].sumber_durasi || slots[j].durasi || 0.8))
-      );
-      if (ov > 0.38) {
-        overlapCount++;
-        if (isuTerdeteksi.length < 6) {
-          isuTerdeteksi.push({
-            kode: 'OVERLAP_KLIP',
-            tingkat: 'peringatan',
-            slot_idx: j,
-            pesan: `Adegan #${i + 1} dan #${j + 1} bertumpuk pada klip ${s.video_file}.`,
-          });
-        }
-      }
+  }
+  // Audit final semua pasangan: overlap/celah/scene/dhash/duplikat file.
+  if (!singleShort) {
+    const kekurangan = auditAntiUlangLokal(rencana);
+    overlapCount = kekurangan.pasangan.length;
+    for (const pasangan of kekurangan.pasangan) {
+      if (isuTerdeteksi.length >= 6) break;
+      const sebab =
+        pasangan.sebab === 'terkunci'
+          ? 'karena slot terkunci'
+          : pasangan.sebab === 'pool_gate'
+            ? 'karena pilihan adegan lain tersaring gerbang kualitas'
+            : pasangan.sebab === 'post_qc'
+              ? 'setelah perbaikan QC'
+              : 'karena stok adegan berbeda habis';
+      isuTerdeteksi.push({
+        kode: 'OVERLAP_KLIP',
+        tingkat: 'peringatan',
+        slot_idx: pasangan.slotB,
+        pesan: `Bagian ${pasangan.slotA + 1} dan ${pasangan.slotB + 1} masih memakai adegan yang sama (${pasangan.overlapDetik.toFixed(2)} detik tumpang tindih) ${sebab} — tambah footage adegan lain agar tiap bagian berbeda.`,
+      });
+    }
+    if (kekurangan.ada) {
+      rencana.ringkasan = {
+        ...(rencana.ringkasan || {}),
+        kekurangan_adegan_unik: kekurangan,
+        kekurangan_adegan_unik_pesan: pesanKekuranganAdeganUnik(kekurangan) || undefined,
+      };
     }
   }
 
@@ -4032,6 +6554,7 @@ export function generateLocalKandidatRanked(
   const prevSlot = slotIdx > 0 ? slots[slotIdx - 1] : null;
   const nextSlot = slotIdx + 1 < slots.length ? slots[slotIdx + 1] : null;
   const productBrandTokens = normalizeLocalProductTokens(rencana.produk?.nama_produk);
+  const swapLearningState = loadSwapLearningState();
 
   const properBrandTokens = extractBrandProperTokens(rencana.produk?.nama_produk);
   const slotClause = classifyClauseIllustration(slotTextLower, slotRole, slot?.arahan_visual || '');
@@ -4058,6 +6581,43 @@ export function generateLocalKandidatRanked(
     slot?.fase_pacing === 'closing';
   const preferDemo = /\b(demo|cara|pakai|masalah|transformasi)\b/.test(slotRole) && !isSolusiSlot;
 
+  const peranKandidat = (slot as any)?.pengenalan_peran || tandaiPeranSlotLokal(slots as any[])[slotIdx];
+  const slotPengenalanKandidat =
+    peranKandidat === 'pengenalan_utama' ||
+    (!peranKandidat && Boolean((slot as any)?.slot_pengenalan)) ||
+    (!peranKandidat && isSlotPengenalanProduk({
+      pillar: slot?.affiliate_pillar,
+      anchorType: slot?.anchor_type,
+      maksud: (slot as any)?.maksud_klausa || null,
+      indeks: slotIdx,
+      teks: slot?.teks_asli || '',
+      visualDirection: slot?.arahan_visual || null,
+    }));
+  const merekDisebutKandidat = merekDisebutLokal(
+    slot?.teks_asli,
+    slot?.arahan_visual,
+    properBrandTokens
+  );
+  const kataKunciKandidat = ekstrakKataKunciSlotLokal({
+    teks: slot?.teks_asli || '',
+    kataTimings: slot?.kata || null,
+    mulai: Number(slot?.mulai || 0),
+    akhir: Number(slot?.akhir || (slot?.mulai || 0) + (slot?.durasi || 1)),
+    kategori: rencana.produk?.kategori_produk || rencana.produk?.nama_produk || null,
+    merek: merekDisebutKandidat,
+    panduan: slot?.arahan_visual || null,
+    segmen: slot?.segmen_nama || slot?.peran_alur || null,
+  });
+  const kataKunciUtamaKandidat = pilihKataKunciUtama(kataKunciKandidat);
+  const rankKataKunciKandidat = (status: unknown) =>
+    kataKunciUtamaKandidat?.kekuatan === 'keras'
+      ? status === 'terbukti'
+        ? 2
+        : status === 'pendukung'
+          ? 1
+          : 0
+      : 0;
+
   const entryBySrcPath = new Map<string, LocalLedgerRecord>();
   const entryByFilename = new Map<string, LocalLedgerRecord>();
   for (const e of sourceEntries || []) {
@@ -4081,7 +6641,28 @@ export function generateLocalKandidatRanked(
   const overlapSec = (a1: number, d1: number, a2: number, d2: number) =>
     Math.max(0, Math.min(a1 + d1, a2 + d2) - Math.max(a1, a2));
 
-  const scored: Array<{ score: number; item: KandidatItem }> = [];
+  // Kontrak semantik slot ini: kandidat swap dinilai syarat keras yang sama
+  // dengan planner, agar modal swap tidak menawarkan klip gagal gate di atas
+  // klip yang lolos hanya karena tajam/bergerak.
+  const slotContractRanked = buildSlotSemanticContract({
+    slotIdx,
+    totalSlots: Math.max(1, slots.length),
+    pillar:
+      slot?.affiliate_pillar ||
+      (isHookSlot ? 'hook' : isSolusiSlot ? 'solusi_produk' : 'penjelasan_produk'),
+    peranAlur: slot?.peran_alur,
+    segmenNama: slot?.segmen_nama || slotRole,
+    segmentSubtype: slot?.segmen_subtype || null,
+    structureName: slot?.struktur_asli?.nama_struktur || rencana.struktur_nama || null,
+    fasePacing: slot?.fase_pacing,
+    teks: slot?.teks_asli || '',
+    visualDirection: slot?.arahan_visual || '',
+    requiredParts: slot?.label_bukti || [],
+    clauseIntent: clauseProfile.intent,
+    requireBrandVisible: isSolusiSlot,
+  });
+
+  const scored: Array<{ score: number; tier: number; subRank: number; item: KandidatItem }> = [];
 
   const usableEntryCheck = (entry?: LocalLedgerRecord) =>
     !entry ||
@@ -4148,9 +6729,50 @@ export function generateLocalKandidatRanked(
       const matchedVerdict = matchedEv
         ? evaluateVisualMomentUsability({ ...matchedEv, require_product_visible: true, affiliate_mode: true })
         : null;
-      const isBadCand = clipIsUnusable || Boolean(matchedVerdict && !matchedVerdict.usable);
+      const isBadCand = clipIsUnusable || Boolean(matchedVerdict && !matchedVerdict.usable) || Boolean(entry?.visual_events?.length && !matchedEv);
+      const nilaiPengenalanKandidat = nilaiPengenalanLokal({
+        entry,
+        ev: matchedEv,
+        merekDisebut: merekDisebutKandidat,
+        panduanVisual: slot?.arahan_visual || null,
+        teksKlausa: slot?.teks_asli || null,
+      });
+      const labelBuktiKandidatAlt = labelBuktiUnitLokal({
+        entry,
+        ev: matchedEv,
+        merek: merekDisebutKandidat || kataKunciUtamaKandidat?.merek || null,
+        kategori: rencana.produk?.kategori_produk || rencana.produk?.nama_produk || null,
+      });
+      const nilaiKataKunciAlt = nilaiKataKunciKandidatLokal({
+        kataKunci: kataKunciKandidat,
+        utama: kataKunciUtamaKandidat,
+        labelBukti: labelBuktiKandidatAlt,
+        segmen: slot?.segmen_nama || slot?.peran_alur || null,
+        hook: isHookSlot,
+      });
+      // Jendela mikro kandidat pengenalan mulai di awal rangkaian event.
+      const startKandidat =
+        slotPengenalanKandidat && nilaiPengenalanKandidat.lolos && matchedEv
+          ? Number((matchedEv.start_frac * srcDur).toFixed(2))
+          : startFixed;
 
       let score = isBadCand ? -500 : 52;
+      if (!isBadCand) score += Math.round(nilaiKataKunciAlt.delta * 0.6);
+      if (!isBadCand && slotPengenalanKandidat) {
+        score += nilaiPengenalanKandidat.lolos
+          ? 260 +
+            nilaiPengenalanKandidat.skor * 2 +
+            tierPengenalanLokal(nilaiPengenalanKandidat) * 120 +
+            subRankKeadaanPengenalanLokal(nilaiPengenalanKandidat) * 2
+          : -320;
+      } else if (
+        !isBadCand &&
+        (nilaiPengenalanKandidat.rangkaianLengkap ||
+          tierPengenalanLokal(nilaiPengenalanKandidat) >= 3) &&
+        revealAwalAktif()
+      ) {
+        score -= peranKandidat === 'pengenalan_lanjutan' ? 900 : 800;
+      }
       if (!isBadCand) {
         if (preferDetail && role === 'detail') score += 22;
         else if (preferDemo && (role === 'demo' || role === 'hybrid')) score += 24;
@@ -4159,21 +6781,19 @@ export function generateLocalKandidatRanked(
       }
 
       if (!isBadCand && isHookSlot && (matchedEv?.is_scroll_stopper || entry?.is_scroll_stopper)) score += 48;
-      const candPkgHero = Boolean(matchedEv?.is_packaging_hero || entry?.is_packaging_hero);
-      const candBrandVis = Math.max(
-        Number(matchedEv?.brand_visibility_score ?? 0),
-        Number(entry?.brand_visibility_score ?? 0)
-      );
-      const candOcr = Array.from(
-        new Set([...(matchedEv?.visible_text_ocr || []), ...(entry?.visible_text_ocr || [])])
-      );
+      const metaKandidat = metaKeadaanLokal(entry, matchedEv);
+      const candPkgHero = Boolean(metaKandidat.is_packaging_hero);
+      const candBrandVis = Number(metaKandidat.brand_visibility_score ?? 0);
+      const candOcr = Array.isArray(metaKandidat.visible_text_ocr)
+        ? metaKandidat.visible_text_ocr
+        : [];
       const candOcrLow = candOcr.join(' ').toLowerCase();
       const candBrandHits = Array.from(productBrandTokens).filter((tok) => candOcrLow.includes(tok)).length;
 
       if (!isBadCand) {
         if (isSolusiSlot || clauseProfile.requiresReadableBrand) {
           if (candPkgHero) score += 48;
-          if (matchedEv?.is_unboxing_reveal || entry?.is_unboxing_reveal) score += 32;
+          if (metaKandidat.is_unboxing_reveal) score += 32;
           if (candBrandVis > 0) score += Math.round(candBrandVis * 36);
           if (candBrandHits > 0) score += Math.min(54, candBrandHits * 27);
         } else if (slot?.affiliate_pillar === 'penutup') {
@@ -4237,29 +6857,23 @@ export function generateLocalKandidatRanked(
         }
       }
 
-      // Full-timeline Interval-IoU anti-repetition penalty across all timeline slots + strong neighbor avoidance
-      let maxTimelineIoU = 0;
-      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
-        if (sIdx === slotIdx) continue;
-        const other = slots[sIdx];
-        if (Number(other.video_id) !== Number(src.id)) continue;
-        const otherStart = Number(other.sumber_mulai || 0);
-        const otherDur = Number(other.sumber_durasi || 1.5);
-        const iou = calcLocalIntervalIoU(startFixed, startFixed + clipDur, otherStart, otherStart + otherDur);
-        if (iou > maxTimelineIoU) maxTimelineIoU = iou;
-      }
-      if (maxTimelineIoU >= 0.22) {
-        score -= Math.round(14 + maxTimelineIoU * 18);
-      }
-
-      if (prevSlot && Number(prevSlot.video_id) === Number(src.id)) {
-        const ov = overlapSec(startFixed, clipDur, Number(prevSlot.sumber_mulai || 0), Number(prevSlot.sumber_durasi || 1.5));
-        score -= ov > 0.3 ? 28 : 8;
-      }
-      if (nextSlot && Number(nextSlot.video_id) === Number(src.id)) {
-        const ov = overlapSec(startFixed, clipDur, Number(nextSlot.sumber_mulai || 0), Number(nextSlot.sumber_durasi || 1.5));
-        score -= ov > 0.3 ? 22 : 6;
-      }
+      const calonKandidatObjek = {
+        video_id: src.id,
+        sumber_mulai: startKandidat,
+        sumber_durasi: clipDur,
+        unit: matchedEv ? `${entry?.id || src.path}:ev${(matchedEv.start_frac * srcDur).toFixed(2)}` : `${entry?.id || src.path}:clip`,
+        rangkaian_lengkap: nilaiPengenalanKandidat.rangkaianLengkap,
+        sceneKey: nilaiPengenalanKandidat.rangkaianLengkap
+          ? `unboxing:${src.id}:${matchedEv ? `${entry?.id || src.path}:ev${(matchedEv.start_frac * srcDur).toFixed(2)}` : `${entry?.id || src.path}:clip`}`
+          : null,
+        source_sha256: (entry as any)?.source_sha256 || (entry as any)?.sha256 || null,
+        visual_dhash: matchedEv?.dhash || entry?.visual_dhash || null,
+        event_mulai: matchedEv ? matchedEv.start_frac * srcDur : null,
+        event_akhir: matchedEv ? matchedEv.end_frac * srcDur : null,
+        pengenalan_peran: peranKandidat,
+      };
+      const kandidatBebas = kandidatBebasAntiUlangLokal(calonKandidatObjek, slotIdx, slots as any[]);
+      if (!kandidatBebas && antiUlangAktif()) score -= 1200;
 
       if (!isBadCand) {
         if (t > 0.3 && t < srcDur * 0.78) score += 8;
@@ -4282,12 +6896,75 @@ export function generateLocalKandidatRanked(
                   ? 'Sudut detail'
                   : 'Momen alternatif';
 
+      const gateEvalRanked = evaluateContractVisualMatch(slotContractRanked, {
+        polarity: matchedEv?.polarity || null,
+        shotType,
+        role,
+        contentCategory: matchedEv?.content_category || unitCat,
+        activityPhase: matchedEv?.activity_phase || null,
+        unboxingStage: matchedEv?.unboxing_stage || null,
+        isScrollStopper: Boolean(matchedEv?.is_scroll_stopper || entry?.is_scroll_stopper),
+        scrollStopScore: matchedEv?.scroll_stop_score ?? null,
+        isPackagingHero: candPkgHero,
+        isUnboxingReveal: Boolean(metaKandidat.is_unboxing_reveal),
+        isPackingHero: Boolean(matchedEv?.is_packing_hero || entry?.is_packing_hero),
+        isProductInUse: Boolean(matchedEv?.is_product_in_use),
+        hasColorVariants: Boolean(matchedEv?.has_color_variants),
+        brandVisibilityScore: candBrandVis,
+        macroDetailQuality: matchedEv?.macro_detail_quality ?? entry?.macro_detail_quality,
+        motionScore: matchedEv?.motion_score ?? entry?.motion_score,
+        sharpnessScore: matchedEv?.sharpness_score ?? entry?.sharpness_score,
+        visibleParts: matchedEv?.visible_parts,
+        visibleActions: matchedEv?.visible_actions || entry?.visible_actions,
+        visualTags: [...(matchedEv?.visual_tags || []), ...(entry?.visual_tags || [])],
+        eventLabel: matchedEv?.event_label,
+        visualSummary: entry?.visual_summary,
+        emptyMomentType: matchedEv?.empty_moment_type || entry?.empty_moment_type || null,
+        hasProductVisible: matchedEv?.has_product_visible ?? entry?.has_product_visible ?? null,
+        hasMeaningfulActivity:
+          matchedEv?.has_meaningful_activity ?? entry?.has_meaningful_activity ?? null,
+        visibleTextOcr: candOcr,
+        sceneClass: (matchedEv as any)?.scene_class || (entry as any)?.scene_class || null,
+        unitPillar: matchedEv?.affiliate_pillar || null,
+        humanPresence: matchedEv?.human_presence || entry?.human_presence || null,
+      });
+      if (!isBadCand && gateEvalRanked.hardGate.strict && !gateEvalRanked.hardGate.pass) {
+        score -= 160;
+      } else if (!isBadCand && gateEvalRanked.hardGate.pass) {
+        score += Math.round(gateEvalRanked.score * 40);
+      }
+      // Bias swap kecil hanya di antara kandidat lolos gate (gagal gate = 0,
+      // jauh di bawah penalti gate -160 di atas).
+      if (!isBadCand && swapLearningState.enabled && swapLearningState.events.length > 0) {
+        const swapBias = computeSwapBias(swapLearningState, {
+          pattern: {
+            anchor: slotContractRanked.anchorType || null,
+            segmentName: slotContractRanked.originalSegmentName || null,
+            segmentSubtype: slotContractRanked.segmentSubtype || null,
+            structureName: slotContractRanked.structureName || null,
+            peranAlur: slot?.peran_alur || slotRole,
+          },
+          candidate: {
+            parts: matchedEv?.visible_parts || entry?.visible_parts || [],
+            actions: matchedEv?.visible_actions || entry?.visible_actions || [],
+            tags: [...(matchedEv?.visual_tags || []), ...(entry?.visual_tags || [])],
+            shotType,
+            videoFile: src.file,
+          },
+          hardGatePass: gateEvalRanked.hardGate.pass,
+          strict: gateEvalRanked.hardGate.strict,
+        });
+        if (swapBias !== 0) score += Math.round(swapBias * 60);
+      }
+
       scored.push({
         score,
+        tier: tierPengenalanLokal(nilaiPengenalanKandidat),
+        subRank: subRankKeadaanPengenalanLokal(nilaiPengenalanKandidat),
         item: {
           video_id: src.id,
           video_file: src.file,
-          sumber_mulai: startFixed,
+          sumber_mulai: startKandidat,
           sumber_durasi: Number(clipDur.toFixed(2)),
           jenis_bidikan: shotType,
           isi_utama: summaryDesc,
@@ -4305,17 +6982,84 @@ export function generateLocalKandidatRanked(
           ...(candOcr.length ? { visible_text_ocr: candOcr } : {}),
           ...(candPkgHero ? { is_packaging_hero: true } : {}),
           ...(candBrandVis > 0 ? { brand_visibility_score: Number(candBrandVis.toFixed(3)) } : {}),
+          unit: calonKandidatObjek.unit,
+          sceneKey: calonKandidatObjek.sceneKey,
+          source_sha256: calonKandidatObjek.source_sha256,
+          visual_dhash: calonKandidatObjek.visual_dhash,
+          dhash: calonKandidatObjek.visual_dhash,
+          rangkaian_lengkap: nilaiPengenalanKandidat.rangkaianLengkap,
+          pengenalan_peran: peranKandidat,
+          event_mulai: calonKandidatObjek.event_mulai,
+          event_akhir: calonKandidatObjek.event_akhir,
+          bentrok_adegan: !kandidatBebas,
+          is_unusable: isBadCand,
+          scene_forbidden: isBadCand,
+          video_path: src.path,
+          syarat_keras_lolos: gateEvalRanked.hardGate.pass,
+          kata_kunci_id: kataKunciUtamaKandidat?.id || null,
+          kata_kunci_status: nilaiKataKunciAlt.status,
+          label_bukti_visual: labelBuktiKandidatAlt.map((l) => l.label),
+          ...({
+            keadaan_produk: nilaiPengenalanKandidat.keadaan,
+            status_merek: nilaiPengenalanKandidat.merek.status,
+            pengenalan_lolos: nilaiPengenalanKandidat.lolos,
+            pengenalan_tier: tierPengenalanLokal(nilaiPengenalanKandidat),
+            rangkaian_lengkap: nilaiPengenalanKandidat.rangkaianLengkap,
+          } as any),
+          skor_keselarasan_total: buildSlotAlignmentAudit({
+            contract: slotContractRanked,
+            contractEval: gateEvalRanked,
+          }).total,
         } as KandidatItem,
       });
     }
   }
 
-  scored.sort((a, b) => b.score - a.score);
-  const semua_kandidat = scored.slice(0, 24).map((x) => x.item);
+  // Gelombang 11: untuk slot utama tier adalah gerbang keras urutan,
+  // bukan sekadar penalti skor — kandidat demo dipakai tidak boleh
+  // mengalahkan full detail hanya karena skor generiknya tinggi.
+  // Jendela berulang dari event yang sama didedupe (skor terbaik).
+  const dedupeKandidat = new Map<string, (typeof scored)[number]>();
+  for (const x of scored) {
+    const kunci = `${x.item.video_id}:${Number(x.item.sumber_mulai).toFixed(2)}:${(x.item as any).unit || ''}`;
+    const lama = dedupeKandidat.get(kunci);
+    if (!lama || x.score > lama.score) dedupeKandidat.set(kunci, x);
+  }
+  const scoredUnik = Array.from(dedupeKandidat.values());
+  scoredUnik.sort(
+    (a, b) =>
+      Number(!(b.item as any).bentrok_adegan) - Number(!(a.item as any).bentrok_adegan) ||
+      (slotPengenalanKandidat ? b.tier - a.tier || b.subRank - a.subRank : 0) ||
+      rankKataKunciKandidat(b.item.kata_kunci_status) -
+        rankKataKunciKandidat(a.item.kata_kunci_status) ||
+      b.score - a.score
+  );
+  const semua_kandidat = scoredUnik.slice(0, 24).map((x) => x.item);
 
   // MMR Top-5 Curated Selection for Swap Modal (exclude unusable/empty moments when clean alternatives exist)
-  const cleanScored = scored.filter((x) => x.score > -200);
-  const altSource = cleanScored.length > 0 ? cleanScored : scored;
+  const layakScored = scoredUnik.filter((x) => !(x.item as any).is_unusable && !(x.item as any).scene_forbidden);
+  const bebasScored = layakScored.filter((x) => !(x.item as any).bentrok_adegan);
+  const cleanScored = (bebasScored.length ? bebasScored : layakScored).filter((x) => x.score > -200);
+  let altSource = cleanScored.length > 0 ? cleanScored : layakScored.length > 0 ? layakScored : scoredUnik;
+  if (slotPengenalanKandidat && altSource.length > 0) {
+    // Alternatif utama hanya dari tier terbaik yang tersedia bebas.
+    const tierAltTerbaik = Math.max(...altSource.map((x) => x.tier));
+    if (tierAltTerbaik > 0) {
+      const subAltTerbaik = Math.max(
+        ...altSource.filter((x) => x.tier === tierAltTerbaik).map((x) => x.subRank)
+      );
+      altSource = altSource.filter(
+        (x) => x.tier === tierAltTerbaik && x.subRank === subAltTerbaik
+      );
+    }
+  }
+  if (kataKunciUtamaKandidat?.kekuatan === 'keras' && altSource.length > 0) {
+    // Alternatif curated hanya pembukti bila ada yang bebas.
+    const pembuktiAlt = altSource.filter(
+      (x) => x.item.kata_kunci_status === 'terbukti'
+    );
+    if (pembuktiAlt.length > 0) altSource = pembuktiAlt;
+  }
   const targetAlt = Math.min(5, altSource.length);
   const remaining = [...altSource];
   const alternatif: KandidatItem[] = [];
@@ -4326,7 +7070,10 @@ export function generateLocalKandidatRanked(
 
     for (let i = 0; i < remaining.length; i++) {
       const cand = remaining[i];
-      const relNorm = cand.score / 100;
+      const relNorm =
+        cand.score / 100 +
+        (slotPengenalanKandidat ? cand.tier * 10 : 0) +
+        rankKataKunciKandidat(cand.item.kata_kunci_status) * 3;
       let maxSim = 0;
       for (const picked of alternatif) {
         let sim = 0;

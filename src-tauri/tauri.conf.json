@@ -18,7 +18,8 @@
         "center": true,
         "resizable": true,
         "fullscreen": false,
-        "visible": true
+        "visible": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
@@ -27,8 +28,13 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app", "dmg"],
-    "resources": ["resources/**/*"],
+    "targets": [
+      "app",
+      "dmg"
+    ],
+    "resources": [
+      "resources/**/*"
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

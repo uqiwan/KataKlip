@@ -10,7 +10,9 @@ import type {
   SlotRencana,
   ValidasiResult,
 } from '../types/clipcut';
-import { parseSrtCues } from './clipcutLocalPlanner';
+import {
+  parseSrtCues,
+} from './clipcutLocalPlanner';
 import {
   buildProofKeywordSet,
   drawEnhancedCtaOverlay,
@@ -736,19 +738,6 @@ function createSlotVideoFeeder(
         try {
           asset.el.pause();
         } catch {}
-      }
-
-      // Saat fase ping-pong reverse, HTMLVideoElement tidak bisa memutar mundur via play(); seek per-frame agar visual tetap bergerak mulus
-      if (activePos.boomerangReverse) {
-        if (!asset.el.paused) {
-          try {
-            asset.el.pause();
-          } catch {}
-        }
-        if (Math.abs(asset.el.currentTime - expectedTime) >= 0.03) {
-          await seekVideoAccurate(asset.el, expectedTime, 220);
-        }
-        return asset;
       }
 
       // Seek-driven path (safe fallback when WebView blocks or stalls HTMLVideoElement.play())
@@ -2630,86 +2619,5 @@ export async function inspectLocalRenderedBlobQuality(params: {
     kalimat_terjaga: kalimatTerjaga,
     catatan,
   };
-}
-
-/**
- * Bounded auto-repair for local browser/Android renders when Post-Render QC detects
- * black or frozen frames: swaps affected non-locked slots from alternatives or shifts source offset.
- */
-export function repairLocalImpactedSlotsForPostQc(
-  rencana: Rencana,
-  report: LocalPostRenderQcReport
-): number[] {
-  const slots = rencana.slot || [];
-  const videos = rencana.video_sumber || [];
-  if (!slots.length) return [];
-  const defects = [...(report.freeze_segments || []), ...(report.black_segments || [])];
-  if (!defects.length) return [];
-
-  const videoMap = new Map(videos.map((v) => [Number(v.id), v] as const));
-  const impacted = new Set<number>();
-  slots.forEach((sl, idx) => {
-    if (sl.terkunci) return;
-    const sa = Number(sl.mulai || 0);
-    const sb = Number(sl.akhir || sa + Number(sl.durasi || 0.5));
-    for (const seg of defects) {
-      if (Math.min(sb, seg.end) - Math.max(sa, seg.start) >= 0.15) {
-        impacted.add(idx);
-        break;
-      }
-    }
-  });
-
-  const repaired: number[] = [];
-  for (const idx of impacted) {
-    const s = slots[idx];
-    if (!s || s.terkunci) continue;
-    let fixed = false;
-    const alts = Array.isArray(s.kandidat_alternatif) ? s.kandidat_alternatif : [];
-    const alt = alts.find(
-      (c) =>
-        Number(c.video_id) !== Number(s.video_id) ||
-        Math.abs(Number(c.sumber_mulai || 0) - Number(s.sumber_mulai || 0)) >= 0.8
-    );
-    if (alt) {
-      s.video_id = Number(alt.video_id);
-      s.video_file = alt.video_file;
-      if (alt.video_path) s.video_path = alt.video_path;
-      s.sumber_mulai = Number(alt.sumber_mulai || 0);
-      s.sumber_durasi = Number(alt.sumber_durasi || s.durasi || 1);
-      if (alt.kategori_media) s.kategori_media = alt.kategori_media;
-      s.hold_with_prev = false;
-      s.visual_hold_group_id = null;
-      s.alasan = `Post-QC Auto-Fix: ganti ke ${alt.video_file}`;
-      fixed = true;
-    } else {
-      const vid = videoMap.get(Number(s.video_id));
-      const vidDur = Number(vid?.durasi || 0);
-      const curStart = Number(s.sumber_mulai || 0);
-      const span = Math.max(0.4, Math.min(vidDur || 2, Number(s.sumber_durasi || s.durasi || 1)));
-      if (vidDur > span + 0.8) {
-        const nextStart =
-          curStart + span + 0.6 <= vidDur - span
-            ? curStart + span * 0.6
-            : Math.max(0, curStart - 0.8);
-        if (Math.abs(nextStart - curStart) >= 0.35) {
-          s.sumber_mulai = Number(nextStart.toFixed(3));
-          s.sumber_durasi = Number(Math.min(span, vidDur - nextStart).toFixed(3));
-          s.hold_with_prev = false;
-          s.visual_hold_group_id = null;
-          s.alasan = `Post-QC Auto-Fix: geser ke ${nextStart.toFixed(1)}s`;
-          fixed = true;
-        }
-      }
-    }
-    if (fixed) {
-      if (idx + 1 < slots.length && slots[idx + 1].hold_with_prev) {
-        slots[idx + 1].hold_with_prev = false;
-        slots[idx + 1].visual_hold_group_id = null;
-      }
-      repaired.push(idx);
-    }
-  }
-  return repaired;
 }
 

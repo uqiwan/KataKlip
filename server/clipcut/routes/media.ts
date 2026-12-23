@@ -114,6 +114,8 @@ const skripSchema = z.object({
 const analisisSchema = z.object({
   proyek: z.string().min(1),
   ekspor_otomatis: z.boolean().optional(),
+  // Diterima demi klien lama, selalu dinormalisasi ke perencana baru.
+  mesin_perencana: z.enum(["lama", "baru"]).optional(),
 });
 
 const slotGantiSchema = z.object({
@@ -131,6 +133,16 @@ const slotGantiSchema = z.object({
   preferred_video_file: z.string().nullable().optional(),
   preferred_tags: z.array(z.string()).nullable().optional(),
   preferred_shot_type: z.string().nullable().optional(),
+  anchor_type: z.string().nullable().optional(),
+  segmen_nama: z.string().nullable().optional(),
+  segmen_subtype: z.string().nullable().optional(),
+  struktur_nama: z.string().nullable().optional(),
+  preferred_parts: z.array(z.string()).nullable().optional(),
+  preferred_actions: z.array(z.string()).nullable().optional(),
+  rejected_parts: z.array(z.string()).nullable().optional(),
+  rejected_actions: z.array(z.string()).nullable().optional(),
+  rejected_tags: z.array(z.string()).nullable().optional(),
+  rejected_shot_type: z.string().nullable().optional(),
 });
 
 const slotWaktuSchema = z.object({
@@ -139,7 +151,6 @@ const slotWaktuSchema = z.object({
   sumber_mulai: z.coerce.number().min(0).nullable().optional(),
   durasi: z.coerce.number().positive().nullable().optional(),
   peran_alur: z.string().trim().max(120).nullable().optional(),
-  boomerang: z.boolean().nullable().optional(),
 });
 
 const slotPindahSchema = z.object({
@@ -919,6 +930,7 @@ export function createEditorMediaRouter(): Router {
           body.ekspor_otomatis !== undefined ? body.ekspor_otomatis : true;
         const studioCfg = getStudioSettings(appState.folderUtama);
         const cliOv: Record<string, any> = {
+          mesin_perencana: "baru",
           workspace_proyek: appState.folderUtama,
           render_quality_preset: studioCfg.render_quality_preset,
           jumlah_worker_render: studioCfg.jumlah_worker_render,
@@ -1002,6 +1014,16 @@ export function createEditorMediaRouter(): Router {
           preferred_video_file: body.preferred_video_file ?? prefSrc?.file,
           preferred_tags: body.preferred_tags ?? undefined,
           preferred_shot_type: body.preferred_shot_type ?? undefined,
+          anchor_type: body.anchor_type ?? prevSlot?.anchor_type ?? null,
+          segmen_nama: body.segmen_nama ?? prevSlot?.segmen_nama ?? null,
+          segmen_subtype: body.segmen_subtype ?? prevSlot?.segmen_subtype ?? null,
+          struktur_nama: body.struktur_nama ?? prevSlot?.struktur_asli?.nama_struktur ?? null,
+          preferred_parts: body.preferred_parts ?? undefined,
+          preferred_actions: body.preferred_actions ?? undefined,
+          rejected_parts: body.rejected_parts ?? undefined,
+          rejected_actions: body.rejected_actions ?? undefined,
+          rejected_tags: body.rejected_tags ?? undefined,
+          rejected_shot_type: body.rejected_shot_type ?? undefined,
         });
         return validasiSinkronDanAlur(rencana);
       });
@@ -1020,7 +1042,6 @@ export function createEditorMediaRouter(): Router {
           sumberMulai: body.sumber_mulai ?? null,
           durasiSlot: body.durasi ?? null,
           peranAlur: body.peran_alur ?? null,
-          boomerang: body.boomerang ?? null,
         });
         simpanRencana(rencana, rencanaPath);
         return validasiSinkronDanAlur(rencana);

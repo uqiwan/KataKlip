@@ -19,8 +19,39 @@ export interface HierarchyBreadcrumbProps {
   onClickProduct?: () => void;
   onClickWave?: () => void;
   onNewWave?: () => void;
+  /** G18: menu ringkas tahap 5 (setelan proyek/mesin) menempel di baris explorer ini. */
+  trailing?: React.ReactNode;
   className?: string;
 }
+
+/**
+ * Satu level breadcrumb. Tanpa handler ia teks biasa (bukan tombol nonaktif),
+ * supaya hanya level yang benar-benar membuka sesuatu yang terlihat bisa diklik.
+ */
+const BreadcrumbCrumb: React.FC<{
+  onClick?: () => void;
+  title?: string;
+  className: string;
+  children: React.ReactNode;
+}> = ({ onClick, title, className, children }) => {
+  if (!onClick) {
+    return (
+      <span title={title} className={className}>
+        {children}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={title}
+      className={`${className} hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer`}
+    >
+      {children}
+    </button>
+  );
+};
 
 export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
   mode,
@@ -33,6 +64,7 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
   onClickProduct,
   onClickWave,
   onNewWave,
+  trailing,
   className = '',
 }) => {
   const cleanProject = String(projectName || '').trim();
@@ -64,66 +96,55 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
     >
       <div className="flex items-center gap-1 min-w-0 overflow-x-auto no-scrollbar text-[11px] sm:text-xs font-semibold">
         {cleanProject && (
-          <button
-            type="button"
+          <BreadcrumbCrumb
             onClick={onClickProject}
-            disabled={!onClickProject}
-            title={`Project: ${cleanProject}`}
-            className={`inline-flex items-center gap-1 min-w-0 max-w-[160px] px-1.5 py-0.5 rounded-lg transition-colors ${
+            title={
               onClickProject
-                ? 'hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer'
-                : 'cursor-default'
-            } text-[#0F1E45] dark:text-white font-bold`}
+                ? `Buka Pusat Proyek · ${cleanProject}`
+                : `Proyek: ${cleanProject}`
+            }
+            className="inline-flex items-center gap-1 min-w-0 max-w-[160px] px-1.5 py-0.5 rounded-lg transition-colors text-[#0F1E45] dark:text-white font-bold"
           >
             <FolderKanban className={`w-3.5 h-3.5 shrink-0 ${accentText}`} />
             <span className="truncate">{cleanProject}</span>
-          </button>
+          </BreadcrumbCrumb>
         )}
 
         {showSeparateProduct && (
           <>
             <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <button
-              type="button"
+            <BreadcrumbCrumb
               onClick={onClickProduct}
-              disabled={!onClickProduct}
-              title={`Produk: ${cleanProduct}`}
-              className={`inline-flex items-center gap-1 min-w-0 max-w-[190px] px-1.5 py-0.5 rounded-lg transition-colors ${
-                onClickProduct
-                  ? 'hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer'
-                  : 'cursor-default'
-              } text-slate-700 dark:text-zinc-200`}
+              title={onClickProduct ? `Ke Ide/Produk · ${cleanProduct}` : `Produk: ${cleanProduct}`}
+              className="inline-flex items-center gap-1 min-w-0 max-w-[190px] px-1.5 py-0.5 rounded-lg transition-colors text-slate-700 dark:text-zinc-200"
             >
               <Package className="w-3.5 h-3.5 shrink-0 text-slate-400 dark:text-zinc-500" />
               <span className="truncate">{cleanProduct}</span>
-            </button>
+            </BreadcrumbCrumb>
           </>
         )}
 
         {resolvedWaveCode && (
           <>
             <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-            <button
-              type="button"
+            <BreadcrumbCrumb
               onClick={onClickWave}
-              disabled={!onClickWave}
-              className={`inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded-lg tabular-nums transition-colors ${
-                onClickWave
-                  ? 'hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer'
-                  : 'cursor-default'
-              } ${accentText} font-extrabold`}
+              title={onClickWave ? 'Ke skrip & suara gelombang ini' : undefined}
+              className={`inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded-lg tabular-nums transition-colors ${accentText} font-extrabold`}
             >
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {resolvedWaveCode}
                 {typeof scriptCount === 'number' && scriptCount > 0 ? ` · ${scriptCount} Skrip` : ''}
               </span>
-            </button>
+            </BreadcrumbCrumb>
           </>
         )}
       </div>
 
-      {onNewWave && (
+      <div className="flex items-center gap-1.5 shrink-0">
+        {trailing}
+        {onNewWave && (
         <button
           type="button"
           data-testid="breadcrumb-new-wave-btn"
@@ -134,7 +155,8 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
           <span className="hidden sm:inline">Gelombang Baru</span>
           <span className="sm:hidden">Baru</span>
         </button>
-      )}
+        )}
+      </div>
     </nav>
   );
 };
