@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   argumenDecodeAnalisisHwaccel,
   jalankanPerintah,
+  jalankanPerintahBuffer,
   tandaiDecodeAnalisisHwaccelGagal,
   verifikasiTigaTitikBatch,
   verifikasiTigaTitikKlip,
@@ -95,6 +96,59 @@ export function parseFfmpegFreezeBlackOutput(
   }
 
   return { freezeSegments, blackSegments };
+}
+
+/**
+ * G18: segmen terang kosong (meja putih tanpa produk/model) dari
+ * frame gray kecil output render. freezedetect/blackdetect tidak
+ * menangkapnya: meja kosong bernoise kamera dan luma 0,84 bukan
+ * hitam dan tidak beku persis, sehingga output nyata lolos QC
+ * dengan layar kosong 3,8-6,1 dtk. Tanda terukur output nyata:
+ * fraksi piksel terang (>200) >=0,75 dan gelap (<80) <=0,08;
+ * produk terlipat di meja yang sama terang 0,59/gelap 0,27,
+ * kemasan utuh terang 0,63/gelap 0,12.
+ */
+export function deteksiSegmenKosongTerang(
+  buf: Buffer,
+  fps: number,
+  lebar: number,
+  tinggi: number
+): PostQcSegment[] {
+  const ukuran = lebar * tinggi;
+  if (!buf.length || ukuran <= 0 || fps <= 0) return [];
+  const jumlahFrame = Math.floor(buf.length / ukuran);
+  const kosong: boolean[] = [];
+  for (let f = 0; f < jumlahFrame; f++) {
+    let terang = 0;
+    let gelap = 0;
+    const off = f * ukuran;
+    for (let i = 0; i < ukuran; i++) {
+      const v = buf[off + i];
+      if (v > 200) terang++;
+      else if (v < 80) gelap++;
+    }
+    kosong.push(terang / ukuran >= 0.75 && gelap / ukuran <= 0.08);
+  }
+  const segmen: PostQcSegment[] = [];
+  let i = 0;
+  while (i < kosong.length) {
+    if (!kosong[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < kosong.length && kosong[j]) j++;
+    const durasi = (j - i) / fps;
+    if (durasi >= 0.6) {
+      segmen.push({
+        start: Number((i / fps).toFixed(3)),
+        end: Number((j / fps).toFixed(3)),
+        duration: Number(durasi.toFixed(3)),
+      });
+    }
+    i = j;
+  }
+  return segmen;
 }
 
 /**
@@ -244,6 +298,7 @@ export async function inspectRenderedVideoQuality(params: {
 
   let freezeSegments: PostQcSegment[] = [];
   let blackSegments: PostQcSegment[] = [];
+  let blankSegments: PostQcSegment[] = [];
 
   if (!skipFullFrameScan && fs.existsSync(outputPath)) {
     try {
@@ -269,6 +324,40 @@ export async function inspectRenderedVideoQuality(params: {
           { timeoutMs: 20_000 }
         );
       const hwArgs = await argumenDecodeAnalisisHwaccel();
+      // G18: scan meja/latar terang kosong berjalan sejajar dengan
+      // freeze/black (decode kecil 3fps), bukan serial sesudahnya.
+      const jalankanScanKosong = async (inputArgs: string[]) => {
+        const buf = await jalankanPerintahBuffer(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            ...inputArgs,
+            "-i",
+            path.resolve(outputPath),
+            "-an",
+            "-vf",
+            "fps=3,scale=72:128:flags=area,format=gray",
+            "-f",
+            "rawvideo",
+            "-",
+          ],
+          20_000
+        );
+        return deteksiSegmenKosongTerang(buf, 3, 72, 128);
+      };
+      const janjiKosong = (async () => {
+        try {
+          return await jalankanScanKosong(hwArgs);
+        } catch {
+          if (!hwArgs.length) return [];
+          try {
+            return await jalankanScanKosong([]);
+          } catch {
+            return [];
+          }
+        }
+      })();
       let detect;
       try {
         detect = await jalankanScan(hwArgs);
@@ -280,6 +369,7 @@ export async function inspectRenderedVideoQuality(params: {
       const parsed = parseFfmpegFreezeBlackOutput(detect.stderr || detect.stdout, durVideo);
       freezeSegments = parsed.freezeSegments;
       blackSegments = parsed.blackSegments;
+      blankSegments = await janjiKosong;
     } catch {
       // non-fatal if ffmpeg check times out
     }
@@ -296,6 +386,10 @@ export async function inspectRenderedVideoQuality(params: {
   const kalimatTerjaga = slots.length > 0 && slots.every((s) => s.sentence_complete !== false);
 
   const criticalSlotSet = new Set(findImpactedSlotIndices(slots, freezeSegments, blackSegments));
+  // G18: slot yang tertimpa segmen terang kosong adalah kritis.
+  for (const idx of findImpactedSlotIndices(slots, blankSegments, [])) {
+    criticalSlotSet.add(idx);
+  }
   const { noProductSlots, unusableFallbackSlots } = findAffiliateNoProductSlotIndices(slots);
   const midWordCutSlots = findMidWordCutSlotIndices(slots);
   const edgeDefectSlots: number[] = [];
@@ -351,6 +445,7 @@ export async function inspectRenderedVideoQuality(params: {
   if (selisihAv > 0.2) skor -= Math.min(25, Math.round((selisihAv - 0.15) * 35));
   skor -= severeFreezeCount * 16;
   skor -= severeBlackCount * 20;
+  skor -= blankSegments.length * 25;
   skor -= noProductSlots.length * 18;
   skor -= unusableFallbackSlots.length * 10;
   skor -= midWordCutSlots.length * 6;
@@ -369,6 +464,13 @@ export async function inspectRenderedVideoQuality(params: {
     catatan.push(`Sinkronisasi A/V tepat (${durVideo.toFixed(2)}s video / ${durAudio.toFixed(2)}s audio).`);
   } else {
     catatan.push(`Selisih durasi audio-video ${selisihAv.toFixed(2)} detik.`);
+  }
+  if (blankSegments.length > 0) {
+    catatan.push(
+      `Terdeteksi ${blankSegments.length} segmen layar kosong terang (${blankSegments
+        .map((b) => `${b.start.toFixed(1)}-${b.end.toFixed(1)}s`)
+        .join(", ")}).`
+    );
   }
   if (severeFreezeCount === 0 && severeBlackCount === 0) {
     catatan.push("Bebas video freeze & frame hitam.");
@@ -410,6 +512,7 @@ export async function inspectRenderedVideoQuality(params: {
     selisihAv <= 0.25 &&
       severeBlackCount === 0 &&
       severeFreezeCount === 0 &&
+      blankSegments.length === 0 &&
       noProductSlots.length === 0 &&
       skor >= 75
   );
@@ -423,6 +526,7 @@ export async function inspectRenderedVideoQuality(params: {
       selisih_av_detik: selisihAv,
       freeze_segments: freezeSegments.slice(0, 8),
       black_segments: blackSegments.slice(0, 8),
+      blank_segments: blankSegments.slice(0, 8),
       demo_terpakai: demoTerpakai,
       detail_terpakai: detailTerpakai,
       kalimat_terjaga: kalimatTerjaga,

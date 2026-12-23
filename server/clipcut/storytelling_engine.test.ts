@@ -352,7 +352,7 @@ test("bangunKurvaEnvelopeBgm, bangunJadwalAudioJL, and validasiSinkronDanAlur bu
   assert.ok(audit.storytelling_audit!.sinkron_stres_vokal >= 85);
 });
 
-test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing and backfill extended scene source starts", () => {
+test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing; G18 extending slot keeps clean window and boomerangs", () => {
   const cfg = buatKonfigurasiDefault();
   const infoProyek: InfoProyek = {
     folder: "/tmp/framing_test",
@@ -399,10 +399,17 @@ test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing and backfill exte
   ubahFramingSlot(rencana, { slotIdx: 0, manualZoom: 1.0, manualPanX: 0.5, manualPanY: 0.5 });
   assert.equal(rencana.slot[0].manual_zoom, undefined);
 
-  // Extending slot 0 to 4.5s on a 6s clip starting at 4.0s backfills sumber_mulai accounting for slowmo_maks 1.35 (6 - 4.5/1.35 ≈ 2.667s)
+  // G18: memperpanjang slot 0 ke 4,5 dtk TIDAK menggeser/
+  // memperpanjang jendela bersih (dulu backfill sumber_mulai
+  // masuk footage di luar adegan bersih -> layar kosong nyata);
+  // jendela tetap dan render berboomerang di dalamnya.
+  const sumberMulaiAwal = rencana.slot[0].sumber_mulai;
+  const sumberDurasiAwal = rencana.slot[0].sumber_durasi;
   ubahMulaiDanDurasiSlot(rencana, { slotIdx: 0, durasiSlot: 4.5 });
   assert.equal(rencana.slot[0].durasi, 4.5);
-  assert.ok(rencana.slot[0].sumber_mulai < 4.0 && rencana.slot[0].sumber_mulai <= 2.68, `Expected backfilled sumber_mulai <= 2.68, got ${rencana.slot[0].sumber_mulai}`);
+  assert.equal(rencana.slot[0].sumber_mulai, sumberMulaiAwal);
+  assert.equal(rencana.slot[0].sumber_durasi, sumberDurasiAwal);
+  assert.equal(rencana.slot[0].boomerang, true);
 
   ubahMulaiDanDurasiSlot(rencana, { slotIdx: 0, boomerang: true });
   assert.equal(rencana.slot[0].boomerang, true);

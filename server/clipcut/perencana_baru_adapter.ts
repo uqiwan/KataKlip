@@ -14,6 +14,7 @@
 
 import {
   hitungJendelaBersih,
+  panjangBersihTerpanjang,
   rencanakanBaru,
   type AdeganInventaris,
   type HasilPerencanaBaru,
@@ -128,12 +129,17 @@ export function unitServerKeMentah(params: {
 }): UnitMentahInventaris {
   const { unit } = params;
   const selesaiTrim = Math.min(unit.b, unit.scene_trimmed_end ?? unit.b);
-  const selesai = selesaiTrim - unit.a >= 0.3 ? selesaiTrim : unit.b;
+  // G18: awal kosong piksel yang dipotong annotateSceneStructure
+  // tidak boleh masuk inventaris sebagai awal adegan layak.
+  const mulaiTrim = Math.max(unit.a, unit.scene_trimmed_start ?? unit.a);
+  const pakaiTrim = selesaiTrim - mulaiTrim >= 0.3;
+  const selesai = pakaiTrim ? selesaiTrim : unit.b;
+  const mulai = pakaiTrim ? mulaiTrim : unit.a;
   return {
     id: `u${unit.unit}`,
     footageId: `v${unit.video}`,
     sumber: sumberUnit(unit, params.videoRoles, params.jumlahVideo),
-    mulai: unit.a,
+    mulai,
     selesai,
     puncak: unit.scene_peak_sec ?? unit.apex_peak_t ?? null,
     labelBukti: params.labelBuktiUnit(unit, params.merek, params.kategori),
@@ -351,7 +357,13 @@ export function rencanakanBaruServer(params: {
       footageShortageReuse = true;
       adeganFallback =
         inventaris
-          .filter((a) => !(a.terlarang || []).length)
+          .filter(
+            (a) =>
+              !(a.terlarang || []).length &&
+              // G18: fallback wajib punya rentang bersih nyata,
+              // bukan induk yang seluruhnya tertutup kosong piksel.
+              panjangBersihTerpanjang(a, inventaris) >= 0.35
+          )
           .sort(
             (a, b) =>
               (b.skorKualitas ?? 5) - (a.skorKualitas ?? 5) ||

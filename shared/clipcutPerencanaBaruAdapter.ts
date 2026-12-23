@@ -509,6 +509,19 @@ const POLA_AKSI_PRODUK =
  * berlaku tanpa syarat (selain blur latar/bokeh); kosong/ekor hanya
  * bila dominan, bukan ekor ringkasan unit campuran.
  */
+/**
+ * G18: meja/latar kosong berlabel netral/positif tanpa kata
+ * "empty/kosong" ("white table surface with RILIZA packaging in
+ * the corner, clean bright product shot") lolos gerbang G16 dan
+ * tampil 19,0-22,7 dtk di output nyata. Pola ini hanya berlaku
+ * bila tidak ada produk/model/tangan yang menjadi subjek: kemasan
+ * di pojok/latar saja bukan produk yang ditampilkan.
+ */
+const POLA_MEJA_LATAR_SAJA =
+  /(?:white|plain|clean|bright|empty|blank)\s+(?:table|surface|background|backdrop|wall)\b|(?:table|surface)\s+(?:top|surface)\b|meja\s+(?:putih|bersih|terang)\b|permukaan\s+meja|latar\s+(?:putih|bersih|terang|polos)\b|background\s+(?:putih|bersih|polos)\b|(?:packaging|plastic|kemasan|plastik)[^.]{0,32}\b(?:in the corner|in the background|at the edge|di pojok|di latar|di sudut|di tepi)\b|\b(?:in the corner|di pojok)\b[^.]{0,32}(?:packaging|plastic|kemasan|plastik)\b|no hands?\b|tanpa tangan\b/;
+const POLA_SUBJEK_PRODUK =
+  /\b(?:celana|pants|trousers|produk|product|model|tangan|hand|hands|orang|person|kain|fabric|pinggang|waistband|kantong|pocket|jahitan|stitching)\b/;
+
 export function penandaTerlarangDariTeks(blob: string): PenandaTerlarang[] {
   const terlarang = new Set<PenandaTerlarang>();
   const tanpaBlurLatar = blob.replace(
@@ -525,6 +538,20 @@ export function penandaTerlarangDariTeks(blob: string): PenandaTerlarang[] {
   if (!POLA_AKSI_PRODUK.test(blob)) {
     if (POLA_KOSONG.test(blob)) terlarang.add('kosong');
     if (POLA_EKOR.test(blob)) terlarang.add('ekor');
+    // Meja/latar saja + kemasan di pojok/latar, tanpa subjek produk.
+    // Frasa label generik "product shot" bukan subjek produk.
+    const blobTanpaLabelGenerik = blob
+      .replace(/product shot/g, '')
+      .replace(
+        /\b(?:no|tanpa|tidak ada)\s+(?:hands?|tangan|product|produk|person|orang|model)\b/g,
+        ''
+      );
+    if (
+      POLA_MEJA_LATAR_SAJA.test(blob) &&
+      !POLA_SUBJEK_PRODUK.test(blobTanpaLabelGenerik)
+    ) {
+      terlarang.add('kosong');
+    }
   }
   return [...terlarang];
 }

@@ -932,7 +932,8 @@ const LABEL_UNBOXING = ['unboxing_dibuka', 'kemasan_ditunjukkan'];
 function skorKandidat(
   slot: SlotKerja,
   adegan: AdeganInventaris,
-  kategori: string | null
+  kategori: string | null,
+  panjangBersih?: number
 ): { tingkat: number; skor: number } {
   const keras = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
   const penentu = keras.length > 0 ? keras : slot.tuntutan;
@@ -1038,7 +1039,15 @@ function skorKandidat(
   // pendukung panjang. Reveal lanjutan dikecualikan: urutan
   // unboxing kronologisnya yang menang, bukan durasi adegan.
   const durasiSlot = slot.selesai - slot.mulai;
-  const durasiAdegan = adegan.selesai - adegan.mulai;
+  // G18: yang bisa dirender adalah rentang bersih terpanjang,
+  // bukan panjang unit induk campuran (182-199,83 tampak 17,8 dtk
+  // padahal bersihnya hanya 182-190,9 sebelum meja kosong).
+  // Induk berekor kosong tidak lagi menang durasi atas adegan
+  // bersih yang cukup panjang untuk slot.
+  const durasiAdegan = Math.min(
+    adegan.selesai - adegan.mulai,
+    panjangBersih ?? adegan.selesai - adegan.mulai
+  );
   if (slot.peran === 'hook') {
     if (durasiAdegan >= durasiSlot) skor += 5;
   } else if (slot.peran !== 'reveal_lanjutan') {
@@ -1086,6 +1095,17 @@ export function rentangBersihAdegan(
     rentang = berikut;
   }
   return rentang.filter((r) => r.selesai - r.mulai > 0.01);
+}
+
+/** Panjang sub-rentang bersih terpanjang satu adegan (G18). */
+export function panjangBersihTerpanjang(
+  adegan: AdeganInventaris,
+  inventaris: AdeganInventaris[]
+): number {
+  return rentangBersihAdegan(adegan, inventaris).reduce(
+    (maks, r) => Math.max(maks, r.selesai - r.mulai),
+    0
+  );
 }
 
 /**
@@ -1574,7 +1594,12 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         );
         return {
           adegan: a,
-          ...skorKandidat(slot, a, kategori),
+          ...skorKandidat(
+            slot,
+            a,
+            kategori,
+            panjangBersihTerpanjang(a, inventaris)
+          ),
           terbuktiKeras: statusKeras.filter((x) => x === 'terbukti').length,
           pendukungKeras: statusKeras.filter((x) => x === 'pendukung').length,
           statusKeras,

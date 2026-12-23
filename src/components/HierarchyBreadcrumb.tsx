@@ -19,6 +19,8 @@ export interface HierarchyBreadcrumbProps {
   onClickProduct?: () => void;
   onClickWave?: () => void;
   onNewWave?: () => void;
+  /** G18: menu ringkas tahap 5 (setelan proyek/mesin) menempel di baris explorer ini. */
+  trailing?: React.ReactNode;
   className?: string;
 }
 
@@ -62,6 +64,7 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
   onClickProduct,
   onClickWave,
   onNewWave,
+  trailing,
   className = '',
 }) => {
   const cleanProject = String(projectName || '').trim();
@@ -139,7 +142,9 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
         )}
       </div>
 
-      {onNewWave && (
+      <div className="flex items-center gap-1.5 shrink-0">
+        {trailing}
+        {onNewWave && (
         <button
           type="button"
           data-testid="breadcrumb-new-wave-btn"
@@ -150,7 +155,8 @@ export const HierarchyBreadcrumb: React.FC<HierarchyBreadcrumbProps> = ({
           <span className="hidden sm:inline">Gelombang Baru</span>
           <span className="sm:hidden">Baru</span>
         </button>
-      )}
+        )}
+      </div>
     </nav>
   );
 };

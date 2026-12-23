@@ -160,7 +160,10 @@ test('G17 varian 3 menghindari varian 1+2 sejauh pembukti tersedia', () => {
     },
   });
   assert.equal(v3.variasi.persenAdeganBerbeda, 33.3);
-  assert.equal(v3.variasi.persenJendelaBerbeda, 58.3);
+  // G18: inventaris dataset dikoreksi ke rentang terukur piksel
+  // (pilihan warna 182,1-190,9, kosong 156,6/178,1/190,9+),
+  // jendela varian 3 kini lebih berbeda: 66,7% (dulu 58,3%).
+  assert.equal(v3.variasi.persenJendelaBerbeda, 66.7);
   assert.equal(v3.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti);
   assert.deepEqual(v3.pelanggaran, []);
   // Hook varian 3 adalah urutan terbalik varian 1 (susunan beda),

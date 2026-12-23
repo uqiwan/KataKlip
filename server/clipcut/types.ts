@@ -1000,6 +1000,8 @@ export interface ValidasiResult {
     selisih_av_detik: number;
     freeze_segments: Array<{ start: number; end: number; duration: number }>;
     black_segments: Array<{ start: number; end: number; duration: number }>;
+    /** G18: segmen meja/latar terang kosong terukur dari piksel output. */
+    blank_segments?: Array<{ start: number; end: number; duration: number }>;
     avg_sharpness?: number;
     min_frame_luma?: number;
     demo_terpakai: number;
@@ -1153,6 +1155,8 @@ export interface VisualUnitAnalysis {
   tail_ratio?: number;
   scene_peak_sec?: number | null;
   scene_trimmed_end?: number;
+  /** G18: awal jendela sesudah potong kosong/terlarang di depan. */
+  scene_trimmed_start?: number;
   /** Gelombang 13: label bukti visual eksplisit vision unit. */
   label_bukti_visual?: string[];
 }

@@ -24,6 +24,8 @@ export interface SceneFrameSignal {
   dhashDistance?: number | null;
   /** Skala subjek/produk relatif frame 0..1 bila diketahui. */
   subjectScale?: number | null;
+  /** Fraksi piksel terpotong hitam/putih 0..1 (G18). */
+  clippedFrac?: number | null;
   productVisible?: boolean | null;
   modelVisible?: boolean | null;
   meaningfulActivity?: boolean | null;
@@ -77,8 +79,95 @@ export function frameActivity(s: SceneFrameSignal): number {
   return clamp01((motion * 0.72 + sharp * 0.28) * cameraChaos);
 }
 
+/**
+ * Gelombang 18: frame kosong dari pikselnya sendiri, bukan label
+ * vision. Akar layar kosong G17: segmen meja putih kosong
+ * (detail 156,6-159,7 / 178,1-182,1 / 190,9-199,83) tidak menjadi
+ * unit vision terlarang dan label unit induk ("produk terlihat")
+ * diterapkan ke semua frame unit campuran, sehingga frame kosong
+ * dinilai bernilai informasi. Tanda pikselnya terukur jelas pada
+ * footage nyata arufi:
+ * - meja/latar terang kosong: luma >=0,80, ketajaman tengah
+ *   <=0,08, tepi <=0,18 (produk di meja: luma <=0,79 atau
+ *   ketajaman tengah >=0,11; celana terlipat statis luma 0,65,
+ *   tepi 0,24).
+ * - ruangan/latar datar statis (ekor demo 84-87,7): gerak ~0,
+ *   statis >=0,97, tepi <=0,07, ketajaman tengah <=0,06 (produk
+ *   statis demo: tepi >=0,08, ketajaman tengah >=0,07).
+ * Tanpa metrik piksel (luma/tepi tidak diketahui) tidak menebak.
+ */
+export function frameKosongPiksel(s: SceneFrameSignal): boolean {
+  const luma = s.luma;
+  const edge = s.edgeDensity;
+  const center = Math.max(num(s.centerSharpness), 0);
+  const hasCenter = typeof s.centerSharpness === 'number';
+  if (typeof luma !== 'number' || typeof edge !== 'number' || !hasCenter) {
+    return false;
+  }
+  const terangKosong = luma >= 0.8 && center <= 0.08 && edge <= 0.18;
+  if (terangKosong) return true;
+  const motion = num(s.motion);
+  const statis = num(s.staticFraction);
+  const datarStatis =
+    motion <= 0.012 && statis >= 0.97 && edge <= 0.07 && center <= 0.06;
+  return datarStatis;
+}
+
+/**
+ * Rentang kosong piksel berurutan (>=0,5 dtk, toleransi 1 frame
+ * sela) dari sinyal frame satu footage. Rentang diperlebar
+ * setengah langkah sampel di kedua sisi agar frame peralihan
+ * tidak ikut terpilih.
+ */
+export function deteksiRentangKosongPiksel(
+  signals: SceneFrameSignal[],
+  opts: { minDurasiSec?: number } = {}
+): Array<{ mulai: number; selesai: number }> {
+  const minDur = opts.minDurasiSec ?? 0.5;
+  const sorted = [...signals]
+    .filter((s) => Number.isFinite(s.t))
+    .sort((a, b) => a.t - b.t);
+  if (!sorted.length) return [];
+  const step =
+    sorted.length > 1
+      ? Math.max(0.05, sorted[1].t - sorted[0].t)
+      : 1 / 6;
+  const rentang: Array<{ mulai: number; selesai: number }> = [];
+  let runStart: number | null = null;
+  let runLast = 0;
+  let sela = 0;
+  const tutup = () => {
+    if (runStart == null) return;
+    const mulai = Math.max(0, runStart - step * 0.5);
+    const selesai = runLast + step;
+    if (selesai - mulai >= minDur) {
+      rentang.push({
+        mulai: Number(mulai.toFixed(3)),
+        selesai: Number(selesai.toFixed(3)),
+      });
+    }
+    runStart = null;
+    sela = 0;
+  };
+  for (const s of sorted) {
+    if (frameKosongPiksel(s)) {
+      if (runStart == null) runStart = s.t;
+      runLast = s.t;
+      sela = 0;
+    } else if (runStart != null) {
+      sela++;
+      if (sela > 1) tutup();
+    }
+  }
+  tutup();
+  return rentang;
+}
+
 /** Frame bernilai informasi: aktivitas bermakna ATAU produk/model jelas. */
 export function frameHasInformation(s: SceneFrameSignal): boolean {
+  // G18: piksel kosong mengalahkan label produk/aktivitas unit
+  // induk yang diterapkan merata ke semua frame unit campuran.
+  if (frameKosongPiksel(s)) return false;
   if (s.emptyMomentType && s.emptyMomentType !== 'none') return false;
   if (s.activityPhase === 'exit_winddown') return false;
   const sharp = Math.max(num(s.sharpness), num(s.centerSharpness));
@@ -96,6 +185,7 @@ export function frameHasInformation(s: SceneFrameSignal): boolean {
 }
 
 function isForbiddenFrame(s: SceneFrameSignal): boolean {
+  if (frameKosongPiksel(s)) return true;
   if (s.emptyMomentType && s.emptyMomentType !== 'none') return true;
   if (s.activityPhase === 'exit_winddown') return true;
   const sharp = Math.max(num(s.sharpness), num(s.centerSharpness));
@@ -264,9 +354,17 @@ export function shapeCandidateWindow(
   });
   const peak = acts[peakIdx];
   const peakSec = frames[peakIdx].t;
+  // G18: pengecualian produk statis hanya dari frame yang benar-benar
+  // bernilai informasi; satu frame tajam (teks plastik di pojok meja
+  // kosong) tidak menyelamatkan jendela kosong piksel.
   const staticProduct =
     opts.allowStaticProduct !== false &&
-    frames.some((s) => s.productVisible === true && Math.max(num(s.sharpness), num(s.centerSharpness)) >= 0.22);
+    frames.some(
+      (s) =>
+        frameHasInformation(s) &&
+        s.productVisible === true &&
+        Math.max(num(s.sharpness), num(s.centerSharpness)) >= 0.22
+    );
 
   if (infoRatio === 0 && !staticProduct) {
     return reject(['tanpa produk/model/aktivitas bermakna'], { peakSec, emptyRatio: 1 });
@@ -292,9 +390,20 @@ export function shapeCandidateWindow(
     trimmed = Math.max(0, endSec - newEnd);
   }
   const tailRatio = endSec > startSec ? trimmed / (endSec - startSec) : 0;
+  // G18: awal kosong/terlarang (meja kosong sebelum produk masuk)
+  // dipotong simetris dengan ekor: jendela mulai di frame pertama
+  // yang bernilai informasi.
+  let newStart = startSec;
+  const firstInfo = frames.find((s) => frameHasInformation(s) && s.t < newEnd);
+  if (firstInfo && firstInfo.t > startSec + 0.01) {
+    const leadingForbidden = frames.filter(
+      (s) => s.t < firstInfo.t && isForbiddenFrame(s)
+    ).length;
+    if (leadingForbidden > 0) newStart = firstInfo.t;
+  }
   // Jendela yang isinya kebanyakan ekor (puncak sudah lewat di awal lalu
   // lama menuju penutup) ditolak bila sesudah dipotong tidak cukup isi.
-  if (newEnd - startSec < minDur) {
+  if (newEnd - newStart < minDur) {
     return reject(['jendela didominasi ekor sesudah puncak'], {
       peakSec,
       peakInsideWindow: true,
@@ -302,23 +411,23 @@ export function shapeCandidateWindow(
       emptyRatio: 1 - infoRatio,
     });
   }
-  const kept = frames.filter((s) => s.t < newEnd);
+  const kept = frames.filter((s) => s.t >= newStart && s.t < newEnd);
   const keptInfo = kept.length ? kept.filter(frameHasInformation).length / kept.length : 0;
   if (keptInfo < 0.34 && !staticProduct) {
     return reject(['nilai informasi terlalu rendah (kosong/transisi)'], {
       peakSec,
-      peakInsideWindow: peakSec >= startSec && peakSec < newEnd,
+      peakInsideWindow: peakSec >= newStart && peakSec < newEnd,
       tailRatio,
       emptyRatio: 1 - keptInfo,
     });
   }
   return {
-    startSec,
+    startSec: Number(newStart.toFixed(3)),
     endSec: Number(newEnd.toFixed(3)),
     hardReject: false,
     rejectReasons: [],
     peakSec,
-    peakInsideWindow: peakSec >= startSec && peakSec < newEnd,
+    peakInsideWindow: peakSec >= newStart && peakSec < newEnd,
     tailRatio,
     emptyRatio: 1 - keptInfo,
     evidenceScore: evidenceScore(kept),

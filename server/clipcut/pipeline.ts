@@ -86,7 +86,7 @@ import {
   type SwapLearningState,
 } from "../../shared/swapLearning.ts";
 import type { SlotVerifierSlotInput } from "../../shared/slotVerifier.ts";
-import { shapeCandidateWindow, segmentShots, judgeClauseVisual, type SceneFrameSignal } from "../../shared/clipcutSceneStructure.ts";
+import { shapeCandidateWindow, segmentShots, judgeClauseVisual, deteksiRentangKosongPiksel, type SceneFrameSignal } from "../../shared/clipcutSceneStructure.ts";
 import {
   klasifikasiMaksudKlausa,
 } from "../../shared/clipcutHumanEdit.ts";
@@ -3082,6 +3082,7 @@ export function annotateSceneStructure(
       sharpness: m.sharpness,
       centerSharpness: m.centerSharpness,
       edgeDensity: m.edgeDensity,
+      clippedFrac: m.clippedFrac,
       luma: m.luma,
       staticFraction: m.staticFraction,
       shake: m.shake,
@@ -3117,9 +3118,105 @@ export function annotateSceneStructure(
     u.tail_ratio = shaped.tailRatio;
     u.scene_peak_sec = shaped.peakSec;
     u.scene_trimmed_end = shaped.endSec;
+    u.scene_trimmed_start = shaped.startSec;
     if (shaped.hardReject) {
       u.is_unusable = true;
       u.unusable_reason = u.unusable_reason || shaped.rejectReasons.join("; ");
+    }
+  }
+
+  // Gelombang 18: segmen kosong piksel yang tidak menjadi unit
+  // vision (ekor meja kosong sesudah pilihan warna, kosong di
+  // tengah detail) disintesis menjadi unit penanda terlarang dari
+  // frame metrics yang sudah ada. Tanpa penanda ini inventaris
+  // perencana tidak tahu rentang kosongnya: unit induk campuran
+  // produk->kosong tampak bersih utuh dan jendelanya masuk meja
+  // kosong (output nyata 19,0-22,7 dan 34,5-40,57 dtk). Penanda
+  // ikut bangunInventarisBaru sebagai terlarang, rentang bersih
+  // induk dikurangi rentang ini, dan unit yang seluruhnya tertutup
+  // kosong ditandai tidak layak. Berlaku walau cache analisis/
+  // vision lama dipakai: metrik frame selalu dibaca ulang di sini.
+  if (frameMetricsByVideo && frameMetricsByVideo.size > 0) {
+    const penanda: VisualUnitAnalysis[] = [];
+    for (const [videoIdx, metrics] of frameMetricsByVideo) {
+      if (!metrics.length) continue;
+      const signals: SceneFrameSignal[] = metrics.map((m) => ({
+        t: m.t,
+        motion: m.motion,
+        sharpness: m.sharpness,
+        centerSharpness: m.centerSharpness,
+        edgeDensity: m.edgeDensity,
+        clippedFrac: m.clippedFrac,
+        luma: m.luma,
+        staticFraction: m.staticFraction,
+        shake: m.shake,
+      }));
+      const rentangKosong = deteksiRentangKosongPiksel(signals);
+      if (!rentangKosong.length) continue;
+      const template = units.find((u) => u.video === videoIdx);
+      for (const r of rentangKosong) {
+        // Unit yang >=70% tertutup kosong piksel tidak layak,
+        // apa pun label vision-nya.
+        for (const u of units) {
+          if (u.video !== videoIdx || u.is_unusable) continue;
+          const tumpang =
+            Math.min(u.b, r.selesai) - Math.max(u.a, r.mulai);
+          if (tumpang >= 0.7 * Math.max(0.1, u.b - u.a)) {
+            u.is_unusable = true;
+            u.scene_forbidden = true;
+            u.scene_forbidden_reasons = [
+              ...(u.scene_forbidden_reasons || []),
+              "kosong_piksel",
+            ];
+            u.unusable_reason =
+              u.unusable_reason || "Meja/ruangan kosong (deteksi piksel)";
+          }
+        }
+        if (!template) continue;
+        penanda.push({
+          ...template,
+          unit: -1,
+          video: videoIdx,
+          a: r.mulai,
+          b: r.selesai,
+          durasi: Number((r.selesai - r.mulai).toFixed(3)),
+          is_unusable: true,
+          unusable_reason: "Meja/ruangan kosong (deteksi piksel)",
+          scene_forbidden: true,
+          scene_forbidden_reasons: ["kosong_piksel"],
+          scene_class: "BUANG",
+          discard_reason: "transition_blank",
+          empty_moment_type: "empty_background",
+          has_product_visible: false,
+          has_meaningful_activity: false,
+          human_presence: "none",
+          is_packaging_hero: false,
+          is_product_in_use: false,
+          has_color_variants: false,
+          event_label: "Meja kosong, hanya kemasan di latar (deteksi piksel)",
+          visual_summary:
+            "empty table surface, only packaging in background (pixel detection)",
+          content_category: "transisi_kosong",
+          visible_actions: [],
+          visible_objects: [],
+          visible_parts: [],
+          visual_tags: ["kosong_piksel"],
+          label_bukti_visual: [],
+          apex_start: r.mulai,
+          apex_end: r.selesai,
+          apex_peak_t: (r.mulai + r.selesai) / 2,
+          scene_peak_sec: (r.mulai + r.selesai) / 2,
+          scene_trimmed_start: r.mulai,
+          scene_trimmed_end: r.selesai,
+        });
+      }
+    }
+    if (penanda.length) {
+      units.push(...penanda);
+      units.sort((a, b) => a.video - b.video || a.a - b.a || a.b - b.b);
+      units.forEach((u, idx) => {
+        u.unit = idx;
+      });
     }
   }
   return units;

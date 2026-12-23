@@ -352,6 +352,9 @@ export default function App() {
 
   // Workflow Stage State
   const [currentStep, setCurrentStep] = useState<StepNumber>(1);
+  // G18: tombol Menu proyek tahap 5 dirender di baris breadcrumb explorer.
+  const [clipcutProjectMenuNode, setClipcutProjectMenuNode] =
+    useState<React.ReactNode | null>(null);
   const [isBriefApproved, setIsBriefApproved] = useState<boolean>(false);
   const [activeAffiliateScriptIdx, setActiveAffiliateScriptIdx] = useState<number>(0);
 
@@ -5745,6 +5748,7 @@ export default function App() {
               waveCode={activeWaveMeta.waveCode}
               waveNumber={activeWaveMeta.waveNumber}
               scriptCount={scripts.length > 0 ? scripts.length : null}
+              trailing={currentStep === 5 ? clipcutProjectMenuNode : null}
               onClickProject={openGlobalProjectHub}
               onClickProduct={() => setCurrentStep(1)}
               onClickWave={() => setCurrentStep(scripts.length > 0 ? 4 : 3)}
@@ -6099,6 +6103,7 @@ export default function App() {
                   modeAccent="affiliate"
                   initialTarget={affiliateClipCutInitialTarget}
                   hideDuplicateProductTitle={true}
+                  onProjectMenuNodeChange={setClipcutProjectMenuNode}
                   onBackToScripts={handleAffiliateBackFromClipCut}
                   onCloseSuite={handleAffiliateBackFromClipCut}
                   onOpenProjectHub={() => setIsHistoryDrawerOpen(true)}

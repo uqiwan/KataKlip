@@ -5189,17 +5189,16 @@ Kembalikan JSON valid:
     const slotDur = Math.max(0.4, Number(slot.durasi) || 2);
     let start = Math.max(0, Math.min(Number(payload.sumber_mulai) || 0, Math.max(0, sourceDur - 0.35)));
     const minNeededSrc = slotDur / 1.35;
-    let srcDur = Math.max(
+    // G18: jendela kandidat batas bersih; tidak diperpanjang/digeser
+    // masuk ekor, render berboomerang di dalamnya bila pendek.
+    void minNeededSrc;
+    const srcDur = Math.max(
       0.35,
       Math.min(
-        Math.max(Number(payload.sumber_durasi) || slotDur, Math.min(slotDur, minNeededSrc)),
+        Number(payload.sumber_durasi) || slotDur,
         Math.max(0.35, sourceDur - start)
       )
     );
-    if (sourceDur < 990 && srcDur < minNeededSrc && start > 0 && sourceDur >= minNeededSrc) {
-      start = Math.max(0, Number((sourceDur - minNeededSrc).toFixed(3)));
-      srcDur = Math.max(0.35, Math.min(slotDur, sourceDur - start));
-    }
 
     slot.video_id = payload.video_id;
     slot.video_file = src?.file || slot.video_file;
@@ -5311,19 +5310,8 @@ Kembalikan JSON valid:
     if (typeof payload.durasi === 'number') {
       const durBaru = Math.max(0.25, payload.durasi);
       slot.durasi = durBaru;
-      const effSrcNeed = durBaru / slowmoMaks;
-      if (
-        typeof payload.sumber_mulai !== 'number' &&
-        !slot.boomerang &&
-        durVid < 990 &&
-        effSrcNeed > durVid - Number(slot.sumber_mulai || 0) &&
-        Number(slot.sumber_mulai || 0) > 0
-      ) {
-        slot.sumber_mulai = Number(Math.max(0, durVid - effSrcNeed).toFixed(6));
-      }
-      slot.sumber_durasi = Number(
-        Math.min(durBaru, Math.max(0.3, durVid - Number(slot.sumber_mulai || 0))).toFixed(6)
-      );
+      // G18: jendela bersih tidak diperpanjang mengikuti durasi slot.
+      void durVid;
       if (
         typeof payload.boomerang !== 'boolean' &&
         durVid < 990 &&

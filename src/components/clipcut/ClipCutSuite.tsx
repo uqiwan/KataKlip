@@ -10,7 +10,6 @@ import {
   FolderPlus,
   Loader2,
   Lock,
-  MoreHorizontal,
   Settings,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -52,6 +51,7 @@ import {
   ToastStack,
 } from './ClipCutUiPrimitives';
 import { ClipCutVideoListTab } from './ClipCutVideoListTab';
+import { projectMenuItems, type ProjectMenuItemId } from './clipcutResultsUi';
 
 export interface ClipCutInitialTarget {
   campaignId: string;
@@ -77,6 +77,12 @@ interface ClipCutSuiteProps {
    * Pemilih proyek, progres, dan menu opsi tetap tampil.
    */
   hideDuplicateProductTitle?: boolean;
+  /**
+   * G18: bila diisi, tombol Menu proyek dirender pemanggil di baris
+   * breadcrumb explorer di atas tahap 5 (node dikirim lewat callback ini).
+   * Tanpa callback, menu menempel di baris stepper di dalam suite.
+   */
+  onProjectMenuNodeChange?: (node: React.ReactNode | null) => void;
   onStepStateChange?: (info: {
     isDeepEditor: boolean;
     title?: string;
@@ -84,6 +90,134 @@ interface ClipCutSuiteProps {
   }) => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
+
+
+/**
+ * G18 — satu tombol "Menu" ringkas berisi setelan proyek, proyek baru,
+ * setelan mesin & kualitas (isi menu titik tiga lama), plus Pusat Proyek dan
+ * Pindah Proyek yang dulu berdiri sendiri di baris kartu yang sama. Tombol
+ * ini menempel di baris breadcrumb explorer (atau baris stepper bila tidak
+ * ada breadcrumb di atasnya); tidak ada lagi baris berisi titik tiga doang.
+ */
+const ClipCutProjectMenu: React.FC<{
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  onAction: (id: Exclude<ProjectMenuItemId, 'pindah-proyek'>) => void;
+  switchOptions: CampaignSummary[];
+  activeCampaignId: string;
+  onSwitchProject: (id: string) => void;
+  hasProjectHub: boolean;
+}> = ({ open, onToggle, onClose, onAction, switchOptions, activeCampaignId, onSwitchProject, hasProjectHub }) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (e: MouseEvent | TouchEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) onClose();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('touchstart', onOutside);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('touchstart', onOutside);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, onClose]);
+
+  const itemIcon = (id: ProjectMenuItemId) =>
+    id === 'setelan-proyek' ? (
+      <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+    ) : id === 'proyek-baru' ? (
+      <FolderPlus className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+    ) : id === 'setelan-mesin-kualitas' ? (
+      <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+    ) : (
+      <FolderKanban className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+    );
+  const itemTestId = (id: ProjectMenuItemId) =>
+    id === 'setelan-proyek'
+      ? 'clipcut-switcher-settings-btn'
+      : id === 'proyek-baru'
+        ? 'clipcut-switcher-new-project-btn'
+        : id === 'setelan-mesin-kualitas'
+          ? 'clipcut-switcher-studio-settings-btn'
+          : 'clipcut-switcher-hub-btn';
+
+  return (
+    <div className="relative shrink-0" ref={rootRef}>
+      <button
+        type="button"
+        data-testid="clipcut-project-menu-btn"
+        aria-label="Menu proyek dan setelan"
+        aria-expanded={open}
+        aria-haspopup="menu"
+        onClick={onToggle}
+        className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.mutedBtn}`}
+      >
+        <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+        <span>Menu</span>
+      </button>
+      {open && (
+        <div
+          role="menu"
+          aria-label="Menu proyek dan setelan"
+          className="absolute right-0 top-full mt-1.5 z-40 w-60 rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#141A29] shadow-2xl p-1.5 space-y-0.5"
+        >
+          {projectMenuItems({ hasProjectHub, projectCount: switchOptions.length }).map((item) =>
+            item.id === 'pindah-proyek' ? (
+              <div key={item.id} className="px-3 py-2 border-t border-slate-100 dark:border-zinc-800 mt-1">
+                <label
+                  htmlFor="clipcut-project-switcher-select"
+                  className="block text-[10px] font-bold text-slate-400 dark:text-zinc-500 uppercase tracking-wide mb-1"
+                >
+                  {item.label}
+                </label>
+                <select
+                  id="clipcut-project-switcher-select"
+                  aria-label="Pindah proyek video"
+                  data-testid="clipcut-project-switcher-select"
+                  value={activeCampaignId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    if (!nextId || nextId === activeCampaignId) return;
+                    onClose();
+                    onSwitchProject(nextId);
+                  }}
+                  className={`h-9 w-full px-2.5 rounded-xl text-[11px] font-semibold cursor-pointer truncate ${GLOBAL_THEME_SURFACES.neutralInput}`}
+                >
+                  {switchOptions.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.nama_produk || c.title} ({c.progres.selesai}/{c.progres.total_video})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <button
+                key={item.id}
+                type="button"
+                role="menuitem"
+                data-testid={itemTestId(item.id)}
+                onClick={() => {
+                  onClose();
+                  onAction(item.id as Exclude<ProjectMenuItemId, 'pindah-proyek'>);
+                }}
+                className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
+              >
+                {itemIcon(item.id)}
+                <span>{item.label}</span>
+              </button>
+            )
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   isOpen,
@@ -94,7 +228,8 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   onOpenProjectHub,
   onSwitchCampaign,
   expressSyncInfo,
-  hideDuplicateProductTitle = false,
+  hideDuplicateProductTitle: _hideDuplicateProductTitle = false,
+  onProjectMenuNodeChange,
   onStepStateChange,
   onRegisterBackHandler,
 }) => {
@@ -102,7 +237,6 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     normalizeClipCutSubStage(initialTarget?.step, Boolean(initialTarget?.videoId))
   );
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
-  const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const [defaultBankExpanded, setDefaultBankExpanded] = useState<boolean>(
     initialTarget?.step === 'bank'
   );
@@ -278,26 +412,6 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     },
     [openCampaign]
   );
-
-  useEffect(() => {
-    if (!projectMenuOpen) return;
-    const onOutside = (e: MouseEvent | TouchEvent) => {
-      if (projectMenuRef.current && !projectMenuRef.current.contains(e.target as Node)) {
-        setProjectMenuOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setProjectMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onOutside);
-    document.addEventListener('touchstart', onOutside);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onOutside);
-      document.removeEventListener('touchstart', onOutside);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [projectMenuOpen]);
 
   useEffect(() => {
     return subscribeRuntimeLocalFallback(() => {
@@ -791,6 +905,56 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     onRegisterBackHandler,
   ]);
 
+  // G18: node Menu proyek untuk baris breadcrumb explorer (bila pemanggil
+  // menyediakan tempatnya) atau baris stepper (fallback kreator/themed).
+  const projectMenuNodeChangeRef = useRef(onProjectMenuNodeChange);
+  projectMenuNodeChangeRef.current = onProjectMenuNodeChange;
+  // Callback pemanggil sering berupa arrow inline; lewat ref agar node menu
+  // tidak dibangun ulang (dan tidak memicu render berulang) tiap render induk.
+  const projectMenuCallbacksRef = useRef({ onOpenProjectHub, onSwitchCampaign });
+  projectMenuCallbacksRef.current = { onOpenProjectHub, onSwitchCampaign };
+  const buildProjectMenuNode = useCallback((): React.ReactNode | null => {
+    if (!campaignDetail || effectiveStep === 'editor') return null;
+    const activeCamp = campaignDetail.campaign;
+    const switchOptions = campaignsList.some((c) => c.id === activeCamp.id)
+      ? campaignsList
+      : [activeCamp, ...campaignsList];
+    return (
+      <ClipCutProjectMenu
+        open={projectMenuOpen}
+        onToggle={() => setProjectMenuOpen((v) => !v)}
+        onClose={() => setProjectMenuOpen(false)}
+        hasProjectHub={Boolean(projectMenuCallbacksRef.current.onOpenProjectHub)}
+        switchOptions={switchOptions}
+        activeCampaignId={activeCamp.id}
+        onSwitchProject={(nextId) => {
+          projectMenuCallbacksRef.current.onSwitchCampaign?.(nextId);
+          void openCampaign(nextId, 'results', undefined, true);
+        }}
+        onAction={(id) => {
+          if (id === 'setelan-proyek') {
+            setEditingCampaign(activeCamp);
+            setCampaignModalOpen(true);
+          } else if (id === 'proyek-baru') {
+            setEditingCampaign(null);
+            setCampaignModalOpen(true);
+          } else if (id === 'setelan-mesin-kualitas') {
+            setSettingsOpen(true);
+          } else if (id === 'pusat-proyek') {
+            projectMenuCallbacksRef.current.onOpenProjectHub?.();
+          }
+        }}
+      />
+    );
+  }, [campaignDetail, campaignsList, effectiveStep, projectMenuOpen, openCampaign]);
+
+  useEffect(() => {
+    const register = projectMenuNodeChangeRef.current;
+    if (!register) return;
+    register(isOpen ? buildProjectMenuNode() : null);
+    return () => register(null);
+  }, [isOpen, buildProjectMenuNode]);
+
   if (!isOpen) return null;
 
   const studioQualityLabel =
@@ -846,7 +1010,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
     return (
       <nav
         aria-label="Tahapan Visual & Render"
-        className="grid grid-cols-2 gap-1 w-full"
+        className="grid grid-cols-2 gap-1 flex-1 min-w-0"
       >
         {steps.map((item) => (
           <button
@@ -1124,141 +1288,14 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         </div>
       )}
 
-      {/* Calm Unified Context Bar (Active project + 1 compact options menu) */}
-      {campaignDetail && !isEditorStage && (() => {
-        const activeCamp = campaignDetail.campaign;
-        const switchOptions = campaignsList.some((c) => c.id === activeCamp.id)
-          ? campaignsList
-          : [activeCamp, ...campaignsList];
-        const readyLabel =
-          activeCamp.progres.total_video > 0
-            ? `${activeCamp.progres.selesai}/${activeCamp.progres.total_video} selesai`
-            : 'Draft baru';
-        return (
-          <div
-            data-testid="clipcut-project-switcher"
-            className={`${GLOBAL_THEME_SURFACES.card} px-3.5 py-2.5 flex items-center justify-between gap-2.5`}
-          >
-            <div className="min-w-0 flex-1 flex items-center gap-2">
-              <div className="min-w-0 flex items-center gap-2 flex-wrap">
-                {!hideDuplicateProductTitle && (
-                  <span className="text-xs sm:text-[13px] font-extrabold text-[#0F1E45] dark:text-white truncate max-w-[200px] sm:max-w-xs">
-                    {activeCamp.nama_produk || activeCamp.title}
-                  </span>
-                )}
-                <span className="text-[11px] font-medium text-slate-400 dark:text-zinc-500 shrink-0 tabular-nums">
-                  {hideDuplicateProductTitle ? readyLabel : `· ${readyLabel}`}
-                </span>
-              </div>
-
-              {switchOptions.length > 1 && (
-                <select
-                  aria-label="Pindah proyek video"
-                  data-testid="clipcut-project-switcher-select"
-                  value={activeCamp.id}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    if (!nextId || nextId === activeCamp.id) return;
-                    onSwitchCampaign?.(nextId);
-                    void openCampaign(nextId, 'results', undefined, true);
-                  }}
-                  className={`hidden sm:block ml-auto h-9 max-w-[200px] px-2.5 rounded-xl text-[11px] font-semibold cursor-pointer truncate ${GLOBAL_THEME_SURFACES.neutralInput}`}
-                >
-                  {switchOptions.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.nama_produk || c.title} ({c.progres.selesai}/{c.progres.total_video})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            <div className="relative flex items-center gap-1.5 shrink-0" ref={projectMenuRef}>
-              {onOpenProjectHub && !hideDuplicateProductTitle && (
-                <button
-                  type="button"
-                  data-testid="clipcut-switcher-hub-btn"
-                  onClick={onOpenProjectHub}
-                  title="Buka Pusat Proyek"
-                  className={`min-h-[36px] px-3 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-                >
-                  <FolderKanban className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden sm:inline">Pusat Proyek</span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                data-testid="clipcut-project-menu-btn"
-                aria-label="Opsi proyek dan studio"
-                aria-expanded={projectMenuOpen}
-                aria-haspopup="menu"
-                onClick={() => setProjectMenuOpen((v) => !v)}
-                className={`min-h-[36px] w-[36px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.mutedBtn}`}
-              >
-                <MoreHorizontal className="w-4 h-4" />
-              </button>
-
-              {projectMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Opsi proyek dan studio"
-                  className="absolute right-0 top-full mt-1.5 z-40 w-56 rounded-2xl border border-slate-200 dark:border-zinc-700 bg-white dark:bg-[#141A29] shadow-2xl p-1.5 space-y-0.5"
-                >
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="clipcut-switcher-settings-btn"
-                    onClick={() => {
-                      setProjectMenuOpen(false);
-                      setEditingCampaign(activeCamp);
-                      setCampaignModalOpen(true);
-                    }}
-                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>Setelan Proyek</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-testid="clipcut-switcher-new-project-btn"
-                    onClick={() => {
-                      setProjectMenuOpen(false);
-                      setEditingCampaign(null);
-                      setCampaignModalOpen(true);
-                    }}
-                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <FolderPlus className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>Proyek Baru</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setProjectMenuOpen(false);
-                      setSettingsOpen(true);
-                    }}
-                    className="w-full min-h-[38px] px-3 rounded-xl text-left text-xs font-semibold text-[#0F1E45] dark:text-zinc-100 hover:bg-slate-100 dark:hover:bg-zinc-800 inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>Setelan Mesin &amp; Kualitas</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        );
-      })()}
-
       {/* Clean 2-Stage Segmented Stepper (Edit Manual opens as focused overlay from any video row) */}
       {campaignDetail && (
         <div
           data-testid="clipcut-progressive-stepper"
-          className={`${isEditorStage ? 'hidden lg:block ' : ''}p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800`}
+          className={`${isEditorStage ? 'hidden lg:block ' : ''}p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1`}
         >
           {renderProgressiveStepper()}
+          {!onProjectMenuNodeChange && buildProjectMenuNode()}
         </div>
       )}
 
