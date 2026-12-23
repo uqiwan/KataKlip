@@ -136,6 +136,33 @@ export function tuntutanEksplisitDariTeks(
   return hasil;
 }
 
+/**
+ * G21: peran sumber dari penamaan footage arufi (demo/detail
+ * dinamai sesuai jenisnya) bila peran terstruktur hilang — mis.
+ * media_roles terindeks nama file lama sedangkan file proyek
+ * berganti nama saat disalin, sehingga kedua sumber jatuh ke
+ * 'tunggal' dan keseimbangan demo+detail tidak bisa ditegakkan.
+ * Token eksplisit saja; tanpa token tidak menebak.
+ */
+export function inferSumberDariNama(
+  namaAtauToken: string | string[] | null | undefined
+): SumberFootageBaru | null {
+  const token = (
+    Array.isArray(namaAtauToken)
+      ? namaAtauToken
+      : String(namaAtauToken || '')
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+  )
+    .map((t) => String(t).toLowerCase())
+    .filter(Boolean);
+  const adaDemo = token.some((t) => t === 'demo' || t === 'far');
+  const adaDetail = token.some((t) => t === 'detail' || t === 'near');
+  if (adaDemo && !adaDetail) return 'demo';
+  if (adaDetail && !adaDemo) return 'detail';
+  return null;
+}
+
 /* ------------------------------------------------------------------ */
 /* Klausa dari slot narasi                                             */
 /* ------------------------------------------------------------------ */
@@ -678,9 +705,25 @@ export function bangunInventarisBaru(
     ) {
       label.add('kemasan_ditunjukkan');
     }
+    // G21: kemasan utuh berisi bermerek disintesis juga dari teks
+    // bukti vision. Syarat lama (stage sealed/hero DAN merekTerbaca
+    // terstruktur) terlalu rapuh: vision sering menulis "sealed
+    // plastic packaging with RILIZA brand text clearly visible"
+    // tanpa mengisi merek_terbaca, label kemasan tidak pernah
+    // lahir, dan reveal hilang terganti visual lain (regresi G20).
+    // Gerbang plastik kosong di bawah tetap mencabut label ini
+    // bila produknya tidak di dalam kemasan.
+    const polaKemasanUtuhTeks =
+      /(?:sealed|still in|masih (?:dalam|terbungkus)|terbungkus (?:rapi|utuh)|kemasan (?:utuh|plastik|box|kotak)|plastic packaging|packaging with)[^.]{0,64}(?:brand text|brand name|logo|merek|bertuliskan|text (?:clearly )?visible|tulisan)/.test(blob) ||
+      /(?:brand text|logo merek|tulisan merek|teks merek)[^.]{0,64}(?:packaging|kemasan|plastik|plastic|sealed|terbungkus)/.test(blob) ||
+      /kemasan utuh|sealed package|unopened (?:package|packaging|box)/.test(blob);
     if (
-      (stage === 'sealed_package' || unit.isPackagingHero === true) &&
-      unit.merekTerbaca
+      ((stage === 'sealed_package' || unit.isPackagingHero === true) &&
+        (unit.merekTerbaca ||
+          polaKemasanUtuhTeks ||
+          (unit.isPackagingHero === true &&
+            unit.hasProductVisible === true))) ||
+      polaKemasanUtuhTeks
     ) {
       label.add('kemasan_utuh_bermerek');
       label.add('merek_terbaca');

@@ -68,7 +68,7 @@ test('G17 reproduksi akar: tanpa variasi rencana deterministik identik', () => {
   assert.equal(a.variasi.aktif, false);
 });
 
-test('G17+G20 varian 2 dataset 01: 44,4% adegan / 88,9% jendela berbeda', () => {
+test('G17+G21 varian 2 dataset 01: 33,3% adegan / 88,9% jendela berbeda tetap peran sumber', () => {
   const v1 = varian1();
   const v2 = varian2(v1);
   assert.equal(v2.variasi.aktif, true);
@@ -77,7 +77,10 @@ test('G17+G20 varian 2 dataset 01: 44,4% adegan / 88,9% jendela berbeda', () => 
   // satu kalimat satu potongan), variasi tetap berbeda dalam
   // pakem yang sama.
   assert.equal(v2.variasi.slotDibandingkan, 9);
-  assert.equal(v2.variasi.persenAdeganBerbeda, 44.4);
+  // G21: alternatif variasi tidak boleh melanggar peran sumber
+  // pakem 8 (slot model tidak pindah ke detail demi beda), jadi
+  // adegan berbeda 3/9; jendela tetap 8/9 berbeda.
+  assert.equal(v2.variasi.persenAdeganBerbeda, 33.3);
   assert.equal(v2.variasi.persenJendelaBerbeda, 88.9);
   // Satu-satunya slot tanpa alternatif adalah reveal kemasan
   // berisi: adegan/jendelanya sama persis dan diflag jujur, bukan

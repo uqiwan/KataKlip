@@ -184,7 +184,7 @@ export interface LocalRencanaRecord {
  * di bawah membuat generate ulang proyek yang sama membangun ulang
  * bila footage/skrip/SRT/blueprint/versi vision berubah.
  */
-export const LOCAL_PLANNER_VERSION = 20; // G20: tempo kalimat, reveal unboxing berkesinambungan panjang
+export const LOCAL_PLANNER_VERSION = 21; // G21: rombak pakem, gerbang reveal + keseimbangan demo/detail
 export const LOCAL_VISION_FIELD_VERSION = 3;
 
 export interface StempelVersiRencanaLokal {
@@ -253,7 +253,7 @@ export function hashInputRencanaLokal(input: {
     h ^= bahan.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
-  return `g20-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
+  return `g21-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
 }
 
 /** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */

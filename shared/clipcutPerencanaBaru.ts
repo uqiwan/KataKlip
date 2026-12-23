@@ -222,8 +222,20 @@ export interface SlotRencanaBaru {
   variasi: InfoVariasiSlot;
 }
 
+export interface RingkasanSumberFootage {
+  /** Inventaris memuat kedua sumber demo+detail (mode pasangan). */
+  pasangan: boolean;
+  /** Kedua sumber benar-benar tampil (atau bukan mode pasangan). */
+  seimbang: boolean;
+  demo: { slot: number; durasi: number };
+  detail: { slot: number; durasi: number };
+  tunggal: { slot: number; durasi: number };
+}
+
 export interface HasilPerencanaBaru {
   slot: SlotRencanaBaru[];
+  /** G21 pakem 8: hitungan slot/durasi per sumber untuk QC. */
+  ringkasanSumber: RingkasanSumberFootage;
   /** Ringkasan variasi berbenih vs pilihan sebelumnya (G17). */
   variasi: RingkasanVariasi;
   /** Pelanggaran hasil verifikasi akhir (seharusnya selalu kosong). */
@@ -950,11 +962,74 @@ const LABEL_BUKTI_PERSIS = [
   'pilihan_warna',
 ];
 
+/** Tuntutan yang perannya footage detail jarak dekat (pakem 8). */
+const TUNTUTAN_PERAN_DETAIL = new Set([
+  'detail_bahan', 'anti_kusut', 'nama_bahan', 'kain_tebal', 'kain_halus',
+  'kain_melar', 'detail_tekstur', 'detail_jahitan', 'pengait_pinggang',
+  'kancing_ditunjukkan', 'resleting_ditunjukkan', 'kantong_ditunjukkan',
+  'pilihan_warna', 'warna_disebut', 'ukuran_label', 'kemasan_utuh_bermerek',
+  'solusi_kemasan_bermerek',
+]);
+/** Tuntutan yang perannya footage demo bermodel (pakem 8). */
+const TUNTUTAN_PERAN_DEMO = new Set([
+  'jongkok_dipakai', 'model_kaki_jenjang', 'duduk_nyaman', 'gerak_aktif',
+  'dipakai_seharian', 'nyaman_dipakai',
+]);
+
+/**
+ * Peran sumber satu slot menurut pakem 8: demo untuk Hook/
+ * presentasi/model/jongkok/kaki jenjang/CTA bermodel, detail untuk
+ * reveal kemasan/bahan/jahitan/pengait/close-up. Null = bebas
+ * (bukti kata kunci yang menentukan, mis. ukuran jumbo generik).
+ */
+export function peranSumberSlot(slot: {
+  peran: SlotRencanaBaru['peran'];
+  tuntutan: Array<{ id: string; kekuatan: string }>;
+}): 'demo' | 'detail' | null {
+  if (slot.peran === 'hook') return 'demo';
+  if (slot.peran === 'reveal_merek' || slot.peran === 'reveal_lanjutan') {
+    return 'detail';
+  }
+  const keras = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
+  if (keras.some((t) => TUNTUTAN_PERAN_DEMO.has(t.id))) return 'demo';
+  if (keras.some((t) => TUNTUTAN_PERAN_DETAIL.has(t.id))) return 'detail';
+  // Slot lunak/CTA tanpa tuntutan keras berperan: produk keadaan
+  // terbaik bermodel dari demo, bukan close-up detail acak.
+  if (keras.length === 0) return 'demo';
+  return null;
+}
+
+/**
+ * Peran sumber efektif satu slot dengan konteks inventaris:
+ * peran statis pakem 8, kecuali CTA — CTA adalah produk keadaan
+ * terbaik bermodel (demo) selama pilihan warna tidak terbukti di
+ * detail; close-up pengait detail bukan CTA hanya karena kata
+ * "warna" diucapkan tanpa pembuktinya di footage.
+ */
+function peranSumberEfektif(
+  slot: SlotKerja,
+  layak: AdeganInventaris[],
+  kategori: string | null
+): 'demo' | 'detail' | null {
+  const segmen = segmenNormal(slot.klausa.segmen);
+  if (segmen.includes('cta') && slot.peran === 'isi') {
+    const warnaTerbuktiDetail = layak.some(
+      (a) =>
+        a.sumber === 'detail' && a.labelBukti.includes('pilihan_warna')
+    );
+    return warnaTerbuktiDetail ? 'detail' : 'demo';
+  }
+  void kategori;
+  return peranSumberSlot(slot);
+}
+
 function skorKandidat(
   slot: SlotKerja,
   adegan: AdeganInventaris,
   kategori: string | null,
-  panjangBersih?: number
+  panjangBersih?: number,
+  pasangan = false,
+  peranSumber: 'demo' | 'detail' | null = null
 ): { tingkat: number; skor: number } {
   const keras = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
   const penentu = keras.length > 0 ? keras : slot.tuntutan;
@@ -1141,6 +1216,15 @@ function skorKandidat(
       const batasPenalti = adegan.labelBukti.includes('uji_kucek') ? 20 : 70;
       skor -= Math.min(batasPenalti, 15 + (durasiSlot - durasiAdegan) * 25);
     }
+  }
+  // G21 pakem 8: peran sumber adalah gerbang skor di mode
+  // pasangan. Bonus/penalti 90 di bawah selisih tingkat bukti
+  // keras (100 + 25/tuntutan) sehingga pembukti kata kunci dari
+  // sumber lain tetap menang, tetapi di antara kandidat setara
+  // bukti peran demo/detail mengalahkan bonus durasi adegan detail
+  // panjang yang di G20 menelan hampir semua slot (demo hilang).
+  if (pasangan && (adegan.sumber === 'demo' || adegan.sumber === 'detail')) {
+    if (peranSumber) skor += adegan.sumber === peranSumber ? 90 : -90;
   }
   return { tingkat, skor };
 }
@@ -1427,9 +1511,17 @@ function layakUntukSlot(
   if ((adegan.terlarang ?? []).length > 0) return false;
   // Kemasan reveal tidak dibocorkan di hook dan tidak dipakai ulang
   // di luar slot merek.
+  // G21: kemasan utuh dicadangkan untuk reveal. Slot reveal tanpa
+  // nama merek terdeteksi (transkrip huruf kecil / merek brief
+  // kosong) tetap slot reveal pertama dan wajib boleh memakai
+  // kemasan utuh — larangan lama hanya untuk reveal_merek membuat
+  // reveal kemasan hilang terganti unboxing/visual lain (regresi
+  // G20). Alokasi berfase memastikan slot merek mengambilnya dulu
+  // bila ada; anti-ulang mencegah pemakaian kedua.
   if (
     adegan.labelBukti.includes(LABEL_KEMASAN_UTUH) &&
-    slot.peran !== 'reveal_merek'
+    slot.peran !== 'reveal_merek' &&
+    slot.peran !== 'reveal_lanjutan'
   ) {
     return false;
   }
@@ -1941,6 +2033,21 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       prioritasSlot(b) - prioritasSlot(a) ||
       a.mulai - b.mulai
   );
+  // G21 pakem 8: mode pasangan = inventaris layak memuat kedua
+  // sumber demo+detail. Peran sumber lalu menjadi gerbang (lihat
+  // peranSumberSlot), bukan sekadar bonus hook kecil.
+  const pasangan =
+    layak.some((a) => a.sumber === 'demo') &&
+    layak.some((a) => a.sumber === 'detail');
+  const adaSlotRevealMerek = slotKerja.some(
+    (x) => x.peran === 'reveal_merek'
+  );
+  const mulaiRevealPertama = Math.min(
+    ...slotKerja
+      .filter((x) => x.peran === 'reveal_merek' || x.peran === 'reveal_lanjutan')
+      .map((x) => x.mulai),
+    Number.POSITIVE_INFINITY
+  );
   for (const slot of urutAlokasi) {
     // Anti-ulang nyata (G19): id sama tidak dipakai ulang di
     // alokasi utama, dan kandidat wajib masih punya rentang bersih
@@ -1982,6 +2089,38 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       );
       if (unboxing.length > 0) pool = unboxing;
     }
+    // G21 gerbang keras reveal (pakem 4): slot reveal pertama —
+    // slot merek, atau slot reveal lanjutan pertama bila nama
+    // merek tidak terdeteksi — wajib diisi kemasan utuh berisi
+    // bermerek selama shot itu ada di footage mana pun. Bukan
+    // bonus skor yang bisa dikalahkan adegan panjang berlabel
+    // generik; reveal hilang padahal shot-nya ada = regresi G20.
+    const slotRevealPertama =
+      slot.peran === 'reveal_merek' ||
+      (slot.peran === 'reveal_lanjutan' &&
+        !adaSlotRevealMerek &&
+        Math.abs(slot.mulai - mulaiRevealPertama) < 0.001);
+    if (slotRevealPertama) {
+      const kemasanUtuh = pool.filter((a) =>
+        a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+      );
+      if (kemasanUtuh.length > 0) {
+        pool = kemasanUtuh;
+      } else {
+        const unboxing = pool.filter((a) =>
+          a.labelBukti.some((l) => LABEL_UNBOXING.includes(l))
+        );
+        if (unboxing.length > 0) pool = unboxing;
+      }
+    }
+    // G21 gerbang Hook mode pasangan (pakem 3+8): Hook adalah
+    // peran demo presentasi/model. Close-up detail tidak mencuri
+    // Hook hanya karena skor menarik vision-nya lebih tinggi,
+    // selama demo punya adegan layak bukan kemasan reveal.
+    if (slot.peran === 'hook' && pasangan) {
+      const demoHook = pool.filter((a) => a.sumber === 'demo');
+      if (demoHook.length > 0) pool = demoHook;
+    }
     const kerasSlot = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
     const kandidat: KandidatVariasi[] = pool
       .map((a) => {
@@ -1994,7 +2133,9 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
             slot,
             a,
             kategori,
-            panjangBerkesinambungan(a, inventaris, jendelaTerpakai)
+            panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
+            pasangan,
+            peranSumberEfektif(slot, layak, kategori)
           ),
           terbuktiKeras: statusKeras.filter((x) => x === 'terbukti').length,
           pendukungKeras: statusKeras.filter((x) => x === 'pendukung').length,
@@ -2176,7 +2317,9 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           slot,
           a,
           kategori,
-          panjangBerkesinambungan(a, inventaris, jendelaTerpakai)
+          panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
+          pasangan,
+          peranSumberEfektif(slot, layak, kategori)
         );
         let skor = dasar.skor;
         // Lanjutan reveal mengikuti urutan unboxing sesudah
@@ -2590,6 +2733,59 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     }
   }
 
+  // G21 verifikasi pakem 8+4: keseimbangan sumber dan reveal
+  // kemasan adalah invariant hasil, bukan harapan skor. Sumber
+  // yang hilang padahal adegan layaknya tersedia, atau reveal
+  // tanpa kemasan utuh padahal shot-nya ada, adalah pelanggaran
+  // yang wajib terlihat di QC — bukan lolos diam-diam.
+  const ringkasanSumber: RingkasanSumberFootage = {
+    pasangan,
+    seimbang: true,
+    demo: { slot: 0, durasi: 0 },
+    detail: { slot: 0, durasi: 0 },
+    tunggal: { slot: 0, durasi: 0 },
+  };
+  for (const s of slot) {
+    if (!s.sumber) continue;
+    ringkasanSumber[s.sumber].slot += 1;
+    ringkasanSumber[s.sumber].durasi += s.selesai - s.mulai;
+  }
+  if (pasangan) {
+    for (const sumber of ['demo', 'detail'] as const) {
+      if (ringkasanSumber[sumber].slot === 0) {
+        ringkasanSumber.seimbang = false;
+        pelanggaran.push(
+          `Mode pasangan demo+detail tetapi sumber ${sumber} tidak tampil sama sekali padahal adegan layaknya tersedia (pakem keseimbangan sumber).`
+        );
+      }
+    }
+  }
+  const revealPertama = slot.find(
+    (x) => x.peran === 'reveal_merek' || x.peran === 'reveal_lanjutan'
+  );
+  if (revealPertama) {
+    const adeganReveal = revealPertama.adeganId
+      ? inventarisById.get(revealPertama.adeganId)
+      : null;
+    const kemasanTampil = Boolean(
+      adeganReveal?.labelBukti.includes(LABEL_KEMASAN_UTUH)
+    );
+    const kemasanTersedia = layak.some((a) =>
+      a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+    );
+    if (!kemasanTampil && kemasanTersedia) {
+      pelanggaran.push(
+        'Reveal tidak menampilkan kemasan utuh berisi bermerek padahal shot-nya ada di footage (pakem reveal).'
+      );
+    } else if (!kemasanTampil && !kemasanTersedia) {
+      // Celah footage jujur: pendukung terbaik + flag eksplisit +
+      // saran shot, tidak pernah diklaim terbukti.
+      revealPertama.flag.push(
+        'Shot kemasan utuh berisi bermerek tidak ada di footage; reveal memakai pendukung terbaik. Rekam produk masih terbungkus rapi dengan tulisan merek terbaca, baru pertama kali mau dibuka.'
+      );
+    }
+  }
+
   let kerasTerbukti = 0;
   let kerasPendukung = 0;
   let kerasBelumAda = 0;
@@ -2605,6 +2801,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
 
   return {
     slot,
+    ringkasanSumber,
     variasi: ringkasanVariasi,
     pelanggaran,
     ringkasan: {

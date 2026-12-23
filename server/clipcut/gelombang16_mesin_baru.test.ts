@@ -34,7 +34,7 @@ test("G16B normalisasi: nilai apa pun menjadi perencana baru", () => {
 });
 
 test("G20 versi 20: rencana lama disusun ulang, rencana baru render saja", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 20);
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 21);
   assert.equal(
     keputusanRenderOnly(
       { versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "lama" } },
@@ -51,7 +51,7 @@ test("G20 versi 20: rencana lama disusun ulang, rencana baru render saja", () =>
   );
   assert.equal(
     keputusanRenderOnly(
-      { versi_logika_pemilihan: 20, pengaturan: { mesin_perencana: "baru" } },
+      { versi_logika_pemilihan: 21, pengaturan: { mesin_perencana: "baru" } },
       "lama"
     ).aksi,
     "render_only"

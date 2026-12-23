@@ -797,7 +797,7 @@ export function muatRencana(rencanaPath: string): Rencana {
  * (potongan fragmen 1-1,5 dtk, reveal terpisah-pisah) wajib
  * replanning, tidak boleh render_only.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 20; // G20 tempo kalimat + reveal unboxing berkesinambungan
+export const VERSI_LOGIKA_PEMILIHAN = 21; // G21 rombak pakem: gerbang reveal kemasan + keseimbangan demo/detail
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";

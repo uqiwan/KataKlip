@@ -26,6 +26,7 @@ import {
 import {
   bangunInventarisBaru,
   bangunKlausaBaru,
+  inferSumberDariNama,
   normalisasiSkorKualitas,
   normalisasiSkorMenarik,
   type UnitMentahInventaris,
@@ -112,11 +113,16 @@ export function penandaTerlarangUnitServer(
 function sumberUnit(
   unit: VisualUnitAnalysis,
   videoRoles: Array<MediaRole | undefined> | undefined,
-  jumlahVideo: number
+  jumlahVideo: number,
+  filenameTokens?: string[]
 ): SumberFootageBaru {
   if (jumlahVideo <= 1) return "tunggal";
   const role = videoRoles?.[unit.video];
-  return role === "demo" || role === "detail" ? role : "tunggal";
+  if (role === "demo" || role === "detail") return role;
+  // G21: peran terstruktur hilang (media_roles terindeks nama
+  // file lama) tidak boleh menjatuhkan pasangan demo+detail jadi
+  // 'tunggal' semua — penamaan footage arufi adalah petunjuknya.
+  return inferSumberDariNama(filenameTokens) ?? "tunggal";
 }
 
 export function unitServerKeMentah(params: {
@@ -126,6 +132,7 @@ export function unitServerKeMentah(params: {
   merek?: string | null;
   kategori?: string | null;
   labelBuktiUnit: LabelBuktiUnitFn;
+  filenameTokens?: string[];
 }): UnitMentahInventaris {
   const { unit } = params;
   const selesaiTrim = Math.min(unit.b, unit.scene_trimmed_end ?? unit.b);
@@ -138,7 +145,7 @@ export function unitServerKeMentah(params: {
   return {
     id: `u${unit.unit}`,
     footageId: `v${unit.video}`,
-    sumber: sumberUnit(unit, params.videoRoles, params.jumlahVideo),
+    sumber: sumberUnit(unit, params.videoRoles, params.jumlahVideo, params.filenameTokens),
     mulai,
     selesai,
     puncak: unit.scene_peak_sec ?? unit.apex_peak_t ?? null,
@@ -260,6 +267,7 @@ export function rencanakanBaruServer(params: {
         merek,
         kategori: productCategory,
         labelBuktiUnit: params.labelBuktiUnit,
+        filenameTokens: params.videoFilenameTokens?.[unit.video],
       })
     )
   );
@@ -585,6 +593,8 @@ export function rencanakanBaruServer(params: {
       kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
       flag_total: hasil.ringkasan.flagTotal,
       pelanggaran: hasil.pelanggaran,
+      // G21 pakem 8: keseimbangan demo+detail terlihat di QC.
+      ringkasan_sumber: hasil.ringkasanSumber,
       variasi: hasil.variasi,
       flag_per_slot: hasil.slot.map((s, i) => ({
         slot: i,

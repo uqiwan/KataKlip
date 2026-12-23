@@ -2293,6 +2293,11 @@ const BUKAN_MEREK = new Set([
   'dalam',
   'atas',
   'bawah',
+  // kata umum sesudah "dari" yang bukan merek (transkrip huruf kecil)
+  'size', 'ukuran', 'celana', 'produk', 'ini', 'itu', 'yang', 'harga',
+  'bahan', 'warna', 'toko', 'keranjang', 'bawahnya', 'sini', 'sana',
+  'sekarang', 'kemarin', 'dulu', 'awal', 'akhir', 'depan', 'belakang',
+  'pinggang', 'kain', 'wool', 'formal', 'jumbo', 'slimfit',
 ]);
 
 function escapeRegExp(teks: string): string {
@@ -2340,8 +2345,13 @@ function kumpulkanKecocokan(
   // Merek dinamis dari pola ucapan "dari Riliza" / "brand Riliza"
   // bila brief tidak menyebut mereknya.
   if (!merekTerdeteksi) {
+    // G21: transkrip/SRT nyata sering huruf kecil semua ("solusi
+    // dari riliza"); pola kapital saja membuat merek tidak
+    // terdeteksi, slot reveal kehilangan gerbang kemasannya, dan
+    // reveal kemasan hilang (regresi G20). Huruf kecil diterima
+    // dengan daftar bukan-merek yang ketat di atas.
     const polaMerek =
-      /\b(?:dari|brand|merek|punya)\s+([A-Z][\p{L}\p{N}]{1,30})\b/gu;
+      /\b(?:dari|brand|merek|punya)\s+([A-Za-z][\p{L}\p{N}]{2,30})\b/gu;
     let m: RegExpExecArray | null;
     while ((m = polaMerek.exec(teks)) !== null) {
       const kandidat = m[1];

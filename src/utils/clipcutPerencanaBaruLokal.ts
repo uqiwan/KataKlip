@@ -20,6 +20,7 @@ import {
 } from '../../shared/clipcutPerencanaBaru';
 import {
   bangunInventarisBaru,
+  inferSumberDariNama,
   bangunKlausaBaru,
   normalisasiSkorKualitas,
   normalisasiSkorMenarik,
@@ -149,7 +150,8 @@ export function bangunSlotMesinBaruLokal(params: {
         ? 'tunggal'
         : src.role === 'demo' || src.role === 'detail'
           ? src.role
-          : 'tunggal';
+          : // G21: peran hilang -> penamaan file demo/detail arufi.
+            (inferSumberDariNama(src.file || src.path) ?? 'tunggal');
     const events =
       Array.isArray(entry.visual_events) && entry.visual_events.length
         ? entry.visual_events
@@ -489,6 +491,7 @@ export function bangunSlotMesinBaruLokal(params: {
       kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
       flag_total: hasil.ringkasan.flagTotal,
       pelanggaran: hasil.pelanggaran,
+      ringkasan_sumber: hasil.ringkasanSumber,
       variasi: hasil.variasi,
       flag_per_slot: hasil.slot.map((s, i) => ({
         slot: i,
