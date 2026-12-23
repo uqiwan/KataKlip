@@ -4120,6 +4120,10 @@ async function jalankanPipelineInternal(params: {
         productName: infoProyek.nama_produk,
         productCategory: infoProyek.kategori_produk || infoProyek.preset,
         merek: ekstrakMerekDariNamaProduk(infoProyek.nama_produk),
+        // G22: mode pasangan dari pilihan pengguna, bukan dari
+        // adegan yang kebetulan layak; satu sisi gugur label =
+        // pelanggaran terlihat, bukan diam-diam tunggal.
+        modePasangan: isStrictDualMode || hasExplicitDualRoles,
         durAudio,
         skorUnitDasar,
         labelBuktiUnit: labelBuktiUnitServer,

@@ -5650,6 +5650,11 @@ export function buildLocalRencanaForVideo(params: {
         merekDisebutLokal(scriptText, null, extractBrandProperTokens(campaign.nama_produk || campaign.title || '')) ||
         null,
       kategori: blueprint?.product_category || campaign.nama_produk || campaign.title || null,
+      // G22: mode pasangan pilihan pengguna (footage_mode),
+      // bukan dari adegan yang kebetulan layak.
+      modePasangan:
+        (video.footage_mode || campaign.footage_mode) ===
+        'multi_demo_detail',
       labelBuktiUnit: labelBuktiUnitLokal,
       metaKeadaan: metaKeadaanLokal as any,
       // G17: benih/indeks/tanda reroll benar-benar masuk

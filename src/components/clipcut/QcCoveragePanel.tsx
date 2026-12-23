@@ -165,6 +165,23 @@ export const QcCoveragePanel: React.FC<QcCoveragePanelProps> = ({
         </p>
       )}
 
+      {Array.isArray(ringkasanMesinBaru?.pelanggaran) &&
+        ringkasanMesinBaru.pelanggaran.length > 0 && (
+          <div
+            data-testid="clipcut-pelanggaran-pakem"
+            className="mx-3 mb-2.5 rounded-lg border border-red-400/40 bg-red-500/10 px-2.5 py-2 text-red-200"
+          >
+            <p className="font-bold">Pelanggaran pakem mesin edit:</p>
+            <ul className="list-disc pl-4">
+              {ringkasanMesinBaru.pelanggaran.map(
+                (teks: string, i: number) => (
+                  <li key={i}>{teks}</li>
+                )
+              )}
+            </ul>
+          </div>
+        )}
+
       {ringkasanMesinBaru && (
         <p data-testid="clipcut-kata-kunci-ringkasan" className="px-3 pb-2 text-zinc-300">
           Kata kunci keras: {ringkasanMesinBaru.kata_kunci_keras_terbukti ?? 0}{' '}

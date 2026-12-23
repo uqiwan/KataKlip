@@ -22,11 +22,15 @@ import {
   bangunInventarisBaru,
   inferSumberDariNama,
   bangunKlausaBaru,
+  pilihFallbackInventaris,
   normalisasiSkorKualitas,
   normalisasiSkorMenarik,
   type UnitMentahInventaris,
 } from '../../shared/clipcutPerencanaBaruAdapter';
-import type { LabelBuktiAdegan } from '../../shared/clipcutKataKunci';
+import {
+  deteksiMerekTerpusat,
+  type LabelBuktiAdegan,
+} from '../../shared/clipcutKataKunci';
 import type {
   LocalLedgerRecord,
   LocalVisualEvent,
@@ -123,12 +127,23 @@ export function bangunSlotMesinBaruLokal(params: {
   durAudio: number;
   merek?: string | null;
   kategori?: string | null;
+  /** G22: mode pasangan pilihan pengguna (footage_mode/peran). */
+  modePasangan?: boolean | null;
   labelBuktiUnit: LabelBuktiUnitLokalFn;
   metaKeadaan: MetaKeadaanLokalFn;
   /** Variasi berbenih G17 dari antrean reroll (benih+indeks+tanda). */
   variasi?: OpsiVariasiPerencana | null;
 }): HasilAdapterPerencanaBaruLokal {
-  const { slotTemplat, sourceEntries, videoSumber, merek, kategori } = params;
+  const { slotTemplat, sourceEntries, videoSumber, kategori } = params;
+  // G22 R3 paritas server/lokal: merek terpusat dari seluruh
+  // naskah + merek terbaca event kemasan.
+  const merek = deteksiMerekTerpusat({
+    teksList: slotTemplat.map((s) => String(s.teks_asli || '')),
+    merekBrief: params.merek ?? null,
+    merekTerbacaList: sourceEntries.flatMap((e) =>
+      (e.visual_events || []).map((ev) => ev.merek_terbaca)
+    ),
+  });
   const entryByVideoId = new Map<number, LocalLedgerRecord>();
   videoSumber.forEach((v, idx) => {
     if (sourceEntries[idx]) entryByVideoId.set(v.id, sourceEntries[idx]);
@@ -237,6 +252,12 @@ export function bangunSlotMesinBaruLokal(params: {
     inventaris,
     kategori,
     merek,
+    modePasangan:
+      params.modePasangan ??
+      (videoSumber.some((v) => v.role === 'demo') &&
+      videoSumber.some((v) => v.role === 'detail')
+        ? true
+        : null),
     variasi: params.variasi ?? null,
   });
 
@@ -275,14 +296,11 @@ export function bangunSlotMesinBaruLokal(params: {
     // tertinggi, boleh pakai ulang dan terflag, jendela bersih.
     const adeganFallback =
       !adegan || !asalUnit.get(adegan.id)
-        ? inventaris
-            .filter((a) => !(a.terlarang || []).length && asalUnit.has(a.id))
-            .sort(
-              (a, b) =>
-                (b.skorKualitas ?? 5) - (a.skorKualitas ?? 5) ||
-                a.mulai - b.mulai ||
-                a.id.localeCompare(b.id)
-            )[0] || null
+        ? pilihFallbackInventaris(inventaris, {
+            peran: slot.peran,
+            labelDicari: slot.kataKunci.map((k) => k.id),
+            bolehDipakai: (a) => asalUnit.has(a.id),
+          })
         : null;
     const asal = adegan
       ? asalUnit.get(adegan.id)
@@ -452,6 +470,7 @@ export function bangunSlotMesinBaruLokal(params: {
         sumber: slot.sumber,
         puncak_di_timeline: slot.puncakDiTimeline,
         kata_kunci: slot.kataKunci,
+        alasan_batas_mulai: slot.alasanBatasMulai,
         flag: slot.flag,
         variasi: slot.variasi,
       },
@@ -491,6 +510,7 @@ export function bangunSlotMesinBaruLokal(params: {
       kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
       flag_total: hasil.ringkasan.flagTotal,
       pelanggaran: hasil.pelanggaran,
+      merek_terdeteksi: hasil.merekTerdeteksi,
       ringkasan_sumber: hasil.ringkasanSumber,
       variasi: hasil.variasi,
       flag_per_slot: hasil.slot.map((s, i) => ({

@@ -756,6 +756,8 @@ export interface SlotRencana {
     footage_id: string | null;
     sumber: string | null;
     puncak_di_timeline: number | null;
+    /** G22 invariant tempo: alasan batas awal slot. */
+    alasan_batas_mulai?: string;
     kata_kunci: unknown[];
     flag: string[];
     /** G17: perbandingan slot vs variasi sebelumnya. */

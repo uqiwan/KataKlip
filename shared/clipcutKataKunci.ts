@@ -2270,35 +2270,185 @@ const NEGATOR = new Set([
   'anti',
 ]);
 
-/** Kata berkapital sesudah "dari" yang bukan nama merek produk. */
+/**
+ * Kata sesudah pola merek yang bukan nama merek produk (G22 R3).
+ * Transkrip nyata huruf kecil semua, jadi daftar ini yang membedakan
+ * "solusi dari riliza" (merek) dari "dari masalah / punya kantong /
+ * dari size 39" (kata umum yang dulu bisa mengunci merek yang salah
+ * dan membuat reveal meleset). Isinya kata benda/kerja/sifat umum
+ * bahasa affiliate, bukan nama produk.
+ */
 const BUKAN_MEREK = new Set([
-  'indonesia',
-  'jakarta',
-  'shopee',
-  'tiktok',
-  'tokopedia',
-  'lazada',
-  'whatsapp',
-  'instagram',
-  'youtube',
-  'google',
-  'saya',
-  'kamu',
-  'kami',
-  'kita',
-  'mereka',
-  'sini',
-  'sana',
-  'luar',
-  'dalam',
-  'atas',
-  'bawah',
-  // kata umum sesudah "dari" yang bukan merek (transkrip huruf kecil)
+  'indonesia', 'jakarta', 'shopee', 'tiktok', 'tokopedia', 'lazada',
+  'whatsapp', 'instagram', 'youtube', 'google', 'saya', 'kamu', 'kami',
+  'kita', 'mereka', 'sini', 'sana', 'luar', 'dalam', 'atas', 'bawah',
   'size', 'ukuran', 'celana', 'produk', 'ini', 'itu', 'yang', 'harga',
-  'bahan', 'warna', 'toko', 'keranjang', 'bawahnya', 'sini', 'sana',
-  'sekarang', 'kemarin', 'dulu', 'awal', 'akhir', 'depan', 'belakang',
-  'pinggang', 'kain', 'wool', 'formal', 'jumbo', 'slimfit',
+  'bahan', 'warna', 'toko', 'keranjang', 'bawahnya', 'sekarang',
+  'kemarin', 'dulu', 'awal', 'akhir', 'depan', 'belakang', 'pinggang',
+  'kain', 'wool', 'formal', 'jumbo', 'slimfit', 'masalah', 'kantong',
+  'saku', 'solusi', 'kemasan', 'plastik', 'bungkus', 'box', 'kotak',
+  'brand', 'merek', 'nama', 'namanya', 'sebelah', 'samping', 'lain',
+  'lainnya', 'sendiri', 'banget', 'sekali', 'juga', 'aja', 'saja',
+  'dong', 'deh', 'nih', 'tuh', 'kan', 'kok', 'sih', 'ya', 'yuk',
+  'buat', 'untuk', 'dengan', 'tanpa', 'karena', 'tapi', 'tetapi',
+  'namun', 'kalau', 'jika', 'saat', 'ketika', 'udah', 'sudah', 'belum',
+  'masih', 'lagi', 'terus', 'langsung', 'coba', 'cobain', 'cek',
+  'lihat', 'liat', 'tampil', 'rapi', 'nyaman', 'adem', 'gerah',
+  'sesak', 'sempit', 'longgar', 'tebal', 'tipis', 'halus', 'lembut',
+  'kuat', 'awet', 'murah', 'mahal', 'promo', 'diskon', 'gratis',
+  'ongkir', 'kualitas', 'premium', 'original', 'ori', 'asli',
+  'terbaik', 'bagus', 'keren', 'cantik', 'ganteng', 'viral', 'laris',
+  'baru', 'lama', 'beda', 'sama', 'mirip', 'seperti', 'kayak',
+  'model', 'orang', 'badan', 'tubuh', 'kaki', 'paha', 'perut',
+  'jahitan', 'pengait', 'kancing', 'resleting', 'karet', 'tali',
+  'hitam', 'putih', 'navy', 'abu', 'coklat', 'krem', 'biru', 'merah',
+  'hijau', 'kuning', 'pink', 'ungu', 'oranye', 'khaki', 'beige',
+  'pakaian', 'baju', 'kaos', 'kemeja', 'rok', 'dress', 'sepatu',
+  'tas', 'handphone', 'hp', 'skincare', 'serum', 'sunscreen',
+  'dapur', 'rumah', 'tangga', 'anak', 'pria', 'wanita', 'cowok',
+  'cewek', 'laki', 'perempuan', 'dewasa', 'remaja', 'kerja',
+  'kantor', 'acara', 'kondangan', 'harian', 'seharian', 'duduk',
+  'jongkok', 'bergerak', 'berjalan', 'lari', 'olahraga',
+  'satu', 'dua', 'tiga', 'empat', 'lima', 'enam', 'tujuh',
+  'delapan', 'sembilan', 'sepuluh', 'semua', 'banyak', 'sedikit',
+  'beberapa', 'setiap', 'tiap', 'para', 'sang', 'si', 'satu-satunya',
+  'the', 'and', 'for', 'with', 'from', 'this', 'that', 'your',
+  'you', 'best', 'new', 'original', 'premium', 'quality',
 ]);
+
+/**
+ * Pola ucapan pengenalan merek, dari yang terkuat (G22 R3):
+ * "dari/brand/merek/punya/namanya/bernama X" adalah pengenalan
+ * eksplisit; "solusi/spill/kenalin/ini dia/untungnya ada X" dan
+ * "ini X" hanya diterima bila X bukan kata umum (daftar di atas)
+ * dan — untuk pola terlemah "ini/ada" — X berkapital atau cocok
+ * kandidat merek terbaca kemasan. Kandidat dikumpulkan dari
+ * SELURUH teks lalu dipilih yang terkuat/terbanyak, bukan yang
+ * pertama: "punya kantong sempit? ini solusinya dari riliza"
+ * tidak lagi mengunci merek ke "kantong".
+ */
+const POLA_MEREK_KUAT =
+  /\b(?:dari|brand(?:nya)?|merek(?:nya)?|punya|namanya|bernama|keluaran|buatan|produksi)\s+([A-Za-z][\p{L}\p{N}]{2,30})(?:\s+([A-Z][\p{L}\p{N}]{2,30}))?\b/gu;
+const POLA_MEREK_SEDANG =
+  /\b(?:solusi(?:nya)?|spill|kenalin|perkenalkan|ini\s+dia|untungnya\s+ada|akhirnya\s+(?:nemu|ketemu|dapat|dapet)|nemu\s+solusi|produk\s+ini\s+dari)\s+(?:dari\s+|brand\s+|merek\s+)?([A-Za-z][\p{L}\p{N}]{2,30})(?:\s+([A-Z][\p{L}\p{N}]{2,30}))?\b/gu;
+const POLA_MEREK_LEMAH =
+  /\b(?:ini|itu|ada)\s+([A-Z][\p{L}\p{N}]{2,30})(?:\s+([A-Z][\p{L}\p{N}]{2,30}))?\b/gu;
+
+function kandidatMerekSah(kandidat: string): boolean {
+  const rendah = kandidat.toLowerCase();
+  if (rendah.length < 3) return false;
+  if (/^\d+$/.test(rendah)) return false;
+  return !BUKAN_MEREK.has(rendah);
+}
+
+/**
+ * Deteksi merek terpusat satu-satunya (G22 R3): dipakai perencana
+ * bersama untuk server DAN lokal dari seluruh klausa VO sekaligus,
+ * sehingga proyek yang sama tidak berbeda hasil hanya karena jalur
+ * (dulu server hanya dari nama produk, lokal dari seluruh naskah).
+ * Urutan bukti: merek brief eksplisit > kandidat merek terbaca
+ * kemasan (OCR) yang benar-benar diucapkan di VO > pola ucapan
+ * pengenalan terkuat. Varian ejaan transkrip satu huruf dari merek
+ * terbaca ("rilisa" untuk RILIZA) diterima bila muncul di konteks
+ * pengenalan, karena jangkarnya tetap kata yang diucapkan itu.
+ */
+export function deteksiMerekTerpusat(params: {
+  teksList: string[];
+  merekBrief?: string | null;
+  /** Merek terbaca pada kemasan dari inventaris (OCR vision). */
+  merekTerbacaList?: Array<string | null | undefined>;
+}): string | null {
+  const brief = params.merekBrief?.trim();
+  if (brief) return brief;
+  const teksGabungan = (params.teksList ?? []).filter(Boolean).join(' \n ');
+  if (!teksGabungan.trim()) return null;
+
+  // 1) Merek terbaca kemasan yang diucapkan: bukti terkuat sesudah
+  // brief, karena visual dan ucapan menunjuk nama yang sama.
+  const terbaca = [
+    ...new Set(
+      (params.merekTerbacaList ?? [])
+        .map((m) => String(m || '').trim())
+        .filter((m) => m.length >= 3 && kandidatMerekSah(m.split(/\s+/)[0]))
+    ),
+  ];
+  for (const merek of terbaca) {
+    const pola = new RegExp(
+      String.raw`\b${escapeRegExp(merek)}(?:nya)?\b`,
+      'i'
+    );
+    if (pola.test(teksGabungan)) return merek;
+  }
+
+  // 2) Pola ucapan pengenalan: kumpulkan semua kandidat, nilai
+  // kekuatan pola + pengulangan, pilih tertinggi (seri: paling awal).
+  interface Kandidat { nama: string; skor: number; posisi: number }
+  const kandidat = new Map<string, Kandidat>();
+  const kumpulkan = (pola: RegExp, bobot: number) => {
+    pola.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = pola.exec(teksGabungan)) !== null) {
+      const satu = m[1];
+      if (!satu || !kandidatMerekSah(satu)) continue;
+      // Merek dua kata hanya bila kata kedua berkapital dan sah;
+      // selain itu satu kata (transkrip huruf kecil ambigu).
+      const nama =
+        m[2] && kandidatMerekSah(m[2]) ? `${satu} ${m[2]}` : satu;
+      const kunci = nama.toLowerCase();
+      const ada = kandidat.get(kunci);
+      if (ada) ada.skor += bobot;
+      else kandidat.set(kunci, { nama, skor: bobot, posisi: m.index });
+    }
+  };
+  kumpulkan(POLA_MEREK_KUAT, 3);
+  kumpulkan(POLA_MEREK_SEDANG, 2);
+  kumpulkan(POLA_MEREK_LEMAH, 1);
+  const terurut = [...kandidat.values()].sort(
+    (a, b) => b.skor - a.skor || a.posisi - b.posisi
+  );
+  if (terurut.length > 0) return terurut[0].nama;
+
+  // 3) Varian ejaan transkrip dari merek terbaca: token VO berjarak
+  // sunting 1 dari merek kemasan, di dekat kata pengenalan.
+  for (const merek of terbaca) {
+    const target = merek.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (target.length < 5) continue;
+    for (const cocok of teksGabungan.matchAll(
+      /\b(?:dari|solusi(?:nya)?|spill|kenalin|namanya|brand|merek)\s+([A-Za-z][\p{L}\p{N}]{3,30})\b/gu
+    )) {
+      const token = cocok[1].toLowerCase();
+      if (Math.abs(token.length - target.length) > 1) continue;
+      let beda = 0;
+      const maks = Math.max(token.length, target.length);
+      for (let i = 0; i < maks; i++) {
+        if (token[i] !== target[i]) beda++;
+      }
+      if (beda <= 1) return cocok[1];
+    }
+  }
+  return null;
+}
+
+/**
+ * Teks/panduan reveal-kuat (G22 R2/R4): pengenalan produk sebagai
+ * solusi yang wajib membuka kemasan bermerek — "solusi dari X",
+ * spill/kenalin, atau panduan tahap 4 yang meminta kemasan utuh
+ * bermerek. Klausa seperti ini bukan Hook walau segmennya kosong,
+ * dan tuntutan kemasannya menaikkan peran slot jadi reveal.
+ */
+export function adalahTeksRevealKuat(
+  teks: string | null | undefined,
+  panduanVisual?: string | null
+): boolean {
+  const t = String(teks || '');
+  if (
+    /\b(?:solusi(?:nya)?\s+(?:dari|buat|untuk)|akhirnya\s+(?:nemu|ketemu|dapat|dapet)|untungnya\s+ada|spill|kenalin|perkenalkan|ini\s+dia)\b/i.test(t)
+  ) {
+    return true;
+  }
+  const p = String(panduanVisual || '');
+  return /(?:kemasan|bungkus|box|kotak|packaging)[^.]{0,48}(?:utuh|bermerek|merek|terbungkus|sealed|baru\s+(?:mau\s+)?dibuka)|(?:terbungkus|sealed|unboxing)[^.]{0,48}(?:kemasan|merek|brand)/i.test(p);
+}
 
 function escapeRegExp(teks: string): string {
   return teks.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -2342,24 +2492,11 @@ function kumpulkanKecocokan(
   const hasil: KecocokanMentah[] = [];
   let merekTerdeteksi: string | null = merekDiketahui;
 
-  // Merek dinamis dari pola ucapan "dari Riliza" / "brand Riliza"
-  // bila brief tidak menyebut mereknya.
+  // Merek dinamis (G22 R3): satu deteksi terpusat yang sama untuk
+  // semua jalur; perencana memasok merek dari seluruh klausa +
+  // merek terbaca kemasan, di sini cadangan satu teks klausa.
   if (!merekTerdeteksi) {
-    // G21: transkrip/SRT nyata sering huruf kecil semua ("solusi
-    // dari riliza"); pola kapital saja membuat merek tidak
-    // terdeteksi, slot reveal kehilangan gerbang kemasannya, dan
-    // reveal kemasan hilang (regresi G20). Huruf kecil diterima
-    // dengan daftar bukan-merek yang ketat di atas.
-    const polaMerek =
-      /\b(?:dari|brand|merek|punya)\s+([A-Za-z][\p{L}\p{N}]{2,30})\b/gu;
-    let m: RegExpExecArray | null;
-    while ((m = polaMerek.exec(teks)) !== null) {
-      const kandidat = m[1];
-      if (!BUKAN_MEREK.has(kandidat.toLowerCase())) {
-        merekTerdeteksi = kandidat;
-        break;
-      }
-    }
+    merekTerdeteksi = deteksiMerekTerpusat({ teksList: [teks] });
   }
 
   for (const entri of entriList) {

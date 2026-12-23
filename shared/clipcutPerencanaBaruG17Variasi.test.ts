@@ -68,7 +68,7 @@ test('G17 reproduksi akar: tanpa variasi rencana deterministik identik', () => {
   assert.equal(a.variasi.aktif, false);
 });
 
-test('G17+G21 varian 2 dataset 01: 33,3% adegan / 88,9% jendela berbeda tetap peran sumber', () => {
+test('G17+G21+G22 varian 2 dataset 01: 55,6% adegan / 88,9% jendela berbeda tetap peran sumber', () => {
   const v1 = varian1();
   const v2 = varian2(v1);
   assert.equal(v2.variasi.aktif, true);
@@ -78,9 +78,12 @@ test('G17+G21 varian 2 dataset 01: 33,3% adegan / 88,9% jendela berbeda tetap pe
   // pakem yang sama.
   assert.equal(v2.variasi.slotDibandingkan, 9);
   // G21: alternatif variasi tidak boleh melanggar peran sumber
-  // pakem 8 (slot model tidak pindah ke detail demi beda), jadi
-  // adegan berbeda 3/9; jendela tetap 8/9 berbeda.
-  assert.equal(v2.variasi.persenAdeganBerbeda, 33.3);
+  // pakem 8 (slot model tidak pindah ke detail demi beda).
+  // G22: kelas setara-pakem kini memakai rentang bersih (bukan
+  // panjang segmen), jadi alternatif demo setara yang dulu
+  // tertolak kini sah: adegan berbeda naik 3/9 -> 5/9, jendela
+  // tetap 8/9, peran sumber dan bukti keras tidak turun.
+  assert.equal(v2.variasi.persenAdeganBerbeda, 55.6);
   assert.equal(v2.variasi.persenJendelaBerbeda, 88.9);
   // Satu-satunya slot tanpa alternatif adalah reveal kemasan
   // berisi: adegan/jendelanya sama persis dan diflag jujur, bukan
@@ -89,18 +92,19 @@ test('G17+G21 varian 2 dataset 01: 33,3% adegan / 88,9% jendela berbeda tetap pe
   // Hook benar-benar berganti adegan presentasi demo.
   assert.deepEqual(
     v2.slot.slice(0, 2).map((s) => s.adeganId),
-    ['demo-baru-presentasi-hanger', 'demo-baru-bentang-pinggang']
+    ['demo-baru-hanger', 'demo-baru-presentasi-hanger']
   );
   // Bahan berganti kucek cadangan; jahitan+pengait tetap visual
   // furing/pengait yang sama dengan jendela digeser (satu-satunya
-  // pembukti keduanya sekaligus); kaki jenjang shot yang sama
-  // jendela digeser dalam rentang bersihnya.
+  // pembukti keduanya sekaligus); kaki jenjang berganti shot
+  // demo dipakai utuh setara-pakem (G22 rentang bersih).
   assert.equal(v2.slot[3].adeganId, 'detail-baru-kucek-besar');
   assert.equal(v2.slot[5].adeganId, 'detail-baru-furing-pengait');
   assert.ok(
     Math.abs((v2.slot[5].jendelaMulai ?? 0) - (v1.slot[5].jendelaMulai ?? 0)) >= 0.4
   );
-  assert.equal(v2.slot[7].adeganId, 'demo-baru-samping-belakang');
+  assert.equal(v2.slot[7].adeganId, 'demo-baru-dipakai-utuh');
+  assert.equal(v2.slot[7].sumber, 'demo');
 });
 
 test('G17 varian 2 tetap pakem: momen kunci terbukti, tempo sama, nol pelanggaran', () => {
@@ -185,21 +189,23 @@ test('G17 varian 3 menghindari varian 1+2 sejauh pembukti tersedia', () => {
       sebelumnya: [...tanda(v1), ...tanda(v2)],
     },
   });
-  // G20: 9 potongan tempo kalimat; terhadap varian 1+2 sekaligus
-  // 22,2% adegan / 66,7% jendela berbeda, bukti keras tidak turun.
-  assert.equal(v3.variasi.persenAdeganBerbeda, 22.2);
-  assert.equal(v3.variasi.persenJendelaBerbeda, 66.7);
+  // G20: 9 potongan tempo kalimat; G22 rentang bersih variasi
+  // menaikkan perbedaan terhadap varian 1+2 sekaligus menjadi
+  // 33,3% adegan / 77,8% jendela, bukti keras tidak turun.
+  assert.equal(v3.variasi.persenAdeganBerbeda, 33.3);
+  assert.equal(v3.variasi.persenJendelaBerbeda, 77.8);
   assert.equal(v3.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti);
   assert.deepEqual(v3.pelanggaran, []);
   // Hook varian 3 adalah urutan terbalik varian 1 (susunan beda),
   // jahitan+pengait jendela ketiga dari furing/pengait yang sama,
-  // pendukung profesional kembali tarik paha jendela digeser.
+  // pendukung profesional presentasi hanger demo (peran tetap).
   assert.deepEqual(
     v3.slot.slice(0, 2).map((s) => s.adeganId),
-    ['demo-baru-bentang-lagi', 'demo-baru-presentasi-hanger']
+    ['demo-baru-bentang-lagi', 'demo-baru-bentang-pinggang']
   );
   assert.equal(v3.slot[5].adeganId, 'detail-baru-furing-pengait');
-  assert.equal(v3.slot[6].adeganId, 'demo-baru-tarik-paha');
+  assert.equal(v3.slot[6].adeganId, 'demo-baru-presentasi-hanger');
+  assert.equal(v3.slot[6].sumber, 'demo');
   // Terhadap varian 2 saja jendelanya tetap mayoritas berbeda.
   const bedaJendelaVsV2 = v3.slot.filter(
     (s, i) =>

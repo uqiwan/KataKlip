@@ -16,7 +16,10 @@ import type {
   SumberFootageBaru,
   TuntutanEksplisit,
 } from './clipcutPerencanaBaru';
-import type { LabelBuktiAdegan } from './clipcutKataKunci';
+import {
+  adalahTeksRevealKuat,
+  type LabelBuktiAdegan,
+} from './clipcutKataKunci';
 
 export type MesinPerencana = 'baru';
 
@@ -186,7 +189,12 @@ export interface KlausaTerpetakan {
 function adalahSlotHook(slot: SlotMentahKlausa, indeks: number): boolean {
   const seg = String(slot.segmen || '').toLowerCase();
   const peran = String(slot.peran || '').toLowerCase();
-  return seg.includes('hook') || peran === 'hook' || (indeks === 0 && !seg && !peran);
+  if (seg.includes('hook') || peran === 'hook') return true;
+  if (indeks !== 0 || seg || peran) return false;
+  // G22 R2: slot pertama tanpa segmen yang isinya pengenalan
+  // produk sebagai solusi adalah reveal, bukan Hook; melabelinya
+  // HOOK di sini membuat perencana melarang kemasan bermerek.
+  return !adalahTeksRevealKuat(slot.teks, slot.panduanVisual);
 }
 
 /**
@@ -343,16 +351,24 @@ export function bangunKlausaBaru(
       const slotTerakhir = terakhir.slots[terakhir.slots.length - 1];
       const teksKini = teksGabungan(terakhir.slots);
       const menggantung = berakhirMenggantung(teksKini);
+      // G22 T2: fragmen berakhir koma/titik koma atau kata
+      // gantung adalah tengah kalimat — jeda koma alami 0,35-0,6
+      // dtk tidak menguncinya jadi klausa pendek sendiri. Fragmen
+      // tanpa koma digabung selama jedanya masih jeda dalam
+      // kalimat; jeda sangat panjang tanpa tanda kalimat tetap
+      // batas (transkrip tanpa tanda baca).
+      const fragmenKoma = /[,;:]\s*$/.test(teksKini.trim());
       gabung =
         segmenSama(slotTerakhir, slot) &&
         !berakhirKalimat(teksKini) &&
-        // Jeda napas menonjol = batas klausa, kecuali tengah frasa.
         (menggantung ||
+          fragmenKoma ||
           jedaNapasSebelum(slotTerakhir, slot) <
             AMBANG_JEDA_NAPAS_MENONJOL_DTK) &&
         // Pengaman terakhir kalimat sangat panjang tanpa jeda:
         // potong di batas frasa pertama yang tidak menggantung.
         (menggantung ||
+          fragmenKoma ||
           durasiKelompok(terakhir) < PENGAMAN_KALIMAT_SANGAT_PANJANG_DTK);
     }
     if (gabung && terakhir) {
@@ -705,28 +721,68 @@ export function bangunInventarisBaru(
     ) {
       label.add('kemasan_ditunjukkan');
     }
-    // G21: kemasan utuh berisi bermerek disintesis juga dari teks
-    // bukti vision. Syarat lama (stage sealed/hero DAN merekTerbaca
-    // terstruktur) terlalu rapuh: vision sering menulis "sealed
-    // plastic packaging with RILIZA brand text clearly visible"
-    // tanpa mengisi merek_terbaca, label kemasan tidak pernah
-    // lahir, dan reveal hilang terganti visual lain (regresi G20).
-    // Gerbang plastik kosong di bawah tetap mencabut label ini
-    // bila produknya tidak di dalam kemasan.
+    // G21+G22 R5: label kemasan utuh berisi bermerek lahir dari
+    // KEADAAN terstruktur + merek cocok, bukan redaksi persis
+    // vision. Bentuk kemasan per kategori adalah petunjuknya:
+    // pakaian terlipat dalam plastik berlabel merek, elektronik
+    // dalam box/kotak utuh. Syaratnya kemasan/terbungkus DAN
+    // (merek/logo/label terbaca ATAU keadaan tersegel/hero dengan
+    // produk terlihat); hangtag saja dan produk sudah dipakai
+    // bukan kemasan utuh. Gerbang plastik kosong di bawah tetap
+    // mencabut label ini bila produknya tidak di dalam kemasan.
+    const keadaanMentahKemasan = String(unit.keadaanProduk || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, '_');
+    const keadaanTerbungkus = [
+      'terbungkus',
+      'masih_terbungkus',
+      'sealed',
+      'sealed_package',
+      'in_packaging',
+      'dalam_kemasan',
+      'kemasan_utuh',
+      'packaging_hero',
+      'unopened',
+      'belum_dibuka',
+    ].includes(keadaanMentahKemasan);
+    const stageTersegel = [
+      'sealed_package',
+      'sealed',
+      'packaging_hero',
+      'unopened',
+      'before_opening',
+    ].includes(stage);
+    const adaKemasanTeks =
+      /\b(?:kemasan|plastik|bungkus|packaging|plastic|package|box|kotak|dus|kardus)\b/.test(blob) ||
+      /\b(?:terbungkus|sealed|unopened|wrapped|still in)\b/.test(blob);
+    const adaMerekTeks =
+      /\b(?:merek|bermerek|brand|logo|label|berlabel|bertuliskan|printed|hangtag)\b/.test(blob) ||
+      Boolean(unit.merekTerbaca);
     const polaKemasanUtuhTeks =
-      /(?:sealed|still in|masih (?:dalam|terbungkus)|terbungkus (?:rapi|utuh)|kemasan (?:utuh|plastik|box|kotak)|plastic packaging|packaging with)[^.]{0,64}(?:brand text|brand name|logo|merek|bertuliskan|text (?:clearly )?visible|tulisan)/.test(blob) ||
-      /(?:brand text|logo merek|tulisan merek|teks merek)[^.]{0,64}(?:packaging|kemasan|plastik|plastic|sealed|terbungkus)/.test(blob) ||
+      // Kemasan + identitas merek dalam satu deskripsi, urutan bebas.
+      (adaKemasanTeks &&
+        adaMerekTeks &&
+        /(?:terlipat|folded|di dalam|inside|dalam|in)\b[^.]{0,48}\b(?:plastik|kemasan|plastic|packaging|box|kotak)\b|(?:plastik|kemasan|plastic|packaging|box|kotak)\b[^.]{0,48}\b(?:berlabel|bertuliskan|printed|logo|merek|brand|label)\b|(?:berlabel|bertuliskan)\b[^.]{0,32}\b(?:merek|brand|logo)\b|(?:masih|still)\s+(?:terbungkus|sealed|in\b)|terbungkus\s+(?:rapi|utuh)|kemasan\s+(?:utuh|bermerek|berlabel)|sealed\s+(?:package|packaging|box|plastic)|unopened\s+(?:package|packaging|box)|wrapped\s+(?:product|in)\b[^.]{0,48}\b(?:packaging|plastic|logo|brand)\b/.test(blob)) ||
       /kemasan utuh|sealed package|unopened (?:package|packaging|box)/.test(blob);
+    const produkDipakai =
+      unit.isProductInUse === true ||
+      keadaanMentahKemasan === 'dipakai_model' ||
+      keadaanMentahKemasan === 'dipakai' ||
+      keadaanMentahKemasan === 'in_use';
     if (
-      ((stage === 'sealed_package' || unit.isPackagingHero === true) &&
+      !produkDipakai &&
+      (((stageTersegel || keadaanTerbungkus || unit.isPackagingHero === true) &&
         (unit.merekTerbaca ||
           polaKemasanUtuhTeks ||
+          adaMerekTeks ||
           (unit.isPackagingHero === true &&
-            unit.hasProductVisible === true))) ||
-      polaKemasanUtuhTeks
+            unit.hasProductVisible === true) ||
+          (keadaanTerbungkus && unit.hasProductVisible === true))) ||
+        polaKemasanUtuhTeks)
     ) {
       label.add('kemasan_utuh_bermerek');
-      label.add('merek_terbaca');
+      if (unit.merekTerbaca || adaMerekTeks) label.add('merek_terbaca');
     }
     if (unit.hasColorVariants === true) label.add('pilihan_warna');
     if (/\bpengait\b|waistband hook|hook.{0,20}waist/.test(blob)) {
@@ -898,5 +954,64 @@ export function bangunInventarisBaru(
       x.footageId.localeCompare(y.footageId) ||
       x.mulai - y.mulai ||
       x.id.localeCompare(y.id)
+  );
+}
+
+/**
+ * G22 R7 fallback berjenjang satu-satunya untuk server+lokal bila
+ * pool perencana kosong: reveal wajib kemasan berisi > unboxing >
+ * merek terbaca, bukan kandidat generik berkualitas tertinggi;
+ * slot lain mengutamakan label bukti yang dicari lalu kualitas.
+ * Adegan terlarang tidak pernah jadi fallback. Hasilnya tetap
+ * terflag jujur oleh pemanggil.
+ */
+export function pilihFallbackInventaris(
+  inventaris: AdeganInventaris[],
+  opsi: {
+    peran: string;
+    labelDicari?: string[];
+    /** Id adegan yang boleh dipakai (unit asal tersedia). */
+    bolehDipakai?: (adegan: AdeganInventaris) => boolean;
+  }
+): AdeganInventaris | null {
+  const labelDicari = new Set(opsi.labelDicari ?? []);
+  const peringkat = (a: AdeganInventaris): number => {
+    let skor = (a.skorKualitas ?? 5) * 2;
+    skor += a.labelBukti.filter((l) => labelDicari.has(l)).length * 25;
+    if (opsi.peran === 'reveal_merek' || opsi.peran === 'reveal_lanjutan') {
+      if (
+        a.labelBukti.includes('kemasan_utuh_bermerek') &&
+        a.keadaanProduk !== 'dipakai_model'
+      ) {
+        skor += 300;
+      } else if (a.labelBukti.includes('unboxing_dibuka')) {
+        skor += 200;
+      } else if (a.labelBukti.includes('kemasan_ditunjukkan')) {
+        skor += 150;
+      } else if (a.labelBukti.includes('merek_terbaca')) {
+        skor += 100;
+      }
+      if (a.sumber === 'detail') skor += 20;
+    }
+    if (opsi.peran === 'hook') {
+      skor += (a.skorMenarik ?? 0) * 10;
+      if (a.sumber === 'demo') skor += 30;
+      if (a.labelBukti.includes('kemasan_utuh_bermerek')) skor -= 300;
+    }
+    return skor;
+  };
+  return (
+    inventaris
+      .filter(
+        (a) =>
+          !(a.terlarang || []).length &&
+          (!opsi.bolehDipakai || opsi.bolehDipakai(a))
+      )
+      .sort(
+        (x, y) =>
+          peringkat(y) - peringkat(x) ||
+          x.mulai - y.mulai ||
+          x.id.localeCompare(y.id)
+      )[0] || null
   );
 }

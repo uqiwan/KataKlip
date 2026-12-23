@@ -59,6 +59,8 @@
  */
 
 import {
+  adalahTeksRevealKuat,
+  deteksiMerekTerpusat,
   ekstrakKataKunci,
   nilaiKandidatBuktiKataKunci,
   type KataKunciTerdeteksi,
@@ -140,6 +142,16 @@ export interface InputPerencanaBaru {
   inventaris: AdeganInventaris[];
   kategori?: string | null;
   merek?: string | null;
+  /**
+   * G22: mode pasangan demo+detail menurut PILIHAN pengguna
+   * (footage_mode multi_demo_detail / kedua peran sumber ada di
+   * inventaris mentah), bukan dari adegan yang kebetulan layak.
+   * Bila true tetapi satu sisi seluruhnya gugur label/terlarang,
+   * itu pelanggaran terlihat — bukan diam-diam jadi mode tunggal.
+   * Kosong = diturunkan dari inventaris mentah (kedua sumber ada,
+   * layak atau tidak).
+   */
+  modePasangan?: boolean | null;
   /** Variasi terkendali berbenih (Gelombang 17); kosong = kanonis. */
   variasi?: OpsiVariasiPerencana | null;
 }
@@ -216,6 +228,13 @@ export interface SlotRencanaBaru {
   /** Detik puncak adegan mendarat di timeline hasil. */
   puncakDiTimeline: number | null;
   kataKunci: StatusKataKunciSlot[];
+  /**
+   * G22 invariant tempo: alasan batas awal slot ini terjelaskan —
+   * 'awal' | 'hook' | 'kalimat' | 'frasa-info' | 'segmen' |
+   * 'pecahan-frasa' | 'pecahan-terpaksa-terflag'. Batas non-Hook
+   * tanpa alasan sah adalah pelanggaran verifikasi akhir.
+   */
+  alasanBatasMulai: string;
   /** Flag jujur: celah footage, durasi kurang, belum ada visualnya. */
   flag: string[];
   /** Perbandingan terhadap variasi sebelumnya (Gelombang 17). */
@@ -234,6 +253,8 @@ export interface RingkasanSumberFootage {
 
 export interface HasilPerencanaBaru {
   slot: SlotRencanaBaru[];
+  /** G22 R3: merek hasil deteksi terpusat (brief/OCR kemasan/VO). */
+  merekTerdeteksi: string | null;
   /** G21 pakem 8: hitungan slot/durasi per sumber untuk QC. */
   ringkasanSumber: RingkasanSumberFootage;
   /** Ringkasan variasi berbenih vs pilihan sebelumnya (G17). */
@@ -267,6 +288,24 @@ interface Tuntutan {
   /** Deteksi kamus asli bila ada (untuk penilaian label pendukung). */
   deteksi: KataKunciTerdeteksi | null;
   dinamisMerek: boolean;
+  /** G22 R4: tuntutan lahir dari panduan visual tahap 4. */
+  dariPanduan?: boolean;
+}
+
+/** Id tuntutan yang membuktikan kemasan utuh bermerek (reveal). */
+const ID_TUNTUTAN_KEMASAN = new Set([
+  'kemasan_utuh_bermerek',
+  'solusi_kemasan_bermerek',
+  'spill_produk_bermerek',
+  'kemasan_box_bermerek',
+  'kemasan_botol_bermerek',
+  'kemasan_box_dustbag_bermerek',
+]);
+
+function adaTuntutanKemasan(tuntutan: Tuntutan[]): boolean {
+  return tuntutan.some(
+    (t) => t.dinamisMerek || ID_TUNTUTAN_KEMASAN.has(t.id)
+  );
 }
 
 function jangkarDariKata(
@@ -326,24 +365,45 @@ function tuntutanKlausa(
     merek,
     panduanVisual: klausa.panduanVisual ?? null,
     segmen: klausa.segmen ?? null,
-  }).filter((k) => k.sumber === 'vo');
+  }).filter(
+    (k) =>
+      k.sumber === 'vo' ||
+      // G22 R4: panduan visual tahap 4 adalah kehendak kreator;
+      // tuntutan kemasan/reveal darinya menciptakan tuntutan nyata
+      // walau redaksi VO tidak memicu kata kunci yang sama. Panduan
+      // lain tetap hanya penguat (tidak mengubah tempo/bukti isi).
+      ID_TUNTUTAN_KEMASAN.has(k.id) ||
+      k.dinamis === 'merek' ||
+      (k.id === 'kemasan_ditunjukkan' &&
+        adalahTeksRevealKuat(null, klausa.panduanVisual))
+  );
   const digantikan = new Set(
     (klausa.tuntutanEksplisit ?? []).flatMap((t) => t.menggantikan ?? [])
   );
   const hasil: Tuntutan[] = terdeteksi
     .filter((k) => !digantikan.has(k.id))
     .map((k) => ({
-    id: k.id,
+    // Panduan "kemasan utuh bermerek" terdeteksi sebagai
+    // kemasan_ditunjukkan oleh kamus; kontraknya adalah reveal
+    // kemasan berisi bermerek, bukan sekadar kemasan ditunjukkan.
+    id:
+      k.sumber === 'panduan' && k.id === 'kemasan_ditunjukkan'
+        ? 'solusi_kemasan_bermerek'
+        : k.id,
     label: k.label,
     kekuatan: k.kekuatan,
     prioritas: k.prioritas,
     detikJangkar: k.detikJangkar,
     posisiJangkar: k.posisiMulai,
-    labelBukti: [...k.labelBukti],
+    labelBukti:
+      k.sumber === 'panduan' && k.id === 'kemasan_ditunjukkan'
+        ? ['kemasan_utuh_bermerek']
+        : [...k.labelBukti],
     labelPendukung: [...k.labelPendukung],
     saranShot: k.saranShot,
     deteksi: k,
       dinamisMerek: k.dinamis === 'merek',
+      dariPanduan: k.sumber === 'panduan',
     }));
   for (const t of klausa.tuntutanEksplisit ?? []) {
     if (hasil.some((h) => h.id === t.id)) continue;
@@ -421,6 +481,8 @@ interface SlotKerja {
   jendelaSetelah?: { footageId: string; detik: number };
   /** G20: kalimat asal klausa gabungan (batas frasa/kalimat VO). */
   potonganAsal?: PotonganAsalKlausa[];
+  /** G22: alasan batas awal slot (invariant tempo terverifikasi). */
+  alasanBatasMulai?: string;
 }
 
 /**
@@ -435,9 +497,44 @@ function segmenNormal(segmen: string | null | undefined): string {
   return (segmen ?? '').toLowerCase();
 }
 
-function adalahHook(klausa: KlausaBaru, indeks: number): boolean {
+function adalahHook(
+  klausa: KlausaBaru,
+  indeks: number,
+  tuntutan?: Tuntutan[]
+): boolean {
   const s = segmenNormal(klausa.segmen);
-  return s.includes('hook') || (indeks === 0 && !s);
+  if (s.includes('hook')) return true;
+  if (indeks !== 0 || s) return false;
+  // G22 R2: klausa pertama tanpa segmen yang isinya pengenalan
+  // produk sebagai solusi ("Akhirnya nemu solusi dari Riliza…")
+  // adalah reveal, bukan Hook — kemasan bermerek dilarang di Hook,
+  // jadi salah klasifikasi ini menghilangkan reveal tanpa flag.
+  if (tuntutan && adaTuntutanKemasan(tuntutan)) return false;
+  if (adalahTeksRevealKuat(klausa.teks, klausa.panduanVisual)) return false;
+  return true;
+}
+
+/** Teks berakhir kalimat utuh (. ? !), bukan fragmen menggantung. */
+function berakhirKalimatUtuh(teks: string): boolean {
+  const t = teks.trim();
+  if (/\.\.["'\u201d\u2019)\]]*$/.test(t)) return false;
+  return /[.!?]["'\u201d\u2019)\]]*$/.test(t);
+}
+
+/** Fragmen bukan frasa utuh: menggantung koma/kata gantung. */
+function adalahFragmen(teks: string): boolean {
+  const t = teks.trim();
+  if (berakhirKalimatUtuh(t)) return false;
+  if (/[,;:]\s*$/.test(t)) return true;
+  const kata = t.toLowerCase().split(/\s+/).filter(Boolean);
+  const terakhir = (kata[kata.length - 1] || '').replace(/[^a-z-]/g, '');
+  return [
+    'yang', 'dan', 'atau', 'untuk', 'dengan', 'karena', 'tapi',
+    'tetapi', 'namun', 'di', 'ke', 'dari', 'pada', 'dalam', 'buat',
+    'sama', 'seperti', 'oleh', 'tentang', 'agar', 'supaya', 'kalau',
+    'jika', 'bila', 'saat', 'ketika', 'sebab', 'serta', 'sebagai',
+    'tanpa', 'terutama', 'lalu', 'kemudian',
+  ].includes(terakhir);
 }
 
 function adalahReveal(klausa: KlausaBaru): boolean {
@@ -513,13 +610,8 @@ function gabungKlausaTempo(
   kategori: string | null
 ): KlausaEfektif[] {
   const efektif: KlausaEfektif[] = [];
-  klausaList.forEach((klausa, i) => {
-    const tuntutan = tuntutanPerKlausa[i];
-    const prev = efektif[efektif.length - 1];
-    const segmenSama =
-      segmenNormal(klausa.segmen) !== '' &&
-      segmenNormal(klausa.segmen) === segmenNormal(prev?.klausa.segmen);
-    const adaKerasBerpembukti = tuntutan.some(
+  const kerasBerpembukti = (klausa: KlausaBaru, tuntutan: Tuntutan[]): boolean =>
+    tuntutan.some(
       (t) =>
         t.kekuatan === 'keras' &&
         inventarisLayak.some(
@@ -528,54 +620,100 @@ function gabungKlausaTempo(
             'terbukti'
         )
     );
+  const gabungkanKe = (
+    tujuan: KlausaEfektif,
+    klausa: KlausaBaru,
+    tuntutan: Tuntutan[]
+  ): void => {
+    const timingTujuan = tujuan.klausa.kataTiming ?? [];
+    const timingKini = klausa.kataTiming ?? [];
+    tujuan.klausa = {
+      ...tujuan.klausa,
+      teks: `${tujuan.klausa.teks.trim()} ${klausa.teks.trim()}`,
+      selesai: klausa.selesai,
+      kataTiming:
+        timingTujuan.length > 0 && timingKini.length > 0
+          ? [...timingTujuan, ...timingKini]
+          : null,
+      tuntutanEksplisit: [
+        ...(tujuan.klausa.tuntutanEksplisit ?? []),
+        ...(klausa.tuntutanEksplisit ?? []),
+      ],
+    };
+    const terlihat = new Set<string>();
+    tujuan.tuntutan = [...tujuan.tuntutan, ...tuntutan].filter((t) => {
+      if (terlihat.has(t.id)) return false;
+      terlihat.add(t.id);
+      return true;
+    });
+    tujuan.gabungan = true;
+    tujuan.potonganAsal.push({
+      teks: klausa.teks,
+      mulai: klausa.mulai,
+      selesai: klausa.selesai,
+    });
+  };
+  klausaList.forEach((klausa, i) => {
+    const tuntutan = tuntutanPerKlausa[i];
+    const prev = efektif[efektif.length - 1];
+    // G22 tempo: segmen kosong/asing berarti tidak diketahui, bukan
+    // batas — segmen kosong tidak boleh menggagalkan penggabungan
+    // fragmen/jembatan (dulu segmenSama menuntut persis sama dan
+    // tidak kosong, fragmen 1-1,5 dtk lolos sebagai potongan).
+    const segmenPrev = segmenNormal(prev?.klausa.segmen);
+    const segmenKini = segmenNormal(klausa.segmen);
+    const segmenKompatibel =
+      !segmenPrev || !segmenKini || segmenPrev === segmenKini;
+    const adaKerasBerpembukti = kerasBerpembukti(klausa, tuntutan);
     // Rangkaian reveal berurutan: klausa reveal bergabung ke
     // klausa reveal/merek sebelumnya menjadi satu unboxing panjang.
+    // G22: segmen generik "Solusi" dan tuntutan kemasan ikut
+    // rangkaian selama kalimat sebelumnya reveal-kuat dan segmen
+    // berikutnya bukan segmen besar lain (feature/CTA/benefit).
+    const segmenBesarLain = /(feature|cta|benefit|detail produk|penutup)/.test(
+      segmenKini
+    );
+    const prevRevealKuat =
+      prev !== undefined &&
+      (adalahRevealEksplisit(prev.klausa) ||
+        adaTuntutanKemasan(prev.tuntutan));
+    const kiniReveal =
+      adalahReveal(klausa) ||
+      adaTuntutanKemasan(tuntutan) ||
+      adalahJembatan(klausa.teks);
     const rangkaianReveal =
       prev !== undefined &&
+      prevRevealKuat &&
+      kiniReveal &&
+      !segmenBesarLain &&
       (adalahRevealEksplisit(klausa) ||
-        tuntutan.some((t) => t.dinamisMerek)) &&
-      (adalahRevealEksplisit(prev.klausa) ||
-        prev.tuntutan.some((t) => t.dinamisMerek));
+        adaTuntutanKemasan(tuntutan) ||
+        adalahReveal(prev.klausa) ||
+        adaTuntutanKemasan(prev.tuntutan));
+    // Fragmen satu kalimat: klausa sebelumnya belum berakhir
+    // kalimat (koma/kata gantung) berarti klausa ini lanjutannya,
+    // apa pun jeda napasnya — satu kalimat satu visual.
+    const fragmenSatuKalimat =
+      prev !== undefined &&
+      !berakhirKalimatUtuh(prev.klausa.teks) &&
+      segmenKompatibel &&
+      !adaTuntutanKemasan(tuntutan);
     const bisaGabung =
       prev !== undefined &&
-      !adalahHook(klausa, i) &&
-      !adalahHook(prev.klausa, prev.indeks) &&
+      !adalahHook(klausa, i, tuntutan) &&
+      !adalahHook(prev.klausa, prev.indeks, prev.tuntutan) &&
       (rangkaianReveal ||
-        (!tuntutan.some((t) => t.dinamisMerek) &&
-          !prev.tuntutan.some((t) => t.dinamisMerek) &&
-          segmenSama &&
+        fragmenSatuKalimat ||
+        (!adaTuntutanKemasan(tuntutan) &&
+          !adaTuntutanKemasan(prev.tuntutan) &&
+          segmenKompatibel &&
           !adaKerasBerpembukti &&
           (adalahJembatan(klausa.teks) ||
+            adalahFragmen(klausa.teks) ||
             klausa.selesai - klausa.mulai <
               TEMPO_ACUAN_POTONGAN_ISI_DTK)));
     if (bisaGabung && prev) {
-      const timingPrev = prev.klausa.kataTiming ?? [];
-      const timingKini = klausa.kataTiming ?? [];
-      prev.klausa = {
-        ...prev.klausa,
-        teks: `${prev.klausa.teks.trim()} ${klausa.teks.trim()}`,
-        selesai: klausa.selesai,
-        kataTiming:
-          timingPrev.length > 0 && timingKini.length > 0
-            ? [...timingPrev, ...timingKini]
-            : null,
-        tuntutanEksplisit: [
-          ...(prev.klausa.tuntutanEksplisit ?? []),
-          ...(klausa.tuntutanEksplisit ?? []),
-        ],
-      };
-      const terlihat = new Set<string>();
-      prev.tuntutan = [...prev.tuntutan, ...tuntutan].filter((t) => {
-        if (terlihat.has(t.id)) return false;
-        terlihat.add(t.id);
-        return true;
-      });
-      prev.gabungan = true;
-      prev.potonganAsal.push({
-        teks: klausa.teks,
-        mulai: klausa.mulai,
-        selesai: klausa.selesai,
-      });
+      gabungkanKe(prev, klausa, tuntutan);
     } else {
       efektif.push({
         klausa,
@@ -588,6 +726,59 @@ function gabungKlausaTempo(
       });
     }
   });
+  // G22 tempo gabung ke depan: fragmen/jembatan pendek yang tidak
+  // bisa bergabung ke belakang (sebelumnya Hook / segmen berubah)
+  // menyatu ke kalimat berikutnya, bukan berdiri sebagai potongan
+  // 1-1,5 dtk sendiri di luar Hook. Kalimat utuh berpembukti keras
+  // dan klausa merek/kemasan tidak pernah ditelan ke depan.
+  for (let i = efektif.length - 2; i >= 0; i--) {
+    const kini = efektif[i];
+    const berikut = efektif[i + 1];
+    if (adalahHook(kini.klausa, kini.indeks, kini.tuntutan)) continue;
+    if (adalahHook(berikut.klausa, berikut.indeks, berikut.tuntutan)) continue;
+    if (adaTuntutanKemasan(kini.tuntutan)) continue;
+    const segmenKini = segmenNormal(kini.klausa.segmen);
+    const segmenBerikut = segmenNormal(berikut.klausa.segmen);
+    if (segmenKini && segmenBerikut && segmenKini !== segmenBerikut) continue;
+    const durasi = kini.klausa.selesai - kini.klausa.mulai;
+    const fragmenAtauJembatan =
+      adalahFragmen(kini.klausa.teks) ||
+      (adalahJembatan(kini.klausa.teks) &&
+        durasi < TEMPO_ACUAN_POTONGAN_ISI_DTK);
+    if (!fragmenAtauJembatan) continue;
+    if (kerasBerpembukti(kini.klausa, kini.tuntutan)) continue;
+    // Gabung ke depan: klausa berikutnya menelan fragmen ini di
+    // awalnya; identitas/segmen kalimat utuh berikutnya menang,
+    // rentang dan potongan asal tetap urut timeline.
+    const gabungan: KlausaEfektif = {
+      klausa: {
+        ...berikut.klausa,
+        id: kini.klausa.id,
+        teks: `${kini.klausa.teks.trim()} ${berikut.klausa.teks.trim()}`,
+        mulai: kini.klausa.mulai,
+        selesai: berikut.klausa.selesai,
+        kataTiming:
+          (kini.klausa.kataTiming ?? []).length > 0 &&
+          (berikut.klausa.kataTiming ?? []).length > 0
+            ? [...(kini.klausa.kataTiming ?? []), ...(berikut.klausa.kataTiming ?? [])]
+            : null,
+        segmen: berikut.klausa.segmen ?? kini.klausa.segmen,
+        panduanVisual:
+          berikut.klausa.panduanVisual ?? kini.klausa.panduanVisual,
+        tuntutanEksplisit: [
+          ...(kini.klausa.tuntutanEksplisit ?? []),
+          ...(berikut.klausa.tuntutanEksplisit ?? []),
+        ],
+      },
+      tuntutan: [...kini.tuntutan, ...berikut.tuntutan].filter(
+        (t, idx, arr) => arr.findIndex((x) => x.id === t.id) === idx
+      ),
+      indeks: kini.indeks,
+      gabungan: true,
+      potonganAsal: [...kini.potonganAsal, ...berikut.potonganAsal],
+    };
+    efektif.splice(i, 2, gabungan);
+  }
   return efektif;
 }
 
@@ -747,7 +938,7 @@ function bentukSlot(
 ): SlotKerja[] {
   const jumlahHook = opsi.jumlahHook ?? 2;
   const durasi = klausa.selesai - klausa.mulai;
-  if (adalahHook(klausa, indeks)) {
+  if (adalahHook(klausa, indeks, tuntutan)) {
     // Hook pengecualian tempo: potongan cepat target acuan
     // 1-2,5 dtk menghentikan scroll, dibatasi anggaran adegan.
     const jumlah =
@@ -767,6 +958,7 @@ function bentukSlot(
         tuntutan,
         fase: 4,
         adegan: null,
+        alasanBatasMulai: i === 0 ? 'awal' : 'hook',
       });
     }
     return slot;
@@ -776,7 +968,7 @@ function bentukSlot(
   // suasana kantor: turunkan jadi lunak agar tidak memicu flag bising
   // dan tidak mencuri adegan dari urutan unboxing.
   const tuntutanEfektif = tuntutan.map((t) =>
-    (adalahReveal(klausa) || adalahHook(klausa, indeks)) &&
+    (adalahReveal(klausa) || adalahHook(klausa, indeks, tuntutan)) &&
     t.id === 'suasana_kantor_formal'
       ? { ...t, kekuatan: 'lunak' as const }
       : t
@@ -784,7 +976,11 @@ function bentukSlot(
   const keras = tuntutanEfektif.filter((t) => t.kekuatan === 'keras');
   const lunak = tuntutanEfektif.filter((t) => t.kekuatan === 'lunak');
   const merek = keras.find((t) => t.dinamisMerek);
-  const reveal = adalahReveal(klausa) || Boolean(merek);
+  // G22 R2/R4: tuntutan kemasan (solusi/spill/panduan tahap 4)
+  // menaikkan peran jadi reveal walau nama segmen asing/kosong;
+  // tanpa ini slot jadi 'isi' dan adegan kemasan justru dilarang.
+  const tuntutanKemasan = keras.some((t) => ID_TUNTUTAN_KEMASAN.has(t.id));
+  const reveal = adalahReveal(klausa) || Boolean(merek) || tuntutanKemasan;
 
   if (merek) {
     // G20: klausa merek yang sudah bergabung dengan rangkaian
@@ -802,6 +998,7 @@ function bentukSlot(
         fase: 0,
         adegan: null,
         potonganAsal: opsi.potonganAsal,
+        alasanBatasMulai: 'kalimat',
       },
     ];
   }
@@ -817,9 +1014,13 @@ function bentukSlot(
         selesai: klausa.selesai,
         peran: 'reveal_lanjutan',
         tuntutan: [...keras, ...lunak],
-        fase: 1,
+        // Tuntutan kemasan eksplisit adalah reveal pertama:
+        // dialokasikan seawal slot merek agar kemasannya tidak
+        // dicuri reservasi/slot lain lebih dulu (G22 R6).
+        fase: tuntutanKemasan ? 0 : 1,
         adegan: null,
         potonganAsal: opsi.potonganAsal,
+        alasanBatasMulai: 'kalimat',
       },
     ];
   }
@@ -835,6 +1036,7 @@ function bentukSlot(
         fase: reveal ? 1 : 5,
         adegan: null,
         potonganAsal: opsi.potonganAsal,
+        alasanBatasMulai: 'kalimat',
       },
     ];
   }
@@ -870,9 +1072,37 @@ function bentukSlot(
           nilaiTuntutan(t, a, kategori, klausa.segmen ?? null) === 'terbukti'
       )
     );
+  // G22 T4: dua kata kunci keras dalam SATU frasa (tanpa koma/
+  // pengantar frasa/kalimat baru di antara jangkarnya, mis.
+  // "jahitan kantongnya rapi") adalah satu info visual kalimat
+  // itu, bukan dua potongan 1-1,5 dtk. Pemecahan hanya di batas
+  // frasa-informasi nyata ("jahitan rapi, terutama pengaitnya").
+  const satuFrasa = (a: Tuntutan, b: Tuntutan): boolean => {
+    if (a.posisiJangkar == null || b.posisiJangkar == null) {
+      if (a.detikJangkar == null || b.detikJangkar == null) return false;
+      const batas = batasFrasaKalimat(klausa, opsi.potonganAsal);
+      return !batas.some(
+        (x) => x > Math.min(a.detikJangkar!, b.detikJangkar!) + 0.05 &&
+          x < Math.max(a.detikJangkar!, b.detikJangkar!) - 0.05
+      );
+    }
+    const awal = Math.min(a.posisiJangkar, b.posisiJangkar);
+    const akhir = Math.max(a.posisiJangkar, b.posisiJangkar);
+    const antara = klausa.teks.slice(awal, akhir);
+    if (/[,;:!?]/.test(antara)) return false;
+    if (/\b(terutama|lalu|kemudian|selanjutnya|plus|apalagi|bahkan|sedangkan|sementara|dan|serta|tapi|namun)\b/i.test(antara)) {
+      return false;
+    }
+    return true;
+  };
   for (const t of keras) {
     const terakhir = kelompok[kelompok.length - 1];
-    if (terakhir && satuAdeganMembuktikanSemua([...terakhir, t])) {
+    if (
+      terakhir &&
+      terakhir.some((x) => satuFrasa(x, t))
+    ) {
+      terakhir.push(t);
+    } else if (terakhir && satuAdeganMembuktikanSemua([...terakhir, t])) {
       terakhir.push(t);
     } else if (terakhir && !adaPembukti(t)) {
       // Kata kunci celah footage dilayani adegan pendukung yang sama
@@ -942,6 +1172,7 @@ function bentukSlot(
       fase: reveal ? 1 : berpembukti ? 2 : 3,
       adegan: null,
       potonganAsal: opsi.potonganAsal,
+      alasanBatasMulai: i === 0 ? 'kalimat' : 'frasa-info',
     };
   });
 }
@@ -1506,8 +1737,18 @@ interface KonteksReservasi {
 function layakUntukSlot(
   slot: SlotKerja,
   adegan: AdeganInventaris,
-  reservasi: KonteksReservasi = { adaTuntutanWarna: false, adaTuntutanBahan: false }
+  reservasi: KonteksReservasi = { adaTuntutanWarna: false, adaTuntutanBahan: false },
+  opsi: { revealPertama?: boolean } = {}
 ): boolean {
+  // G22 R6: reservasi label lain (pilihan warna/uji kucek/bukti
+  // persis) tidak boleh mengeluarkan satu-satunya kemasan utuh
+  // dari pool reveal pertama hanya karena unit kemasan nyata
+  // berlabel kaya sekaligus. Reveal pertama adalah gerbang
+  // terpenting sesudah Hook; label tumpang tindihnya tetap bisa
+  // melayani slot lain lewat adegan lain/flag jujur.
+  const lewatiReservasi =
+    Boolean(opsi.revealPertama) &&
+    adegan.labelBukti.includes(LABEL_KEMASAN_UTUH);
   if ((adegan.terlarang ?? []).length > 0) return false;
   // Kemasan reveal tidak dibocorkan di hook dan tidak dipakai ulang
   // di luar slot merek.
@@ -1533,6 +1774,7 @@ function layakUntukSlot(
   // footage tetap bisa dipakai pendukung bila tidak diucapkan.
   const idTuntutan = slot.tuntutan.map((t) => t.id);
   if (
+    !lewatiReservasi &&
     reservasi.adaTuntutanWarna &&
     adegan.labelBukti.includes('pilihan_warna') &&
     !idTuntutan.some((id) =>
@@ -1542,6 +1784,7 @@ function layakUntukSlot(
     return false;
   }
   if (
+    !lewatiReservasi &&
     reservasi.adaTuntutanBahan &&
     adegan.labelBukti.includes('uji_kucek') &&
     !idTuntutan.some((id) => TUNTUTAN_BAHAN.includes(id))
@@ -1553,7 +1796,7 @@ function layakUntukSlot(
   // hook/tampil generik sebelum slot yang mengucapkannya. Adegan
   // pengait yang juga berlabel jahitan tetap boleh untuk slot
   // jahitan (label pertamanya dibutuhkan slot itu).
-  if (reservasi.labelKerasDibutuhkan?.size) {
+  if (!lewatiReservasi && reservasi.labelKerasDibutuhkan?.size) {
     const labelSlotIni = new Set(
       slot.tuntutan
         .filter((t) => t.kekuatan === 'keras')
@@ -1705,6 +1948,8 @@ interface KandidatVariasi {
   terbuktiKeras: number;
   pendukungKeras: number;
   statusKeras: StatusBuktiKataKunci[];
+  /** G22: rentang bersih berkesinambungan yang bisa dirender. */
+  panjangBersih?: number;
 }
 
 /**
@@ -1748,7 +1993,11 @@ function kelasSetaraPakem(
   ) {
     labelPersisWajib.push('gestur_keranjang');
   }
-  if (slot.peran === 'reveal_merek') {
+  if (
+    slot.peran === 'reveal_merek' ||
+    (slot.peran === 'reveal_lanjutan' &&
+      terbaik.adegan.labelBukti.includes(LABEL_KEMASAN_UTUH))
+  ) {
     labelPersisWajib.push(LABEL_KEMASAN_UTUH);
   }
   const labelPertamaWajib = keras
@@ -1788,18 +2037,22 @@ function kelasSetaraPakem(
       }
     }
     if (k.skor < terbaik.skor - deltaSkor) return false;
-    // Alternatif tidak boleh jauh lebih pendek dari slot bila
-    // pilihan terbaik durasinya cukup (slow-mo pengisi seperlunya,
-    // bukan pengganti adegan yang memang cukup panjang).
+    // G22 T6: yang dibandingkan RENTANG BERSIH berkesinambungan,
+    // bukan panjang segmen inventaris — segmen induk panjang yang
+    // bersihnya dipotong kosong tidak lebih baik dari segmen
+    // pendek yang bersih penuh, dan reveal lanjutan tidak lagi
+    // dikecualikan dari pengaman panjang (Variasi 2 berpotongan
+    // pendek padahal V1 tidak).
     const durasiSlot = slot.selesai - slot.mulai;
-    // G19: alternatif variasi tidak boleh memaksa pemecahan/
-    // slow-mo terlihat bila pilihan terbaik mengisi slot bersih.
+    const bersihTerbaik =
+      terbaik.panjangBersih ??
+      terbaik.adegan.selesai - terbaik.adegan.mulai;
+    const bersihKandidat =
+      k.panjangBersih ?? k.adegan.selesai - k.adegan.mulai;
     if (
-      slot.peran !== 'reveal_lanjutan' &&
-      terbaik.adegan.selesai - terbaik.adegan.mulai >=
-        durasiSlot / FAKTOR_SLOWMO_TAK_TERLIHAT &&
-      k.adegan.selesai - k.adegan.mulai <
-        durasiSlot / FAKTOR_SLOWMO_TAK_TERLIHAT
+      bersihTerbaik >= durasiSlot / FAKTOR_SLOWMO_TAK_TERLIHAT &&
+      bersihKandidat < durasiSlot / FAKTOR_SLOWMO_TAK_TERLIHAT &&
+      bersihKandidat < bersihTerbaik - 0.05
     ) {
       return false;
     }
@@ -1852,8 +2105,18 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   );
 
   const klausaList = input.klausa ?? [];
+  // G22 R3: merek dideteksi SEKALI terpusat dari seluruh klausa VO
+  // + merek terbaca kemasan inventaris, sama untuk server/lokal.
+  // Dulu tiap klausa mencari pola sempit sendiri dan jalur server
+  // hanya mengandalkan nama produk, sehingga "namanya Riliza" /
+  // "ini Riliza" / transkrip huruf kecil kehilangan gerbang reveal.
+  const merekTerdeteksi = deteksiMerekTerpusat({
+    teksList: klausaList.map((k) => k.teks),
+    merekBrief: input.merek ?? null,
+    merekTerbacaList: inventaris.map((a) => a.merekTerbaca),
+  });
   const tuntutanPerKlausa = klausaList.map((klausa) =>
-    tuntutanKlausa(klausa, kategori, input.merek ?? null)
+    tuntutanKlausa(klausa, kategori, merekTerdeteksi)
   );
   // Tempo napas dulu: kalimat jembatan satu tarikan isi bergabung
   // dengan kalimat sebelumnya sebelum slot dibentuk.
@@ -1868,7 +2131,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const slotNonHook = efektif.reduce(
     (n, e) =>
       n +
-      (adalahHook(e.klausa, e.indeks)
+      (adalahHook(e.klausa, e.indeks, e.tuntutan)
         ? 0
         : bentukSlot(e.klausa, e.indeks, e.tuntutan, layak, kategori, {
             gabungan: e.gabungan,
@@ -1962,6 +2225,24 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           adegan.selesai - offsetPuncak
         );
       }
+      // G22 R8 invariant jendela reveal: puncak kemasan wajib di
+      // dalam jendela, kemasan berisi tampil saat merek diucapkan,
+      // dan puncak tidak mendarat jauh sesudah jangkar merek.
+      // Mulai dari kemasan pertama diperlihatkan tetap utama
+      // (puncak boleh mendahului jangkar selama kemasan masih
+      // tampil saat merek diucapkan — menggeser mulai maju justru
+      // memotong awal kemasan); hanya bila puncak lewat jauh
+      // sesudah jangkar, mulai digeser lebih awal di rentang bersih.
+      if (jangkarUtama !== null && slot.peran === 'reveal_merek') {
+        const puncakTimeline =
+          slot.mulai + (adegan.puncak - mulaiDiinginkan);
+        if (puncakTimeline > jangkarUtama + 0.6) {
+          mulaiDiinginkan = Math.max(
+            rentang.mulai,
+            adegan.puncak - (jangkarUtama + 0.6 - slot.mulai)
+          );
+        }
+      }
     } else if (adegan.selesai - adegan.mulai >= durasiSlot) {
       mulaiDiinginkan = Math.min(
         Math.max(adegan.puncak - offsetPuncak, adegan.mulai),
@@ -2033,12 +2314,17 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       prioritasSlot(b) - prioritasSlot(a) ||
       a.mulai - b.mulai
   );
-  // G21 pakem 8: mode pasangan = inventaris layak memuat kedua
-  // sumber demo+detail. Peran sumber lalu menjadi gerbang (lihat
-  // peranSumberSlot), bukan sekadar bonus hook kecil.
+  // G22 pakem 8: mode pasangan ditentukan pilihan pengguna /
+  // inventaris mentah kedua sumber, BUKAN adegan yang kebetulan
+  // layak. Dulu satu sisi yang seluruhnya gugur label/terlarang
+  // membuat mesin diam-diam menganggap ini bukan pasangan:
+  // gerbang keseimbangan mati tanpa pelanggaran, padahal input
+  // pengguna lengkap. Sekarang sumber hilang = pelanggaran
+  // terlihat dengan sebabnya (verifikasi akhir).
   const pasangan =
-    layak.some((a) => a.sumber === 'demo') &&
-    layak.some((a) => a.sumber === 'detail');
+    input.modePasangan ??
+    (inventaris.some((a) => a.sumber === 'demo') &&
+      inventaris.some((a) => a.sumber === 'detail'));
   const adaSlotRevealMerek = slotKerja.some(
     (x) => x.peran === 'reveal_merek'
   );
@@ -2049,6 +2335,16 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     Number.POSITIVE_INFINITY
   );
   for (const slot of urutAlokasi) {
+    // G22 R1: slot reveal pertama ditentukan SEBELUM pool
+    // dipersempit. Bug urutan lama: reveal_lanjutan dulu
+    // dipersempit ke label unboxing (tanpa kemasan_utuh_bermerek),
+    // baru gerbang reveal pertama mencari kemasan di pool yang
+    // sudah tidak memuatnya — kemasan berlabel murni terbuang.
+    const slotRevealPertama =
+      slot.peran === 'reveal_merek' ||
+      (slot.peran === 'reveal_lanjutan' &&
+        !adaSlotRevealMerek &&
+        Math.abs(slot.mulai - mulaiRevealPertama) < 0.001);
     // Anti-ulang nyata (G19): id sama tidak dipakai ulang di
     // alokasi utama, dan kandidat wajib masih punya rentang bersih
     // yang tidak menimpa jendela terpakai. Rentang unit yang
@@ -2056,7 +2352,9 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     // finalnya berbeda adegan.
     let pool = layak.filter(
       (a) =>
-        layakUntukSlot(slot, a, reservasi) &&
+        layakUntukSlot(slot, a, reservasi, {
+          revealPertama: slotRevealPertama,
+        }) &&
         panjangBerkesinambungan(a, inventaris, jendelaTerpakai) >= 0.35
     );
     const poolBelumTerpakai = pool.filter((a) => !terpakai.has(a.id));
@@ -2080,38 +2378,62 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       !adaPembuktiKerasBaru
         ? pool
         : poolBelumTerpakai;
-    if (slot.peran === 'reveal_lanjutan') {
-      // Gerbang urutan unboxing: selama adegan membuka/produk utuh
-      // tersedia, bukti generik (demo bentang jumbo) tidak boleh
-      // menyela rangkaian reveal arufi.
-      const unboxing = pool.filter((a) =>
-        a.labelBukti.some((l) => LABEL_UNBOXING.includes(l))
-      );
-      if (unboxing.length > 0) pool = unboxing;
-    }
-    // G21 gerbang keras reveal (pakem 4): slot reveal pertama —
-    // slot merek, atau slot reveal lanjutan pertama bila nama
+    // G21+G22 gerbang keras reveal (pakem 4): slot reveal pertama
+    // — slot merek, atau slot reveal lanjutan pertama bila nama
     // merek tidak terdeteksi — wajib diisi kemasan utuh berisi
-    // bermerek selama shot itu ada di footage mana pun. Bukan
-    // bonus skor yang bisa dikalahkan adegan panjang berlabel
-    // generik; reveal hilang padahal shot-nya ada = regresi G20.
-    const slotRevealPertama =
-      slot.peran === 'reveal_merek' ||
-      (slot.peran === 'reveal_lanjutan' &&
-        !adaSlotRevealMerek &&
-        Math.abs(slot.mulai - mulaiRevealPertama) < 0.001);
+    // bermerek selama shot itu ada di footage mana pun. Gerbang
+    // ini berjalan SEBELUM penyempitan unboxing reveal lanjutan
+    // (R1). Berjenjang: kemasan berisi merek cocok > kemasan
+    // berisi (merek terbaca beda/tidak terbaca, terflag) >
+    // unboxing > pendukung generik (terflag di verifikasi akhir).
+    // Produk yang sudah dipakai model bukan kemasan berisi walau
+    // labelnya kemasan.
     if (slotRevealPertama) {
-      const kemasanUtuh = pool.filter((a) =>
-        a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+      const kemasanBerisi = pool.filter(
+        (a) =>
+          a.labelBukti.includes(LABEL_KEMASAN_UTUH) &&
+          a.keadaanProduk !== 'dipakai_model'
       );
-      if (kemasanUtuh.length > 0) {
-        pool = kemasanUtuh;
+      if (kemasanBerisi.length > 0) {
+        const cocokMerek = merekTerdeteksi
+          ? kemasanBerisi.filter(
+              (a) =>
+                a.merekTerbaca &&
+                a.merekTerbaca.toLowerCase() ===
+                  merekTerdeteksi.toLowerCase()
+            )
+          : [];
+        pool = cocokMerek.length > 0 ? cocokMerek : kemasanBerisi;
+        if (
+          merekTerdeteksi &&
+          cocokMerek.length === 0 &&
+          kemasanBerisi.some((a) => a.merekTerbaca)
+        ) {
+          slot.flagTambahan = [
+            ...(slot.flagTambahan ?? []),
+            `Merek terbaca pada kemasan (${kemasanBerisi
+              .map((a) => a.merekTerbaca)
+              .filter(Boolean)
+              .join(', ')}) tidak cocok dengan merek yang diucapkan (${merekTerdeteksi}); periksa footage kemasan bermerek ${merekTerdeteksi}.`,
+          ];
+        }
       } else {
         const unboxing = pool.filter((a) =>
           a.labelBukti.some((l) => LABEL_UNBOXING.includes(l))
         );
         if (unboxing.length > 0) pool = unboxing;
       }
+    } else if (slot.peran === 'reveal_lanjutan') {
+      // Gerbang urutan unboxing sesudah reveal pertama: selama
+      // adegan membuka/produk utuh tersedia, bukti generik (demo
+      // bentang jumbo) tidak boleh menyela rangkaian reveal.
+      // Kemasan utuh tidak diulang di lanjutan.
+      const unboxing = pool.filter(
+        (a) =>
+          a.labelBukti.some((l) => LABEL_UNBOXING.includes(l)) &&
+          !a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+      );
+      if (unboxing.length > 0) pool = unboxing;
     }
     // G21 gerbang Hook mode pasangan (pakem 3+8): Hook adalah
     // peran demo presentasi/model. Close-up detail tidak mencuri
@@ -2120,6 +2442,35 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     if (slot.peran === 'hook' && pasangan) {
       const demoHook = pool.filter((a) => a.sumber === 'demo');
       if (demoHook.length > 0) pool = demoHook;
+    }
+    // G22 pakem 8: peran sumber reveal/isi adalah gerbang, bukan
+    // skor ±90 yang bisa dikalahkan label kaya sumber salah.
+    // Selama sumber berperan punya kandidat dengan tingkat bukti
+    // setara terbaik pool (terbukti/pendukung sama), pool
+    // dipersempit ke sumber itu. Bukti kata kunci yang benar-benar
+    // hanya ada di sumber lain tetap menang (celah peran diflag
+    // lewat keseimbangan), jadi gerbang ini tidak mengorbankan
+    // kata kunci keras demi peran.
+    if (pasangan && slot.peran !== 'hook' && !slotRevealPertama) {
+      const peranSumber = peranSumberEfektif(slot, layak, kategori);
+      if (peranSumber) {
+        const tingkatPool = pool.map((a) =>
+          skorKandidat(
+            slot,
+            a,
+            kategori,
+            panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
+            pasangan,
+            peranSumber
+          ).tingkat
+        );
+        const tingkatTerbaik = Math.max(0, ...tingkatPool);
+        const sumberBenar = pool.filter(
+          (a, idx) =>
+            a.sumber === peranSumber && tingkatPool[idx] >= tingkatTerbaik
+        );
+        if (sumberBenar.length > 0) pool = sumberBenar;
+      }
     }
     const kerasSlot = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
     const kandidat: KandidatVariasi[] = pool
@@ -2140,6 +2491,11 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           terbuktiKeras: statusKeras.filter((x) => x === 'terbukti').length,
           pendukungKeras: statusKeras.filter((x) => x === 'pendukung').length,
           statusKeras,
+          panjangBersih: panjangBerkesinambungan(
+            a,
+            inventaris,
+            jendelaTerpakai
+          ),
         };
       })
       .sort(
@@ -2213,14 +2569,24 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const batasPecahanTempo = (
     slot: SlotKerja,
     durJendela: number
-  ): number | null => {
+  ): { batas: number; tengahFrasa: boolean } | null => {
     const cover = slot.mulai + durJendela * FAKTOR_SLOWMO_TAK_TERLIHAT;
     const frasa = batasFrasaKalimat(slot.klausa, slot.potonganAsal).filter(
       (b) => b > slot.mulai + 0.05 && b < slot.selesai - 0.05
     );
+    // G22 R8: potongan kemasan reveal tidak boleh berakhir
+    // sebelum nama merek diucapkan.
+    const jangkarMerek =
+      slot.peran === 'reveal_merek'
+        ? slot.tuntutan.find((t) => t.dinamisMerek)?.detikJangkar ?? null
+        : null;
     const seimbang = (kandidat: number[]): number | null => {
       const layak = kandidat.filter(
-        (b) => b > slot.mulai + 0.3 && b < slot.selesai - 0.3 && b <= cover + 0.05
+        (b) =>
+          b > slot.mulai + 0.3 &&
+          b < slot.selesai - 0.3 &&
+          b <= cover + 0.05 &&
+          (jangkarMerek === null || b > jangkarMerek + 0.05)
       );
       if (!layak.length) return null;
       // Potongan pertama selama mungkin terisi footage, tetapi
@@ -2244,13 +2610,15 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       );
       const acuanSeimbang =
         Math.min(cover - slot.mulai, (slot.selesai - slot.mulai) / 2) / 2;
-      if (terpendek >= acuanSeimbang) return batasFrasa;
+      if (terpendek >= acuanSeimbang) {
+        return { batas: batasFrasa, tengahFrasa: false };
+      }
     }
-    // Frasa pertama saja lebih panjang dari footage bersih yang
-    // tersedia: beralih di batas kata terakhir yang masih terisi
-    // (timing kata sumber bila ada), sisa lanjutan memuat frasa/
-    // kalimat utuh berikutnya. Ini kekurangan footage, diflag
-    // lewat status jendela, bukan tempo yang dipilih mesin.
+    // G22 T5: frasa pertama saja lebih panjang dari footage
+    // bersih yang tersedia: beralih di batas kata terakhir yang
+    // masih terisi HANYA sebagai pemecahan terpaksa tengah frasa
+    // yang terflag kekurangan footage secara eksplisit — bukan
+    // tempo yang dipilih mesin dan bukan lolos diam-diam.
     const kata: number[] = [];
     const timing = slot.klausa.kataTiming ?? [];
     if (timing.length) {
@@ -2272,7 +2640,10 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         );
       }
     }
-    return seimbang(kata);
+    const batasKata = seimbang(kata);
+    return batasKata === null
+      ? null
+      : { batas: batasKata, tengahFrasa: true };
   };
   const alokasikanLanjutan = (slot: SlotKerja): boolean => {
     let pool = layak.filter(
@@ -2359,8 +2730,9 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         if (durJendela * FAKTOR_SLOWMO_TAK_TERLIHAT >= durSlot - 0.05) break;
         // Batas potongan = batas frasa/kalimat VO (lihat
         // batasPecahanTempo), bukan habisnya jendela sumber.
-        const batas = batasPecahanTempo(kini, durJendela);
-        if (batas === null) {
+        const hasilBatas = batasPecahanTempo(kini, durJendela);
+        const batas = hasilBatas?.batas ?? null;
+        if (batas === null || hasilBatas === null) {
           kini.flagTambahan = [
             ...(kini.flagTambahan ?? []),
             'Adegan bersih berkesinambungan lebih pendek dari kalimat dan tidak ada batas frasa yang terisi footage; rekam adegan tambahan untuk kalimat ini.',
@@ -2384,6 +2756,9 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           adegan: null,
           lanjutanPecahan: true,
           potonganAsal: kini.potonganAsal,
+          alasanBatasMulai: hasilBatas.tengahFrasa
+            ? 'pecahan-terpaksa-terflag'
+            : 'pecahan-frasa',
           jendelaSetelah: {
             footageId: kini.adegan.footageId,
             detik: kini.jendela.mulai + (batas - kini.mulai),
@@ -2395,6 +2770,12 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
             'Adegan bersih berkesinambungan lebih pendek dari kalimat dan tidak ada lanjutan pembukti lain; rekam adegan tambahan untuk kalimat ini.',
           ];
           break;
+        }
+        if (hasilBatas.tengahFrasa) {
+          kini.flagTambahan = [
+            ...(kini.flagTambahan ?? []),
+            'Pemecahan terpaksa di tengah frasa karena rentang bersih footage lebih pendek dari kalimat; rekam adegan bersih yang lebih panjang untuk kalimat ini.',
+          ];
         }
         kini.selesai = batas;
         // Jendela potongan pertama dipersingkat mengikuti batas
@@ -2479,6 +2860,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         jendelaSelesai,
         puncakDiTimeline,
         kataKunci,
+        alasanBatasMulai: s.alasanBatasMulai ?? 'kalimat',
         flag,
         variasi: {
           berbedaAdegan: null,
@@ -2733,11 +3115,11 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     }
   }
 
-  // G21 verifikasi pakem 8+4: keseimbangan sumber dan reveal
-  // kemasan adalah invariant hasil, bukan harapan skor. Sumber
-  // yang hilang padahal adegan layaknya tersedia, atau reveal
-  // tanpa kemasan utuh padahal shot-nya ada, adalah pelanggaran
-  // yang wajib terlihat di QC — bukan lolos diam-diam.
+  // G21+G22 verifikasi invariant hasil akhir (pakem 4+6+8):
+  // keseimbangan sumber, reveal kemasan, dan tempo kalimat adalah
+  // invariant hasil, bukan harapan skor. Pelanggaran wajib
+  // terlihat di QC dengan sebab yang dibedakan — bukan lolos
+  // diam-diam, dan celah footage yang nyata diflag jujur.
   const ringkasanSumber: RingkasanSumberFootage = {
     pasangan,
     seimbang: true,
@@ -2754,8 +3136,14 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     for (const sumber of ['demo', 'detail'] as const) {
       if (ringkasanSumber[sumber].slot === 0) {
         ringkasanSumber.seimbang = false;
+        const adaDiInventaris = inventaris.some((a) => a.sumber === sumber);
+        const adaLayak = layak.some((a) => a.sumber === sumber);
         pelanggaran.push(
-          `Mode pasangan demo+detail tetapi sumber ${sumber} tidak tampil sama sekali padahal adegan layaknya tersedia (pakem keseimbangan sumber).`
+          !adaDiInventaris
+            ? `Mode pasangan demo+detail dipilih tetapi footage ${sumber} tidak ada di inventaris; lengkapi pasangan demo+detail (pakem keseimbangan sumber).`
+            : !adaLayak
+              ? `Mode pasangan demo+detail tetapi seluruh adegan ${sumber} gugur label/terlarang sehingga sumber ${sumber} tidak bisa tampil; periksa analisis footage ${sumber} (pakem keseimbangan sumber).`
+              : `Mode pasangan demo+detail tetapi sumber ${sumber} tidak tampil sama sekali padahal adegan layaknya tersedia (pakem keseimbangan sumber).`
         );
       }
     }
@@ -2763,25 +3151,114 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   const revealPertama = slot.find(
     (x) => x.peran === 'reveal_merek' || x.peran === 'reveal_lanjutan'
   );
+  // Slot reveal tidak lahir padahal VO/panduan menuntut kemasan:
+  // kegagalan klasifikasi yang dulu tidak terlihat sama sekali.
+  const adaTuntutanKemasanKlausa = tuntutanPerKlausa.some((daftar) =>
+    adaTuntutanKemasan(daftar)
+  );
+  if (!revealPertama && adaTuntutanKemasanKlausa) {
+    pelanggaran.push(
+      'Voice over/panduan menuntut reveal kemasan bermerek tetapi tidak ada slot reveal yang lahir (pakem reveal).'
+    );
+  }
   if (revealPertama) {
     const adeganReveal = revealPertama.adeganId
       ? inventarisById.get(revealPertama.adeganId)
       : null;
     const kemasanTampil = Boolean(
-      adeganReveal?.labelBukti.includes(LABEL_KEMASAN_UTUH)
+      adeganReveal?.labelBukti.includes(LABEL_KEMASAN_UTUH) &&
+        adeganReveal?.keadaanProduk !== 'dipakai_model'
     );
-    const kemasanTersedia = layak.some((a) =>
+    const kemasanLayak = layak.filter(
+      (a) =>
+        a.labelBukti.includes(LABEL_KEMASAN_UTUH) &&
+        a.keadaanProduk !== 'dipakai_model'
+    );
+    const kemasanDiInventaris = inventaris.some((a) =>
       a.labelBukti.includes(LABEL_KEMASAN_UTUH)
     );
-    if (!kemasanTampil && kemasanTersedia) {
+    if (!kemasanTampil && kemasanLayak.length > 0) {
       pelanggaran.push(
-        'Reveal tidak menampilkan kemasan utuh berisi bermerek padahal shot-nya ada di footage (pakem reveal).'
+        'Reveal tidak menampilkan kemasan utuh berisi bermerek padahal shot-nya ada dan layak di footage (pakem reveal).'
       );
-    } else if (!kemasanTampil && !kemasanTersedia) {
+    } else if (!kemasanTampil && kemasanDiInventaris) {
+      pelanggaran.push(
+        'Shot kemasan utuh bermerek ada di footage tetapi seluruhnya gugur label/terlarang (kosong/ekor/buram/produk sudah dipakai) sehingga reveal tidak bisa menampilkannya; periksa analisis adegan kemasan (pakem reveal).'
+      );
+      revealPertama.flag.push(
+        'Shot kemasan utuh bermerek terdeteksi tetapi gugur label/terlarang; reveal memakai pendukung terbaik. Periksa adegan kemasan berisi bermerek di footage.'
+      );
+    } else if (!kemasanTampil) {
       // Celah footage jujur: pendukung terbaik + flag eksplisit +
       // saran shot, tidak pernah diklaim terbukti.
       revealPertama.flag.push(
         'Shot kemasan utuh berisi bermerek tidak ada di footage; reveal memakai pendukung terbaik. Rekam produk masih terbungkus rapi dengan tulisan merek terbaca, baru pertama kali mau dibuka.'
+      );
+    }
+    if (kemasanTampil && adeganReveal) {
+      // Invariant jendela: puncak kemasan di dalam jendela final,
+      // kemasan tampil saat merek diucapkan, merek terbaca cocok.
+      const jangkarMerek =
+        revealPertama.kataKunci.find((k) => k.detikJangkar !== null)
+          ?.detikJangkar ?? null;
+      if (
+        revealPertama.puncakDiTimeline === null ||
+        revealPertama.puncakDiTimeline < revealPertama.mulai - 0.05 ||
+        revealPertama.puncakDiTimeline > revealPertama.selesai + 0.05
+      ) {
+        pelanggaran.push(
+          'Jendela reveal tidak memuat puncak kemasan utuh bermerek (pakem reveal).'
+        );
+      } else if (
+        jangkarMerek !== null &&
+        revealPertama.peran === 'reveal_merek' &&
+        revealPertama.puncakDiTimeline > jangkarMerek + 0.85
+      ) {
+        pelanggaran.push(
+          `Puncak kemasan reveal mendarat jauh sesudah nama merek diucapkan (puncak ${revealPertama.puncakDiTimeline.toFixed(2)} dtk, merek ${jangkarMerek.toFixed(2)} dtk; pakem reveal).`
+        );
+      }
+      if (
+        merekTerdeteksi &&
+        adeganReveal.merekTerbaca &&
+        adeganReveal.merekTerbaca.toLowerCase() !==
+          merekTerdeteksi.toLowerCase()
+      ) {
+        pelanggaran.push(
+          `Merek terbaca pada kemasan reveal (${adeganReveal.merekTerbaca}) tidak cocok dengan merek yang diucapkan (${merekTerdeteksi}) (pakem reveal).`
+        );
+      }
+    }
+  }
+  // Invariant tempo kalimat/frasa (G22 T1-T6): setiap batas
+  // non-Hook terjelaskan sebagai akhir kalimat, batas frasa-info,
+  // segmen eksplisit, atau pemecahan terpaksa yang terflag.
+  // Batas tanpa alasan sah = potongan pendek tengah kalimat yang
+  // dulu lolos dengan pelanggaran kosong.
+  const ALASAN_BATAS_SAH = new Set([
+    'awal',
+    'hook',
+    'kalimat',
+    'frasa-info',
+    'segmen',
+    'pecahan-frasa',
+    'pecahan-terpaksa-terflag',
+  ]);
+  for (let i = 1; i < slot.length; i++) {
+    const sebelum = slot[i - 1];
+    const kini = slot[i];
+    if (sebelum.peran === 'hook' && kini.peran === 'hook') continue;
+    if (!ALASAN_BATAS_SAH.has(kini.alasanBatasMulai)) {
+      pelanggaran.push(
+        `Batas tempo non-Hook pada ${kini.mulai.toFixed(2)} dtk tidak terjelaskan sebagai akhir kalimat/frasa-info/segmen/pemecahan terflag (alasan: ${kini.alasanBatasMulai}; pakem tempo).`
+      );
+    }
+    if (
+      kini.alasanBatasMulai === 'pecahan-terpaksa-terflag' &&
+      !sebelum.flag.some((f) => /tengah frasa/i.test(f))
+    ) {
+      pelanggaran.push(
+        `Pemecahan tengah frasa pada ${kini.mulai.toFixed(2)} dtk tanpa flag kekurangan footage (pakem tempo).`
       );
     }
   }
@@ -2801,6 +3278,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
 
   return {
     slot,
+    merekTerdeteksi,
     ringkasanSumber,
     variasi: ringkasanVariasi,
     pelanggaran,

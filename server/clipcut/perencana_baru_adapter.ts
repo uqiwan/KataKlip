@@ -27,11 +27,15 @@ import {
   bangunInventarisBaru,
   bangunKlausaBaru,
   inferSumberDariNama,
+  pilihFallbackInventaris,
   normalisasiSkorKualitas,
   normalisasiSkorMenarik,
   type UnitMentahInventaris,
 } from "../../shared/clipcutPerencanaBaruAdapter.ts";
-import type { LabelBuktiAdegan } from "../../shared/clipcutKataKunci.ts";
+import {
+  deteksiMerekTerpusat,
+  type LabelBuktiAdegan,
+} from "../../shared/clipcutKataKunci.ts";
 import type {
   KonfigurasiData,
   MediaRole,
@@ -229,6 +233,8 @@ export function rencanakanBaruServer(params: {
   productName?: string | null;
   productCategory?: string | null;
   merek?: string | null;
+  /** G22: mode pasangan pilihan pengguna (footage_mode/peran). */
+  modePasangan?: boolean | null;
   durAudio?: number;
   skorUnitDasar: SkorUnitDasarFn;
   labelBuktiUnit: LabelBuktiUnitFn;
@@ -258,13 +264,20 @@ export function rencanakanBaruServer(params: {
     })),
     params.durAudio ?? null
   );
+  // G22 R3 paritas server/lokal: merek dari seluruh naskah VO +
+  // merek terbaca unit, bukan hanya nama produk.
+  const merekEfektif = deteksiMerekTerpusat({
+    teksList: slots.map((s) => String(s.teks_asli || "")),
+    merekBrief: merek,
+    merekTerbacaList: analyzedUnits.map((u) => u.merek_terbaca),
+  });
   const inventaris = bangunInventarisBaru(
     analyzedUnits.map((unit) =>
       unitServerKeMentah({
         unit,
         videoRoles,
         jumlahVideo: durasiVideo.length,
-        merek,
+        merek: merekEfektif,
         kategori: productCategory,
         labelBuktiUnit: params.labelBuktiUnit,
         filenameTokens: params.videoFilenameTokens?.[unit.video],
@@ -275,7 +288,12 @@ export function rencanakanBaruServer(params: {
     klausa: klausaTerpetakan.map((k) => k.klausa),
     inventaris,
     kategori: productCategory,
-    merek,
+    merek: merekEfektif,
+    modePasangan:
+      params.modePasangan ??
+      (videoRoles?.includes("demo") && videoRoles?.includes("detail")
+        ? true
+        : null),
     variasi: params.variasi ?? null,
   });
 
@@ -375,6 +393,7 @@ export function rencanakanBaruServer(params: {
         sumber: slot.sumber,
         puncak_di_timeline: slot.puncakDiTimeline,
         kata_kunci: slot.kataKunci,
+        alasan_batas_mulai: slot.alasanBatasMulai,
         flag: slot.flag,
         variasi: slot.variasi,
       },
@@ -395,24 +414,14 @@ export function rencanakanBaruServer(params: {
     if (fallbackEksplisit) {
       unusableFallbackSlots.push(i);
       footageShortageReuse = true;
-      adeganFallback =
-        inventaris
-          .filter(
-            (a) =>
-              !(a.terlarang || []).length &&
-              // G18: fallback wajib punya rentang bersih nyata,
-              // bukan induk yang seluruhnya tertutup kosong piksel.
-              panjangBersihTerpanjang(a, inventaris) >= 0.35
-          )
-          .sort(
-            (a, b) =>
-              (b.skorKualitas ?? 5) - (a.skorKualitas ?? 5) ||
-              a.mulai - b.mulai ||
-              a.id.localeCompare(b.id)
-          )
-          .find((a) =>
-            unitById.has(Number(String(a.id).replace(/^u/, "")))
-          ) || null;
+      adeganFallback = pilihFallbackInventaris(inventaris, {
+        peran: slot.peran,
+        labelDicari: slot.kataKunci.map((k) => k.id),
+        bolehDipakai: (a) =>
+          // G18: fallback wajib punya rentang bersih nyata.
+          panjangBersihTerpanjang(a, inventaris) >= 0.35 &&
+          unitById.has(Number(String(a.id).replace(/^u/, ""))),
+      });
       unit = adeganFallback
         ? unitById.get(Number(String(adeganFallback.id).replace(/^u/, "")))
         : [...analyzedUnits]
@@ -526,12 +535,12 @@ export function rencanakanBaruServer(params: {
     }
     if (slot.peran === "reveal_merek") {
       pilihan.slot_pengenalan_produk = true;
-      pilihan.merek_disebut = merek;
+      pilihan.merek_disebut = merekEfektif;
       pilihan.merek_status =
         utamaProto?.status === "terbukti" ? "cocok" : "tidak_terbaca";
       pilihan.pengenalan_lolos = utamaProto?.status === "terbukti";
       pilihan.pengenalan_fallback = utamaProto?.status !== "terbukti";
-      pilihan.jangkar_merek = merek;
+      pilihan.jangkar_merek = merekEfektif;
       pilihan.jangkar_tercapai =
         slot.puncakDiTimeline != null && utamaProto?.detikJangkar != null
           ? Math.abs(slot.puncakDiTimeline - utamaProto.detikJangkar) <= 0.6
@@ -593,6 +602,7 @@ export function rencanakanBaruServer(params: {
       kata_kunci_keras_belum_ada: hasil.ringkasan.kerasBelumAda,
       flag_total: hasil.ringkasan.flagTotal,
       pelanggaran: hasil.pelanggaran,
+      merek_terdeteksi: hasil.merekTerdeteksi,
       // G21 pakem 8: keseimbangan demo+detail terlihat di QC.
       ringkasan_sumber: hasil.ringkasanSumber,
       variasi: hasil.variasi,
