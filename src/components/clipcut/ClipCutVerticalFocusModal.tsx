@@ -186,12 +186,7 @@ interface ClipCutVerticalFocusModalProps {
     slot: SlotRencana,
     sceneClass: 'HOOK' | 'PRODUK_SOLUSI' | 'DETAIL' | 'CTA' | 'BUANG'
   ) => void;
-  onTrimCommit: (
-    slotIdx: number,
-    sumberMulai: number,
-    durasi: number,
-    opts?: { boomerang?: boolean | null }
-  ) => void;
+  onTrimCommit: (slotIdx: number, sumberMulai: number, durasi: number) => void;
   onSplitCommit: (slotIdx: number, localSplitSec?: number) => void;
   onReorderCommit: (fromIdx: number, toIdx: number) => void;
   onToggleLock: (slotIdx: number, nextLocked: boolean) => void;
@@ -1318,23 +1313,6 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
       slot.sumber_mulai + Math.max(0.1, newDur - 0.15)
     );
     onTrimCommit(selectedSlotIdx, slot.sumber_mulai, newDur);
-  };
-
-  const handleToggleBoomerang = () => {
-    if (selectedSlotIdx === null || !rencana) return;
-    const slot = rencana.slot[selectedSlotIdx];
-    if (!slot) return;
-    const nextBoomerang = !Boolean(slot.boomerang);
-    setLoopingScene(false);
-    onTrimCommit(selectedSlotIdx, slot.sumber_mulai, slot.durasi, {
-      boomerang: nextBoomerang,
-    });
-    notify(
-      nextBoomerang
-        ? 'Boomerang aktif: klip diputar maju-mundur mulus mengikuti panjang adegan.'
-        : 'Efek Boomerang dimatikan.',
-      'info'
-    );
   };
 
   const handleSplitAtPlayhead = (explicitIdx?: number) => {
@@ -2921,14 +2899,6 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                           #{idx + 1}
                         </span>
                         <div className="flex items-center gap-0.5">
-                          {slot.boomerang && (
-                            <span
-                              title="Efek Maju-Mundur aktif"
-                              className="px-1 py-0.2 rounded bg-cyan-500 text-slate-950 text-[8px] font-black shadow whitespace-nowrap"
-                            >
-                              Maju-Mundur
-                            </span>
-                          )}
                           {slot.terkunci && (
                             <span className="p-0.5 rounded bg-amber-500 text-slate-950 shadow">
                               <Lock className="w-2.5 h-2.5" />
@@ -3111,12 +3081,12 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
           </div>
         </div>
 
-        {/* PRECISION MICRO-NUDGE (-0.1s / +0.1s), PLAYHEAD TRIM, & BOOMERANG BAR */}
+        {/* PRECISION MICRO-NUDGE (-0.1s / +0.1s) & PLAYHEAD TRIM BAR */}
         {trimPanelOpen && selectedSlot && (() => {
           const durVid = rencana ? getSourceVideoDuration(rencana, selectedSlot.video_id) : 999;
           const remSrc = durVid < 990 ? Math.max(0, durVid - Number(selectedSlot.sumber_mulai)) : 999;
-          const maxNormalDur = durVid < 990 ? remSrc * 1.35 : 999;
-          const needsBoomerang = !selectedSlot.boomerang && durVid < 990 && selectedSlot.durasi > maxNormalDur + 0.05;
+          const jendelaBersih = Number(selectedSlot.sumber_durasi || selectedSlot.durasi);
+          const jendelaPendek = selectedSlot.durasi > jendelaBersih * 1.12 + 0.05;
           return (
             <div
               data-testid="clipcut-vertical-precision-trim-bar"
@@ -3172,100 +3142,22 @@ export const ClipCutVerticalFocusModal: React.FC<ClipCutVerticalFocusModalProps>
                 </div>
 
                 <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    data-testid="clipcut-vertical-loop-scene-btn"
-                    aria-label={loopingScene ? 'Hentikan putar ulang adegan' : 'Putar ulang adegan ini'}
-                    title={loopingScene ? 'Hentikan Ulang Adegan' : 'Putar Ulang Adegan Ini'}
-                    onClick={handleToggleLoopScene}
-                    className={`h-8 w-8 rounded-xl flex items-center justify-center cursor-pointer ${
-                      loopingScene
-                        ? 'bg-emerald-500 text-slate-950 shadow'
-                        : 'bg-white/10 hover:bg-white/20 text-white'
-                    }`}
-                  >
-                    <Repeat className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Tutup panel presisi"
-                    title="Tutup"
-                    onClick={() => {
-                      setTrimPanelOpen(false);
-                      setLoopingScene(false);
-                    }}
-                    className="h-8 w-8 rounded-xl bg-white/5 hover:bg-white/15 text-zinc-300 flex items-center justify-center cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Quick Playhead Trim Row (CapCut style) + Boomerang */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-1.5 border-t border-white/10">
-                <div className="flex items-center gap-1 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-left"
-                    onClick={() => handleTrimToPlayhead('left')}
-                    title="Pangkas bagian kiri adegan hingga posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Scissors className="w-3 h-3 text-sky-300" />
-                    <span>Kiri</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-split"
-                    onClick={() => handleSplitAtPlayhead()}
-                    title="Pisah adegan tepat di posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <SplitSquareHorizontal className="w-3 h-3 text-amber-300" />
-                    <span>Pisah</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-playhead-right"
-                    onClick={() => handleTrimToPlayhead('right')}
-                    title="Pangkas bagian kanan adegan hingga posisi playhead putih"
-                    className="min-h-[30px] px-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <Scissors className="w-3 h-3 text-emerald-300" />
-                    <span>Kanan</span>
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    data-testid="clipcut-trim-boomerang-btn"
-                    onClick={handleToggleBoomerang}
-                    title="Putar klip maju-mundur agar adegan panjang bebas kedip/beku"
-                    className={`min-h-[30px] px-2 rounded-lg text-[10.5px] font-extrabold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap border ${
-                      selectedSlot.boomerang
-                        ? 'bg-cyan-500 text-slate-950 border-cyan-300 shadow'
-                        : needsBoomerang
-                          ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-400/50'
-                          : 'bg-white/10 hover:bg-white/20 text-zinc-200 border-white/15'
-                    }`}
-                  >
-                    <Repeat className="w-3 h-3" />
-                    <span>Maju-Mundur</span>
-                  </button>
                   {durVid < 990 && (
                     <span
                       className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                        needsBoomerang
+                        jendelaPendek
                           ? 'bg-amber-500/15 text-amber-300'
                           : 'text-zinc-400'
                       }`}
+                      title={
+                        jendelaPendek
+                          ? 'Jendela bersih lebih pendek dari adegan; perencana memecahnya ke adegan lain, bukan memutar mundur.'
+                          : 'Jendela bersih cukup untuk adegan ini.'
+                      }
                     >
-                      {selectedSlot.boomerang
-                        ? `Maju-Mundur · ${remSrc.toFixed(1)}s`
-                        : needsBoomerang
-                          ? `Klip ${remSrc.toFixed(1)}s (< ${selectedSlot.durasi.toFixed(1)}s)`
-                          : `Stok ${remSrc.toFixed(1)}s`}
+                      {jendelaPendek
+                        ? `Jendela ${jendelaBersih.toFixed(1)}s (< ${selectedSlot.durasi.toFixed(1)}s)`
+                        : `Stok ${remSrc.toFixed(1)}s`}
                     </span>
                   )}
                 </div>

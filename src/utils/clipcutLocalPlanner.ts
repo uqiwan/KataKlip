@@ -4226,7 +4226,7 @@ export function buildLocalRencanaForVideo(params: {
         video_path: src.path,
         sumber_mulai: sumberMulai,
         sumber_durasi: Number(clipSpan.toFixed(3)),
-        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.12, Math.max(1, gentleRatio)).toFixed(3)),
         arah_zoom: (() => {
           const priorZoom = rerollPriorMap.get(i)?.arahZoom;
           if (rerollOptions?.seed && priorZoom) {
@@ -5456,7 +5456,7 @@ export function buildLocalRencanaForVideo(params: {
         video_path: src.path,
         sumber_mulai: sumberMulai,
         sumber_durasi: Number(clipSpan.toFixed(3)),
-        faktor_slowmo: Number(Math.min(1.35, Math.max(1, gentleRatio)).toFixed(3)),
+        faktor_slowmo: Number(Math.min(1.12, Math.max(1, gentleRatio)).toFixed(3)),
         arah_zoom: i % 2 === 0 ? 'in' : 'out',
         kekuatan_zoom: i === 0 ? 0.04 : 0.022,
         jenis_bidikan: unit.subEvent?.shot_type || (src.role === 'detail' ? 'close_up' : 'medium'),
@@ -5635,7 +5635,7 @@ export function buildLocalRencanaForVideo(params: {
     }
   }
 
-  let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.35) : [];
+  let normalizedSlots = slots.length > 0 ? recomputeSlotTimings(slots, durAudio, 1.12) : [];
   let ringkasanMesinBaruLokal: Record<string, any> | null = null;
   if (normalizedSlots.length > 0 && sourceEntries.length > 0) {
     // Mesin baru: slot lama hanya templat segmentasi klausa (teks,
@@ -5814,7 +5814,7 @@ export function buildLocalRencanaForVideo(params: {
       bgm_aktif: campaign.bgm_aktif !== false,
       bgm_volume: campaign.bgm_volume ?? 0.14,
       bisukan_audio_footage: campaign.bisukan_audio_footage !== false,
-      slowmo_maks: 1.35,
+      slowmo_maks: 1.12,
       gaya_edit: overlay.gaya_edit,
       profil_warna: overlay.profil_warna,
       transisi_gaya: overlay.transisi_gaya,
@@ -6275,9 +6275,8 @@ export function validateLocalRencana(
         }
       }
       if (
-        !s.boomerang &&
         !s.hold_with_prev &&
-        Number(s.durasi || 0) > Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0)) * 1.35 + 0.08 &&
+        Number(s.durasi || 0) > Math.max(0.3, Number(s.sumber_durasi || s.durasi || 0)) * 1.12 + 0.08 &&
         isuTerdeteksi.length < 8
       ) {
         isuTerdeteksi.push({

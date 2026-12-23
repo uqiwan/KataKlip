@@ -3193,6 +3193,11 @@ export function annotateSceneStructure(
           is_packaging_hero: false,
           is_product_in_use: false,
           has_color_variants: false,
+          // G19: penanda kosong tidak mewarisi identitas reveal
+          // unit template (merek/unboxing/keadaan terbungkus).
+          merek_terbaca: null,
+          unboxing_stage: "none",
+          keadaan_produk: null,
           event_label: "Meja kosong, hanya kemasan di latar (deteksi piksel)",
           visual_summary:
             "empty table surface, only packaging in background (pixel detection)",
@@ -4958,11 +4963,11 @@ async function jalankanPipelineInternal(params: {
       targetS.sumber_mulai = Number(Number(oldS.sumber_mulai || 0).toFixed(6));
       targetS.sumber_durasi = Number(srcDur.toFixed(6));
       targetS.faktor_slowmo = Number(
-        Math.min(1.35, cfg.slowmo_maks, Math.max(1.0, targetS.durasi / Math.max(0.1, srcDur))).toFixed(6)
+        Math.min(1.12, cfg.slowmo_maks || 1.12, Math.max(1.0, targetS.durasi / Math.max(0.1, srcDur))).toFixed(6)
       );
       if (oldS.arah_zoom === "in" || oldS.arah_zoom === "out") targetS.arah_zoom = oldS.arah_zoom;
       if (oldS.kekuatan_zoom != null) targetS.kekuatan_zoom = Number(oldS.kekuatan_zoom);
-      if (typeof oldS.boomerang === "boolean") targetS.boomerang = oldS.boomerang;
+      delete (targetS as unknown as Record<string, unknown>).boomerang;
       targetS.terkunci = true;
     }
   }
@@ -5015,15 +5020,24 @@ async function jalankanPipelineInternal(params: {
     sourceDurMap.set(Number(v.id), Number(v.durasi || 0));
   });
 
-  // Slot yang jendelanya pendek memakai boomerang, bukan dipecah ke
-  // adegan lain (keputusan perencana utuh).
-  const slowmoHardCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
+  // G19: slot yang jendela bersihnya masih lebih pendek dari slot
+  // sesudah pemecahan perencana adalah kekurangan footage nyata:
+  // diflag jujur, render mengisi maju dengan slow-mo terbatas
+  // darurat. Tidak ada putar-mundur di jalur mana pun.
+  const slowmoHardCap = Math.min(1.12, Math.max(1.0, Number(cfg.slowmo_maks || 1.12)));
   for (const cur of rencana.slot) {
+    delete (cur as unknown as Record<string, unknown>).boomerang;
     if (
       Number(cur.sumber_durasi || 0) * slowmoHardCap <
       Number(cur.durasi || 0) - 0.05
     ) {
-      cur.boomerang = true;
+      cur.footage_kurang = true;
+      cur.catatan_bukti = [
+        cur.catatan_bukti,
+        "Jendela bersih lebih pendek dari slot dan cutaway pembukti lain habis; slow-mo terbatas dipakai.",
+      ]
+        .filter(Boolean)
+        .join(" ");
     }
   }
   rencana.slot.forEach((sl, idx) => {

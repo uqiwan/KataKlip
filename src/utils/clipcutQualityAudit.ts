@@ -659,7 +659,7 @@ export function auditAndAutoFixLocalRencana(params: {
     });
     const outOfBounds = sStart < 0 || sEnd > vidDur + 0.08;
     const freezeRisk =
-      Boolean(!s.boomerang && !s.hold_with_prev && s.durasi > Math.max(0.4, clipSpan) * 1.35 + 0.05 && vidDur <= 24);
+      Boolean(!s.hold_with_prev && s.durasi > Math.max(0.4, clipSpan) * 1.12 + 0.05);
 
     if (overlappingBadEvent || outOfBounds) {
       if (applyFix && !s.terkunci) {
@@ -697,43 +697,38 @@ export function auditAndAutoFixLocalRencana(params: {
     }
 
     if (freezeRisk && applyFix && !s.terkunci) {
-      const availSpan = Math.max(clipSpan, vidDur - Math.max(0, Number(s.sumber_mulai || 0)));
-      const minNeeded = s.durasi / 1.35;
-      if (availSpan >= minNeeded) {
-        const calonSpan = Number(Math.min(availSpan, s.durasi).toFixed(3));
-        if (bebasAudit({ ...s, sumber_durasi: calonSpan }, i, slots)) {
-        s.sumber_durasi = calonSpan;
-        s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
-        fixesApplied.push(`Adegan #${i + 1} rentang sumber diperpanjang bersih agar bebas freeze tanpa boomerang.`);
-        } else {
-          s.boomerang = true;
-        }
-      } else if (vidDur >= minNeeded) {
-        const rentang = Number.isFinite(Number((s as any).event_mulai)) && Number.isFinite(Number((s as any).event_akhir))
-          ? { mulai: Number((s as any).event_mulai), akhir: Number((s as any).event_akhir), sceneKey: (s as any).sceneKey || null, dhash: (s as any).visual_dhash || null }
-          : { mulai: Number(s.sumber_mulai || 0), akhir: Number(s.sumber_mulai || 0) + clipSpan, sceneKey: (s as any).sceneKey || null, dhash: (s as any).visual_dhash || null };
-        const bebas = antiUlangAktif()
-          ? cariJendelaBebas({
-              videoId: s.video_id,
-              kunciSumber: (s as any).source_sha256 || null,
-              rentangEvent: rentang,
-              durasi: Math.min(s.durasi, minNeeded),
-              terpakai: slots.map((lain, j) => (j === i ? null : jendelaAuditSlot(lain, j))).filter(Boolean) as JendelaSumber[],
-              mulaiDiinginkan: Math.max(rentang.mulai, rentang.akhir - minNeeded),
-              slotIndeks: i,
-            })
-          : { mulai: Math.max(0, vidDur - minNeeded), durasi: Math.min(s.durasi, minNeeded) };
-        if (bebas && bebasAudit({ ...s, sumber_mulai: bebas.mulai, sumber_durasi: bebas.durasi }, i, slots)) {
-          s.sumber_mulai = Number(bebas.mulai.toFixed(3));
-          s.sumber_durasi = Number(bebas.durasi.toFixed(3));
-          s.faktor_slowmo = Number(Math.min(1.35, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
-          fixesApplied.push(`Adegan #${i + 1} digeser di dalam event layak agar durasi cukup tanpa freeze.`);
-        } else {
-          s.boomerang = true;
-        }
+      // G19: jendela bersih tidak diperpanjang masuk segmen yang
+      // belum terbukti bersih dan tidak diputar mundur. Geser
+      // jendela di dalam event layak yang sama bila muat; selain
+      // itu flag kekurangan footage jujur (slow-mo terbatas).
+      const minNeeded = s.durasi / 1.12;
+      const rentang = Number.isFinite(Number((s as any).event_mulai)) && Number.isFinite(Number((s as any).event_akhir))
+        ? { mulai: Number((s as any).event_mulai), akhir: Number((s as any).event_akhir), sceneKey: (s as any).sceneKey || null, dhash: (s as any).visual_dhash || null }
+        : null;
+      const bebas = rentang && rentang.akhir - rentang.mulai >= minNeeded
+        ? cariJendelaBebas({
+            videoId: s.video_id,
+            kunciSumber: (s as any).source_sha256 || null,
+            rentangEvent: rentang,
+            durasi: Math.min(s.durasi, minNeeded),
+            terpakai: slots.map((lain, j) => (j === i ? null : jendelaAuditSlot(lain, j))).filter(Boolean) as JendelaSumber[],
+            mulaiDiinginkan: Math.max(rentang.mulai, rentang.akhir - minNeeded),
+            slotIndeks: i,
+          })
+        : null;
+      if (bebas && bebasAudit({ ...s, sumber_mulai: bebas.mulai, sumber_durasi: bebas.durasi }, i, slots)) {
+        s.sumber_mulai = Number(bebas.mulai.toFixed(3));
+        s.sumber_durasi = Number(bebas.durasi.toFixed(3));
+        s.faktor_slowmo = Number(Math.min(1.12, Math.max(1.0, s.durasi / Math.max(0.3, s.sumber_durasi))).toFixed(3));
+        fixesApplied.push(`Adegan #${i + 1} digeser di dalam event layak agar durasi cukup tanpa freeze.`);
       } else {
-        s.boomerang = true;
-        fixesApplied.push(`Adegan #${i + 1} diaktifkan boomerang halus agar bebas freeze pada klip pendek.`);
+        (s as any).footage_kurang = true;
+        extraIssues.push({
+          kode: 'FRAME_FREEZE_RISK',
+          tingkat: 'kritis',
+          slot_idx: i,
+          pesan: `Adegan #${i + 1} jendela bersihnya lebih pendek dari slot (${s.durasi.toFixed(1)}s vs klip ${clipSpan.toFixed(1)}s); tambah footage adegan lain.`,
+        });
       }
     } else if (freezeRisk) {
       extraIssues.push({

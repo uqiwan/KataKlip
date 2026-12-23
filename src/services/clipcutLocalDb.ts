@@ -58,6 +58,9 @@ export interface LocalVisualEvent {
   avg_luma?: number;
   warmth_score?: number;
   luma_histogram?: number[];
+  /** G19 penanda piksel lokal: ketajaman tengah + densitas tepi. */
+  center_sharpness?: number;
+  edge_density?: number;
   motion_curve?: Array<{ t: number; motion: number }>;
   has_clean_diegetic_audio?: boolean;
   is_black?: boolean;
@@ -181,7 +184,7 @@ export interface LocalRencanaRecord {
  * di bawah membuat generate ulang proyek yang sama membangun ulang
  * bila footage/skrip/SRT/blueprint/versi vision berubah.
  */
-export const LOCAL_PLANNER_VERSION = 16; // Gelombang 16 perencana baru satu-satunya
+export const LOCAL_PLANNER_VERSION = 19; // G19: tanpa putar-mundur, plastik kosong terlarang, slot pendek dipecah
 export const LOCAL_VISION_FIELD_VERSION = 3;
 
 export interface StempelVersiRencanaLokal {
@@ -250,7 +253,7 @@ export function hashInputRencanaLokal(input: {
     h ^= bahan.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
-  return `g16-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
+  return `g19-${(h >>> 0).toString(16).padStart(8, '0')}-${bahan.length}`;
 }
 
 /** True bila rencana tersimpan basi terhadap versi planner/vision lokal. */

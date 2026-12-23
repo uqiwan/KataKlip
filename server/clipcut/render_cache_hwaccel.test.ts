@@ -228,7 +228,6 @@ function keputusanDasar(patch: Record<string, unknown> = {}) {
     hdr: false,
     blur: false,
     pipAtauSplit: false,
-    boomerang: false,
     grafKompleks: false,
     codecSumber: 'h264',
     bitDepth: 8,
@@ -250,13 +249,12 @@ test('hwaccel hanya untuk graf sederhana dengan encoder hardware', () => {
 
   // Encoder CPU tidak pernah memakai hwaccel.
   assert.equal(keputusanDasar({ isHardware: false, hwCodec: null }).pakai, false);
-  // Graf kompleks/overlay/HDR/blur/PiP/boomerang tetap CPU.
+  // Graf kompleks/overlay/HDR/blur/PiP tetap CPU.
   for (const patch of [
     { adaOverlay: true },
     { hdr: true },
     { blur: true },
     { pipAtauSplit: true },
-    { boomerang: true },
     { grafKompleks: true },
   ]) {
     const k = keputusanDasar(patch);

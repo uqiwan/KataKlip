@@ -1472,7 +1472,6 @@ export interface VisualHoldSlotLike {
   variasi_ulang?: string;
   kekuatan_zoom?: number;
   arah_zoom?: 'in' | 'out';
-  boomerang?: boolean;
   focus_x?: number;
   focus_y?: number;
   roi_box?: any;
@@ -1590,7 +1589,7 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
         (curRole === 'detail' && prevRole !== 'detail' && detailCount <= 1));
 
     const prevVidDur = durMap?.get(Number(prev.video_id));
-    const prevSlowmo = Math.max(1, Math.min(1.35, Number(prev.faktor_slowmo || 1)));
+    const prevSlowmo = Math.max(1, Math.min(1.12, Number(prev.faktor_slowmo || 1)));
     const prevSrcStart = Number(prev.sumber_mulai || 0);
     const prevSrcSpan = Math.max(0.3, Number(prev.sumber_durasi || (Number(prev.durasi || 0.8) / prevSlowmo)));
     const prevSrcEnd = prevSrcStart + prevSrcSpan;
@@ -1683,7 +1682,7 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
     const unifiedZoom = Math.min(0.035, Math.max(0, Number(prev.kekuatan_zoom ?? 0.02) || 0.02));
     prev.visual_hold_group_id = gid;
     prev.variasi_ulang = 'normal';
-    prev.boomerang = false;
+    delete (prev as unknown as Record<string, unknown>).boomerang;
     prev.kekuatan_zoom = unifiedZoom;
 
     cur.visual_hold_group_id = gid;
@@ -1710,7 +1709,7 @@ export function assignVisualHoldGroups<T extends VisualHoldSlotLike>(
     cur.event_akhir = prev.event_akhir;
     cur.kekuatan_zoom = unifiedZoom;
     cur.variasi_ulang = 'normal';
-    cur.boomerang = false;
+    delete (cur as unknown as Record<string, unknown>).boomerang;
     cur.faktor_slowmo = Number(prevSlowmo.toFixed(6));
     cur.sumber_mulai = Number(prevSrcEnd.toFixed(6));
     const maxAvail = Math.max(0.3, Number(prevVidDur ?? prevSrcEnd + neededSrcForCur) - prevSrcEnd);

@@ -464,7 +464,7 @@ export const INVENTARIS_DEMO_BARU: AdeganInventaris[] = [
 ];
 
 export const INVENTARIS_DETAIL_BARU: AdeganInventaris[] = [
-  { id: 'detail-baru-kemasan-utuh', footageId: 'detail-baru', sumber: 'detail', mulai: 0, selesai: 2, puncak: 1, labelBukti: ['kemasan_utuh_bermerek', 'merek_terbaca'], keadaanProduk: 'terbungkus', merekTerbaca: 'RILIZA', skorMenarik: 9, skorKualitas: 9, deskripsi: 'Celana navy masih dalam kemasan plastik RILIZA diletakkan di meja' },
+  { id: 'detail-baru-kemasan-utuh', footageId: 'detail-baru', sumber: 'detail', mulai: 0.4, selesai: 2.5, puncak: 1.4, labelBukti: ['kemasan_utuh_bermerek', 'merek_terbaca'], keadaanProduk: 'terbungkus', merekTerbaca: 'RILIZA', skorMenarik: 9, skorKualitas: 9, deskripsi: 'Celana navy masih dalam kemasan plastik RILIZA diletakkan di meja (masuk frame 0,4; sebelum itu meja kosong)' },
   { id: 'detail-baru-membuka', footageId: 'detail-baru', sumber: 'detail', mulai: 2, selesai: 4, puncak: 3, labelBukti: ['unboxing_dibuka'], keadaanProduk: 'baru_dibuka', skorMenarik: 7, skorKualitas: 7, deskripsi: 'Kemasan dibuka, celana dikeluarkan, plastik RILIZA di latar' },
   { id: 'detail-baru-terlipat-hangtag', footageId: 'detail-baru', sumber: 'detail', mulai: 4, selesai: 12, puncak: 8, labelBukti: ['kemasan_ditunjukkan', 'merek_terbaca', 'detail_tekstur'], keadaanProduk: 'baru_dibuka', merekTerbaca: 'RILIZA', skorMenarik: 7, skorKualitas: 8, deskripsi: 'Celana terlipat dielus, hangtag RILIZA terlihat' },
   { id: 'detail-baru-bentang-elus', footageId: 'detail-baru', sumber: 'detail', mulai: 12, selesai: 22, puncak: 17, labelBukti: ['detail_tekstur', 'ukuran_jumbo'], keadaanProduk: 'detail', skorMenarik: 7, skorKualitas: 8, deskripsi: 'Celana dibentang utuh di meja, tangan mengelus kain' },

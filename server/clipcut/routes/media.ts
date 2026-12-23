@@ -151,7 +151,6 @@ const slotWaktuSchema = z.object({
   sumber_mulai: z.coerce.number().min(0).nullable().optional(),
   durasi: z.coerce.number().positive().nullable().optional(),
   peran_alur: z.string().trim().max(120).nullable().optional(),
-  boomerang: z.boolean().nullable().optional(),
 });
 
 const slotPindahSchema = z.object({
@@ -1043,7 +1042,6 @@ export function createEditorMediaRouter(): Router {
           sumberMulai: body.sumber_mulai ?? null,
           durasiSlot: body.durasi ?? null,
           peranAlur: body.peran_alur ?? null,
-          boomerang: body.boomerang ?? null,
         });
         simpanRencana(rencana, rencanaPath);
         return validasiSinkronDanAlur(rencana);

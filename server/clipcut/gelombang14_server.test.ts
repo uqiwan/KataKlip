@@ -293,17 +293,17 @@ test("G14 susunRencana: jendela mesin baru tidak diperpanjang", () => {
   assert.equal(rencana.slot[revealIdx].jendela_terkunci, true);
   assert.equal(rencana.pengaturan.mesin_perencana, "baru");
   assert.equal(rencana.ringkasan.mesin_perencana, "baru");
-  assert.equal(rencana.versi_logika_pemilihan, 16);
+  assert.equal(rencana.versi_logika_pemilihan, 19);
 });
 
-test("G16 cache/render-only: versi 16, rencana mesin lama wajib replanning", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 16);
+test("G19 cache/render-only: versi 19, rencana G18 versi 16 wajib replanning", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 19);
   assert.equal(
     keputusanRenderOnly({ versi_logika_pemilihan: 14, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "replanning"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "baru" } }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 19, pengaturan: { mesin_perencana: "baru" } }).aksi,
     "render_only"
   );
   assert.equal(
@@ -316,13 +316,13 @@ test("G16 cache/render-only: versi 16, rencana mesin lama wajib replanning", () 
   );
   assert.equal(
     keputusanRenderOnly(
-      { versi_logika_pemilihan: 16, pengaturan: { mesin_perencana: "baru" } },
+      { versi_logika_pemilihan: 19, pengaturan: { mesin_perencana: "baru" } },
       "lama"
     ).aksi,
     "render_only"
   );
   assert.equal(
-    keputusanRenderOnly({ versi_logika_pemilihan: 16 }).aksi,
+    keputusanRenderOnly({ versi_logika_pemilihan: 19 }).aksi,
     "replanning"
   );
 });

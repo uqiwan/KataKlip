@@ -14,35 +14,34 @@ import { deteksiSegmenKosongTerang } from "./post_render_qc.ts";
 import { penandaTerlarangUnitServer } from "./perencana_baru_adapter.ts";
 import type { FrameVisualMetric, VisualUnitAnalysis } from "./types.ts";
 
-test("G18 render: slot lebih panjang dari jendela bersih berboomerang di dalam jendela", () => {
+test("G19 render: slot sejendela bersih terisi maju slow-mo tak-terlihat", () => {
   const batas = hitungBatasRenderPotongan({
     mulaiSumber: 184.9,
     butuhDetik: 6,
     faktor: 1,
     durasiVideoSumber: 199.83,
     sumberDurasi: 6.0, // jendela bersih 184,9-190,9
-    boomerang: false,
   });
-  // Konsumsi dipercepat rantai slowmo: 6 > 6*0,86 -> boomerang,
-  // bukan menerus masuk meja kosong 190,9+.
-  assert.equal(batas.useBoomerang, true);
+  // Batas input tetap jendela bersih (tidak menerus masuk meja
+  // kosong 190,9+) dan tidak ada putar-mundur/loop darurat.
+  assert.equal(batas.perluLoopMajuDarurat, false);
+  assert.equal(batas.slowmoDarurat, false);
   assert.equal(batas.batasInputDetik, 6.0);
   assert.equal(batas.effMulaiSumber, 184.9);
-  assert.ok(batas.availBoomDur <= 6.0);
+  assert.ok(batas.availSrcDur <= 6.0);
 });
 
-test("G18 render: jendela bersih pendek di tengah footage panjang tetap boomerang", () => {
-  // Dulu: sisa footage 69,83 > 16 -> boomerang mati -> render
-  // menerus dari 130 masuk segmen berikutnya.
+test("G19 render: jendela pendek di tengah footage panjang tidak diteruskan", () => {
   const batas = hitungBatasRenderPotongan({
     mulaiSumber: 130,
     butuhDetik: 3.8,
     faktor: 1,
     durasiVideoSumber: 199.83,
     sumberDurasi: 2.5,
-    boomerang: true,
   });
-  assert.equal(batas.useBoomerang, true);
+  // Kekurangan nyata terflag slow-mo/loop maju darurat, batas
+  // baca tetap 2,5 dtk jendela bersih.
+  assert.equal(batas.slowmoDarurat, true);
   assert.equal(batas.availSrcDur, 2.5);
   assert.equal(batas.batasInputDetik, 2.5);
 });
@@ -54,23 +53,22 @@ test("G18 render: awal tidak digeser masuk ekor footage", () => {
     faktor: 1,
     durasiVideoSumber: 199.83,
     sumberDurasi: 3.83,
-    boomerang: false,
   });
   assert.equal(batas.effMulaiSumber, 196);
-  assert.equal(batas.useBoomerang, true);
+  assert.equal(batas.perluLoopMajuDarurat, true);
   assert.ok(batas.batasInputDetik != null && batas.batasInputDetik <= 3.83);
 });
 
-test("G18 render: jendela cukup panjang tidak berboomerang", () => {
+test("G19 render: jendela cukup panjang tanpa darurat", () => {
   const batas = hitungBatasRenderPotongan({
     mulaiSumber: 40,
     butuhDetik: 3,
     faktor: 1,
     durasiVideoSumber: 199.83,
     sumberDurasi: 8,
-    boomerang: false,
   });
-  assert.equal(batas.useBoomerang, false);
+  assert.equal(batas.perluLoopMajuDarurat, false);
+  assert.equal(batas.slowmoDarurat, false);
   assert.equal(batas.batasInputDetik, 8);
 });
 

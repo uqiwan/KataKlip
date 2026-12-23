@@ -103,10 +103,16 @@ export function parseFfmpegFreezeBlackOutput(
  * frame gray kecil output render. freezedetect/blackdetect tidak
  * menangkapnya: meja kosong bernoise kamera dan luma 0,84 bukan
  * hitam dan tidak beku persis, sehingga output nyata lolos QC
- * dengan layar kosong 3,8-6,1 dtk. Tanda terukur output nyata:
- * fraksi piksel terang (>200) >=0,75 dan gelap (<80) <=0,08;
- * produk terlipat di meja yang sama terang 0,59/gelap 0,27,
- * kemasan utuh terang 0,63/gelap 0,12.
+ * dengan layar kosong 3,8-6,1 dtk.
+ * G19 kalibrasi ulang pada OUTPUT render (audit frame-g19):
+ * ambang lama terang>=0,75 dikalibrasi frame sumber (0,86-0,89)
+ * tetapi render menggelapkan meja kosong ke terang 0,596-0,742
+ * sehingga plastik kosong 5,8 dtk lolos QC di kedua video.
+ * Pemisah terukur output: terang>=0,55 + gelap<=0,08 + tepi
+ * tengah ~0 (plastik RILIZA kecil di pojok atas, tengah datar).
+ * Kemasan berisi terang 0,43-0,52/gelap 0,17 dan produk
+ * terlipat terang 0,46-0,61/gelap 0,16-0,23 terpisah oleh
+ * fraksi gelap produk di tengah frame.
  */
 export function deteksiSegmenKosongTerang(
   buf: Buffer,
@@ -127,7 +133,26 @@ export function deteksiSegmenKosongTerang(
       if (v > 200) terang++;
       else if (v < 80) gelap++;
     }
-    kosong.push(terang / ukuran >= 0.75 && gelap / ukuran <= 0.08);
+    // Tepi tengah: rerata selisih absolut piksel bertetangga di
+    // kotak tengah 50%x50%. Plastik kosong bermerek di pojok atas
+    // memberi centerEdge ~0; produk berisi/terlipat di tengah
+    // memberi tepi jauh lebih tinggi.
+    const cx0 = Math.floor(lebar * 0.25);
+    const cx1 = Math.ceil(lebar * 0.75);
+    const cy0 = Math.floor(tinggi * 0.25);
+    const cy1 = Math.ceil(tinggi * 0.75);
+    let tepiTengah = 0;
+    let hitungTepi = 0;
+    for (let y = cy0; y < cy1; y++) {
+      for (let x = cx0; x < cx1 - 1; x++) {
+        tepiTengah += Math.abs(buf[off + y * lebar + x] - buf[off + y * lebar + x + 1]);
+        hitungTepi++;
+      }
+    }
+    const centerEdge = hitungTepi ? tepiTengah / hitungTepi / 255 : 0;
+    kosong.push(
+      terang / ukuran >= 0.55 && gelap / ukuran <= 0.08 && centerEdge <= 0.02
+    );
   }
   const segmen: PostQcSegment[] = [];
   let i = 0;

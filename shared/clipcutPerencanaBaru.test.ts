@@ -98,10 +98,21 @@ test('dataset 01 pasangan: celah footage pendukung + flag, bukan klaim palsu', (
 
 test('dataset 01 pasangan: hook demo menarik bergantian, tanpa kemasan', () => {
   const hook = slotKlausa(pasangan(), 'hook');
-  assert.equal(hook.length, 2);
+  // G19: adegan bentang kedua hanya 2 dtk bersih untuk slot
+  // 2,59 dtk; hook dipecah ke cutaway menarik berikutnya,
+  // bukan slow-mo terlihat/putar-mundur.
+  assert.equal(hook.length, 3);
   assert.deepEqual(
-    hook.map((s) => s.adeganId),
+    hook.slice(0, 2).map((s) => s.adeganId),
     ['demo-bentang-lebar', 'demo-bentang-lagi']
+  );
+  assert.ok(!hook.some((s) => String(s.adeganId).includes('kemasan')));
+  assert.ok(
+    hook.every(
+      (s) =>
+        (s.jendelaSelesai ?? 0) - (s.jendelaMulai ?? 0) >=
+        (s.selesai - s.mulai) / 1.12 - 0.05
+    )
   );
 });
 
@@ -109,10 +120,23 @@ test('dataset 01: nol kosong/ekor/ulang di kedua mode', () => {
   for (const hasil of [pasangan(), satuFootage()]) {
     assert.deepEqual(hasil.pelanggaran, []);
     const ids = hasil.slot.map((s) => s.adeganId).filter(Boolean);
-    assert.equal(new Set(ids).size, ids.length, 'adegan dipakai ulang');
     assert.ok(!ids.some((id) => String(id).includes('kosong')));
     assert.ok(!ids.some((id) => String(id).includes('ekor')));
     assert.ok(hasil.slot.every((s) => s.adeganId !== null));
+    // G19 anti-ulang = jendela final tidak tumpang tindih di
+    // footage yang sama (unit unboxing panjang boleh berlanjut
+    // dengan jendela/aksi berbeda).
+    for (let i = 0; i < hasil.slot.length; i++) {
+      for (let j = i + 1; j < hasil.slot.length; j++) {
+        const a = hasil.slot[i];
+        const b = hasil.slot[j];
+        if (!a.footageId || a.footageId !== b.footageId) continue;
+        const tumpang =
+          Math.min(a.jendelaSelesai ?? 0, b.jendelaSelesai ?? 0) -
+          Math.max(a.jendelaMulai ?? 0, b.jendelaMulai ?? 0);
+        assert.ok(tumpang <= 0.12, `${a.adeganId} x ${b.adeganId}`);
+      }
+    }
   }
 });
 
@@ -202,17 +226,29 @@ test('dataset 01 footage baru: hook presentasi demo, nol pelanggaran', () => {
   assert.ok(slotKlausa(hasil, 'hook').every((s) => s.sumber === 'demo'));
   assert.deepEqual(hasil.pelanggaran, []);
   const ids = hasil.slot.map((s) => s.adeganId).filter(Boolean);
-  assert.equal(new Set(ids).size, ids.length, 'adegan dipakai ulang');
+  // Unit terlipat boleh tampil dua jendela berbeda berurutan
+  // (lanjutan unboxing); yang dilarang jendela tumpang tindih.
+  for (let i = 0; i < hasil.slot.length; i++) {
+    for (let j = i + 1; j < hasil.slot.length; j++) {
+      const a = hasil.slot[i];
+      const b = hasil.slot[j];
+      if (!a.footageId || a.footageId !== b.footageId) continue;
+      const tumpang =
+        Math.min(a.jendelaSelesai ?? 0, b.jendelaSelesai ?? 0) -
+        Math.max(a.jendelaMulai ?? 0, b.jendelaMulai ?? 0);
+      assert.ok(tumpang <= 0.12, `${a.adeganId} x ${b.adeganId}`);
+    }
+  }
   assert.ok(!ids.some((id) => String(id).includes('kosong')));
   assert.ok(!ids.some((id) => String(id).includes('ekor')));
 });
 
 test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minimum detik', () => {
   const hasil = pasanganBaru();
-  // Jumlah potongan turun dari 13: penasaran bergabung ke reveal dan
-  // CTA satu kalimat menjadi satu potongan (hanya warna berpembukti,
-  // ukuran/keranjang menempel terflag jujur di slot yang sama).
-  assert.equal(hasil.slot.length, 12);
+  // G19: membuka hanya 2 dtk bersih untuk slot reveal 2,8 dtk,
+  // jadi reveal dipecah membuka -> terlipat (bukan slow-mo
+  // terlihat/putar-mundur/plastik kosong).
+  assert.equal(hasil.slot.length, 13);
   assert.equal(slotKlausa(hasil, 'penasaran').length, 0);
   const perKlausa = Object.fromEntries(
     [...new Set(hasil.slot.map((s) => s.klausaId))].map((id) => [
@@ -223,7 +259,7 @@ test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minim
   assert.deepEqual(perKlausa, {
     hook: 2,
     riliza: 1,
-    'jumbo-size': 2,
+    'jumbo-size': 3,
     bahan: 1,
     jongkok: 1,
     'jahitan-pengait': 2,
@@ -244,16 +280,20 @@ test('tempo napas footage baru: potongan mengikuti kalimat/frasa VO, bukan minim
   const reveal = slotKlausa(hasil, 'jumbo-size');
   assert.deepEqual(
     reveal.map((s) => s.adeganId),
-    ['detail-baru-membuka', 'detail-baru-terlipat-hangtag']
+    [
+      'detail-baru-membuka',
+      'detail-baru-terlipat-hangtag',
+      'detail-baru-terlipat-hangtag',
+    ]
   );
-  assert.ok(Math.abs(reveal[0].selesai - 11.43) < 0.2, String(reveal[0].selesai));
   assert.equal(reveal[1].mulai, reveal[0].selesai);
-  assert.equal(reveal[1].selesai, 15.3);
+  assert.equal(reveal[2].mulai, reveal[1].selesai);
+  assert.equal(reveal[2].selesai, 15.3);
+  // Jendela sumber reveal maju berurutan: membuka 2-3,79 lalu
+  // terlipat 4-5 lalu 6,06-9,94 (tidak mundur, tidak kosong).
+  assert.ok((reveal[1].jendelaMulai ?? 0) >= (reveal[0].jendelaSelesai ?? 0));
+  assert.ok((reveal[2].jendelaMulai ?? 0) >= (reveal[1].jendelaSelesai ?? 0));
   assert.ok(reveal[0].kataKunci.some((k) => k.kekuatan === 'keras'));
-  assert.equal(
-    reveal[1].kataKunci.filter((k) => k.kekuatan === 'keras').length,
-    0
-  );
 
   // Jahitan -> pengait beralih saat frasa pengait mulai diucapkan
   // ("terutama di bagian pengait"), sebelum kata "pengait" sendiri;

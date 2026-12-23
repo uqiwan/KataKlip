@@ -790,8 +790,13 @@ export function muatRencana(rencanaPath: string): Rencana {
  * G14: saklar mesin perencana lama/baru (dihapuskan di G16).
  * G16: perencana baru satu-satunya; rencana mesin lama / versi <16
  * wajib replanning, permintaan "lama" dari klien lama diabaikan.
+ * G19: putar-mundur dihapus total, plastik kosong terlarang,
+ * anti-ulang berbasis jendela, slot pendek dipecah ke cutaway.
+ * Rencana G18 (versi 16, karena G17/G18 tidak menaikkan versi ini)
+ * yang jendelanya berputar mundur / masuk plastik kosong wajib
+ * replanning, tidak boleh render_only.
  */
-export const VERSI_LOGIKA_PEMILIHAN = 16;
+export const VERSI_LOGIKA_PEMILIHAN = 19;
 
 export interface KeputusanRenderOnly {
   aksi: "render_only" | "replanning";
@@ -1196,7 +1201,7 @@ export function susunRencana(params: {
     const totalVidDur = Number(durasiVideo[vidIdx] || 0);
     const srcStart = Math.max(0, Number(p.mulai) || 0);
     let srcDur = Math.max(0.25, Number(p.panjang) || 0.5);
-    const slowmoCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
+    const slowmoCap = Math.min(1.12, Math.max(1.0, Number(cfg.slowmo_maks || 1.12)));
     // Gelombang 14: jendela mesin baru terkunci pada keputusan
     // prototipe; jangan diperpanjang mengejar durasi slot.
     const jendelaTerkunci = Boolean(
@@ -1400,14 +1405,13 @@ export function susunRencana(params: {
       ...(Array.isArray(p.label_bukti_visual) && p.label_bukti_visual.length
         ? { label_bukti_visual: p.label_bukti_visual }
         : {}),
-      // Gelombang 14: identitas mesin baru + jendela terkunci +
-      // boomerang slot pendek ikut rencana agar QC/render menghormatinya.
+      // Gelombang 14/19: identitas mesin baru + jendela terkunci
+      // ikut rencana agar QC/render menghormatinya.
       ...(jendelaTerkunci ? { jendela_terkunci: true } : {}),
       ...(p.mesin_perencana || s.mesin_perencana
         ? { mesin_perencana: p.mesin_perencana || s.mesin_perencana }
         : {}),
       ...(s.perencana_baru ? { perencana_baru: s.perencana_baru } : {}),
-      ...(p.boomerang ? { boomerang: true } : {}),
       ...(s.emotion_tone ? { emotion_tone: s.emotion_tone } : {}),
       ...(s.energy_score != null ? { energy_score: Number(s.energy_score) } : {}),
       ...(s.vocal_stress_time != null ? { vocal_stress_time: Number(s.vocal_stress_time) } : {}),

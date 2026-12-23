@@ -491,12 +491,8 @@ export const ClipCutLivePreviewPlayer = forwardRef<
 
         const activeBuf = activeBufferRef.current;
         const activeEl = getBufferEl(activeBuf);
-        const allowPlay =
-          shouldPlay &&
-          !suspendedRef.current &&
-          !pos.boomerangReverse;
+        const allowPlay = shouldPlay && !suspendedRef.current;
         const driftTooLarge =
-          !pos.boomerangReverse &&
           activeEl &&
           Math.abs(activeEl.currentTime - pos.sourceTime) > 0.35;
         const needHardSync =
@@ -515,23 +511,6 @@ export const ClipCutLivePreviewPlayer = forwardRef<
           );
           preloadNextSlot(pos.slotIdx);
         } else if (activeEl) {
-          if (pos.boomerangReverse) {
-            if (!activeEl.paused) {
-              activeEl.pause();
-            }
-            if (
-              activeEl.readyState >= 1 &&
-              !activeEl.seeking &&
-              Math.abs(activeEl.currentTime - pos.sourceTime) > 0.045
-            ) {
-              try {
-                activeEl.currentTime = pos.sourceTime;
-              } catch {
-                // ignore reverse seek error
-              }
-            }
-            return;
-          }
           if (Math.abs(activeEl.playbackRate - pos.playbackRate) > 0.04) {
             activeEl.playbackRate = pos.playbackRate;
           }

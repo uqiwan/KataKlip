@@ -815,7 +815,6 @@ export function resolveSlotSpeedRampProfile(params: {
   srcDur: number;
   sumberMulai?: number;
   faktorSlowmo?: number;
-  boomerang?: boolean;
   holdWithPrev?: boolean;
   speedRampAktif?: boolean | null;
   variasiUlang?: string | null;
@@ -845,7 +844,6 @@ export function resolveSlotSpeedRampProfile(params: {
 
   if (
     params.speedRampAktif === false ||
-    params.boomerang ||
     params.holdWithPrev ||
     params.variasiUlang === 'speed_115' ||
     slotDur < 1.45 ||

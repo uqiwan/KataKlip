@@ -29,7 +29,6 @@ export interface ActiveSlotPosition {
   playbackRate: number;
   isAtSourceTail: boolean;
   maxSourceTime: number;
-  boomerangReverse?: boolean;
 }
 
 export interface LiveOverlaySettings {
@@ -152,10 +151,10 @@ export function getTimelineTotalDuration(rencana: Rencana | null | undefined): n
 export function recomputeSlotTimings(
   slots: SlotRencana[],
   durasiAudio?: number,
-  slowmoMaks = 1.35
+  slowmoMaks = 1.12
 ): SlotRencana[] {
   if (!slots.length) return [];
-  const capSlowmo = Math.min(1.35, Math.max(1.0, Number(slowmoMaks) || 1.35));
+  const capSlowmo = Math.min(1.12, Math.max(1.0, Number(slowmoMaks) || 1.12));
   const cloned = slots.map((s) => ({ ...s }));
   const sumExisting = cloned.reduce((acc, s) => acc + Math.max(0.25, Number(s.durasi) || 0), 0);
   const targetTotal =
@@ -214,19 +213,13 @@ export function applyOptimisticSwap(
   const sourceDur = getSourceVideoDuration(rencana, kandidat.video_id);
   const slotDur = Math.max(0.4, Number(slots[slotIdx].durasi) || 2);
   let start = Math.max(0, Math.min(Number(kandidat.sumber_mulai) || 0, Math.max(0, sourceDur - 0.35)));
-  const minNeededSrc = slotDur / 1.35;
-  let srcClipDur = Math.max(
+  // G19: jendela kandidat adalah batas bersih; tidak diperpanjang
+  // masuk ekor/kosong dan tidak diputar mundur. Slot dipersingkat
+  // ke jendela x slow-mo tak-terlihat, sisanya ke slot berikutnya.
+  const srcClipDur = Math.max(
     0.35,
-    Math.min(
-      Math.max(Number(kandidat.sumber_durasi) || slotDur, Math.min(slotDur, minNeededSrc)),
-      Math.max(0.35, sourceDur - start)
-    )
+    Math.min(Number(kandidat.sumber_durasi) || slotDur, Math.max(0.35, sourceDur - start))
   );
-  if (sourceDur < 990 && srcClipDur < minNeededSrc && start > 0 && sourceDur >= minNeededSrc) {
-    start = Math.max(0, Number((sourceDur - minNeededSrc).toFixed(3)));
-    srcClipDur = Math.max(0.35, Math.min(slotDur, sourceDur - start));
-  }
-  const needsBoomerang = sourceDur < 990 && srcClipDur * 1.35 < slotDur - 0.04 && srcClipDur >= 0.3;
 
   const nextSlots = slots.map((s, idx) => {
     if (idx === slotIdx) {
@@ -239,7 +232,6 @@ export function applyOptimisticSwap(
         ...(sourceVid?.role ? { kategori_media: sourceVid.role } : {}),
         sumber_mulai: Number(start.toFixed(6)),
         sumber_durasi: Number(srcClipDur.toFixed(6)),
-        boomerang: needsBoomerang,
         hold_with_prev: false,
         visual_hold_group_id: null,
         alasan: kandidat.alasan || s.alasan,
@@ -251,7 +243,17 @@ export function applyOptimisticSwap(
     return { ...s };
   });
 
-  const recomputedSlots = recomputeSlotTimings(nextSlots, rencana.durasi_audio, 1.35);
+  if (srcClipDur * 1.12 < slotDur - 0.04 && nextSlots.length > 1) {
+    const maksDur = Math.max(0.6, srcClipDur * 1.12);
+    const sisa = slotDur - maksDur;
+    nextSlots[slotIdx] = { ...nextSlots[slotIdx], durasi: Number(maksDur.toFixed(6)) };
+    const tetanggaIdx = slotIdx + 1 < nextSlots.length ? slotIdx + 1 : slotIdx - 1;
+    nextSlots[tetanggaIdx] = {
+      ...nextSlots[tetanggaIdx],
+      durasi: Number((Number(nextSlots[tetanggaIdx].durasi) + sisa).toFixed(6)),
+    };
+  }
+  const recomputedSlots = recomputeSlotTimings(nextSlots, rencana.durasi_audio, 1.12);
   const contAdj = computeSlotColorContinuityAdjustments(recomputedSlots);
   const adjustedSlots = recomputedSlots.map((s, idx) => ({
     ...s,
@@ -273,8 +275,7 @@ export function applyOptimisticTrim(
   rencana: Rencana,
   slotIdx: number,
   edge: 'left' | 'right',
-  deltaSec: number,
-  opts?: { boomerang?: boolean | null }
+  deltaSec: number
 ): {
   nextRencana: Rencana;
   sumberMulai: number;
@@ -289,10 +290,8 @@ export function applyOptimisticTrim(
   const durVid = getSourceVideoDuration(rencana, target.video_id);
   const nextSlots = slots.map((s) => ({ ...s }));
   const s = nextSlots[slotIdx];
-  if (typeof opts?.boomerang === 'boolean') {
-    s.boomerang = opts.boomerang;
-  }
-  const slowmoMaks = 1.35;
+  delete (s as unknown as Record<string, unknown>).boomerang;
+  const slowmoMaks = 1.12;
 
   if (edge === 'left') {
     const newStart = Math.max(
@@ -316,43 +315,28 @@ export function applyOptimisticTrim(
     const neighbor = nextSlots[neighborIdx];
     const combined = Number(s.durasi) + Number(neighbor.durasi);
     const durMin = 0.6;
-    const durBaru = Math.max(durMin, Math.min(Number(s.durasi) + deltaSec, combined - durMin));
+    const maksJendela =
+      Number(s.sumber_durasi || 0) > 0
+        ? Number(s.sumber_durasi) * slowmoMaks
+        : combined - durMin;
+    const durBaru = Math.max(
+      durMin,
+      Math.min(Number(s.durasi) + deltaSec, combined - durMin, Math.max(durMin, maksJendela))
+    );
     s.durasi = Number(durBaru.toFixed(3));
     neighbor.durasi = Number((combined - durBaru).toFixed(3));
-    const effSrcNeed = durBaru / slowmoMaks;
-    if (
-      !s.boomerang &&
-      durVid < 990 &&
-      effSrcNeed > durVid - Number(s.sumber_mulai) &&
-      Number(s.sumber_mulai) > 0
-    ) {
-      s.sumber_mulai = Number(Math.max(0, durVid - effSrcNeed).toFixed(3));
-    }
-    s.sumber_durasi = Number(
-      Math.min(durBaru, Math.max(0.3, durVid - Number(s.sumber_mulai))).toFixed(3)
-    );
   } else {
-    const maxPlayable = durVid < 990 ? durVid * slowmoMaks : 999;
+    const maksJendela =
+      Number(s.sumber_durasi || 0) > 0
+        ? Number(s.sumber_durasi) * slowmoMaks
+        : durVid < 990
+          ? durVid * slowmoMaks
+          : 999;
     const durBaru = Math.max(
       0.6,
-      Math.min(
-        Number(s.durasi) + deltaSec,
-        s.boomerang ? Math.max(durVid, Number(s.durasi) + deltaSec) : maxPlayable
-      )
+      Math.min(Number(s.durasi) + deltaSec, Math.max(0.6, maksJendela))
     );
     s.durasi = Number(durBaru.toFixed(3));
-    const effSrcNeed = durBaru / slowmoMaks;
-    if (
-      !s.boomerang &&
-      durVid < 990 &&
-      effSrcNeed > durVid - Number(s.sumber_mulai) &&
-      Number(s.sumber_mulai) > 0
-    ) {
-      s.sumber_mulai = Number(Math.max(0, durVid - effSrcNeed).toFixed(3));
-    }
-    s.sumber_durasi = Number(
-      Math.min(durBaru, Math.max(0.3, durVid - Number(s.sumber_mulai))).toFixed(3)
-    );
   }
 
   return {
@@ -863,7 +847,6 @@ export function findSlotAtTime(
     srcDur,
     sumberMulai: srcStart,
     faktorSlowmo: slowmo,
-    boomerang: Boolean(slot.boomerang),
     holdWithPrev: Boolean(slot.hold_with_prev),
     speedRampAktif: slot.speed_ramp_aktif,
     variasiUlang: slot.variasi_ulang,
@@ -884,26 +867,20 @@ export function findSlotAtTime(
   }
 
   const maxSrcOffset = Math.max(0, srcDur - 0.04);
-  let clampedSrcOffset: number;
-  let isAtSourceTail = false;
-  let boomerangReverse = false;
-
-  if (slot.boomerang && maxSrcOffset > 0.08 && rawSrcOffset > maxSrcOffset) {
-    // Ping-pong halus saat boomerang diaktifkan dan sumber klip lebih pendek dari durasi slot
-    const cycle = maxSrcOffset * 2;
-    const phase = rawSrcOffset % cycle;
-    if (phase <= maxSrcOffset) {
-      clampedSrcOffset = phase;
-      boomerangReverse = false;
-    } else {
-      clampedSrcOffset = Math.max(0, cycle - phase);
-      boomerangReverse = true;
-    }
-    isAtSourceTail = false;
-  } else {
-    isAtSourceTail = maxSrcOffset > 0.08 && rawSrcOffset >= maxSrcOffset;
-    clampedSrcOffset = Math.max(0, Math.min(maxSrcOffset, rawSrcOffset));
+  // G19: pemetaan waktu selalu maju. Jendela bersih yang lebih
+  // pendek dari slot dipetakan dengan slow-mo terbatas sehingga
+  // akhir jendela mendarat di akhir slot, bukan diputar mundur
+  // atau dibekukan di ekor.
+  const faktorEfektif = Math.min(
+    1.35,
+    Math.max(slowmo, slotDur / Math.max(0.25, srcDur))
+  );
+  if (!rampProfile.enabled) {
+    rawSrcOffset = localOffset / faktorEfektif;
+    dynamicRate = 1 / faktorEfektif;
   }
+  const isAtSourceTail = maxSrcOffset > 0.08 && rawSrcOffset >= maxSrcOffset;
+  const clampedSrcOffset = Math.max(0, Math.min(maxSrcOffset, rawSrcOffset));
 
   const sourceTime = srcStart + clampedSrcOffset;
   const maxSourceTime = srcStart + maxSrcOffset;
@@ -917,7 +894,6 @@ export function findSlotAtTime(
     playbackRate,
     isAtSourceTail,
     maxSourceTime,
-    boomerangReverse,
   };
 }
 

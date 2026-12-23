@@ -352,7 +352,7 @@ test("bangunKurvaEnvelopeBgm, bangunJadwalAudioJL, and validasiSinkronDanAlur bu
   assert.ok(audit.storytelling_audit!.sinkron_stres_vokal >= 85);
 });
 
-test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing; G18 extending slot keeps clean window and boomerangs", () => {
+test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing; G19 extending slot dibatasi jendela bersih", () => {
   const cfg = buatKonfigurasiDefault();
   const infoProyek: InfoProyek = {
     folder: "/tmp/framing_test",
@@ -399,20 +399,20 @@ test("ubahFramingSlot and ubahMulaiDanDurasiSlot clamp framing; G18 extending sl
   ubahFramingSlot(rencana, { slotIdx: 0, manualZoom: 1.0, manualPanX: 0.5, manualPanY: 0.5 });
   assert.equal(rencana.slot[0].manual_zoom, undefined);
 
-  // G18: memperpanjang slot 0 ke 4,5 dtk TIDAK menggeser/
-  // memperpanjang jendela bersih (dulu backfill sumber_mulai
-  // masuk footage di luar adegan bersih -> layar kosong nyata);
-  // jendela tetap dan render berboomerang di dalamnya.
+  // G19: memperpanjang slot 0 ke 4,5 dtk TIDAK menggeser/
+  // memperpanjang jendela bersih dan TIDAK memutar mundur;
+  // durasi dibatasi jendela bersih x slow-mo tak-terlihat,
+  // sisanya tetap di slot tetangga.
   const sumberMulaiAwal = rencana.slot[0].sumber_mulai;
   const sumberDurasiAwal = rencana.slot[0].sumber_durasi;
   ubahMulaiDanDurasiSlot(rencana, { slotIdx: 0, durasiSlot: 4.5 });
-  assert.equal(rencana.slot[0].durasi, 4.5);
+  assert.ok(rencana.slot[0].durasi <= sumberDurasiAwal * 1.12 + 0.001);
   assert.equal(rencana.slot[0].sumber_mulai, sumberMulaiAwal);
   assert.equal(rencana.slot[0].sumber_durasi, sumberDurasiAwal);
-  assert.equal(rencana.slot[0].boomerang, true);
-
-  ubahMulaiDanDurasiSlot(rencana, { slotIdx: 0, boomerang: true });
-  assert.equal(rencana.slot[0].boomerang, true);
+  assert.equal(
+    (rencana.slot[0] as unknown as Record<string, unknown>).boomerang,
+    undefined
+  );
 });
 
 

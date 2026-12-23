@@ -828,8 +828,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
   const handleVerticalTrimCommit = async (
     slotIdx: number,
     sumberMulai: number,
-    durasi: number,
-    opts?: { boomerang?: boolean | null }
+    durasi: number
   ) => {
     await flushPendingDelete();
     if (data?.rencana) {
@@ -842,21 +841,16 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
             nextRencana,
             slotIdx,
             'left',
-            sumberMulai - target.sumber_mulai,
-            opts
+            sumberMulai - target.sumber_mulai
           ).nextRencana;
         }
         const curDur = nextRencana.slot[slotIdx]?.durasi ?? target.durasi;
-        if (
-          Math.abs(durasi - curDur) > 0.005 ||
-          (Math.abs(sumberMulai - target.sumber_mulai) <= 0.005 && opts?.boomerang !== undefined)
-        ) {
+        if (Math.abs(durasi - curDur) > 0.005) {
           nextRencana = applyOptimisticTrim(
             nextRencana,
             slotIdx,
             'right',
-            durasi - curDur,
-            opts
+            durasi - curDur
           ).nextRencana;
         }
         setData((prev) => (prev ? { ...prev, rencana: nextRencana } : prev));
@@ -872,7 +866,6 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
         slot_indeks: slotIdx,
         sumber_mulai: sumberMulai,
         durasi,
-        ...(opts?.boomerang !== undefined ? { boomerang: opts.boomerang } : {}),
       });
       void syncRencanaSilently();
     } catch (err: any) {
@@ -1556,7 +1549,7 @@ export const ClipCutDirectManualEditor: React.FC<ClipCutDirectManualEditorProps>
         onSaveSceneClassOverride={(slot, sceneClass) =>
           void handleSaveSceneClassOverride(slot, sceneClass)
         }
-        onTrimCommit={(idx, sMulai, dur, opts) => void handleVerticalTrimCommit(idx, sMulai, dur, opts)}
+        onTrimCommit={(idx, sMulai, dur) => void handleVerticalTrimCommit(idx, sMulai, dur)}
         onSplitCommit={(idx, localSec) => void handleSplitSlot(idx, localSec)}
         onReorderCommit={(fromIdx, toIdx) => void handleReorderSlot(fromIdx, toIdx)}
         onToggleLock={(idx, locked) => void handleToggleLockSlot(idx, locked)}

@@ -145,7 +145,7 @@ test("G13 vision: cache v11 menolak tanpa label_bukti_visual, normalisasi membua
   );
 });
 
-test("G16 versi logika + render cache naik", () => {
-  assert.equal(VERSI_LOGIKA_PEMILIHAN, 16);
-  assert.match(VERSI_RENDER_CACHE_FINAL, /g16/);
+test("G19 versi logika + render cache naik", () => {
+  assert.equal(VERSI_LOGIKA_PEMILIHAN, 19);
+  assert.match(VERSI_RENDER_CACHE_FINAL, /g19/);
 });

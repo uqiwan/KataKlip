@@ -59,7 +59,7 @@ type MetaKeadaanLokalFn = (
   ev: LocalVisualEvent | undefined | null
 ) => Record<string, any>;
 
-function penandaTerlarangLokal(
+export function penandaTerlarangLokal(
   entry: LocalLedgerRecord,
   ev: LocalVisualEvent | null
 ): PenandaTerlarang[] {
@@ -88,6 +88,29 @@ function penandaTerlarangLokal(
   }
   if (ev?.activity_phase === 'exit_winddown' && ev?.has_meaningful_activity === false) {
     terlarang.add('ekor');
+  }
+  // G19 penanda piksel jalur lokal (audit frame-g19): event
+  // plastik/meja kosong terang dengan fraksi gelap produk nyaris
+  // nol dan tengah datar adalah kosong terlarang walau label
+  // vision menyebut produk/RILIZA. Berlaku juga untuk event
+  // cache lama yang hanya punya avg_luma + histogram.
+  const luma = ev?.avg_luma;
+  const hist = ev?.luma_histogram;
+  if (typeof luma === 'number' && Array.isArray(hist) && hist.length >= 16) {
+    const fraksiGelap = hist.slice(0, 5).reduce((a, b) => a + b, 0);
+    const fraksiTerang = hist.slice(13).reduce((a, b) => a + b, 0);
+    const tengahDatar =
+      ev?.center_sharpness == null || ev.center_sharpness <= 0.12;
+    const tepiRendah = ev?.edge_density == null || ev.edge_density <= 0.16;
+    if (
+      luma >= 0.72 &&
+      fraksiGelap <= 0.08 &&
+      fraksiTerang >= 0.55 &&
+      tengahDatar &&
+      tepiRendah
+    ) {
+      terlarang.add('kosong');
+    }
   }
   return [...terlarang];
 }
@@ -151,14 +174,15 @@ export function bangunSlotMesinBaruLokal(params: {
             : null,
         labelBukti: params.labelBuktiUnit({ entry, ev, merek, kategori }),
         keadaanProduk: meta.keadaan_produk || null,
-        merekTerbaca:
-          ev?.merek_terbaca ||
-          (Array.isArray(meta.visible_text_ocr) && meta.visible_text_ocr.length
-            ? String(meta.visible_text_ocr[0])
-            : null),
+        // G19: merek terbaca hanya dari event ini sendiri; OCR
+        // warisan entry utuh membuat plastik kosong di ekor
+        // footage tampak kemasan utuh bermerek.
+        merekTerbaca: ev?.merek_terbaca || null,
         unboxingStage: meta.unboxing_stage || null,
         isProductInUse: meta.is_product_in_use ?? null,
         isPackagingHero: meta.is_packaging_hero ?? null,
+        hasProductVisible: (ev?.has_product_visible ?? entry.has_product_visible) ?? null,
+        hasMeaningfulActivity: (ev?.has_meaningful_activity ?? entry.has_meaningful_activity) ?? null,
         hasColorVariants: meta.has_color_variants ?? null,
         humanPresence: meta.human_presence || ev?.human_presence || null,
         terlarang: penandaTerlarangLokal(entry, ev),
@@ -216,7 +240,7 @@ export function bangunSlotMesinBaruLokal(params: {
 
   const adeganById = new Map(inventaris.map((a) => [a.id, a]));
   const klausaById = new Map(klausaTerpetakan.map((k) => [k.klausa.id, k]));
-  const slowmoCap = 1.35;
+  const slowmoCap = 1.12;
 
   const slots: SlotRencana[] = hasil.slot.map((slot, i) => {
     const terpetakan = klausaById.get(slot.klausaId);
@@ -307,7 +331,7 @@ export function bangunSlotMesinBaruLokal(params: {
       sumber_mulai: sumberMulai,
       sumber_durasi: sumberDurasi,
       faktor_slowmo: faktor,
-      boomerang: sumberDurasi * faktor < durasiSlot - 0.05 ? true : undefined,
+      ...(sumberDurasi * faktor < durasiSlot - 0.05 ? { footage_kurang: true } : {}),
       kategori_media: src?.role || induk?.kategori_media,
       jenis_bidikan: ev?.shot_type || entry?.shot_type || induk?.jenis_bidikan || null,
       event_label: ev?.event_label || entry?.visual_summary || undefined,

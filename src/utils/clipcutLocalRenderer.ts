@@ -740,19 +740,6 @@ function createSlotVideoFeeder(
         } catch {}
       }
 
-      // Saat fase ping-pong reverse, HTMLVideoElement tidak bisa memutar mundur via play(); seek per-frame agar visual tetap bergerak mulus
-      if (activePos.boomerangReverse) {
-        if (!asset.el.paused) {
-          try {
-            asset.el.pause();
-          } catch {}
-        }
-        if (Math.abs(asset.el.currentTime - expectedTime) >= 0.03) {
-          await seekVideoAccurate(asset.el, expectedTime, 220);
-        }
-        return asset;
-      }
-
       // Seek-driven path (safe fallback when WebView blocks or stalls HTMLVideoElement.play())
       if (slotSeekOnly) {
         const seekTolerance = isMobileLocalEnvironment() ? 0.085 : 0.055;

@@ -104,12 +104,31 @@ export function frameKosongPiksel(s: SceneFrameSignal): boolean {
   if (typeof luma !== 'number' || typeof edge !== 'number' || !hasCenter) {
     return false;
   }
-  const terangKosong = luma >= 0.8 && center <= 0.08 && edge <= 0.18;
-  if (terangKosong) return true;
   const motion = num(s.motion);
   const statis = num(s.staticFraction);
+  // G19: ambang G18 (luma >=0,80) meloloskan plastik kosong nyata
+  // arufi (output 6b05c403 t=10: luma 0,793, tengah 0,074, tepi
+  // 0,127, statis 0,994) — crop/zoom render menggeser luma meja
+  // putih ke bawah 0,80. Tanda yang membedakan bukan luma semata:
+  // tengah frame datar (tidak ada produk/model di tengah), tepi
+  // rendah, dan frame nyaris statis. Produk terlipat/kemasan berisi
+  // di meja yang sama: tengah >=0,11 atau tepi >=0,19 (produk gelap
+  // mengisi tengah), jadi gerbang tengah+tepi+statis ini tidak
+  // memakannya. Tanpa sinyal statis/gerak, syarat luma lama tetap.
+  const adaSinyalStatis =
+    typeof s.staticFraction === 'number' || typeof s.motion === 'number';
+  const terangKosong = adaSinyalStatis
+    ? luma >= 0.72 &&
+      center <= 0.09 &&
+      edge <= 0.16 &&
+      (statis >= 0.9 || motion <= 0.02)
+    : luma >= 0.8 && center <= 0.08 && edge <= 0.18;
+  if (terangKosong) return true;
+  // G19: ekor demo nyata (ruangan kosong t=87,5: gerak 0,003,
+  // statis 1,0, tepi 0,059, tengah 0,072) lolos ambang tengah
+  // lama 0,06. Produk statis demo tengahnya >=0,10/tepi >=0,09.
   const datarStatis =
-    motion <= 0.012 && statis >= 0.97 && edge <= 0.07 && center <= 0.06;
+    motion <= 0.012 && statis >= 0.97 && edge <= 0.07 && center <= 0.08;
   return datarStatis;
 }
 
@@ -123,7 +142,7 @@ export function deteksiRentangKosongPiksel(
   signals: SceneFrameSignal[],
   opts: { minDurasiSec?: number } = {}
 ): Array<{ mulai: number; selesai: number }> {
-  const minDur = opts.minDurasiSec ?? 0.5;
+  const minDur = opts.minDurasiSec ?? 0.34;
   const sorted = [...signals]
     .filter((s) => Number.isFinite(s.t))
     .sort((a, b) => a.t - b.t);

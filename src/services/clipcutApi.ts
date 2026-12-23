@@ -1555,7 +1555,6 @@ export const clipcutApi = {
     sumber_mulai?: number | null;
     durasi?: number | null;
     peran_alur?: string | null;
-    boomerang?: boolean | null;
   }) =>
     isLocalClipcutMode()
       ? (await getLocalEngine()).ubahWaktuSlot(payload)

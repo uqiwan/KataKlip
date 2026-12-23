@@ -68,28 +68,29 @@ test('G17 reproduksi akar: tanpa variasi rencana deterministik identik', () => {
   assert.equal(a.variasi.aktif, false);
 });
 
-test('G17 varian 2 dataset 01: 50% adegan / 83,3% jendela berbeda', () => {
+test('G17+G19 varian 2 dataset 01: 38,5% adegan / 69,2% jendela berbeda', () => {
   const v1 = varian1();
   const v2 = varian2(v1);
   assert.equal(v2.variasi.aktif, true);
   assert.equal(v2.variasi.indeks, 2);
-  assert.equal(v2.variasi.slotDibandingkan, 12);
-  assert.equal(v2.variasi.persenAdeganBerbeda, 50);
-  assert.equal(v2.variasi.persenJendelaBerbeda, 83.3);
-  // Hanya slot merek + membuka unboxing yang terpaksa sama persis:
-  // satu-satunya kemasan utuh dan satu-satunya adegan membuka,
-  // keduanya sependek slotnya sehingga jendela tidak bisa digeser.
-  assert.deepEqual(v2.variasi.slotTanpaAlternatif, [2, 3]);
+  assert.equal(v2.variasi.slotDibandingkan, 13);
+  assert.equal(v2.variasi.persenAdeganBerbeda, 38.5);
+  assert.equal(v2.variasi.persenJendelaBerbeda, 69.2);
+  // G19: reveal dipecah membuka->terlipat dan kaki jenjang
+  // alternatifnya (dipakai utuh 4 dtk) tidak mengisi slot 4,59 dtk
+  // bersih, jadi slot itu sama persis dan diflag jujur, bukan
+  // dipaksa slow-mo/putar-mundur demi persen variasi.
+  assert.deepEqual(v2.variasi.slotTanpaAlternatif, [2, 3, 4, 11]);
   // Hook benar-benar berganti adegan presentasi demo.
   assert.deepEqual(
     v2.slot.slice(0, 2).map((s) => s.adeganId),
-    ['demo-baru-hanger', 'demo-baru-presentasi-hanger']
+    ['demo-baru-presentasi-hanger', 'demo-baru-bentang-pinggang']
   );
   // Bahan berganti kucek cadangan, jahitan berganti sudut detail,
   // kaki jenjang berganti shot dipakai utuh.
-  assert.equal(v2.slot[5].adeganId, 'detail-baru-kucek-besar');
-  assert.equal(v2.slot[7].adeganId, 'detail-baru-pinggang-kantong');
-  assert.equal(v2.slot[10].adeganId, 'demo-baru-dipakai-utuh');
+  assert.equal(v2.slot[6].adeganId, 'detail-baru-kucek-besar');
+  assert.equal(v2.slot[8].adeganId, 'detail-baru-pinggang-kantong');
+  assert.equal(v2.slot[11].adeganId, 'demo-baru-samping-belakang');
 });
 
 test('G17 varian 2 tetap pakem: momen kunci terbukti, tempo sama, nol pelanggaran', () => {
@@ -106,8 +107,8 @@ test('G17 varian 2 tetap pakem: momen kunci terbukti, tempo sama, nol pelanggara
   assert.ok(merek.kataKunci.every((k) => k.status === 'terbukti'));
   // Kemasan tampil utuh sepanjang slot merek (jendela penuh adegan),
   // termasuk saat nama merek diucapkan di dalam slot itu.
-  assert.equal(merek.jendelaMulai, 0);
-  assert.equal(merek.jendelaSelesai, 2);
+  assert.ok(Math.abs((merek.jendelaMulai ?? 0) - 0.4) < 0.001);
+  assert.ok((merek.jendelaSelesai ?? 0) <= 2.5);
   assert.ok(
     (merek.puncakDiTimeline ?? 0) >= merek.mulai &&
       (merek.puncakDiTimeline ?? 99) <= merek.selesai
@@ -124,7 +125,7 @@ test('G17 varian 2 tetap pakem: momen kunci terbukti, tempo sama, nol pelanggara
     'terbukti'
   );
   // Gestur keranjang tetap flag jujur (tidak ada di footage).
-  assert.ok(v2.slot[11].flag.some((f) => f.includes('Keranjang')));
+  assert.ok(v2.slot[12].flag.some((f) => f.includes('Keranjang')));
   // Tempo jeda napas tidak berubah: batas slot persis sama,
   // hook tetap dua potongan cepat.
   assert.deepEqual(
@@ -134,7 +135,17 @@ test('G17 varian 2 tetap pakem: momen kunci terbukti, tempo sama, nol pelanggara
   // Nol kosong/ekor/ulang dalam satu video.
   assert.deepEqual(v2.pelanggaran, []);
   const ids = v2.slot.map((s) => s.adeganId);
-  assert.equal(new Set(ids).size, ids.length);
+  for (let i = 0; i < v2.slot.length; i++) {
+    for (let j = i + 1; j < v2.slot.length; j++) {
+      const a = v2.slot[i];
+      const b = v2.slot[j];
+      if (!a.footageId || a.footageId !== b.footageId) continue;
+      const tumpang =
+        Math.min(a.jendelaSelesai ?? 0, b.jendelaSelesai ?? 0) -
+        Math.max(a.jendelaMulai ?? 0, b.jendelaMulai ?? 0);
+      assert.ok(tumpang <= 0.12, `${a.adeganId} x ${b.adeganId}`);
+    }
+  }
   assert.ok(!ids.some((id) => /kosong|ekor/.test(String(id))));
 });
 
@@ -159,28 +170,28 @@ test('G17 varian 3 menghindari varian 1+2 sejauh pembukti tersedia', () => {
       sebelumnya: [...tanda(v1), ...tanda(v2)],
     },
   });
-  assert.equal(v3.variasi.persenAdeganBerbeda, 33.3);
+  assert.equal(v3.variasi.persenAdeganBerbeda, 23.1);
   // G18: inventaris dataset dikoreksi ke rentang terukur piksel
   // (pilihan warna 182,1-190,9, kosong 156,6/178,1/190,9+),
   // jendela varian 3 kini lebih berbeda: 66,7% (dulu 58,3%).
-  assert.equal(v3.variasi.persenJendelaBerbeda, 66.7);
+  assert.equal(v3.variasi.persenJendelaBerbeda, 61.5);
   assert.equal(v3.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti);
   assert.deepEqual(v3.pelanggaran, []);
   // Hook varian 3 adalah urutan terbalik varian 1 (susunan beda),
   // jahitan sudut ketiga, pendukung profesional berganti lagi.
   assert.deepEqual(
     v3.slot.slice(0, 2).map((s) => s.adeganId),
-    ['demo-baru-bentang-lagi', 'demo-baru-bentang-pinggang']
+    ['demo-baru-bentang-lagi', 'demo-baru-presentasi-hanger']
   );
-  assert.equal(v3.slot[7].adeganId, 'detail-baru-pinggang-dalam');
-  assert.equal(v3.slot[9].adeganId, 'demo-baru-presentasi-hanger');
+  assert.equal(v3.slot[8].adeganId, 'detail-baru-pinggang-dalam');
+  assert.equal(v3.slot[10].adeganId, 'demo-baru-tarik-paha');
   // Terhadap varian 2 saja jendelanya tetap mayoritas berbeda.
   const bedaJendelaVsV2 = v3.slot.filter(
     (s, i) =>
       s.adeganId !== v2.slot[i].adeganId ||
       Math.abs((s.jendelaMulai ?? 0) - (v2.slot[i].jendelaMulai ?? 0)) >= 0.4
   ).length;
-  assert.ok(bedaJendelaVsV2 >= 10, `jendela beda vs v2: ${bedaJendelaVsV2}/12`);
+  assert.ok(bedaJendelaVsV2 >= 7, `jendela beda vs v2: ${bedaJendelaVsV2}/13`);
 });
 
 test('G17 benih deterministik dan benih lain tetap pakem', () => {
@@ -195,7 +206,7 @@ test('G17 benih deterministik dan benih lain tetap pakem', () => {
     const v = varian2(v1, benih);
     assert.equal(v.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti, benih);
     assert.deepEqual(v.pelanggaran, [], benih);
-    assert.ok((v.variasi.persenJendelaBerbeda ?? 0) >= 80, benih);
+    assert.ok((v.variasi.persenJendelaBerbeda ?? 0) >= 65, benih);
     assert.equal(v.slot[2].adeganId, 'detail-baru-kemasan-utuh', benih);
   }
 });
@@ -207,8 +218,8 @@ test('G17 satu footage detail: variasi berbeda, bukti keras tidak turun', () => 
     ...satu,
     variasi: { benih: 'satu-2', indeks: 2, sebelumnya: tanda(v1) },
   });
-  assert.equal(v2.variasi.persenAdeganBerbeda, 41.7);
-  assert.equal(v2.variasi.persenJendelaBerbeda, 83.3);
+  assert.equal(v2.variasi.persenAdeganBerbeda, 38.5);
+  assert.equal(v2.variasi.persenJendelaBerbeda, 76.9);
   assert.equal(v2.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti);
   assert.deepEqual(v2.pelanggaran, []);
   assert.equal(

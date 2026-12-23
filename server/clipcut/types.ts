@@ -699,7 +699,6 @@ export interface SlotRencana {
   manual_zoom?: number;
   manual_pan_x?: number;
   manual_pan_y?: number;
-  boomerang?: boolean;
   camera_motion?: CameraMotionType;
   motion_speed?: number;
   visible_text_ocr?: string[];

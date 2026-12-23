@@ -148,6 +148,8 @@ export function unitServerKeMentah(params: {
     unboxingStage: unit.unboxing_stage || null,
     isProductInUse: unit.is_product_in_use ?? null,
     isPackagingHero: unit.is_packaging_hero ?? null,
+    hasProductVisible: unit.has_product_visible ?? null,
+    hasMeaningfulActivity: unit.has_meaningful_activity ?? null,
     hasColorVariants: unit.has_color_variants ?? null,
     humanPresence: unit.human_presence || null,
     terlarang: penandaTerlarangUnitServer(unit),
@@ -256,7 +258,7 @@ export function rencanakanBaruServer(params: {
   const unitById = new Map(analyzedUnits.map((u) => [u.unit, u]));
   const adeganById = new Map(inventaris.map((a) => [a.id, a]));
   const klausaById = new Map(klausaTerpetakan.map((k) => [k.klausa.id, k]));
-  const slowmoCap = Math.min(1.35, Math.max(1.0, Number(cfg.slowmo_maks || 1.35)));
+  const slowmoCap = Math.min(1.12, Math.max(1.0, Number(cfg.slowmo_maks || 1.12)));
 
   const slotsBaru: Array<Record<string, any>> = [];
   const chosenPerSlot: any[] = [];
@@ -443,7 +445,8 @@ export function rencanakanBaruServer(params: {
       pakai_ulang_slot: false,
       jendela_terkunci: true,
       mesin_perencana: "baru",
-      boomerang: pendek || undefined,
+      // G19: slot pendek sudah dipecah perencana; sisa pendek = flag kekurangan.
+      ...(pendek ? { footage_kurang: true } : {}),
       alasan: `Mesin baru (${slot.peran}): ${(adegan || adeganFallback)?.deskripsi || unit.event_label || unit.visual_summary || `unit ${unit.unit}`}`,
       label_bukti_visual: adegan
         ? [...adegan.labelBukti]

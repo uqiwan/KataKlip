@@ -5188,10 +5188,8 @@ Kembalikan JSON valid:
     const sourceDur = src && Number.isFinite(src.durasi) && src.durasi > 0 ? Number(src.durasi) : 999;
     const slotDur = Math.max(0.4, Number(slot.durasi) || 2);
     let start = Math.max(0, Math.min(Number(payload.sumber_mulai) || 0, Math.max(0, sourceDur - 0.35)));
-    const minNeededSrc = slotDur / 1.35;
-    // G18: jendela kandidat batas bersih; tidak diperpanjang/digeser
-    // masuk ekor, render berboomerang di dalamnya bila pendek.
-    void minNeededSrc;
+    // G19: jendela kandidat batas bersih; tidak diperpanjang/digeser
+    // masuk ekor dan tidak diputar mundur bila pendek.
     const srcDur = Math.max(
       0.35,
       Math.min(
@@ -5206,7 +5204,16 @@ Kembalikan JSON valid:
     if (src?.role) slot.kategori_media = src.role;
     slot.sumber_mulai = Number(start.toFixed(6));
     slot.sumber_durasi = Number(srcDur.toFixed(6));
-    slot.boomerang = sourceDur < 990 && srcDur * 1.35 < slotDur - 0.04 && srcDur >= 0.3;
+    delete (slot as unknown as Record<string, unknown>).boomerang;
+    if (srcDur * 1.12 < slotDur - 0.04 && rec.rencana.slot.length > 1) {
+      const maksDur = Math.max(0.6, srcDur * 1.12);
+      const sisa = slotDur - maksDur;
+      slot.durasi = Number(maksDur.toFixed(6));
+      const tetangga =
+        rec.rencana.slot[payload.slot_indeks + 1] ||
+        rec.rencana.slot[payload.slot_indeks - 1];
+      if (tetangga) tetangga.durasi = Number((Number(tetangga.durasi) + sisa).toFixed(6));
+    }
     slot.hold_with_prev = false;
     slot.visual_hold_group_id = null;
     delete slot.manual_zoom;
@@ -5267,7 +5274,7 @@ Kembalikan JSON valid:
       preferred_shot_type: payload.preferred_shot_type ?? slot.jenis_bidikan ?? null,
     });
 
-    rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio, 1.35);
+    rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio, 1.12);
     {
       const manualSlot: any = rec.rencana.slot[payload.slot_indeks];
       const kunciAsli = manualSlot?.terkunci;
@@ -5292,7 +5299,6 @@ Kembalikan JSON valid:
     sumber_mulai?: number | null;
     durasi?: number | null;
     peran_alur?: string | null;
-    boomerang?: boolean | null;
   }) {
     const rec = await resolveLocalRencanaRecord(payload.proyek);
     if (!rec) throw new Error('Rencana proyek tidak ditemukan.');
@@ -5300,25 +5306,20 @@ Kembalikan JSON valid:
     if (!slot) throw new Error('Slot tidak ditemukan.');
     const src = (rec.rencana.video_sumber || []).find((v) => Number(v.id) === Number(slot.video_id));
     const durVid = src && Number.isFinite(src.durasi) && src.durasi > 0 ? Number(src.durasi) : 999;
-    const slowmoMaks = 1.35;
-    if (typeof payload.boomerang === 'boolean') {
-      slot.boomerang = payload.boomerang;
-    }
+    const slowmoMaks = 1.12;
+    delete (slot as unknown as Record<string, unknown>).boomerang;
     if (typeof payload.sumber_mulai === 'number') {
       slot.sumber_mulai = Math.max(0, Math.min(payload.sumber_mulai, Math.max(0, durVid - 0.3)));
     }
     if (typeof payload.durasi === 'number') {
-      const durBaru = Math.max(0.25, payload.durasi);
-      slot.durasi = durBaru;
-      // G18: jendela bersih tidak diperpanjang mengikuti durasi slot.
+      // G19: durasi slot dibatasi jendela bersih x slow-mo
+      // tak-terlihat; jendela tidak diperpanjang masuk kosong.
       void durVid;
-      if (
-        typeof payload.boomerang !== 'boolean' &&
-        durVid < 990 &&
-        slot.sumber_durasi * slowmoMaks < durBaru - 0.04
-      ) {
-        slot.boomerang = true;
-      }
+      const maksJendela =
+        Number(slot.sumber_durasi || 0) > 0
+          ? Number(slot.sumber_durasi) * slowmoMaks
+          : payload.durasi;
+      slot.durasi = Math.max(0.25, Math.min(payload.durasi, Math.max(0.25, maksJendela)));
     }
     if (payload.peran_alur !== undefined) slot.peran_alur = payload.peran_alur;
     rec.rencana.slot = recomputeSlotTimings(rec.rencana.slot, rec.rencana.durasi_audio, slowmoMaks);

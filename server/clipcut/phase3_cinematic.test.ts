@@ -68,7 +68,6 @@ test("Micro Speed-Ramp preserves exact time conservation src(0)=0 and src(slotDu
     srcDur: 2.6,
     sumberMulai: 1.0,
     faktorSlowmo: 1.0,
-    boomerang: false,
     holdWithPrev: false,
     peranAlur: "Demo",
     jenisBidikan: "action",
@@ -95,13 +94,12 @@ test("Micro Speed-Ramp preserves exact time conservation src(0)=0 and src(slotDu
   const expr = buildFfmpegPiecewiseSpeedRampPtsExpr(profile);
   assert.ok(expr && expr.startsWith("setpts=") && expr.includes("(PTS-STARTPTS)*TB"));
 
-  const disabledBoomerang = resolveSlotSpeedRampProfile({
+  const disabledShortSrc = resolveSlotSpeedRampProfile({
     slotDur: 2.6,
     srcDur: 1.6,
-    boomerang: true,
     apexTerdeteksi: true,
   });
-  assert.equal(disabledBoomerang.enabled, false);
+  assert.equal(disabledShortSrc.enabled, false);
 });
 
 test("Auto-Color & Warmth Continuity Smoothing narrows exposure and temperature jumps softly", () => {

@@ -312,7 +312,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     step_sampel: 0.5,
     margin_transisi: 0.5,
     batas_adegan_panjang: 5.0,
-    slowmo_maks: 1.35,
+    slowmo_maks: 1.12, // G19: slow-mo tak-terlihat; slot pendek dipecah, bukan diperlambat jauh
     bobot_produk: 0.45,
     bobot_kualitas: 0.25,
     bobot_narasi: 0.3,

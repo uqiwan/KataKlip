@@ -396,6 +396,9 @@ export interface UnitMentahInventaris {
   unboxingStage?: string | null;
   isProductInUse?: boolean | null;
   isPackagingHero?: boolean | null;
+  /** G19: produk benar-benar terlihat di unit ini (bukan hanya kemasan kosong). */
+  hasProductVisible?: boolean | null;
+  hasMeaningfulActivity?: boolean | null;
   hasColorVariants?: boolean | null;
   humanPresence?: string | null;
   /** Penanda terlarang yang sudah diputuskan jalur pemanggil. */
@@ -429,7 +432,7 @@ export interface UnitMentahInventaris {
  * anti kusut, jadi tidak ikut. Negasi eksplisit membatalkan.
  */
 const POLA_UJI_KUCEK =
-  /\b(?:kucek|mengucek|dikucek|remas|meremas|diremas|pelintir|memelintir|dipelin\w*|crumpl\w*|scrunch\w*|squeez\w*|bunch\w*\s+up)\b|wrinkle[-\s]?test|(?:tes|uji)\s+(?:anti\s+)?kusut|uji\s+kucek/;
+  /\b(?:kucek|mengucek|dikucek|remas|meremas|diremas|pelintir|memelintir|dipelin\w*|crumpl\w*|scrunch\w*|squeez\w*|bunch\w*\s+up)\b|wrinkle[-\s]?test|(?:tes|uji)\s+(?:anti\s+)?kusut|uji\s+kucek|(?:menggosok|digosok|rubbing|rubbed|rub)\b[^.]{0,32}\b(?:kain|fabric|bahan|celana|pants)\b|\b(?:kain|fabric)\b[^.]{0,32}\b(?:digosok|rubbed|crumpled|squeezed)\b/;
 const POLA_NEGASI_KUCEK =
   /\b(?:tidak|nggak|ngga|gak|no|not|without|tanpa)\b[^.]{0,24}\b(?:kucek|mengucek|dikucek|remas|meremas|diremas|crumpl\w*|squeez\w*)\b/;
 
@@ -522,6 +525,26 @@ const POLA_MEJA_LATAR_SAJA =
 const POLA_SUBJEK_PRODUK =
   /\b(?:celana|pants|trousers|produk|product|model|tangan|hand|hands|orang|person|kain|fabric|pinggang|waistband|kantong|pocket|jahitan|stitching)\b/;
 
+/**
+ * G19: plastik/kemasan KOSONG tanpa produk. Merek RILIZA yang
+ * terbaca pada plastik kosong bukan reveal: reveal sah hanya
+ * kemasan utuh yang BERISI produk. Pola ini mengalahkan label
+ * kemasan/unboxing/merek dan kata aksi ringkasan unit panjang
+ * ("unboxing sequence ... only empty plastic packaging left").
+ */
+const POLA_PLASTIK_KOSONG =
+  /(?:plastik|kemasan|plastic|packaging|bungkus)\s+(?:kosong|empty)|empty\s+(?:plastic|packaging)|hanya\b[^.]{0,32}\b(?:plastik|kemasan|plastic|packaging)\b|only\b[^.]{0,32}\b(?:plastic|packaging)\b|(?:plastik|kemasan|plastic|packaging)\b[^.]{0,32}\b(?:di pojok|di latar|di sudut|in the corner|in the background|at the edge|tersisa|left behind|remaining)\b|tanpa produk|no product|produk (?:tidak terlihat|sudah dikeluarkan|sudah diambil)|product (?:not visible|already removed|removed from frame)/;
+const POLA_PRODUK_DI_FRAME =
+  /(?:celana|pants|trousers|produk|product)\b[^.]{0,32}\b(?:terlihat|visible|di dalam kemasan|inside the packaging|masih terbungkus|still sealed|terlipat|folded|dibentang|dikucek|diremas|dipakai|worn)\b|(?:memegang|membentangkan|mengucek|meremas|holding|showing|presenting|wearing|jongkok|squatting)\b[^.]{0,32}\b(?:celana|pants|trousers|produk|product|kain|fabric)\b/;
+
+export function adalahPlastikKosong(blob: string): boolean {
+  const tanpaNegasi = blob.replace(
+    /no product visible|tidak ada produk|produk tidak terlihat|no product|tanpa produk/g,
+    ''
+  );
+  return POLA_PLASTIK_KOSONG.test(blob) && !POLA_PRODUK_DI_FRAME.test(tanpaNegasi);
+}
+
 export function penandaTerlarangDariTeks(blob: string): PenandaTerlarang[] {
   const terlarang = new Set<PenandaTerlarang>();
   const tanpaBlurLatar = blob.replace(
@@ -535,7 +558,11 @@ export function penandaTerlarangDariTeks(blob: string): PenandaTerlarang[] {
   ) {
     terlarang.add('buram');
   }
-  if (!POLA_AKSI_PRODUK.test(blob)) {
+  // G19: plastik kosong / meja kosong eksplisit tanpa produk di
+  // frame adalah kosong walau ringkasan unit panjang menyebut kata
+  // aksi ("unboxing", "holding") dari bagian lain unit itu.
+  if (adalahPlastikKosong(blob)) terlarang.add('kosong');
+  if (!POLA_AKSI_PRODUK.test(blob) || adalahPlastikKosong(blob)) {
     if (POLA_KOSONG.test(blob)) terlarang.add('kosong');
     if (POLA_EKOR.test(blob)) terlarang.add('ekor');
     // Meja/latar saja + kemasan di pojok/latar, tanpa subjek produk.
@@ -659,10 +686,43 @@ export function bangunInventarisBaru(
     // gerbang keras kosong/ekor/buram dari teks yang sama — label
     // positif heuristik pada meja kosong tidak boleh meloloskannya.
     sintesisLabelDariTeks(blob, label);
+    // G19 gerbang plastik kosong: merek terbaca + is_packaging_hero
+    // pada plastik KOSONG (produk sudah dikeluarkan, plastik di
+    // pojok meja) dulu menjadi kemasan_utuh_bermerek dan tampil
+    // saat VO solusi/size. Kemasan utuh sah hanya bila produk di
+    // dalamnya terlihat; plastik kosong kehilangan semua label
+    // reveal/unboxing/merek dan menjadi penanda kosong terlarang.
+    const plastikKosong =
+      adalahPlastikKosong(blob) || unit.hasProductVisible === false;
+    if (plastikKosong) {
+      label.delete('kemasan_utuh_bermerek');
+      label.delete('kemasan_ditunjukkan');
+      label.delete('unboxing_dibuka');
+      label.delete('merek_terbaca');
+    }
+    // G19 gerbang bahan: presentasi demo di hanger/dipegang model
+    // jarak jauh bukan bukti bahan walau heuristik memberi label
+    // detail_bahan. Bukti bahan hanya dari detail dekat/kucek/elus
+    // kain; tanpa itu label bahan gugur agar slot bahan memilih
+    // kucek yang tersedia, bukan hanger.
+    const keadaanMentah = String(unit.keadaanProduk || '').toLowerCase();
+    if (
+      unit.sumber === 'demo' &&
+      !label.has('uji_kucek') &&
+      !/(kucek|remas|crumpl|squeez|elus|stroking|tekstur|texture)/.test(blob) &&
+      (keadaanMentah.includes('dipegang') ||
+        keadaanMentah.includes('dipakai') ||
+        /hanger|gantungan|presentasi|presenting|holding/.test(blob))
+    ) {
+      label.delete('detail_bahan');
+      label.delete('anti_kusut');
+      label.delete('detail_tekstur');
+    }
     const terlarang = [
       ...new Set([
         ...(unit.terlarang || []),
         ...penandaTerlarangDariTeks(blob),
+        ...(plastikKosong ? (['kosong'] as PenandaTerlarang[]) : []),
       ]),
     ];
     const keadaanProduk = normalisasiKeadaan(unit, label);
@@ -679,7 +739,7 @@ export function bangunInventarisBaru(
       puncak: Math.min(Math.max(puncakMentah, mulai), selesai),
       labelBukti: [...label],
       ...(keadaanProduk ? { keadaanProduk } : {}),
-      merekTerbaca: unit.merekTerbaca || null,
+      merekTerbaca: plastikKosong ? null : unit.merekTerbaca || null,
       ...(terlarang.length ? { terlarang } : {}),
       skorMenarik: unit.skorMenarik ?? 4,
       skorKualitas: unit.skorKualitas ?? 5,

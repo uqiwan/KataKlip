@@ -1143,9 +1143,12 @@ export function gantiKlipSlot(
   const slowmoMaks = Math.min(1.35, Math.max(1.0, Number(cfgAktif.slowmo_maks || 1.35)));
   const minNeededSrc = durSlot / slowmoMaks;
   let mulaiBersih = Math.max(0, Math.min(Number(sumberMulai), Math.max(0, durVid - 0.35)));
-  // G18: jendela kandidat adalah batas bersih; jangan diperpanjang
-  // mengejar durasi slot (render berboomerang di dalamnya) dan
-  // jangan digeser masuk ekor footage.
+  // G19: jendela kandidat adalah batas bersih; jangan diperpanjang
+  // mengejar durasi slot dan jangan digeser masuk ekor footage.
+  // Bila jendela bersih lebih pendek dari slot, durasi slot
+  // dipersingkat ke jendela x slow-mo tak-terlihat dan sisanya
+  // diberikan ke slot berikutnya (visual lanjut lebih cepat),
+  // bukan putar-mundur di dalam jendela.
   void minNeededSrc;
   const sumberDur =
     sumberDurasi == null
@@ -1154,7 +1157,6 @@ export function gantiKlipSlot(
           0.35,
           Math.min(Number(sumberDurasi), Math.max(0.35, durVid - mulaiBersih))
         );
-  const needsBoomerang = durVid < 990 && sumberDur * slowmoMaks < durSlot - 0.04 && sumberDur >= 0.3;
 
   s.video_id = Number(sumber.id);
   s.video_file = sumber.file;
@@ -1165,7 +1167,16 @@ export function gantiKlipSlot(
   s.faktor_slowmo = Number(
     Math.min(slowmoMaks, Math.max(1.0, durSlot / Math.max(0.1, sumberDur))).toFixed(6)
   );
-  s.boomerang = needsBoomerang;
+  delete (s as unknown as Record<string, unknown>).boomerang;
+  if (sumberDur * slowmoMaks < durSlot - 0.04) {
+    const maksDur = Math.max(0.6, sumberDur * slowmoMaks);
+    const sisa = durSlot - maksDur;
+    s.durasi = Number(maksDur.toFixed(6));
+    const tetangga = slots[slotIdx + 1] || slots[slotIdx - 1];
+    if (tetangga) {
+      tetangga.durasi = Number((Number(tetangga.durasi) + sisa).toFixed(6));
+    }
+  }
   s.hold_with_prev = false;
   s.visual_hold_group_id = null;
   delete s.manual_zoom;
@@ -1197,10 +1208,9 @@ export function ubahMulaiDanDurasiSlot(
     sumberMulai?: number | null;
     durasiSlot?: number | null;
     peranAlur?: string | null;
-    boomerang?: boolean | null;
   }
 ): Rencana {
-  const { slotIdx, sumberMulai, durasiSlot, peranAlur, boomerang } = params;
+  const { slotIdx, sumberMulai, durasiSlot, peranAlur } = params;
   const slots = rencana.slot;
   if (slotIdx < 0 || slotIdx >= slots.length) {
     throw new Error(`Indeks slot tidak valid: ${slotIdx}`);
@@ -1211,9 +1221,7 @@ export function ubahMulaiDanDurasiSlot(
   const sumber = (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id));
   const durVid = sumber ? Number(sumber.durasi) : 999.0;
 
-  if (typeof boomerang === "boolean") {
-    s.boomerang = boomerang;
-  }
+  delete (s as unknown as Record<string, unknown>).boomerang;
   if (sumberMulai != null && Number.isFinite(sumberMulai)) {
     const m = Math.max(0, Math.min(Number(sumberMulai), Math.max(0, durVid - 0.3)));
     s.sumber_mulai = Number(m.toFixed(6));
@@ -1225,26 +1233,30 @@ export function ubahMulaiDanDurasiSlot(
       const tetangga = slots[tetanggaIdx];
       const gabung = Number(s.durasi) + Number(tetangga.durasi);
       const durMin = 0.6;
-      const durBaru = Math.max(durMin, Math.min(Number(durasiSlot), gabung - durMin));
-      s.durasi = Number(durBaru.toFixed(6));
-      tetangga.durasi = Number((gabung - durBaru).toFixed(6));
-      // G18: durasi slot berubah, jendela bersih tidak diperpanjang.
-      if (Number(s.sumber_durasi || 0) * slowmoMaks < durBaru - 0.04) {
-        s.boomerang = true;
-      }
-    } else {
-      const maxPlayable = durVid < 990 ? durVid * slowmoMaks : 999;
+      // G19: durasi slot tidak melebihi jendela bersih x slow-mo
+      // tak-terlihat; kelebihan durasi tetap di slot tetangga.
+      const maksJendela =
+        Number(s.sumber_durasi || 0) > 0
+          ? Number(s.sumber_durasi) * slowmoMaks
+          : gabung - durMin;
       const durBaru = Math.max(
-        0.6,
-        Math.min(
-          Number(durasiSlot),
-          s.boomerang ? Math.max(durVid, Number(durasiSlot)) : maxPlayable
-        )
+        durMin,
+        Math.min(Number(durasiSlot), gabung - durMin, Math.max(durMin, maksJendela))
       );
       s.durasi = Number(durBaru.toFixed(6));
-      if (Number(s.sumber_durasi || 0) * slowmoMaks < durBaru - 0.04) {
-        s.boomerang = true;
-      }
+      tetangga.durasi = Number((gabung - durBaru).toFixed(6));
+    } else {
+      const maksJendela =
+        Number(s.sumber_durasi || 0) > 0
+          ? Number(s.sumber_durasi) * slowmoMaks
+          : durVid < 990
+            ? durVid * slowmoMaks
+            : 999;
+      const durBaru = Math.max(
+        0.6,
+        Math.min(Number(durasiSlot), Math.max(0.6, maksJendela))
+      );
+      s.durasi = Number(durBaru.toFixed(6));
     }
   }
   if (typeof peranAlur === "string" && peranAlur.trim()) {
@@ -2543,7 +2555,6 @@ function kunciCachePotongan(params: {
   manualZoom?: number;
   manualPanX?: number;
   manualPanY?: number;
-  boomerang?: boolean;
   cameraMotion?: CameraMotionType | string | null;
   motionSpeed?: number | null;
   speedRampKey?: string | null;
@@ -2584,7 +2595,9 @@ function kunciCachePotongan(params: {
     mz,
     mpx: hasMan ? Number(Math.max(-0.4, Math.min(1.4, mpxRaw)).toFixed(4)) : 0.5,
     mpy: hasMan ? Number(Math.max(-0.4, Math.min(1.4, mpyRaw)).toFixed(4)) : 0.5,
-    bm: params.boomerang ? 1 : 0,
+    // G19: cache potongan lama (termasuk yang berputar mundur)
+    // tidak boleh tersaji lagi.
+    g19: 1,
     rb: params.roiBox
       ? `${params.roiBox.x.toFixed(2)},${params.roiBox.y.toFixed(2)},${params.roiBox.w.toFixed(2)},${params.roiBox.h.toFixed(2)}`
       : "",
@@ -2629,7 +2642,7 @@ function kunciCachePotongan(params: {
     pm: Number((params.pipStart || 0).toFixed(2)),
     // G18: batas jendela bersih mengubah isi potongan; cache lama
     // yang menerus masuk segmen kosong tidak boleh tersaji lagi.
-    g18: 1,
+    g19b: 1,
     sd: params.sumberDurasi != null ? Number(params.sumberDurasi.toFixed(3)) : null,
     pd: params.pipDurasi != null ? Number(params.pipDurasi.toFixed(3)) : null,
     vad: Boolean(params.cfg.variasi_anti_duplikat),
@@ -2653,26 +2666,27 @@ function rantaiSlowmo(
   peranAlur: string | null,
   fasePacing: FasePacing | null | undefined,
   cfg: KonfigurasiData,
-  speedRampProfile?: SlotSpeedRampProfile | null
+  speedRampProfile?: SlotSpeedRampProfile | null,
+  larangPercepat = false
 ): string {
   if (speedRampProfile?.enabled) {
     const expr = buildFfmpegPiecewiseSpeedRampPtsExpr(speedRampProfile);
     if (expr) return `${expr},`;
   }
-  if (variasiUlang === "speed_115" && faktor <= 1.05) {
+  if (!larangPercepat && variasiUlang === "speed_115" && faktor <= 1.05) {
     return "setpts=PTS/1.15,";
   }
   const isOpening = slotIdx === 0 || fasePacing === "opening" || peranAlur === "Hook";
-  if (isOpening && slotIdx === 0 && faktor <= 1.05 && cfg.hook_speed_boost > 1.01) {
+  if (!larangPercepat && isOpening && slotIdx === 0 && faktor <= 1.05 && cfg.hook_speed_boost > 1.01) {
     return `setpts=PTS/${cfg.hook_speed_boost.toFixed(2)},`;
   }
   const isBodyPacing =
     fasePacing === "body" || peranAlur === "Masalah" || peranAlur === "Solusi";
-  if (isBodyPacing && faktor <= 1.01 && (cfg.pacing_speed_lift || 1) > 1.01) {
+  if (!larangPercepat && isBodyPacing && faktor <= 1.01 && (cfg.pacing_speed_lift || 1) > 1.01) {
     return `setpts=PTS/${cfg.pacing_speed_lift.toFixed(2)},`;
   }
   if (faktor <= 1.001) {
-    if (cfg.variasi_anti_duplikat) {
+    if (!larangPercepat && cfg.variasi_anti_duplikat) {
       const seed = String(cfg.anti_duplikat_seed || "default");
       const micro = 1.02 + (seedByte(seed, slotIdx, 0) % 4) * 0.01;
       return `setpts=PTS/${micro.toFixed(2)},`;
@@ -2813,22 +2827,22 @@ function bangunColorFilter(params: {
 }
 
 /**
- * Gelombang 18: batas keras jendela bersih saat render.
+ * Gelombang 19: batas keras jendela bersih saat render, TANPA
+ * putar-mundur.
  *
- * Akar perpanjangan kosong: renderPotongan dulu hanya menerima
- * mulaiSumber + butuhDetik dan membaca footage terus sampai
- * jumlah frame slot terpenuhi (`-ss mulai -frames:v N` tanpa
- * batas akhir). Jendela bersih perencana yang lebih pendek dari
- * slot (adegan bersih 182-190,9, slot CTA 6 dtk) diteruskan
- * render masuk meja kosong 190,9-199,83. Boomerang pun memakai
- * sisa footage (durasiVideo-mulai) sebagai bahan loop dan mati
- * bila sisa >16 dtk, jadi slot pendek di tengah footage panjang
- * tidak pernah berboomerang di dalam jendela bersihnya.
- *
- * Sekarang sumberDurasi (panjang jendela bersih keputusan
- * perencana) adalah batas mutlak: input dibatasi `-t`, awal tidak
- * digeser masuk ekor footage, dan kekurangan durasi diisi
- * boomerang maju-mundur di dalam jendela bersih saja.
+ * Riwayat: render lama membaca footage terus melewati jendela
+ * bersih masuk meja kosong (G18 memperbaikinya dengan batas `-t`
+ * tetapi mengisi kekurangan durasi dengan putar maju-mundur di
+ * dalam jendela — uji nyata arufi: terlihat mainan, lebih buruk).
+ * Sekarang kekurangan durasi dicegah di perencana (adegan bersih
+ * cukup panjang dipilih, slot dipecah ke cutaway berbeda). Di
+ * render, sumberDurasi tetap batas mutlak baca footage, awal
+ * tidak digeser masuk ekor, dan faktor slow-mo dinaikkan sangat
+ * terbatas (normal <=1,12 dari perencana; darurat kekurangan
+ * footage terflag sampai 1,35) agar frame slot terpenuhi dengan
+ * gerakan MAJU saja. Loop maju hanya darurat terakhir bila
+ * slow-mo darurat pun tidak cukup (kekurangan footage nyata yang
+ * sudah diflag perencana), tidak pernah mundur/beku/kosong.
  */
 export function hitungBatasRenderPotongan(params: {
   mulaiSumber: number;
@@ -2836,14 +2850,15 @@ export function hitungBatasRenderPotongan(params: {
   faktor: number;
   durasiVideoSumber?: number | null;
   sumberDurasi?: number | null;
-  boomerang?: boolean;
 }): {
   effMulaiSumber: number;
   effFaktor: number;
   availSrcDur: number;
-  availBoomDur: number;
-  useBoomerang: boolean;
   batasInputDetik: number | null;
+  /** Kekurangan footage nyata: loop maju darurat (terflag). */
+  perluLoopMajuDarurat: boolean;
+  /** Slow-mo di atas batas tak-terlihat 1,12 (terflag). */
+  slowmoDarurat: boolean;
 } {
   const durVideoNum = Number(params.durasiVideoSumber || 0);
   const butuhDetik = Math.max(0.1, Number(params.butuhDetik || 0));
@@ -2859,24 +2874,26 @@ export function hitungBatasRenderPotongan(params: {
         ? Math.max(0.25, durVideoNum - effMulaiSumber)
         : sumberDurasi;
     const batas = Math.max(0.25, Math.min(sumberDurasi, sisaFootage));
-    // Ambang 0,86 menutup percepatan rantai slowmo (hook boost /
-    // pacing lift / micro sampai 1,15x) yang mengonsumsi sumber
-    // lebih cepat dari butuh/faktor.
-    const useBoomerang =
-      batas >= 0.25 &&
-      (params.boomerang === true || butuhDetik > batas * effFaktor * 0.86);
+    // Faktor yang membuat jendela bersih menutup slot dengan
+    // gerakan maju; margin 0,98 menutup pembulatan frame.
+    const faktorPerlu = butuhDetik / (batas * 0.98);
+    effFaktor = Math.min(
+      1.35,
+      Math.max(1.0, faktorPerlu, Math.min(effFaktor, 1.12))
+    );
     return {
       effMulaiSumber,
       effFaktor,
       availSrcDur: batas,
-      availBoomDur: Math.min(batas, 16),
-      useBoomerang,
       batasInputDetik: batas,
+      perluLoopMajuDarurat: batas * 1.35 < butuhDetik * 0.98,
+      slowmoDarurat: effFaktor > 1.12 + 0.001,
     };
   }
-  // Jalur lama tanpa jendela bersih (rencana manual lama): perilaku
-  // sebelumnya dipertahankan persis.
-  if (durVideoNum > 0.2 && !params.boomerang) {
+  // Jalur tanpa jendela bersih (rencana manual lama): awal digeser
+  // mundur di dalam footage yang sama agar slot terisi maju, atau
+  // slow-mo terbatas bila footage memang lebih pendek dari slot.
+  if (durVideoNum > 0.2) {
     const reqSrc = butuhDetik / effFaktor;
     const availFromStart = Math.max(0, durVideoNum - effMulaiSumber);
     if (availFromStart < reqSrc - 0.04) {
@@ -2893,7 +2910,7 @@ export function hitungBatasRenderPotongan(params: {
         const maxAvail = Math.max(0.25, durVideoNum - effMulaiSumber);
         effFaktor = Math.min(
           1.35,
-          Math.max(effFaktor, butuhDetik / maxAvail)
+          Math.max(effFaktor, butuhDetik / (maxAvail * 0.98))
         );
       }
     }
@@ -2904,18 +2921,14 @@ export function hitungBatasRenderPotongan(params: {
       ? durVideoNum - effMulaiSumber
       : Math.max(butuhDetik, Number(params.durasiVideoSumber || butuhDetik))
   );
-  const useBoomerang =
-    (params.boomerang === true ||
-      (durVideoNum > 0.2 && butuhDetik > availSrcDur * effFaktor + 0.04)) &&
-    availSrcDur <= 16 &&
-    availSrcDur >= 0.25;
   return {
     effMulaiSumber,
     effFaktor,
     availSrcDur,
-    availBoomDur: availSrcDur,
-    useBoomerang,
     batasInputDetik: null,
+    perluLoopMajuDarurat:
+      durVideoNum > 0.2 && availSrcDur * 1.35 < butuhDetik * 0.98,
+    slowmoDarurat: effFaktor > 1.12 + 0.001,
   };
 }
 
@@ -2953,7 +2966,6 @@ async function renderPotongan(params: {
   manualZoom?: number;
   manualPanX?: number;
   manualPanY?: number;
-  boomerang?: boolean;
   durasiVideoSumber?: number;
   cameraMotion?: CameraMotionType | string | null;
   motionSpeed?: number | null;
@@ -3000,7 +3012,6 @@ async function renderPotongan(params: {
     manualZoom = 1,
     manualPanX = 0.5,
     manualPanY = 0.5,
-    boomerang = false,
     cameraMotion = null,
     motionSpeed = null,
     apexTerdeteksi = false,
@@ -3078,21 +3089,27 @@ async function renderPotongan(params: {
   const codecDecodeSaja = keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null;
   const jumlahFrame = Math.max(1, jumlahFrameOverride ?? Math.round(butuhDetik * cfg.fps));
   const durVideoNum = Number(params.durasiVideoSumber || 0);
-  // G18: jendela bersih adalah batas mutlak baca footage.
+  // G19: jendela bersih adalah batas mutlak baca footage dan
+  // gerakan selalu maju (lihat hitungBatasRenderPotongan).
   const batasRender = hitungBatasRenderPotongan({
     mulaiSumber,
     butuhDetik,
     faktor,
     durasiVideoSumber: durVideoNum,
     sumberDurasi: params.sumberDurasi ?? null,
-    boomerang,
   });
   const effMulaiSumber = batasRender.effMulaiSumber;
   const effFaktor = batasRender.effFaktor;
   const availSrcDur = batasRender.availSrcDur;
-  const availBoomDur = batasRender.availBoomDur;
   const effSlowFactor = Math.max(1.0, Number(effFaktor || 1));
-  const useBoomerang = batasRender.useBoomerang;
+  if (batasRender.slowmoDarurat || batasRender.perluLoopMajuDarurat) {
+    console.warn(
+      `[G19] slot ${slotIdx}: jendela bersih ${availSrcDur.toFixed(2)} dtk untuk slot ${butuhDetik.toFixed(2)} dtk; ` +
+        (batasRender.perluLoopMajuDarurat
+          ? "loop maju darurat (kekurangan footage terflag perencana)"
+          : `slow-mo darurat ${effFaktor.toFixed(2)}x`)
+    );
+  }
   const batasInputArgs: string[] =
     batasRender.batasInputDetik != null
       ? ["-t", batasRender.batasInputDetik.toFixed(3)]
@@ -3106,7 +3123,6 @@ async function renderPotongan(params: {
     srcDur: reqSrcDur,
     sumberMulai: effMulaiSumber,
     faktorSlowmo: effFaktor,
-    boomerang: useBoomerang,
     speedRampAktif,
     variasiUlang,
     peranAlur,
@@ -3123,7 +3139,11 @@ async function renderPotongan(params: {
     peranAlur,
     fasePacing,
     cfg,
-    speedRampProfile
+    speedRampProfile,
+    // Percepatan hook/pacing hanya bila jendela bersih cukup
+    // panjang menutup slot sesudah dipercepat; selain itu rantai
+    // tidak boleh mengonsumsi sumber lebih cepat dari slot.
+    batasRender.batasInputDetik != null && availSrcDur < butuhDetik * 1.18
   );
   // Gelombang 6: reframing per shot hanya bila sumber bukan 9:16.
   // Crop path dihitung per potongan editorial (tidak pernah interpolasi
@@ -3352,26 +3372,32 @@ async function renderPotongan(params: {
   };
 
   const buildPrimaryInputGraph = (outLabel: string): string => {
-    if (!useBoomerang) {
+    // G19: graf utama selalu maju. Loop maju hanya darurat
+    // kekurangan footage nyata (terflag), di dalam jendela bersih.
+    if (!batasRender.perluLoopMajuDarurat) {
       return `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps}[${outLabel}]`;
     }
-    const trimSrcSec = Math.max(0.22, availBoomDur * effSlowFactor - 0.06).toFixed(3);
-    const revTrim = availBoomDur >= 0.35 ? ",trim=start=0.034,setpts=PTS-STARTPTS" : "";
+    const trimSrcSec = Math.max(0.22, availSrcDur * effSlowFactor - 0.06).toFixed(3);
     const loopCap = (butuhDetik + 0.35).toFixed(3);
     return (
       `[0:v]${hdrPrefix}${slowmo}fps=${cfg.fps},trim=duration=${trimSrcSec},setpts=PTS-STARTPTS,` +
-      `split=2[b_fwd][b_rev_src];[b_rev_src]reverse,setpts=PTS-STARTPTS${revTrim}[b_rev];` +
-      `[b_fwd][b_rev]concat=n=2:v=1:a=0,loop=loop=-1:size=32767:start=0,` +
-      `trim=duration=${loopCap},setpts=PTS-STARTPTS[${outLabel}]`
+      `loop=loop=-1:size=32767:start=0,trim=duration=${loopCap},setpts=PTS-STARTPTS[${outLabel}]`
     );
   };
 
-
-  // G18: klip sekunder PiP/split berputar di dalam jendela
-  // bersihnya sendiri, tidak menerus masuk segmen kosong.
+  // G19: klip sekunder PiP/split tetap di dalam jendela bersihnya
+  // sendiri; kekurangan durasi diisi slow-mo terbatas, loop maju
+  // hanya darurat. Tidak menerus masuk segmen kosong.
+  const pipFaktor =
+    pipBatas > 0.1 ? Math.min(1.35, Math.max(1.0, butuhDetik / pipBatas)) : 1.0;
   const pipLoopChain =
     pipBatas > 0.1
-      ? `trim=duration=${pipBatas.toFixed(3)},setpts=PTS-STARTPTS,loop=loop=-1:size=32767:start=0,trim=duration=${(butuhDetik + 0.35).toFixed(3)},setpts=PTS-STARTPTS,`
+      ? `trim=duration=${pipBatas.toFixed(3)},setpts=PTS-STARTPTS` +
+        (pipFaktor > 1.001 ? `,setpts=PTS*${pipFaktor.toFixed(4)}` : "") +
+        (pipBatas * 1.35 < butuhDetik * 0.98
+          ? `,loop=loop=-1:size=32767:start=0,trim=duration=${(butuhDetik + 0.35).toFixed(3)},setpts=PTS-STARTPTS`
+          : "") +
+        ","
       : "";
 
   try {
@@ -3768,8 +3794,8 @@ async function renderPotongan(params: {
   const grafCropAnimasi =
     isWhipSlide || cropChainParts.some((p) => p.includes("min(t/") || p.includes("lt(t"));
 
-  if (useBoomerang) {
-    const filterBoomCrop =
+  if (batasRender.perluLoopMajuDarurat) {
+    const filterLoopCrop =
       `${buildPrimaryInputGraph("v_base")};` +
       `[v_base]${cropChainParts.join(",")}[vout]`;
     await runEncodeWithFallback((e, pakaiHwaccel) => [
@@ -3783,7 +3809,7 @@ async function renderPotongan(params: {
       ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      overlaySeg ? grafDenganOverlay(filterBoomCrop, e) : adaptFilterForEncoder(filterBoomCrop, e),
+      overlaySeg ? grafDenganOverlay(filterLoopCrop, e) : adaptFilterForEncoder(filterLoopCrop, e),
       "-map",
       "[vout]",
       "-frames:v",
@@ -3813,7 +3839,6 @@ async function renderPotongan(params: {
     hdr: Boolean(hdrPrefix) || Boolean(infoVideo.is_hdr),
     blur: false,
     pipAtauSplit: false,
-    boomerang: false,
     grafKompleks:
       grafCropAnimasi || Boolean(colorFilter) || Boolean(transFilter) || !slowmoSederhana,
     codecSumber: String(
@@ -4279,7 +4304,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-export const VERSI_RENDER_CACHE_FINAL = "g16-mesin-baru-1";
+export const VERSI_RENDER_CACHE_FINAL = "g19-tanpa-putar-mundur-1";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
@@ -5450,26 +5475,9 @@ async function rakitDariRencanaInternal(params: {
             pipStart = Number(altDiff.sumber_mulai || 0);
             pipDurasi = Number(altDiff.sumber_durasi || 0) || null;
             efekLayoutAktif = layoutCfg;
-          } else {
-            const sumberList = rencana.video_sumber || [];
-            const targetRole = s.kategori_media === "demo" ? "detail" : "demo";
-            const srcDiff =
-              sumberList.find(
-                (v) =>
-                  Number(v.id) !== Number(s.video_id) &&
-                  v.role === targetRole &&
-                  fs.existsSync(path.resolve(v.path))
-              ) ||
-              sumberList.find(
-                (v) => Number(v.id) !== Number(s.video_id) && fs.existsSync(path.resolve(v.path))
-              );
-            if (srcDiff) {
-              pipVideoPath = path.resolve(srcDiff.path);
-              pipStart = 0;
-              pipDurasi = butuh;
-              efekLayoutAktif = layoutCfg;
-            }
           }
+          // G19: tanpa kandidat alternatif bersih, layout tetap
+          // normal; inset dari detik 0 footage lain bisa meja kosong.
         }
 
         const activeRoiFlag = Boolean(s.brand_focus_box || s.roi_box);
@@ -5480,7 +5488,6 @@ async function rakitDariRencanaInternal(params: {
               variasiUlang === "punch_in_detail" ||
               /bukti|solusi|detail/i.test(String(s.peran_alur || "")))
         );
-        const isBoomerangSeg = shot.slotIndices.some((idx) => Boolean(slots[idx]?.boomerang));
         const slotSrcDur = shot.slotIndices.reduce(
           (acc, idx) => acc + Number(slots[idx]?.sumber_durasi || slots[idx]?.durasi || 0),
           0
@@ -5490,7 +5497,6 @@ async function rakitDariRencanaInternal(params: {
           srcDur: Math.max(0.25, Math.min(slotSrcDur || butuh, butuh / Math.max(1, Number(s.faktor_slowmo || 1)))),
           sumberMulai: Number(s.sumber_mulai),
           faktorSlowmo: Number(s.faktor_slowmo),
-          boomerang: isBoomerangSeg,
           speedRampAktif: s.speed_ramp_aktif ?? null,
           variasiUlang,
           peranAlur: s.peran_alur ?? null,
@@ -5545,7 +5551,6 @@ async function rakitDariRencanaInternal(params: {
           manualZoom: s.manual_zoom ?? 1,
           manualPanX: s.manual_pan_x ?? 0.5,
           manualPanY: s.manual_pan_y ?? 0.5,
-          boomerang: isBoomerangSeg,
           cameraMotion: s.camera_motion ?? null,
           motionSpeed: s.motion_speed ?? null,
           speedRampKey: srKey,
@@ -5618,8 +5623,7 @@ async function rakitDariRencanaInternal(params: {
               manualZoom: s.manual_zoom ?? 1,
               manualPanX: s.manual_pan_x ?? 0.5,
               manualPanY: s.manual_pan_y ?? 0.5,
-              boomerang: isBoomerangSeg,
-              durasiVideoSumber: Number(
+                  durasiVideoSumber: Number(
                 (rencana.video_sumber || []).find((v) => Number(v.id) === Number(s.video_id))?.durasi ||
                   (Number(s.sumber_mulai) + Math.max(butuh, shotSrcSum))
               ),

@@ -542,8 +542,8 @@ test('G16 lokal tanpa saklar: tanpa pilihan dan permintaan lama sama-sama perenc
   );
 });
 
-test('G16 lokal cache: versi 16, rencana mesin lama wajib susun ulang', () => {
-  assert.equal(LOCAL_PLANNER_VERSION, 16);
+test('G19 lokal cache: versi 19, rencana G18 wajib susun ulang', () => {
+  assert.equal(LOCAL_PLANNER_VERSION, 19);
   const dasar = {
     footage: [{ id: 'e_detail', sha256: 'a', bucket: 'detail' }],
     scriptText: 'Aku baru nemu solusi dari Riliza.',
@@ -552,7 +552,7 @@ test('G16 lokal cache: versi 16, rencana mesin lama wajib susun ulang', () => {
     versiVisionBersama: 9,
   };
   const hashKini = hashInputRencanaLokal({ ...dasar, mesinPerencana: 'lama' });
-  assert.match(hashKini, /^g16-/);
+  assert.match(hashKini, /^g19-/);
   assert.equal(hashKini, hashInputRencanaLokal(dasar));
   const rencanaMesinLama = {
     ringkasan: {
@@ -566,7 +566,7 @@ test('G16 lokal cache: versi 16, rencana mesin lama wajib susun ulang', () => {
   assert.equal(rencanaLokalPerluDibangunUlang(rencanaMesinLama, 9, hashKini), true);
   const rencanaKini = {
     ringkasan: {
-      planner_local_version: 16,
+      planner_local_version: 19,
       vision_local_version: LOCAL_VISION_FIELD_VERSION,
       vision_schema_version: 9,
       planner_input_hash: hashKini,

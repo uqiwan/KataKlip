@@ -2581,7 +2581,7 @@ export async function infoEncoderTerpilih(
 // Decode GPU (-hwaccel) dan scale GPU (scale_vt/scale_cuda/scale_vaapi)
 // HANYA dipakai bila encoder hardware memang terpilih DAN graf filter
 // potongan sederhana (scale/crop statis). Graf kompleks — overlay ASS/
-// drawtext, blur, PiP/split, boomerang, tonemap HDR, crop animasi, eq warna,
+// drawtext, blur, PiP/split, tonemap HDR, crop animasi, eq warna,
 // transisi — tetap CPU persis seperti sebelumnya, karena filter-filter itu
 // tidak punya padanan GPU yang setara di semua platform dan memaksakannya
 // berisiko mengubah tampilan. Bitrate/preset encoder final tidak berubah.
@@ -2667,7 +2667,6 @@ export function putuskanHwaccelPotongan(params: {
   hdr: boolean;
   blur: boolean;
   pipAtauSplit: boolean;
-  boomerang: boolean;
   /** Crop animasi/eq warna/transisi/minterpolate/whip dsb. */
   grafKompleks: boolean;
   codecSumber: string;
@@ -2693,7 +2692,6 @@ export function putuskanHwaccelPotongan(params: {
   if (params.hdr) return cpu("hdr_tonemap_cpu");
   if (params.blur) return cpu("blur_cpu");
   if (params.pipAtauSplit) return cpu("pip_split_cpu");
-  if (params.boomerang) return cpu("boomerang_cpu");
   if (params.grafKompleks) return cpu("graf_kompleks_cpu");
   const codec = String(params.codecSumber || "").toLowerCase();
   if (codec !== "h264" && codec !== "hevc") return cpu(`codec_sumber_${codec || "tak_dikenal"}`);
@@ -2840,6 +2838,70 @@ export function jalankanPerintahBuffer(
   });
 }
 
+/**
+ * G19: varian streaming tanpa maxBuffer execFile. Akar layar
+ * kosong yang tidak pernah terdeteksi di footage detail arufi:
+ * metrik frame gray 6fps 160x284 = 54,5 MB untuk detail 199,83
+ * dtk, melewati maxBuffer 24 MB — execFile membunuh proses,
+ * catch mengembalikan buffer kosong, dan SELURUH sinyal piksel
+ * footage >~92 dtk hilang diam-diam (deteksi kosong piksel G18
+ * tidak pernah melihat satu frame pun). Streaming spawn
+ * mengumpulkan chunk dengan batas pengaman eksplisit yang jauh
+ * lebih besar; kegagalan tetap reject, bukan buffer kosong palsu
+ * yang disamarkan sebagai "tidak ada frame".
+ */
+export function jalankanPerintahBufferStream(
+  cmd: string,
+  args: string[],
+  timeoutMs = 300000,
+  maksByte = 512 * 1024 * 1024
+): Promise<Buffer> {
+  const execCmd =
+    cmd === "ffmpeg" || cmd === "ffprobe" ? resolveMediaBinary(cmd) : cmd;
+  return new Promise((resolve, reject) => {
+    const anak = spawn(execCmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const potongan: Buffer[] = [];
+    let total = 0;
+    let selesai = false;
+    const timer = setTimeout(() => {
+      if (selesai) return;
+      selesai = true;
+      anak.kill("SIGKILL");
+      reject(new Error(`Perintah ${cmd} melewati batas waktu ${timeoutMs}ms`));
+    }, timeoutMs);
+    anak.stdout.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maksByte) {
+        if (!selesai) {
+          selesai = true;
+          clearTimeout(timer);
+          anak.kill("SIGKILL");
+          reject(new Error(`Keluaran ${cmd} melewati batas ${maksByte} byte`));
+        }
+        return;
+      }
+      potongan.push(chunk);
+    });
+    anak.stderr.on("data", () => {});
+    anak.on("error", (err) => {
+      if (selesai) return;
+      selesai = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    anak.on("close", (kode) => {
+      if (selesai) return;
+      selesai = true;
+      clearTimeout(timer);
+      if (kode !== 0) {
+        reject(new Error(`Perintah ${cmd} gagal dengan kode ${kode}`));
+        return;
+      }
+      resolve(Buffer.concat(potongan, total));
+    });
+  });
+}
+
 export async function probeAudioChannelCount(filePath: string): Promise<number | null> {
   try {
     const { stdout } = await jalankanPerintah(
@@ -2958,7 +3020,7 @@ export async function ekstrakFrameMetricsVideo(
   const kunci = kunciDedupAnalisis(
     "frames",
     videoPath,
-    "frames160_v7",
+    "frames160_v8_g19",
     cfg,
     folderCache
   );
@@ -2977,7 +3039,7 @@ async function ekstrakFrameMetricsVideoInternal(
   let cacheFile: string | null = null;
   if (folderCache && cfg.gunakan_cache) {
     try {
-      const key = computeFastContentCacheKey(videoPath, "frames160_v7");
+      const key = computeFastContentCacheKey(videoPath, "frames160_v8_g19");
       fs.mkdirSync(folderCache, { recursive: true });
       cacheFile = path.join(folderCache, `frames_${key}.json`);
       if (fs.existsSync(cacheFile)) {
@@ -3001,7 +3063,7 @@ async function ekstrakFrameMetricsVideoInternal(
   const hwArgs = await argumenDecodeAnalisisHwaccel();
   const ambilBufferAnalisis = async (vf: string): Promise<Buffer> => {
     const jalan = (inputArgs: string[]) =>
-      jalankanPerintahBuffer("ffmpeg", [
+      jalankanPerintahBufferStream("ffmpeg", [
         "-v",
         "error",
         ...inputArgs,
