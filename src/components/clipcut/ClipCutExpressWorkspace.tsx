@@ -17,7 +17,6 @@ import {
   Loader2,
   Mic,
   Settings2,
-  Sliders,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -33,7 +32,6 @@ import { BlueprintSyncPanel } from './BlueprintSyncPanel';
 import type {
   AutoPairPlanItem,
   CampaignDetailResponse,
-  EditStylePreset,
   FootageMode,
   ForcedFootageBucket,
   LedgerEntry,
@@ -44,11 +42,6 @@ import type {
   SmartImportJobSummary,
 } from '../../types/clipcut';
 import { useRegisterProcessOverlay } from '../../contexts/ProcessOverlayContext';
-import {
-  EDIT_STYLE_PRESETS,
-  recommendEditStylePreset,
-  type EditStylePresetUiDef,
-} from '../../utils/clipcutPresets';
 import { partitionVideoMp4MovFiles } from '../../utils/clipcutTimelineHelpers';
 import {
   pairMinimalValidation,
@@ -92,6 +85,10 @@ interface ClipCutExpressWorkspaceProps {
   syncInfo?: ClipCutExpressSyncInfo;
   modeAccent?: 'affiliate' | 'creator';
   studioQualityLabel?: string;
+  studioQualityPreset?: string;
+  onChangeStudioQuality?: (
+    preset: 'cepat_720p' | 'standar_1080p' | 'tinggi_1080p'
+  ) => Promise<void> | void;
   onOpenCampaignSettings?: () => void;
   onOpenStudioSettings?: () => void;
 }
@@ -154,7 +151,9 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
   syncInfo,
   modeAccent = 'affiliate',
   studioQualityLabel = '1080p Standar',
-  onOpenCampaignSettings,
+  studioQualityPreset = 'standar_1080p',
+  onChangeStudioQuality,
+  onOpenCampaignSettings: _onOpenCampaignSettings,
   onOpenStudioSettings,
 }) => {
   const { campaign, ledger, videos, auto_pair_preview } = detail;
@@ -172,27 +171,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
   const shootingMode: FootageMode = campaign.footage_mode || 'multi_demo_detail';
 
-  const [optimisticStyleId, setOptimisticStyleId] = useState<EditStylePreset | null>(null);
-  const [styleUpdating, setStyleUpdating] = useState(false);
-  const [styleCardExpanded, setStyleCardExpanded] = useState(false);
-
-  const effectiveStyleId: EditStylePreset =
-    optimisticStyleId || campaign.gaya_edit || 'review_jujur';
-
-  const activePresetDef = useMemo(
-    () => EDIT_STYLE_PRESETS.find((p) => p.id === effectiveStyleId) || null,
-    [effectiveStyleId]
-  );
-
-  const editStyleLabel = useMemo(() => {
-    if (activePresetDef) return activePresetDef.nama;
-    if (effectiveStyleId === 'custom') return 'Gaya Kustom';
-    return 'Review Jujur';
-  }, [activePresetDef, effectiveStyleId]);
-
-  useEffect(() => {
-    setOptimisticStyleId(null);
-  }, [campaign.id, campaign.gaya_edit]);
+  const [qualityUpdating, setQualityUpdating] = useState(false);
 
   const [relatedProductClips, setRelatedProductClips] = useState<RelatedOldClipItem[]>([]);
   const [importingRelatedClips, setImportingRelatedClips] = useState(false);
@@ -258,15 +237,14 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
   const [showClipRoles, setShowClipRoles] = useState(false);
   const [showPairDetails, setShowPairDetails] = useState(false);
   const [showBankAdvanced, setShowBankAdvanced] = useState(defaultShowBankAdvanced);
-  const [showAdvancedFolderScan, setShowAdvancedFolderScan] = useState(false);
 
   const [stage, setStage] = useState<ExpressStage>('idle');
   const [stageMessage, setStageMessage] = useState('');
   const [stagePct, setStagePct] = useState(0);
   const [uploadTasks, setUploadTasks] = useState<ExpressUploadTask[]>([]);
   const [autoRunAfterUpload, setAutoRunAfterUpload] = useState(false);
-  const [serverFolderPath, setServerFolderPath] = useState('');
   const [dirBrowserOpen, setDirBrowserOpen] = useState(false);
+  const [scanTargetBucket, setScanTargetBucket] = useState<ForcedFootageBucket | null>(null);
   const [dragHoverBucket, setDragHoverBucket] = useState<'umum' | 'demo' | 'detail' | null>(null);
   const dragDepthRef = useRef<Record<'umum' | 'demo' | 'detail', number>>({
     umum: 0,
@@ -445,54 +423,6 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
       notify(err?.message || 'Gagal mengubah pola video.', 'error');
     } finally {
       setModeUpdating(false);
-    }
-  };
-
-  const recommendedStyle = useMemo(
-    () =>
-      recommendEditStylePreset({
-        preset: campaign.preset,
-        voDurasi: voItems[0]?.durasi ?? null,
-        namaProduk: campaign.nama_produk || campaign.title,
-      }),
-    [campaign.preset, campaign.nama_produk, campaign.title, voItems]
-  );
-
-  const handleSelectQuickEditStyle = async (presetDef: EditStylePresetUiDef) => {
-    if (busy || styleUpdating) return;
-    if (effectiveStyleId === presetDef.id) return;
-    setOptimisticStyleId(presetDef.id);
-    setStyleUpdating(true);
-    try {
-      await clipcutApi.updateCampaign(campaign.id, {
-        gaya_edit: presetDef.id,
-        ritme_editing: presetDef.ritme_editing,
-        pacing_speed_lift: presetDef.pacing_speed_lift,
-        profil_warna: presetDef.profil_warna,
-        transisi_gaya: presetDef.transisi_gaya,
-        efek_vignette: presetDef.efek_vignette,
-        hook_gaya_teks: presetDef.hook_gaya_teks,
-        hook_animasi_mode: presetDef.hook_animasi_mode,
-        hook_warna_tekanan: presetDef.hook_warna_tekanan,
-        subtitle_ukuran: presetDef.subtitle_ukuran,
-        font_gaya: presetDef.font_gaya,
-        cta_gaya_visual: presetDef.cta_gaya_visual,
-        cta_warna_tema: presetDef.cta_warna_tema,
-        cta_animasi: presetDef.cta_animasi,
-        cta_sfx_preset: presetDef.cta_sfx_preset,
-        progress_bar_aktif: presetDef.progress_bar_aktif,
-        proof_callout_aktif: presetDef.proof_callout_aktif,
-        bgm_aktif: presetDef.bgm_aktif,
-        bgm_volume: presetDef.bgm_volume,
-        sfx_aktif: presetDef.sfx_aktif,
-        vo_mastering: presetDef.vo_mastering,
-      });
-      await onRefresh();
-    } catch (err: any) {
-      setOptimisticStyleId(null);
-      notify(err?.message || 'Gagal menerapkan gaya edit video.', 'error');
-    } finally {
-      setStyleUpdating(false);
     }
   };
 
@@ -919,14 +849,21 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
     }
   };
 
-  const handleServerFolderScan = async () => {
-    const cleanPath = serverFolderPath.trim();
+  const handleServerFolderScan = async (
+    folderPathOverride: string,
+    targetBucket?: ForcedFootageBucket | null
+  ) => {
+    const cleanPath = folderPathOverride.trim();
     if (!cleanPath || busy) return;
     const forcedBucket: ForcedFootageBucket | null =
-      shootingMode === 'single_per_video' ? 'hybrid' : null;
+      targetBucket !== undefined
+        ? targetBucket
+        : shootingMode === 'single_per_video'
+          ? 'hybrid'
+          : null;
     try {
       setStage('analyzing');
-      setStageMessage('Memindai folder video (MP4/MOV) di server...');
+      setStageMessage('Memindai folder video (MP4/MOV)...');
       setStagePct(40);
       let job = await clipcutApi.startSmartLocalScan(campaign.id, {
         folder_path: cleanPath,
@@ -949,7 +886,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
       await commitJobAndOptionallyPair(job, false);
     } catch (err: any) {
-      notify(err?.message || 'Gagal memproses folder server.', 'error');
+      notify(err?.message || 'Gagal memproses folder footage.', 'error');
     } finally {
       setStage('idle');
       setStageMessage('');
@@ -1663,7 +1600,21 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                         )}
                       </button>
 
-                      <div className="flex items-center justify-end gap-2">
+                      <div className="flex items-center justify-end flex-wrap gap-1.5">
+                        {!isMobileApp() && !isLocalClipcutMode() && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              setScanTargetBucket(opts.mediaRole as ForcedFootageBucket);
+                              setDirBrowserOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-semibold text-slate-600 hover:text-[#0F1E45] hover:bg-slate-200/70 dark:text-zinc-300 dark:hover:text-white dark:hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                            <span>Scan Server</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           data-testid={opts.folderTestId}
@@ -1672,7 +1623,7 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                           className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${folderGlowCls}`}
                         >
                           <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                          <span>Pilih dari Folder</span>
+                          <span>Scan Folder</span>
                         </button>
                       </div>
                     </div>
@@ -1810,20 +1761,36 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
                           onChange={setUseAiVision}
                           disabled={busy}
                         />
-                        <button
-                          type="button"
-                          data-testid="clipcut-express-pick-folder"
-                          disabled={busy}
-                          onClick={() => openFolderPicker(mixedFolderInputRef)}
-                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
-                            isCreator
-                              ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
-                              : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
-                          }`}
-                        >
-                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                          <span>Pilih Folder Campuran</span>
-                        </button>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {!isMobileApp() && !isLocalClipcutMode() && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setScanTargetBucket(null);
+                                setDirBrowserOpen(true);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-semibold text-slate-600 hover:text-[#0F1E45] hover:bg-slate-200/70 dark:text-zinc-300 dark:hover:text-white dark:hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                              <span>Scan Server</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            data-testid="clipcut-express-pick-folder"
+                            disabled={busy}
+                            onClick={() => openFolderPicker(mixedFolderInputRef)}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-bold transition-colors cursor-pointer disabled:opacity-50 ${
+                              isCreator
+                                ? 'text-violet-600 hover:text-violet-700 hover:bg-violet-500/10 dark:text-violet-400'
+                                : 'text-blue-600 hover:text-blue-700 hover:bg-blue-500/10 dark:text-sky-400'
+                            }`}
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                            <span>Scan Folder</span>
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -2198,122 +2165,12 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
           </div>
       </SectionCard>
 
-      {/* Gaya edit (Lanjutan): lipat bawaan, dibuka manual sebelum render */}
-      {(() => {
-        const showExpandedPresets = styleCardExpanded;
-        return (
-          <section
-            data-testid="clipcut-quick-style-presets"
-            aria-label="Pilih Gaya Edit Video"
-            className={`${GLOBAL_THEME_SURFACES.card} overflow-hidden`}
-          >
-            <div className="px-4 py-3 flex items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2 min-w-0">
-                <Sliders className={`w-4 h-4 shrink-0 ${accentTextClass}`} />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-extrabold text-[#0F1E45] dark:text-white">
-                      Gaya Edit Video
-                    </span>
-                    {!showExpandedPresets && (
-                      <span className={`text-[11px] font-bold ${accentTextClass} truncate`}>
-                        · {editStyleLabel}
-                      </span>
-                    )}
-                    {styleUpdating && <Loader2 className={`w-3 h-3 animate-spin ${accentTextClass}`} />}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {showExpandedPresets && onOpenCampaignSettings && (
-                  <button
-                    type="button"
-                    data-testid="clipcut-open-campaign-settings-btn"
-                    onClick={onOpenCampaignSettings}
-                    className={`h-7 px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${GLOBAL_THEME_SURFACES.mutedBtn}`}
-                  >
-                    <span>Atur detail</span>
-                  </button>
-                )}
-                {(
-                  <button
-                    type="button"
-                    onClick={() => setStyleCardExpanded((v) => !v)}
-                    className="text-xs font-bold text-slate-500 dark:text-zinc-400 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <span>{styleCardExpanded ? 'Tutup' : 'Pilih Gaya'}</span>
-                    {styleCardExpanded ? (
-                      <ChevronUp className="w-4 h-4" />
-                    ) : (
-                      <ChevronDown className="w-4 h-4" />
-                    )}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {showExpandedPresets && (
-              <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-200/70 dark:border-zinc-800 space-y-2 animate-page-enter">
-                <div className="flex items-stretch gap-1.5 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-0.5 sm:grid sm:grid-cols-5 sm:overflow-visible sm:pb-0">
-                  {EDIT_STYLE_PRESETS.map((presetDef) => {
-                    const isSelected = effectiveStyleId === presetDef.id;
-                    const isRecommended = recommendedStyle.preset_id === presetDef.id;
-                    return (
-                      <button
-                        key={presetDef.id}
-                        type="button"
-                        data-testid={`clipcut-style-preset-${presetDef.id}`}
-                        disabled={busy || styleUpdating}
-                        aria-pressed={isSelected}
-                        onClick={() => void handleSelectQuickEditStyle(presetDef)}
-                        className={`interactive-press min-w-[136px] shrink-0 snap-start sm:min-w-0 sm:shrink px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer disabled:opacity-60 flex flex-col justify-between gap-0.5 ${
-                          isSelected
-                            ? isCreator
-                              ? 'border-violet-600 dark:border-violet-400 bg-violet-50/90 dark:bg-violet-950/45 ring-1 ring-violet-500/20'
-                              : 'border-blue-600 dark:border-sky-400 bg-blue-50/90 dark:bg-sky-950/45 ring-1 ring-blue-500/20'
-                            : 'border-slate-200/90 dark:border-zinc-800 bg-slate-50/75 dark:bg-zinc-900/50 hover:border-slate-300 dark:hover:border-zinc-700'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-1 min-w-0">
-                          <span className="text-[11.5px] font-extrabold text-[#0F1E45] dark:text-white truncate">
-                            {presetDef.nama}
-                          </span>
-                          {isSelected && (
-                            <Check className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
-                          )}
-                        </div>
-                        <div className="flex items-center justify-between gap-1 text-[10px] leading-tight">
-                          <span className="text-slate-500 dark:text-zinc-400 truncate">
-                            {presetDef.badge}
-                          </span>
-                          {isRecommended && (
-                            <span className={`font-bold shrink-0 ${accentTextClass}`}>
-                              Saran
-                            </span>
-                          )}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <p className="text-[11px] text-slate-600 dark:text-zinc-300 leading-snug">
-                  {activePresetDef
-                    ? activePresetDef.deskripsi
-                    : 'Pengaturan gaya edit kustom aktif untuk proyek ini.'}
-                </p>
-              </div>
-            )}
-          </section>
-        );
-      })()}
-
-      {/* Single Collapsed Accordion for Setelan & Power-User Options */}
+      {/* Opsi Lanjutan Ringkas: Kualitas Output (default 1080p) & Setelan Lengkap */}
       <div className={`${GLOBAL_THEME_SURFACES.card} overflow-hidden`}>
         <button
           type="button"
           data-testid="clipcut-toggle-advanced-bank"
+          aria-expanded={showBankAdvanced}
           onClick={() => setShowBankAdvanced((prev) => !prev)}
           className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50/70 dark:hover:bg-zinc-900/50 transition-colors cursor-pointer"
         >
@@ -2322,6 +2179,11 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
             <span className="text-xs font-extrabold text-[#0F1E45] dark:text-white truncate">
               Opsi Lanjutan
             </span>
+            {!showBankAdvanced && (
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-zinc-400 truncate">
+                · {studioQualityLabel}
+              </span>
+            )}
           </div>
           <span className="text-xs font-bold text-slate-500 dark:text-zinc-400 inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
             <span>{showBankAdvanced ? 'Tutup' : 'Buka'}</span>
@@ -2334,93 +2196,98 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
         </button>
 
         {showBankAdvanced && (
-          <div className="p-3.5 border-t border-slate-200/70 dark:border-zinc-800 space-y-3">
-            {/* Compact Symmetric Icon-First Menu Grid (Sub-drawers closed by default) */}
-            <div
-              className={`grid gap-2 ${
-                !isMobileApp() && !isLocalClipcutMode() ? 'grid-cols-2' : 'grid-cols-1'
-              }`}
-            >
-              {onOpenStudioSettings && (
+          <div className="p-3.5 border-t border-slate-200/70 dark:border-zinc-800 space-y-3 animate-page-enter">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-extrabold text-[#0F1E45] dark:text-white">
+                  Kualitas Video Output
+                </span>
+                {qualityUpdating && (
+                  <Loader2 className={`w-3.5 h-3.5 animate-spin ${accentTextClass}`} />
+                )}
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Kualitas Video Output"
+                className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+              >
+                {(
+                  [
+                    {
+                      id: 'cepat_720p',
+                      label: '720p Cepat',
+                      hint: 'Ringan & cepat untuk batch besar',
+                    },
+                    {
+                      id: 'standar_1080p',
+                      label: '1080p Standar',
+                      hint: 'Default · tajam & seimbang',
+                    },
+                    {
+                      id: 'tinggi_1080p',
+                      label: '1080p Tajam',
+                      hint: 'Bitrate & detail tertinggi',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = studioQualityPreset === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      data-testid={`clipcut-quality-${opt.id}`}
+                      disabled={busy || qualityUpdating || !onChangeStudioQuality}
+                      onClick={async () => {
+                        if (!onChangeStudioQuality || selected) return;
+                        setQualityUpdating(true);
+                        try {
+                          await onChangeStudioQuality(opt.id);
+                        } finally {
+                          setQualityUpdating(false);
+                        }
+                      }}
+                      className={`min-h-[54px] px-3 py-2 rounded-xl border text-left transition-colors cursor-pointer disabled:opacity-60 flex flex-col justify-center gap-0.5 ${
+                        selected
+                          ? accentModeSelectedClass
+                          : 'border-slate-200/90 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-900/50 hover:border-slate-300 dark:hover:border-zinc-700'
+                      }`}
+                    >
+                      <span className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="text-[11.5px] font-extrabold text-[#0F1E45] dark:text-white truncate">
+                          {opt.label}
+                        </span>
+                        {selected && (
+                          <Check className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                        )}
+                      </span>
+                      <span className="text-[10.5px] text-slate-500 dark:text-zinc-400 leading-snug">
+                        {opt.hint}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {onOpenStudioSettings && (
+              <div className="pt-2.5 border-t border-slate-200/70 dark:border-zinc-800 flex items-center justify-between gap-3 flex-wrap">
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 leading-snug min-w-0">
+                  {isMobileApp()
+                    ? 'Hasil unduhan tersimpan ke Galeri & folder Download perangkat.'
+                    : isLocalClipcutMode()
+                      ? 'Hasil unduhan disimpan langsung ke folder Download browser Anda.'
+                      : 'Atur folder penyimpanan output, penamaan file, dan Brand Kit.'}
+                </p>
                 <button
                   type="button"
                   data-testid="clipcut-open-studio-settings-btn"
                   onClick={onOpenStudioSettings}
-                  title={`Kualitas Render: ${studioQualityLabel}`}
-                  className={`min-h-[54px] px-3 py-2 rounded-xl flex items-center gap-2 text-left cursor-pointer transition-colors ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+                  className={`min-h-[38px] px-3 rounded-xl text-[11.5px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
                 >
-                  <Settings2 className={`w-4 h-4 shrink-0 ${accentTextClass}`} />
-                  <span className="min-w-0">
-                    <span className="block text-[11.5px] font-extrabold text-[#0F1E45] dark:text-white truncate">
-                      Kualitas
-                    </span>
-                    <span className="block text-[10px] text-slate-500 dark:text-zinc-400 truncate">
-                      {studioQualityLabel}
-                    </span>
-                  </span>
-                </button>
-              )}
-
-              {!isMobileApp() && !isLocalClipcutMode() && (
-                <button
-                  type="button"
-                  data-testid="clipcut-advanced-folder-toggle"
-                  aria-expanded={showAdvancedFolderScan}
-                  onClick={() => setShowAdvancedFolderScan((v) => !v)}
-                  className={`min-h-[54px] px-3 py-2 rounded-xl flex items-center justify-between gap-1.5 text-left cursor-pointer transition-colors border ${
-                    showAdvancedFolderScan
-                      ? accentModeSelectedClass
-                      : `${GLOBAL_THEME_SURFACES.secondaryBtn}`
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <FolderOpen className={`w-4 h-4 shrink-0 ${accentTextClass}`} />
-                    <span className="min-w-0">
-                      <span className="block text-[11.5px] font-extrabold text-[#0F1E45] dark:text-white truncate">
-                        Scan Folder
-                      </span>
-                      <span className="block text-[10px] text-slate-500 dark:text-zinc-400 truncate">
-                        Server / Lokal
-                      </span>
-                    </span>
-                  </span>
-                  {showAdvancedFolderScan ? (
-                    <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                  )}
-                </button>
-              )}
-            </div>
-
-            {/* Single-click automatic rendering is always enabled (no 2-step draft wait). */}
-
-            {/* Collapsed Folder Scan Sub-Menu (Opens on click) */}
-            {showAdvancedFolderScan && !isMobileApp() && !isLocalClipcutMode() && (
-              <div className="pt-2.5 border-t border-slate-200/70 dark:border-zinc-800 flex flex-wrap items-center gap-2 animate-page-enter">
-                <input
-                  type="text"
-                  value={serverFolderPath}
-                  onChange={(e) => setServerFolderPath(e.target.value)}
-                  placeholder="/path/ke/folder/footage"
-                  className={`flex-1 min-w-[180px] h-10 px-3 rounded-xl text-xs ${GLOBAL_THEME_SURFACES.neutralInput}`}
-                />
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setDirBrowserOpen(true)}
-                  className={`min-h-[40px] px-3 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  <span>Jelajahi</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busy || !serverFolderPath.trim()}
-                  onClick={() => void handleServerFolderScan()}
-                  className={`min-h-[40px] px-3.5 rounded-xl text-xs font-bold disabled:opacity-40 whitespace-nowrap cursor-pointer ${accentPrimaryBtnClass}`}
-                >
-                  Scan
+                  <Settings2 className={`w-3.5 h-3.5 shrink-0 ${accentTextClass}`} />
+                  <span>Setelan Lengkap</span>
                 </button>
               </div>
             )}
@@ -2541,8 +2408,10 @@ export const ClipCutExpressWorkspace: React.FC<ClipCutExpressWorkspaceProps> = (
 
       <DirBrowserModal
         open={dirBrowserOpen}
-        initialPath={serverFolderPath}
-        onSelect={(p) => setServerFolderPath(p)}
+        title="Pilih Folder Footage"
+        onSelect={(p) => {
+          void handleServerFolderScan(p, scanTargetBucket);
+        }}
         onClose={() => setDirBrowserOpen(false)}
       />
     </div>

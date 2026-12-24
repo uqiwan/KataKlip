@@ -208,7 +208,7 @@ export function normalizeBrandKit(raw?: Partial<BrandKitSettings> | null): Brand
 export function defaultStudioSettings(): StudioSettings {
   return {
     output_naming_format: "product_title",
-    render_quality_preset: "cepat_720p",
+    render_quality_preset: "standar_1080p",
     jumlah_worker_render:
       memoriTersediaGb() < 2.2 || (os.cpus()?.length || 1) <= 2
         ? 1
@@ -238,7 +238,7 @@ export function normalizeStudioSettings(raw?: Partial<StudioSettings> | null): S
       : def.output_naming_format;
   const qualRaw = String(raw?.render_quality_preset || def.render_quality_preset);
   const render_quality_preset: RenderQualityPreset =
-    qualRaw === "standar_1080p" || qualRaw === "tinggi_1080p" ? qualRaw : "cepat_720p";
+    qualRaw === "cepat_720p" || qualRaw === "tinggi_1080p" ? qualRaw : "standar_1080p";
   const workerNum = Number(raw?.jumlah_worker_render ?? def.jumlah_worker_render);
   const jumlah_worker_render = Number.isFinite(workerNum)
     ? Math.max(1, Math.min(4, Math.round(workerNum)))

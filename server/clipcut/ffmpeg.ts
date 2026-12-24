@@ -2821,7 +2821,7 @@ export function buildLibx264EncoderConfig(
   cfg: KonfigurasiData,
   activeWorkers = 1
 ): VideoEncoderSelection {
-  const quality = cfg.render_quality_preset || "cepat_720p";
+  const quality = cfg.render_quality_preset || "standar_1080p";
   const preset =
     quality === "cepat_720p" || cfg.lebar < 720
       ? "ultrafast"
@@ -2907,7 +2907,7 @@ export async function pilihEncoderVideo(
 ): Promise<VideoEncoderSelection> {
   const caps = await deteksiKapabilitasFfmpeg();
   const mode = cfg.akselerasi_hardware || "auto";
-  const quality = cfg.render_quality_preset || "cepat_720p";
+  const quality = cfg.render_quality_preset || "standar_1080p";
   const wantVt =
     mode === "videotoolbox" || (mode === "auto" && caps.hasVideoToolbox);
   const bitrate =
@@ -5623,12 +5623,13 @@ export async function ukurLoudnessTwoPass(
   input_thresh: string;
   offset: string;
 } | null> {
+  const release = await ffmpegSemaphore.acquire();
   try {
     const fc = `${filterAudioPass1},loudnorm=I=${targetLufs.toFixed(1)}:TP=-1.5:LRA=11:print_format=json[a_m]`;
     const { stderr } = await execFileAsync(
       resolveMediaBinary("ffmpeg"),
       [...argsFilterComplexInput, "-vn", "-filter_complex", fc, "-map", "[a_m]", "-f", "null", "-"],
-      { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 90000 }
+      { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 120_000, killSignal: "SIGKILL" }
     );
     const jsonMatches = [...(stderr || "").matchAll(/\{[\s\S]*?"input_i"[\s\S]*?\}/g)];
     if (!jsonMatches.length) return null;
@@ -5652,6 +5653,8 @@ export async function ukurLoudnessTwoPass(
     return null;
   } catch {
     return null;
+  } finally {
+    release();
   }
 }
 
@@ -5893,7 +5896,8 @@ export async function ensureNormalizedSourceForRender(
   infoVideo: InfoVideo,
   folderProyek: string,
   cfg: KonfigurasiData,
-  pemakaian?: PemakaianSumberRender | null
+  pemakaian?: PemakaianSumberRender | null,
+  onProgress?: (fraction: number) => void
 ): Promise<{ path: string; info: InfoVideo; normalized: boolean }> {
   const absV = path.resolve(videoPath);
   const targetLong = Math.max(cfg.tinggi || 1280, cfg.lebar || 720);
@@ -5988,7 +5992,7 @@ export async function ensureNormalizedSourceForRender(
       ].filter(Boolean);
       const threadsArg = resolveFfmpegThreadsArg(cfg, Number(cfg.jumlah_worker_render || 2));
 
-      await jalankanPerintah(
+      await jalankanPerintahDenganProgress(
         "ffmpeg",
         [
           "-y",
@@ -6019,8 +6023,16 @@ export async function ensureNormalizedSourceForRender(
           "+faststart",
           tmpOut,
         ],
-        undefined,
-        { timeoutMs: 240_000 }
+        {
+          expectedDurationSec: Number(pemakaian?.durasiSumberDetik || 0) || undefined,
+          stallTimeoutMs: 90_000,
+          timeoutMs: 240_000,
+          onProgress: onProgress
+            ? (frac) => {
+                onProgress(frac);
+              }
+            : undefined,
+        }
       );
 
       if (fs.existsSync(tmpOut) && fs.statSync(tmpOut).size > 4096) {

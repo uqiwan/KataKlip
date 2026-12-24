@@ -288,8 +288,8 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     : path.join(FOLDER_UTAMA, "bgm");
 
   const cfg: KonfigurasiData = {
-    lebar: 720,
-    tinggi: 1280,
+    lebar: 1080,
+    tinggi: 1920,
     fps: 30,
     durasi_normal: 2.2,
     durasi_maks: 2.8,
@@ -341,7 +341,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     cta_aktif: true,
     cta_durasi_min: 2.5,
     cta_text_default: "Cek produknya di tautan sekarang!",
-    cta_ikon_y_bawah: Math.round(1280 * 0.77),
+    cta_ikon_y_bawah: 1480,
     strategi_cta: "auto",
     cta_alasan_aktif: true,
     cta_alasan_default: "",
@@ -410,7 +410,7 @@ export function buatKonfigurasiDefault(overrides?: Record<string, any> | null): 
     watermark_text: "",
     watermark_posisi: "kanan_atas",
     watermark_opasitas: 0.45,
-    render_quality_preset: "cepat_720p",
+    render_quality_preset: "standar_1080p",
     output_naming_format: "product_title",
     gaya_edit: "custom",
     profil_warna: "natural_crisp",
@@ -490,7 +490,7 @@ export function terapkanPresetKualitas(
   cfg: KonfigurasiData,
   quality?: RenderQualityPreset | string | null
 ): void {
-  const q = String(quality || cfg.render_quality_preset || "cepat_720p").toLowerCase();
+  const q = String(quality || cfg.render_quality_preset || "standar_1080p").toLowerCase();
   if (q === "cepat_720p") {
     cfg.render_quality_preset = "cepat_720p";
     cfg.lebar = 720;

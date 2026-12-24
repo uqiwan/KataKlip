@@ -498,19 +498,52 @@ export default function App() {
   const [creatorWorkflowNavConfig, setCreatorWorkflowNavConfig] =
     useState<GlobalWorkflowNavProps | null>(null);
   const clipCutExitDeepEditorRef = useRef<(() => void) | null>(null);
+  const clipCutSelectStage5Ref = useRef<((stage: 'setup' | 'results') => void) | null>(null);
   const [clipCutDeepEditorMeta, setClipCutDeepEditorMeta] = useState<{
     isDeepEditor: boolean;
     title?: string;
+    stage5SubStage?: {
+      activeStage: 'setup' | 'results';
+      resultsUnlocked: boolean;
+      resultsCount: number;
+      isRendering: boolean;
+    };
   }>({ isDeepEditor: false });
 
   const handleClipCutStepStateChange = useCallback(
-    (info: { isDeepEditor: boolean; title?: string; onBackToResults?: () => void }) => {
+    (info: {
+      isDeepEditor: boolean;
+      title?: string;
+      onBackToResults?: () => void;
+      stage5SubStage?: {
+        activeStage: 'setup' | 'results';
+        resultsUnlocked: boolean;
+        resultsCount: number;
+        isRendering: boolean;
+        onSelectStage: (stage: 'setup' | 'results') => void;
+      };
+    }) => {
       clipCutExitDeepEditorRef.current = info.onBackToResults || null;
-      setClipCutDeepEditorMeta((prev) =>
-        prev.isDeepEditor === info.isDeepEditor && prev.title === info.title
-          ? prev
-          : { isDeepEditor: info.isDeepEditor, title: info.title }
-      );
+      clipCutSelectStage5Ref.current = info.stage5SubStage?.onSelectStage || null;
+      const nextSub = info.stage5SubStage
+        ? {
+            activeStage: info.stage5SubStage.activeStage,
+            resultsUnlocked: info.stage5SubStage.resultsUnlocked,
+            resultsCount: info.stage5SubStage.resultsCount,
+            isRendering: info.stage5SubStage.isRendering,
+          }
+        : undefined;
+      setClipCutDeepEditorMeta((prev) => {
+        const sameSub =
+          prev.stage5SubStage?.activeStage === nextSub?.activeStage &&
+          prev.stage5SubStage?.resultsUnlocked === nextSub?.resultsUnlocked &&
+          prev.stage5SubStage?.resultsCount === nextSub?.resultsCount &&
+          prev.stage5SubStage?.isRendering === nextSub?.isRendering;
+        if (prev.isDeepEditor === info.isDeepEditor && prev.title === info.title && sameSub) {
+          return prev;
+        }
+        return { isDeepEditor: info.isDeepEditor, title: info.title, stage5SubStage: nextSub };
+      });
     },
     []
   );
@@ -5369,6 +5402,35 @@ export default function App() {
           activeWorkflowNav.currentStep === 5 && clipCutDeepEditorMeta.isDeepEditor,
         deepEditorTitle: clipCutDeepEditorMeta.title,
         onExitDeepEditor: () => clipCutExitDeepEditorRef.current?.(),
+        stage5SubSteps:
+          activeWorkflowNav.currentStep === 5 && clipCutDeepEditorMeta.stage5SubStage
+            ? [
+                {
+                  id: 'setup',
+                  numberLabel: '1',
+                  label: 'Siapkan Footage',
+                  active: clipCutDeepEditorMeta.stage5SubStage.activeStage === 'setup',
+                  completed:
+                    clipCutDeepEditorMeta.stage5SubStage.resultsUnlocked &&
+                    clipCutDeepEditorMeta.stage5SubStage.activeStage !== 'setup',
+                  unlocked: true,
+                  onClick: () => clipCutSelectStage5Ref.current?.('setup'),
+                },
+                {
+                  id: 'results',
+                  numberLabel: '2',
+                  label:
+                    clipCutDeepEditorMeta.stage5SubStage.resultsCount > 0
+                      ? `Hasil & Render (${clipCutDeepEditorMeta.stage5SubStage.resultsCount})`
+                      : 'Hasil & Render',
+                  active: clipCutDeepEditorMeta.stage5SubStage.activeStage === 'results',
+                  completed: false,
+                  unlocked: clipCutDeepEditorMeta.stage5SubStage.resultsUnlocked,
+                  isBusy: clipCutDeepEditorMeta.stage5SubStage.isRendering,
+                  onClick: () => clipCutSelectStage5Ref.current?.('results'),
+                },
+              ]
+            : undefined,
       }
     : null;
 

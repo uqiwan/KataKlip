@@ -194,7 +194,7 @@ export function bangunSlotMesinBaruLokal(params: {
         // G19: merek terbaca hanya dari event ini sendiri; OCR
         // warisan entry utuh membuat plastik kosong di ekor
         // footage tampak kemasan utuh bermerek.
-        merekTerbaca: ev?.merek_terbaca || null,
+        merekTerbaca: ev ? ev.merek_terbaca || null : entry.merek_terbaca || null,
         unboxingStage: meta.unboxing_stage || null,
         isProductInUse: meta.is_product_in_use ?? null,
         isPackagingHero: meta.is_packaging_hero ?? null,

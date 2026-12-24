@@ -2352,6 +2352,88 @@ function kandidatMerekSah(kandidat: string): boolean {
  * terbaca ("rilisa" untuk RILIZA) diterima bila muncul di konteks
  * pengenalan, karena jangkarnya tetap kata yang diucapkan itu.
  */
+/** Jarak sunting Levenshtein antara dua string yang sudah dinormalisasi. */
+export function jarakEditKata(a: string, b: string): number {
+  if (a === b) return 0;
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+function lipatHurufGanda(s: string): string {
+  return s.replace(/([a-z])\1+/g, '$1');
+}
+
+function tokenMerekNormal(teks: string | null | undefined): string[] {
+  return String(teks || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+}
+
+/**
+ * Pencocokan merek fuzzy lintas ejaan transkrip VO dan OCR kemasan:
+ * - "Riliza" <-> "RILIZA OFFICIAL" (token cocok)
+ * - "Rilisa" <-> "RILIZA" (jarak sunting 1)
+ * - "Relliza" <-> "RILIZA" (lipat huruf ganda "reliza" vs "riliza", jarak 1)
+ * - "Rilana" <-> "RILIZA" tetap false (jarak 2, tidak mirip huruf ganda)
+ */
+export function apakahMerekCocokFuzzy(
+  merekA: string | null | undefined,
+  merekB: string | null | undefined
+): boolean {
+  const tokA = tokenMerekNormal(merekA);
+  const tokB = tokenMerekNormal(merekB);
+  if (!tokA.length || !tokB.length) return false;
+  const gabA = tokA.join('');
+  const gabB = tokB.join('');
+  if (gabA === gabB) return true;
+  if (
+    Math.min(gabA.length, gabB.length) >= 4 &&
+    (gabA.includes(gabB) || gabB.includes(gabA))
+  ) {
+    return true;
+  }
+  const cocokSatuToken = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const minLen = Math.min(a.length, b.length);
+    if (minLen <= 3) return false;
+    if (jarakEditKata(a, b) <= 1) return true;
+    if (minLen >= 5) {
+      const ca = lipatHurufGanda(a);
+      const cb = lipatHurufGanda(b);
+      if (ca === cb) return true;
+      if (Math.min(ca.length, cb.length) >= 5 && jarakEditKata(ca, cb) <= 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const a of tokA) {
+    for (const b of tokB) {
+      if (cocokSatuToken(a, b)) return true;
+    }
+  }
+  return false;
+}
+
 export function deteksiMerekTerpusat(params: {
   teksList: string[];
   merekBrief?: string | null;
@@ -2408,22 +2490,16 @@ export function deteksiMerekTerpusat(params: {
   );
   if (terurut.length > 0) return terurut[0].nama;
 
-  // 3) Varian ejaan transkrip dari merek terbaca: token VO berjarak
-  // sunting 1 dari merek kemasan, di dekat kata pengenalan.
+  // 3) Varian ejaan transkrip dari merek terbaca: gunakan jarak
+  // sunting Levenshtein + lipat huruf ganda (mis. "Relliza"/"rilisa"
+  // untuk RILIZA) di dekat kata pengenalan.
   for (const merek of terbaca) {
     const target = merek.toLowerCase().replace(/[^a-z0-9]/g, '');
     if (target.length < 5) continue;
     for (const cocok of teksGabungan.matchAll(
       /\b(?:dari|solusi(?:nya)?|spill|kenalin|namanya|brand|merek)\s+([A-Za-z][\p{L}\p{N}]{3,30})\b/gu
     )) {
-      const token = cocok[1].toLowerCase();
-      if (Math.abs(token.length - target.length) > 1) continue;
-      let beda = 0;
-      const maks = Math.max(token.length, target.length);
-      for (let i = 0; i < maks; i++) {
-        if (token[i] !== target[i]) beda++;
-      }
-      if (beda <= 1) return cocok[1];
+      if (apakahMerekCocokFuzzy(cocok[1], merek)) return cocok[1];
     }
   }
   return null;

@@ -32,20 +32,20 @@ import {
   resolveSafeQueueMaxWorkers,
 } from './queue_worker.ts';
 
-test('default render quality preset adalah cepat_720p untuk batch cepat 20-30 video', () => {
+test('default render quality preset adalah standar_1080p untuk hasil tajam siap rilis', () => {
   const cfg = buatKonfigurasiDefault();
-  assert.equal(cfg.render_quality_preset, 'cepat_720p');
-  assert.equal(cfg.lebar, 720);
-  assert.equal(cfg.tinggi, 1280);
-
-  const studioDefault = defaultStudioSettings();
-  assert.equal(studioDefault.render_quality_preset, 'cepat_720p');
-  assert.equal(normalizeStudioSettings({}).render_quality_preset, 'cepat_720p');
-
-  terapkanPresetKualitas(cfg, 'standar_1080p');
   assert.equal(cfg.render_quality_preset, 'standar_1080p');
   assert.equal(cfg.lebar, 1080);
   assert.equal(cfg.tinggi, 1920);
+
+  const studioDefault = defaultStudioSettings();
+  assert.equal(studioDefault.render_quality_preset, 'standar_1080p');
+  assert.equal(normalizeStudioSettings({}).render_quality_preset, 'standar_1080p');
+
+  terapkanPresetKualitas(cfg, 'cepat_720p');
+  assert.equal(cfg.render_quality_preset, 'cepat_720p');
+  assert.equal(cfg.lebar, 720);
+  assert.equal(cfg.tinggi, 1280);
 });
 
 test('computeBoundedFfmpegThreads membagi thread secara proporsional saat worker paralel aktif', () => {

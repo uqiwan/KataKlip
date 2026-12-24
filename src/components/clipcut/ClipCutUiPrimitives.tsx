@@ -266,10 +266,11 @@ export const ToastStack: React.FC<{
 
 export const DirBrowserModal: React.FC<{
   open: boolean;
+  title?: string;
   initialPath?: string;
   onSelect: (path: string) => void;
   onClose: () => void;
-}> = ({ open, initialPath, onSelect, onClose }) => {
+}> = ({ open, title = 'Pilih Folder', initialPath, onSelect, onClose }) => {
   const [data, setData] = useState<DirectoryListResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState('');
@@ -307,7 +308,7 @@ export const DirBrowserModal: React.FC<{
           <div className="flex items-center gap-2">
             <FolderOpen className="w-4 h-4 text-blue-600 dark:text-sky-400" />
             <span className="text-sm font-extrabold text-[#0F1E45] dark:text-white">
-              Pilih Folder Server
+              {title}
             </span>
           </div>
           <button

@@ -805,7 +805,7 @@ export function defaultMetaState(): LocalMetaState {
       output_dir: 'Downloads/KataKlip',
       studio_settings: {
         output_naming_format: 'order_title',
-        render_quality_preset: 'cepat_720p',
+        render_quality_preset: 'standar_1080p',
         jumlah_worker_render: 1,
         brand_kit: defBk,
       },
@@ -815,7 +815,7 @@ export function defaultMetaState(): LocalMetaState {
     custom_presets: [],
     studio_settings: {
       output_naming_format: 'order_title',
-      render_quality_preset: 'cepat_720p',
+      render_quality_preset: 'standar_1080p',
       jumlah_worker_render: 1,
       brand_kit: defBk,
     },

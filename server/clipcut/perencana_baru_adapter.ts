@@ -321,30 +321,46 @@ export function rencanakanBaruServer(params: {
   const pengenalanFallbackSlots: number[] = [];
   let footageShortageReuse = false;
 
+  let kataSudahTerpakai = new Set<string>();
   hasil.slot.forEach((slot, i) => {
     const terpetakan = klausaById.get(slot.klausaId);
     const induk = slots[terpetakan?.indeksSlotInduk[0] ?? i] || {};
+    const tercakup = slots.filter((s) => {
+      const m = Number(s.mulai || 0);
+      const a = Number(s.akhir || m);
+      return a > slot.mulai + 0.01 && m < slot.selesai - 0.01;
+    });
+    const indukTerakhir =
+      tercakup.length > 0 ? tercakup[tercakup.length - 1] : induk;
     // G20: kata dari semua slot induk, disaring rentang slot
     // hasil — slot reveal panjang mencakup kata kalimat merek,
     // size, dan curiosity sekaligus untuk caption/overlay.
-    const kataInduk = slots.flatMap((s) =>
+    const kataInduk = (tercakup.length > 0 ? tercakup : slots).flatMap((s) =>
       (Array.isArray(s?.kata) ? s.kata : []).filter(
         (k: any) =>
-          Number(k.mulai || 0) >= Number(s.mulai || 0) - 0.01 &&
-          Number(k.mulai || 0) < Number(s.akhir || 0)
+          Number(k.mulai || 0) >= Number(s.mulai || 0) - 0.05 &&
+          Number(k.mulai || 0) < Number(s.akhir || 0) + 0.05
       )
     );
-    const kataTeriris = kataInduk.filter((k: any) => {
+    const kunciKata = (k: any) =>
+      `${Number(k?.mulai || 0).toFixed(3)}|${Number(k?.akhir || 0).toFixed(3)}|${String(k?.kata || "")}`;
+    let kataTeriris = kataInduk.filter((k: any) => {
+      const key = kunciKata(k);
+      if (kataSudahTerpakai.has(key)) return false;
       const tengah = (Number(k.mulai || 0) + Number(k.akhir || 0)) / 2;
-      // Kata yang mulai tepat di akhir klausa adalah kalimat
-      // berikutnya, bukan bagian slot ini.
       const batasKlausa = terpetakan?.klausa.selesai ?? slot.selesai;
       return (
-        tengah >= slot.mulai - 0.01 &&
-        tengah < slot.selesai + 0.01 &&
+        tengah >= slot.mulai - 0.02 &&
+        tengah < slot.selesai + 0.02 &&
         Number(k.mulai || 0) < batasKlausa - 0.01
       );
     });
+    if (kataTeriris.length === 0 && kataInduk.length > 0) {
+      kataTeriris = kataInduk.filter((k: any) => !kataSudahTerpakai.has(kunciKata(k)));
+    }
+    for (const k of kataTeriris) {
+      kataSudahTerpakai.add(kunciKata(k));
+    }
     const keras = slot.kataKunci.filter((k) => k.kekuatan === "keras");
     const utamaProto = keras[0] || slot.kataKunci[0] || null;
     const kataKunciInduk: any[] = Array.isArray(induk.kata_kunci)
@@ -368,12 +384,26 @@ export function rencanakanBaruServer(params: {
       pengenalanFallbackSlots.push(i);
     }
 
+    const teksFinal = teksSubSlot(induk, slot, kataTeriris, slots);
+    const selesaiUtuh =
+      /[.!?]["']?$/.test(teksFinal.trim()) ||
+      Boolean(indukTerakhir?.dramatic_pause_after) ||
+      slot.alasanBatasMulai === "awal" && slot.peran === "hook";
+    const dramaticPauseFinal = Boolean(
+      indukTerakhir?.dramatic_pause_after &&
+        Math.abs(Number(indukTerakhir?.akhir ?? slot.selesai) - slot.selesai) <= 0.15
+    );
     const slotBaru: Record<string, any> = {
       ...induk,
       mulai: Number(slot.mulai.toFixed(6)),
       akhir: Number(slot.selesai.toFixed(6)),
-      teks_asli: teksSubSlot(induk, slot, kataTeriris, slots),
+      teks_asli: teksFinal,
       kata: kataTeriris,
+      sentence_complete:
+        slot.peran === "hook"
+          ? /[.!?]["']?$/.test(teksFinal.trim()) || slot.selesai >= (terpetakan?.klausa.selesai ?? slot.selesai) - 0.05
+          : selesaiUtuh,
+      dramatic_pause_after: dramaticPauseFinal,
       kata_kunci: kataKunciSlot,
       kata_kunci_utama: utamaInduk,
       kata_kunci_jangkar_detik: utamaProto?.detikJangkar ?? null,

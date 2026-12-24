@@ -587,11 +587,11 @@ const POLA_SUBJEK_PRODUK =
 const POLA_PLASTIK_KOSONG =
   /(?:plastik|kemasan|plastic|packaging|bungkus)\s+(?:kosong|empty)|empty\s+(?:plastic|packaging)|hanya\b[^.]{0,32}\b(?:plastik|kemasan|plastic|packaging)\b|only\b[^.]{0,32}\b(?:plastic|packaging)\b|(?:plastik|kemasan|plastic|packaging)\b[^.]{0,32}\b(?:di pojok|di latar|di sudut|in the corner|in the background|at the edge|tersisa|left behind|remaining)\b|tanpa produk|no product|produk (?:tidak terlihat|sudah dikeluarkan|sudah diambil)|product (?:not visible|already removed|removed from frame)/;
 const POLA_PRODUK_DI_FRAME =
-  /(?:celana|pants|trousers|produk|product)\b[^.]{0,32}\b(?:terlihat|visible|di dalam kemasan|inside the packaging|masih terbungkus|still sealed|terlipat|folded|dibentang|dikucek|diremas|dipakai|worn)\b|(?:memegang|membentangkan|mengucek|meremas|holding|showing|presenting|wearing|jongkok|squatting)\b[^.]{0,32}\b(?:celana|pants|trousers|produk|product|kain|fabric)\b/;
+  /(?:celana|pants|trousers|produk|product|item|barang|baju|kemeja)\b[^.]{0,36}\b(?:terlihat|visible|di dalam kemasan|inside the packaging|masih terbungkus|still sealed|terlipat|folded|dibentang|dikucek|diremas|dipakai|worn|di luar kemasan|out of (?:the )?(?:packaging|package|plastic|bag)|ditunjukkan|diperlihatkan|tampak utuh|revealed|unboxed|unwrapped|pulled out|taken out)\b|(?:memegang|membentangkan|mengucek|meremas|mengeluarkan|menunjukkan|memperlihatkan|holding|showing|presenting|wearing|jongkok|squatting|revealing|unwrapping|unboxing|pulling out|taking out|displaying)\b[^.]{0,36}\b(?:celana|pants|trousers|produk|product|kain|fabric|item|barang|baju|kemeja)\b/;
 
 export function adalahPlastikKosong(blob: string): boolean {
   const tanpaNegasi = blob.replace(
-    /no product visible|tidak ada produk|produk tidak terlihat|no product|tanpa produk/g,
+    /no product visible|tidak ada produk|produk tidak terlihat|produk sudah dikeluarkan|produk sudah diambil|product already removed|product removed from frame|no product|tanpa produk/g,
     ''
   );
   return POLA_PLASTIK_KOSONG.test(blob) && !POLA_PRODUK_DI_FRAME.test(tanpaNegasi);
@@ -712,15 +712,12 @@ export function bangunInventarisBaru(
       label.delete('detail_bahan');
     }
     const stage = String(unit.unboxingStage || '').toLowerCase();
-    if (stage === 'opening_process' || stage === 'opening') {
+    const isFullSequence =
+      stage === 'full_unboxing_sequence' || stage === 'full_sequence';
+    if (stage === 'opening_process' || stage === 'opening' || isFullSequence) {
       label.add('unboxing_dibuka');
     }
-    if (
-      stage === 'product_reveal' ||
-      stage === 'full_unboxing_sequence' ||
-      stage === 'full_sequence' ||
-      stage === 'reveal'
-    ) {
+    if (stage === 'product_reveal' || isFullSequence || stage === 'reveal') {
       label.add('kemasan_ditunjukkan');
     }
     // G21+G22 R5: label kemasan utuh berisi bermerek lahir dari
@@ -774,7 +771,10 @@ export function bangunInventarisBaru(
       keadaanMentahKemasan === 'in_use';
     if (
       !produkDipakai &&
-      (((stageTersegel || keadaanTerbungkus || unit.isPackagingHero === true) &&
+      (((stageTersegel ||
+        keadaanTerbungkus ||
+        isFullSequence ||
+        unit.isPackagingHero === true) &&
         (unit.merekTerbaca ||
           polaKemasanUtuhTeks ||
           adaMerekTeks ||
@@ -837,7 +837,9 @@ export function bangunInventarisBaru(
     const puncakMentah =
       unit.puncak != null && Number.isFinite(Number(unit.puncak))
         ? Number(unit.puncak)
-        : (mulai + selesai) / 2;
+        : isFullSequence
+          ? mulai + Math.min(1.5, (selesai - mulai) * 0.25)
+          : (mulai + selesai) / 2;
     adegan.push({
       id: unit.id,
       footageId: unit.footageId,

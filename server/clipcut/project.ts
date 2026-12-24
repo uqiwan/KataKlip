@@ -1151,6 +1151,25 @@ export function ekstrakMerekDariNamaProduk(
     .replace(/[()[\]{}|/\\]+/g, " ")
     .trim();
   if (!nama) return null;
+  const penandaEksplisit = nama.match(
+    /\b(?:dari|by|brand|merek|merk)\s+([\p{L}\p{N}][\p{L}\p{N}&.'-]{1,30})(?:\s+([\p{L}\p{N}][\p{L}\p{N}&.'-]{1,20}))?$/iu
+  );
+  if (penandaEksplisit) {
+    const bagian = [penandaEksplisit[1], penandaEksplisit[2]]
+      .filter((t): t is string => Boolean(t))
+      .map((t) => t.replace(/^[^\p{L}\p{N}&.'-]+|[^\p{L}\p{N}&.'-]+$/gu, ""))
+      .filter((t) => {
+        const rendah = t.toLowerCase();
+        if (!t || t.length < 2) return false;
+        if (KATA_UMUM_NAMA_PRODUK.has(rendah)) return false;
+        if (/^(?:merek|merk|brand|toko|store|official|shop|kami|kita|anda|kamu|sini|sana|atas|bawah|dalam|luar|x)$/i.test(rendah)) return false;
+        if (/^\d+(?:[.,]\d+)?$/.test(rendah)) return false;
+        return /[\p{L}]/u.test(t);
+      });
+    if (bagian.length >= 1 && bagian.length <= 2) {
+      return bagian.join(" ").trim();
+    }
+  }
   const token = nama
     .split(/\s+/)
     .map((t) => t.replace(/^[^\p{L}\p{N}&.'-]+|[^\p{L}\p{N}&.'-]+$/gu, ""))

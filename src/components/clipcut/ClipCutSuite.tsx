@@ -87,6 +87,13 @@ interface ClipCutSuiteProps {
     isDeepEditor: boolean;
     title?: string;
     onBackToResults?: () => void;
+    stage5SubStage?: {
+      activeStage: 'setup' | 'results';
+      resultsUnlocked: boolean;
+      resultsCount: number;
+      isRendering: boolean;
+      onSelectStage: (stage: 'setup' | 'results') => void;
+    };
   }) => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
@@ -266,7 +273,7 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
   const [campaignModalOpen, setCampaignModalOpen] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<CampaignSummary | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [studioQualityPreset, setStudioQualityPreset] = useState<string>('cepat_720p');
+  const [studioQualityPreset, setStudioQualityPreset] = useState<string>('standar_1080p');
   const [localFallbackReason, setLocalFallbackReason] = useState<string | null>(() =>
     getRuntimeLocalFallbackReason()
   );
@@ -832,8 +839,34 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
             }
           }
         : undefined,
+      stage5SubStage: campaignDetail
+        ? {
+            activeStage: effectiveStep === 'setup' ? 'setup' : 'results',
+            resultsUnlocked: stageAvailability.results,
+            resultsCount: renderableVideosCount,
+            isRendering: isCampaignRendering,
+            onSelectStage: (next) => {
+              if (next === 'results' && !stageAvailability.results) {
+                notify('Unggah footage & rakit video di tahap Siapkan Footage terlebih dahulu.', 'info');
+                return;
+              }
+              setStep(next);
+            },
+          }
+        : undefined,
     });
-  }, [onStepStateChange, isDeepEditorActive, activeVideoObj?.title, activeCampaignId]);
+  }, [
+    onStepStateChange,
+    isDeepEditorActive,
+    activeVideoObj?.title,
+    activeCampaignId,
+    campaignDetail,
+    effectiveStep,
+    stageAvailability.results,
+    renderableVideosCount,
+    isCampaignRendering,
+    notify,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -1129,6 +1162,29 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
                     }
                     modeAccent={modeAccent}
                     studioQualityLabel={studioQualityLabel}
+                    studioQualityPreset={studioQualityPreset}
+                    onChangeStudioQuality={async (nextPreset) => {
+                      const prev = studioQualityPreset;
+                      setStudioQualityPreset(nextPreset);
+                      try {
+                        await clipcutApi.saveStudioSettings({
+                          render_quality_preset: nextPreset as any,
+                        });
+                        notify(
+                          `Kualitas render diatur ke ${
+                            nextPreset === 'cepat_720p'
+                              ? '720p Cepat'
+                              : nextPreset === 'tinggi_1080p'
+                                ? '1080p Tajam'
+                                : '1080p Standar'
+                          }.`,
+                          'success'
+                        );
+                      } catch (err: any) {
+                        setStudioQualityPreset(prev);
+                        notify(err?.message || 'Gagal menyimpan kualitas render.', 'error');
+                      }
+                    }}
                     onOpenCampaignSettings={() => {
                       setEditingCampaign(campaignDetail.campaign);
                       setCampaignModalOpen(true);
@@ -1288,11 +1344,11 @@ export const ClipCutSuite: React.FC<ClipCutSuiteProps> = ({
         </div>
       )}
 
-      {/* Clean 2-Stage Segmented Stepper (Edit Manual opens as focused overlay from any video row) */}
+      {/* Clean 2-Stage Segmented Stepper (mobile/tablet only; desktop shows sub-steps in left sidebar) */}
       {campaignDetail && (
         <div
           data-testid="clipcut-progressive-stepper"
-          className={`${isEditorStage ? 'hidden lg:block ' : ''}p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1`}
+          className={`${onStepStateChange ? 'lg:hidden ' : isEditorStage ? 'hidden lg:block ' : ''}p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1`}
         >
           {renderProgressiveStepper()}
           {!onProjectMenuNodeChange && buildProjectMenuNode()}

@@ -135,13 +135,13 @@ export function mapAffiliateConfigToClipCutSettings(
 
   const style = String(config?.style || '').toLowerCase();
   let gaya_edit: EditStylePreset = 'review_jujur';
-  if (style.includes('ugc') || style.includes('pov') || style.includes('unboxing')) {
+  if (style.includes('ugc') || style.includes('pov') || style.includes('unboxing') || style.includes('humor')) {
     gaya_edit = 'ugc_natural';
-  } else if (style.includes('edukatif') || style.includes('tutorial')) {
+  } else if (style.includes('edukatif') || style.includes('tutorial') || style.includes('komparasi')) {
     gaya_edit = 'problem_solusi';
-  } else if (style.includes('persuasif') || style.includes('komparasi')) {
+  } else if (style.includes('persuasif') || style.includes('promo')) {
     gaya_edit = 'flash_promo';
-  } else if (style.includes('soft') || style.includes('story')) {
+  } else if (style.includes('soft') || style.includes('story') || style.includes('review')) {
     gaya_edit = 'review_jujur';
   }
 
@@ -187,8 +187,12 @@ export function mapCreatorSettingsToClipCutSettings(
     ? settings!.voiceAndCharacter!.tones.map((t) => String(t).toLowerCase())
     : [];
   let gaya_edit: EditStylePreset = 'review_jujur';
-  if (format.includes('tutorial') || format.includes('dokumenter')) {
+  if (format.includes('tutorial') || format.includes('dokumenter') || format.includes('komparasi') || format.includes('perbandingan')) {
     gaya_edit = 'problem_solusi';
+  } else if (format.includes('promo') || format.includes('iklan')) {
+    gaya_edit = 'flash_promo';
+  } else if (format.includes('story') || format.includes('cerita') || format.includes('review')) {
+    gaya_edit = 'review_jujur';
   } else if (tones.includes('profesional') || tones.includes('reflektif')) {
     gaya_edit = 'estetik_premium';
   } else if (tones.includes('santai') || tones.includes('humoris')) {

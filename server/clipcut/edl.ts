@@ -861,6 +861,60 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
     }
   }
 
+  const fourAnchorsAudit = buildFourAnchorsAuditSummary(slots);
+  const perencanaBaruSummary =
+    ringkasan.perencana_baru && typeof ringkasan.perencana_baru === "object"
+      ? (ringkasan.perencana_baru as Record<string, any>)
+      : null;
+  const hardTerbuktiPb =
+    typeof perencanaBaruSummary?.kata_kunci_keras_terbukti === "number"
+      ? Number(perencanaBaruSummary.kata_kunci_keras_terbukti)
+      : null;
+  const hardBelumPb =
+    typeof perencanaBaruSummary?.kata_kunci_keras_belum_ada === "number"
+      ? Number(perencanaBaruSummary.kata_kunci_keras_belum_ada)
+      : null;
+  const adaCelahKerasTotal =
+    hardTerbuktiPb === 0 && hardBelumPb !== null && hardBelumPb > 0;
+  let roleMismatchCount = 0;
+  if (dualRequired && demoLayakSummary > 0 && detailLayakSummary > 0) {
+    slots.forEach((s, idx) => {
+      const kat = s.kategori_media || videoSrcList.find((v) => v.id === s.video_id)?.role || null;
+      const pbPeran = s.perencana_baru?.peran;
+      const adalahHookSlot = pbPeran === "hook" || (idx === 0 && s.affiliate_pillar === "hook");
+      const adalahRevealSlot =
+        pbPeran === "reveal_merek" || s.pengenalan_peran === "pengenalan_utama";
+      if (adalahHookSlot && kat === "detail") {
+        roleMismatchCount++;
+        if (isuTerdeteksi.length < 10) {
+          isuTerdeteksi.push({
+            kode: "DUAL_FOOTAGE_ROLE_MISMATCH",
+            tingkat: "peringatan",
+            slot_idx: idx,
+            pesan: `Hook #${idx + 1} memakai footage detail padahal demo tersedia.`,
+          });
+        }
+      } else if (adalahRevealSlot && kat === "demo") {
+        roleMismatchCount++;
+        if (isuTerdeteksi.length < 10) {
+          isuTerdeteksi.push({
+            kode: "DUAL_FOOTAGE_ROLE_MISMATCH",
+            tingkat: "peringatan",
+            slot_idx: idx,
+            pesan: `Reveal produk #${idx + 1} memakai footage demo padahal detail/unboxing tersedia.`,
+          });
+        }
+      }
+    });
+  }
+  if (adaCelahKerasTotal && isuTerdeteksi.length < 10) {
+    isuTerdeteksi.push({
+      kode: "KATA_KUNCI_BELUM_TERBUKTI",
+      tingkat: "kritis",
+      pesan: `0 dari ${hardBelumPb} kata kunci keras terbukti secara visual (kemungkinan analisis vision tidak aktif atau footage pembukti belum tersedia).`,
+    });
+  }
+
   const completeSentenceCount = slots.filter((s) => s.sentence_complete !== false).length;
   const qcKeutuhanKalimat = slots.length
     ? Math.max(40, Math.min(100, Math.round((completeSentenceCount / slots.length) * 100)))
@@ -874,9 +928,9 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
         : 70;
   const qcDemoDetail = dualRequired
     ? dualReport.valid
-      ? 96
+      ? Math.max(45, 96 - roleMismatchCount * 18)
       : dualReport.status === "warning"
-        ? 72
+        ? Math.max(40, 72 - roleMismatchCount * 12)
         : 42
     : Math.max(75, buktiSkorRaw);
   const qcBlurHitam =
@@ -886,7 +940,9 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
         ? 55
         : 95;
 
-  const qcVisual = Math.max(0, Math.min(100, buktiSkorRaw));
+  const qcVisual = adaCelahKerasTotal
+    ? Math.min(Math.max(0, buktiSkorRaw), 48)
+    : Math.max(0, Math.min(100, buktiSkorRaw));
   const qcRitme = Math.max(
     0,
     Math.min(
@@ -905,6 +961,7 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
         shortSlotCount * 8
     )
   );
+  const penaltiKalimat = qcKeutuhanKalimat < 65 ? 8 : 0;
   const qcSkor = Math.max(
     0,
     Math.min(
@@ -915,7 +972,7 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
           qcAntiUlang * 0.2 +
           qcAudioSync * 0.2 +
           qcDemoDetail * 0.16
-      )
+      ) - penaltiKalimat
     )
   );
   const lulusOtomasi = Boolean(
@@ -923,12 +980,14 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
       overlapCount === 0 &&
       oobCount === 0 &&
       qcSkor >= 72 &&
+      !adaCelahKerasTotal &&
+      roleMismatchCount === 0 &&
       (!dualRequired || dualReport.valid)
   );
   const qcStatus: "siap_tayang" | "layak_dengan_catatan" | "perlu_perbaikan" =
     lulusOtomasi && qcSkor >= 80
       ? "siap_tayang"
-      : qcSkor >= 62 && oobCount === 0
+      : qcSkor >= 62 && oobCount === 0 && !adaCelahKerasTotal
         ? "layak_dengan_catatan"
         : "perlu_perbaikan";
   const perbaikanOtomatis: string[] = Array.isArray(ringkasan.qc_perbaikan_otomatis)
@@ -1078,7 +1137,7 @@ export function validasiSinkronDanAlur(rencana: Rencana): ValidasiResult {
       pesan: dualReport.warnings,
     },
     ...(ringkasan.post_render_qc ? { post_render_qc: ringkasan.post_render_qc } : {}),
-    four_anchors_audit: buildFourAnchorsAuditSummary(slots),
+    four_anchors_audit: fourAnchorsAudit,
     storytelling_audit: {
       skor: storytellingSkor,
       genre,
@@ -2718,6 +2777,103 @@ async function jalankanParalelTerbatas<T>(
   await Promise.all(runners);
 }
 
+const staticVignetteMaskCache = new Map<string, Promise<string | null>>();
+
+function escapeMovieFilterPath(filePath: string): string {
+  return filePath
+    .replace(/\\/g, "/")
+    .replace(/:/g, "\\:")
+    .replace(/'/g, "\\'")
+    .replace(/,/g, "\\,");
+}
+
+function buildBt709LutyuvFilter(rs: number, gs: number, bs: number): string {
+  const k = 128;
+  const dR = rs * k;
+  const dG = gs * k;
+  const dB = bs * k;
+  const dY = Math.round(0.2126 * dR + 0.7152 * dG + 0.0722 * dB);
+  const dU = Math.round(-0.1146 * dR - 0.3854 * dG + 0.5 * dB);
+  const dV = Math.round(0.5 * dR - 0.4542 * dG - 0.0458 * dB);
+  if (dY === 0 && dU === 0 && dV === 0) return "";
+  const clampExpr = (d: number, lo: number, hi: number) =>
+    d === 0
+      ? "val"
+      : d > 0
+        ? `'clip(val+${d},${lo},${hi})'`
+        : `'clip(val${d},${lo},${hi})'`;
+  return `,lutyuv=y=${clampExpr(dY, 16, 235)}:u=${clampExpr(dU, 16, 240)}:v=${clampExpr(dV, 16, 240)}`;
+}
+
+async function ensureStaticVignetteMask(
+  width: number,
+  height: number,
+  angleExpr: "PI/5" | "PI/5.2"
+): Promise<string | null> {
+  const w = Math.max(64, Math.round(width));
+  const h = Math.max(64, Math.round(height));
+  const angleKey = angleExpr === "PI/5.2" ? "pi52" : "pi5";
+  const cacheKey = `${w}x${h}_${angleKey}_v1`;
+  const cached = staticVignetteMaskCache.get(cacheKey);
+  if (cached) return cached;
+
+  const job = (async () => {
+    try {
+      const dir = path.join(os.tmpdir(), "kataklip-vignette-masks");
+      fs.mkdirSync(dir, { recursive: true });
+      const outPng = path.join(dir, `vig_${cacheKey}.png`);
+      if (fs.existsSync(outPng) && fs.statSync(outPng).size > 2048) {
+        return outPng;
+      }
+      const tmpPng = path.join(dir, `.tmp_vig_${cacheKey}_${process.pid}_${Date.now()}.png`);
+      const sw = Math.max(96, Math.round(w / 8));
+      const sh = Math.max(96, Math.round(h / 8));
+      await jalankanPerintah(
+        "ffmpeg",
+        [
+          "-y",
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          `color=c=white:s=${sw}x${sh}:d=0.1,format=rgb24,vignette=angle=${angleExpr},scale=${w}:${h}:flags=bilinear,format=rgba,geq=r=0:g=0:b=0:a='255-r(X,Y)'`,
+          "-frames:v",
+          "1",
+          tmpPng,
+        ],
+        undefined,
+        { timeoutMs: 20_000 }
+      );
+      if (fs.existsSync(tmpPng) && fs.statSync(tmpPng).size > 2048) {
+        try {
+          fs.renameSync(tmpPng, outPng);
+        } catch {
+          fs.copyFileSync(tmpPng, outPng);
+          try {
+            fs.unlinkSync(tmpPng);
+          } catch {
+            // ignore
+          }
+        }
+        return outPng;
+      }
+      try {
+        if (fs.existsSync(tmpPng)) fs.unlinkSync(tmpPng);
+      } catch {
+        // ignore
+      }
+    } catch {
+      // Fallback safely to FFmpeg native vignette filter if mask creation fails.
+    }
+    staticVignetteMaskCache.delete(cacheKey);
+    return null;
+  })();
+
+  staticVignetteMaskCache.set(cacheKey, job);
+  return job;
+}
+
 function bangunColorFilter(params: {
   kecemerlangan: number;
   peranAlur: string | null;
@@ -2727,7 +2883,8 @@ function bangunColorFilter(params: {
   lumaAvg?: number | null;
   colorContLuma?: number | null;
   colorContWarmth?: number | null;
-}): string {
+  deferVignette?: boolean;
+}): { filter: string; vignetteAngle: "PI/5" | "PI/5.2" | null } {
   const {
     kecemerlangan,
     peranAlur,
@@ -2737,6 +2894,7 @@ function bangunColorFilter(params: {
     lumaAvg,
     colorContLuma = 0,
     colorContWarmth = 0,
+    deferVignette = false,
   } = params;
   const isHook = slotIdx === 0 || fasePacing === "opening" || peranAlur === "Hook";
   const isClosing = fasePacing === "closing" || peranAlur === "CTA";
@@ -2760,7 +2918,10 @@ function bangunColorFilter(params: {
   let contrast = 1.04;
   let sat = 1.06;
   let bright = baseBright + lumaNudge + contLumaNudge;
-  let extra = "";
+  let cbR = 0;
+  let cbG = 0;
+  let cbB = 0;
+  let sharpAmt = "";
 
   const isFast720 = (cfg.render_quality_preset || "standar_1080p") === "cepat_720p";
 
@@ -2768,17 +2929,25 @@ function bangunColorFilter(params: {
     contrast = 1.03;
     sat = 1.04;
     bright = Math.min(0.09, baseBright + 0.035 + contLumaNudge);
-    if (!isFast720) extra = ",colorbalance=rs=-0.02:gs=0.01:bs=0.03";
+    if (!isFast720) {
+      cbR -= 0.02;
+      cbG += 0.01;
+      cbB += 0.03;
+    }
   } else if (look === "warm_cozy") {
     contrast = 1.05;
     sat = 1.08;
     bright = baseBright + 0.01 + contLumaNudge;
-    if (!isFast720) extra = ",colorbalance=rs=0.04:gs=0.01:bs=-0.04";
+    if (!isFast720) {
+      cbR += 0.04;
+      cbG += 0.01;
+      cbB -= 0.04;
+    }
   } else if (look === "vivid_promo") {
     contrast = 1.1;
     sat = 1.15;
     bright = baseBright + 0.01 + contLumaNudge;
-    if (!isFast720) extra = ",unsharp=5:5:0.65:5:5:0.0";
+    if (!isFast720) sharpAmt = "0.65";
   }
 
   const contWarmth =
@@ -2786,27 +2955,34 @@ function bangunColorFilter(params: {
       ? Math.max(-0.06, Math.min(0.06, colorContWarmth))
       : 0;
   if (!isFast720 && Math.abs(contWarmth) >= 0.012) {
-    const rs = contWarmth.toFixed(3);
-    const bs = (-contWarmth).toFixed(3);
-    extra += `,colorbalance=rs=${rs}:gs=0:bs=${bs}`;
+    cbR += contWarmth;
+    cbB -= contWarmth;
   }
 
   if (isHook && cfg.hook_visual_pop) {
     contrast = Math.max(contrast, 1.08);
     sat = Math.max(sat, 1.1);
     bright += 0.01;
-    if (!isFast720 && !extra.includes("unsharp")) extra += ",unsharp=5:5:0.75:5:5:0.0";
+    if (!isFast720 && !sharpAmt) sharpAmt = "0.75";
   } else if (isClosing && cfg.warna_konsisten) {
     contrast = Math.max(contrast, 1.05);
     sat = Math.max(sat, 1.07);
-    if (!isFast720 && !extra.includes("unsharp")) extra += ",unsharp=5:5:0.45:5:5:0.0";
+    if (!isFast720 && !sharpAmt) sharpAmt = "0.45";
   } else if (isSpotlightBukti) {
-    if (!isFast720 && !extra.includes("unsharp")) extra += ",unsharp=5:5:0.70:5:5:0.0";
-  } else if (!cfg.warna_konsisten && look === "natural_crisp" && Math.abs(contLumaNudge) < 0.012 && Math.abs(contWarmth) < 0.012) {
+    if (!isFast720 && !sharpAmt) sharpAmt = "0.70";
+  } else if (
+    !cfg.warna_konsisten &&
+    look === "natural_crisp" &&
+    Math.abs(contLumaNudge) < 0.012 &&
+    Math.abs(contWarmth) < 0.012
+  ) {
     if (cfg.efek_vignette && (isHook || isClosing)) {
-      return ",vignette=angle=PI/5";
+      return {
+        filter: deferVignette ? "" : ",vignette=angle=PI/5",
+        vignetteAngle: "PI/5",
+      };
     }
-    return "";
+    return { filter: "", vignetteAngle: null };
   }
 
   if (cfg.variasi_anti_duplikat) {
@@ -2817,14 +2993,28 @@ function bangunColorFilter(params: {
     contrast = Math.max(0.95, Math.min(1.22, contrast + cJit));
   }
 
+  // Combine look + continuity warmth into one YUV-domain lookup pass
+  // (avoids two full-frame 1080p yuv420p <-> RGB conversions; ~3x faster).
+  let extra = "";
+  if (cbR !== 0 || cbG !== 0 || cbB !== 0) {
+    extra += buildBt709LutyuvFilter(cbR, cbG, cbB);
+  }
+  // unsharp=3:3 matches unsharp=5:5 at ~46 dB PSNR with lower CPU convolution cost.
+  if (sharpAmt) {
+    extra += `,unsharp=3:3:${sharpAmt}:3:3:0.0`;
+  }
+
   bright = Math.max(-0.09, Math.min(0.11, bright));
   let out = `,eq=contrast=${contrast.toFixed(3)}:saturation=${sat.toFixed(3)}:brightness=${bright.toFixed(3)}${extra}`;
-  if (isSpotlightBukti) {
-    out += ",vignette=angle=PI/5.2";
-  } else if (cfg.efek_vignette && (isHook || isClosing)) {
-    out += ",vignette=angle=PI/5";
+  const vignetteAngle: "PI/5" | "PI/5.2" | null = isSpotlightBukti
+    ? "PI/5.2"
+    : cfg.efek_vignette && (isHook || isClosing)
+      ? "PI/5"
+      : null;
+  if (vignetteAngle && !deferVignette) {
+    out += `,vignette=angle=${vignetteAngle}`;
   }
-  return out;
+  return { filter: out, vignetteAngle };
 }
 
 /**
@@ -2981,6 +3171,8 @@ async function renderPotongan(params: {
   activeWorkers?: number;
   /** Overlay yang dibakar pada encode potongan ini (jalur satu-encode). */
   overlaySeg?: OverlayPotonganSpec | null;
+  /** Callback progres pecahan 0..1 dari proses FFmpeg potongan ini. */
+  onProgress?: (fraction01: number) => void;
 }): Promise<void> {
   const {
     fileVideo,
@@ -3024,6 +3216,7 @@ async function renderPotongan(params: {
     requiresRoiPunchIn = false,
     activeWorkers = 1,
     overlaySeg = null,
+    onProgress,
   } = params;
 
   const rawMz = Number(manualZoom);
@@ -3201,6 +3394,20 @@ async function renderPotongan(params: {
   // pertama graf sederhana. Urutan fallback per potongan:
   //   GPU decode/scale -> CPU decode/filter (encoder hardware sama,
   //   bitrate/preset sama) -> libx264 CPU (bila encoder hardware gagal).
+  const segTimeoutMs = Math.max(90_000, Math.round(butuhDetik * 18_000));
+  const segStallMs = 60_000;
+  const runSegFfmpeg = (args: string[]) =>
+    jalankanPerintahDenganProgress("ffmpeg", args, {
+      expectedDurationSec: butuhDetik,
+      stallTimeoutMs: segStallMs,
+      timeoutMs: segTimeoutMs,
+      onProgress: onProgress
+        ? (frac) => {
+            onProgress(frac);
+          }
+        : undefined,
+    });
+
   const runEncodeWithFallback = async (
     buildArgs: (
       encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>,
@@ -3209,7 +3416,7 @@ async function renderPotongan(params: {
     hwaccelCodec?: "videotoolbox" | "nvenc" | "vaapi" | null
   ) => {
     try {
-      await jalankanPerintah("ffmpeg", buildArgs(enc, Boolean(hwaccelCodec)));
+      await runSegFfmpeg(buildArgs(enc, Boolean(hwaccelCodec)));
       return;
     } catch (err) {
       if (hwaccelCodec) {
@@ -3221,7 +3428,7 @@ async function renderPotongan(params: {
           (err as Error)?.message || err
         );
         try {
-          await jalankanPerintah("ffmpeg", buildArgs(enc, false));
+          await runSegFfmpeg(buildArgs(enc, false));
           return;
         } catch (cpuErr) {
           if (!enc.useVideoToolbox && !enc.isHardware) throw cpuErr;
@@ -3230,7 +3437,7 @@ async function renderPotongan(params: {
           const swEnc = isIntermediate
             ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
             : swBase;
-          await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
+          await runSegFfmpeg(buildArgs(swEnc, false));
           return;
         }
       }
@@ -3240,11 +3447,11 @@ async function renderPotongan(params: {
       const swEnc = isIntermediate
         ? { ...swBase, videoCodecArgs: buildIntermediateEncoderArgs(swBase, cfg, activeWorkers) }
         : swBase;
-      await jalankanPerintah("ffmpeg", buildArgs(swEnc, false));
+      await runSegFfmpeg(buildArgs(swEnc, false));
     }
   };
 
-  const colorFilter = bangunColorFilter({
+  const colorPlan = bangunColorFilter({
     kecemerlangan,
     peranAlur,
     fasePacing,
@@ -3253,7 +3460,25 @@ async function renderPotongan(params: {
     lumaAvg,
     colorContLuma,
     colorContWarmth,
+    deferVignette: true,
   });
+  const vigMaskPath = colorPlan.vignetteAngle
+    ? await ensureStaticVignetteMask(cfg.lebar, cfg.tinggi, colorPlan.vignetteAngle)
+    : null;
+  // When static PNG mask is unavailable, fall back seamlessly to native vignette filter.
+  const colorFilter =
+    colorPlan.vignetteAngle && !vigMaskPath
+      ? `${colorPlan.filter},vignette=angle=${colorPlan.vignetteAngle}`
+      : colorPlan.filter;
+  const applyVignetteToGraph = (baseGraph: string): string => {
+    if (!vigMaskPath) return baseGraph;
+    const escVig = escapeMovieFilterPath(vigMaskPath);
+    return (
+      `${baseGraph.replace(/\[vout\]$/, "[__v_previg]")};` +
+      `movie='${escVig}',format=rgba[__v_vigmask];` +
+      `[__v_previg][__v_vigmask]overlay=0:0:eof_action=repeat,setsar=1,format=yuv420p[vout]`
+    );
+  };
   const normTrans = normalizeTransisiGaya(transIn);
   const transFilter: string =
     normTrans === "quick_fade"
@@ -3285,7 +3510,7 @@ async function renderPotongan(params: {
       "format=yuv420p",
     ].join(",");
     const safeStart = Math.max(0, Number.isFinite(effMulaiSumber) ? effMulaiSumber : 0);
-    await jalankanPerintah("ffmpeg", [
+    await runSegFfmpeg([
       "-y",
       "-ss",
       safeStart.toFixed(3),
@@ -3333,7 +3558,7 @@ async function renderPotongan(params: {
     baseGraph: string,
     encoder: Awaited<ReturnType<typeof pilihEncoderVideo>>
   ): string => {
-    if (!overlaySeg) return baseGraph;
+    if (!overlaySeg) return adaptFilterForEncoder(applyVignetteToGraph(baseGraph), encoder);
     const baseInputCount = hasSecondaryClip ? 2 : 1;
     const assets = overlaySeg.ctaTampil ? overlaySeg.ctaAssets : null;
     const { filterChain, outputLabel } = bangunFilterOverlayVideo({
@@ -3348,7 +3573,7 @@ async function renderPotongan(params: {
         : null,
     });
     let cur = "[v_seg_ov]";
-    const parts: string[] = [baseGraph.replace(/\[vout\]$/, "[v_seg_ov]")];
+    const parts: string[] = [applyVignetteToGraph(baseGraph).replace(/\[vout\]$/, "[v_seg_ov]")];
     if (filterChain && outputLabel) {
       parts.push(filterChain.replace("[0:v]", cur));
       cur = outputLabel;
@@ -3652,7 +3877,9 @@ async function renderPotongan(params: {
         ...overlayInputArgs(),
         "-an",
         "-filter_complex",
-        overlaySeg ? grafDenganOverlay(filterManualBlur, e) : adaptFilterForEncoder(filterManualBlur, e),
+        overlaySeg
+          ? grafDenganOverlay(filterManualBlur, e)
+          : adaptFilterForEncoder(applyVignetteToGraph(filterManualBlur), e),
         "-map",
         "[vout]",
         "-frames:v",
@@ -3810,7 +4037,9 @@ async function renderPotongan(params: {
       ...overlayInputArgs(),
       "-an",
       "-filter_complex",
-      overlaySeg ? grafDenganOverlay(filterLoopCrop, e) : adaptFilterForEncoder(filterLoopCrop, e),
+      overlaySeg
+        ? grafDenganOverlay(filterLoopCrop, e)
+        : adaptFilterForEncoder(applyVignetteToGraph(filterLoopCrop), e),
       "-map",
       "[vout]",
       "-frames:v",
@@ -3896,30 +4125,53 @@ async function renderPotongan(params: {
             ...e.videoCodecArgs,
             outPath,
           ]
-        : [
-            "-y",
-            ...(pakaiHwaccel
-              ? keputusanHw.pakai
-                ? keputusanHw.inputArgs
-                : keputusanDecodeSaja.inputArgs
-              : e.hwaccelInputArgs),
-            "-ss",
-            effMulaiSumber.toFixed(3),
-            ...batasInputArgs,
-            "-i",
-            fileVideo,
-            "-an",
-            "-vf",
-            adaptFilterForEncoder(
-              pakaiHwaccel && keputusanHw.pakai ? bangunVfGpu() : vf,
-              e
-            ),
-            "-frames:v",
-            String(jumlahFrame),
-            ...e.videoCodecArgs,
-            outPath,
-          ],
-    keputusanHw.pakai || keputusanDecodeSaja.pakai ? enc.hwCodec ?? null : null
+        : vigMaskPath
+          ? [
+              "-y",
+              ...(pakaiHwaccel ? keputusanDecodeSaja.inputArgs : e.hwaccelInputArgs),
+              "-ss",
+              effMulaiSumber.toFixed(3),
+              ...batasInputArgs,
+              "-i",
+              fileVideo,
+              "-an",
+              "-filter_complex",
+              adaptFilterForEncoder(applyVignetteToGraph(`[0:v]${vf}[vout]`), e),
+              "-map",
+              "[vout]",
+              "-frames:v",
+              String(jumlahFrame),
+              ...e.videoCodecArgs,
+              outPath,
+            ]
+          : [
+              "-y",
+              ...(pakaiHwaccel
+                ? keputusanHw.pakai
+                  ? keputusanHw.inputArgs
+                  : keputusanDecodeSaja.inputArgs
+                : e.hwaccelInputArgs),
+              "-ss",
+              effMulaiSumber.toFixed(3),
+              ...batasInputArgs,
+              "-i",
+              fileVideo,
+              "-an",
+              "-vf",
+              adaptFilterForEncoder(
+                pakaiHwaccel && keputusanHw.pakai ? bangunVfGpu() : vf,
+                e
+              ),
+              "-frames:v",
+              String(jumlahFrame),
+              ...e.videoCodecArgs,
+              outPath,
+            ],
+    !vigMaskPath && (keputusanHw.pakai || keputusanDecodeSaja.pakai)
+      ? enc.hwCodec ?? null
+      : vigMaskPath && keputusanDecodeSaja.pakai
+        ? enc.hwCodec ?? null
+        : null
   );
   } catch (segErr: any) {
     // Pada jalur satu-encode, kegagalan tidak boleh ditelan filter aman
@@ -4305,7 +4557,7 @@ function resolveFinalCacheDir(folderProyek: string): string {
 }
 
 /** Naikkan bila graf filter/assembly berubah agar cache final lama tidak basi. */
-export const VERSI_RENDER_CACHE_FINAL = "g21-rombak-pakem-1";
+export const VERSI_RENDER_CACHE_FINAL = "g21-rombak-pakem-2";
 
 /**
  * Kunci cache render final dari semua input berpengaruh. Mengembalikan null
@@ -4712,6 +4964,20 @@ async function rakitDariRencanaInternal(params: {
       ? renderCtaOverlayAssets({ overlayInfo, cfg, folderTemp })
       : Promise.resolve(null);
     janjiCtaAssets.catch(() => {});
+    const inspectFracs = new Map<string, number>();
+    let lastNormProgAt = 0;
+    const emitNormProg = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastNormProgAt < 350) return;
+      lastNormProgAt = now;
+      let sum = 0;
+      for (const v of inspectFracs.values()) sum += v;
+      const avg = sum / Math.max(1, uniqueSrcPaths.length);
+      emitProg(
+        0.02 + 0.08 * avg,
+        `Menyiapkan sumber footage (${inspectedCount}/${uniqueSrcPaths.length})...`
+      );
+    };
     try {
       await jalankanParalelTerbatas(uniqueSrcPaths, inspectConcurrency, async (vp) => {
       const rawInfo = await deteksiInfoVideo(vp);
@@ -4720,14 +4986,16 @@ async function rakitDariRencanaInternal(params: {
         rawInfo,
         folderProyek,
         cfg,
-        pemakaianSumber.get(vp)
+        pemakaianSumber.get(vp),
+        (frac) => {
+          inspectFracs.set(vp, Math.max(inspectFracs.get(vp) || 0, Math.min(0.99, frac)));
+          emitNormProg(false);
+        }
       );
       sourceResolvedMap.set(vp, { path: norm.path, info: norm.info });
+      inspectFracs.set(vp, 1);
       inspectedCount++;
-      emitProg(
-        0.02 + 0.08 * (inspectedCount / Math.max(1, uniqueSrcPaths.length)),
-        `Menyiapkan sumber footage (${inspectedCount}/${uniqueSrcPaths.length})...`
-      );
+      emitNormProg(true);
     });
 
     } catch (inspErr) {
@@ -5315,7 +5583,7 @@ async function rakitDariRencanaInternal(params: {
                 audioMixWav,
               ],
               folderTemp,
-              { timeoutMs: 45_000 }
+              { timeoutMs: 120_000 }
             );
             const measured = await ukurLoudnessTwoPass(
               ["-i", "audio_mix.wav"],
@@ -5351,7 +5619,7 @@ async function rakitDariRencanaInternal(params: {
                 audioFinalPath,
               ],
               folderTemp,
-              { timeoutMs: 45_000 }
+              { timeoutMs: 120_000 }
             );
           } else {
             const fastAudioFilter = buildFastBatchAudioFilter({
@@ -5380,7 +5648,7 @@ async function rakitDariRencanaInternal(params: {
                 audioFinalPath,
               ],
               folderTemp,
-              { timeoutMs: 45_000 }
+              { timeoutMs: 120_000 }
             );
           }
         } catch (audioErr: any) {
@@ -5412,7 +5680,7 @@ async function rakitDariRencanaInternal(params: {
               audioFinalPath,
             ],
             folderTemp,
-            { timeoutMs: 45_000 }
+            { timeoutMs: 120_000 }
           );
         }
 
@@ -5425,6 +5693,33 @@ async function rakitDariRencanaInternal(params: {
     janjiAudioMix.catch(() => {});
 
     const segmentConcurrency = computeSafeSubConcurrency(Number(cfg.jumlah_worker_render || 2));
+    const shotFracs = new Float64Array(editorialShots.length);
+    let maxSegFracOverall = 0.1;
+    let lastSegProgAt = 0;
+    const emitSegProg = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastSegProgAt < 350) return;
+      lastSegProgAt = now;
+      let doneSlotsFloat = 0;
+      for (let k = 0; k < editorialShots.length; k++) {
+        doneSlotsFloat += shotFracs[k] * editorialShots[k].slotIndices.length;
+      }
+      const nextFrac = Math.min(
+        0.48,
+        0.1 + 0.38 * (doneSlotsFloat / Math.max(1, slots.length))
+      );
+      if (nextFrac > maxSegFracOverall || force) {
+        maxSegFracOverall = Math.max(maxSegFracOverall, nextFrac);
+        const activeShown = Math.min(
+          slots.length,
+          Math.max(completedSegs, Math.floor(doneSlotsFloat))
+        );
+        emitProg(
+          maxSegFracOverall,
+          `Menyiapkan adegan ${activeShown}/${slots.length}...`
+        );
+      }
+    };
     try {
       await jalankanParalelTerbatas(
       editorialShots,
@@ -5637,6 +5932,12 @@ async function rakitDariRencanaInternal(params: {
               speedRampAktif: s.speed_ramp_aktif ?? null,
               jenisBidikan: s.jenis_bidikan ?? null,
               requiresRoiPunchIn,
+              onProgress: (frac) => {
+                if (frac > shotFracs[shotPos]) {
+                  shotFracs[shotPos] = Math.min(0.99, frac);
+                  emitSegProg(false);
+                }
+              },
             });
             if (useSegCache) {
               try {
@@ -5664,11 +5965,9 @@ async function rakitDariRencanaInternal(params: {
             throw segErr;
           }
         }
+        shotFracs[shotPos] = 1;
         completedSegs += shot.slotIndices.length;
-        emitProg(
-          0.1 + 0.38 * (completedSegs / Math.max(1, slots.length)),
-          `Menyiapkan adegan ${completedSegs}/${slots.length}...`
-        );
+        emitSegProg(true);
       }
     );
 

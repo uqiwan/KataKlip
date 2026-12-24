@@ -1328,11 +1328,25 @@ function jarakEdit(a: string, b: string): number {
   return prev[n];
 }
 
+function lipatHurufGandaIntro(s: string): string {
+  return s.replace(/([a-z])\1+/g, '$1');
+}
+
 function kemiripanToken(a: string, b: string): number {
   if (!a || !b) return 0;
   if (a === b) return 1;
   const maks = Math.max(a.length, b.length);
-  return 1 - jarakEdit(a, b) / maks;
+  let sim = 1 - jarakEdit(a, b) / maks;
+  if (Math.min(a.length, b.length) >= 5) {
+    const ca = lipatHurufGandaIntro(a);
+    const cb = lipatHurufGandaIntro(b);
+    if (ca === cb) return 0.92;
+    const maksLipat = Math.max(ca.length, cb.length);
+    if (maksLipat >= 5) {
+      sim = Math.max(sim, 1 - jarakEdit(ca, cb) / maksLipat);
+    }
+  }
+  return sim;
 }
 
 /** Ambang cocok fuzzy menurut panjang nama merek. */

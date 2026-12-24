@@ -4076,27 +4076,50 @@ async function jalankanPipelineInternal(params: {
   } catch {
     // Ledger write-back tidak boleh menggagalkan pipeline.
   }
-  // Offline signal enrichment when Gemini Vision labels are absent (never rely purely on filename tokens)
+  const videoRoles = videoSah.map((v) => infoProyek.media_roles?.[path.basename(v)]);
+  const videoFilenameTokens = videoSah.map((v) => extractFilenameTokens(v));
+  // Offline signal enrichment when Gemini Vision labels are absent: respect explicit demo/detail role
+  // so close-up hand motion in detail.mp4 is not mislabeled as Hook or demo_pemakaian.
   for (const u of analyzedUnits) {
+    const peranMedia = videoRoles[u.video];
+    const hasVision = Boolean(u.content_category && u.event_label);
+    if (!hasVision && peranMedia === "detail" && u.affiliate_pillar === "hook") {
+      u.affiliate_pillar = "penjelasan_produk";
+      u.is_scroll_stopper = false;
+    } else if (!hasVision && peranMedia === "demo" && u.affiliate_pillar === "penjelasan_produk") {
+      u.affiliate_pillar = u.is_action_peak ? "hook" : "solusi_produk";
+    }
     if (!u.content_category) {
-      u.content_category =
-        u.affiliate_pillar === "penjelasan_produk" || (u.macro_detail_quality ?? 0) >= 0.65
-          ? "detail_produk"
-          : u.affiliate_pillar === "hook" || u.is_action_peak
-            ? "demo_pemakaian"
-            : u.affiliate_pillar === "penutup"
-              ? "kemasan"
-              : "demo_pemakaian";
+      if (peranMedia === "detail") {
+        u.content_category = "detail_produk";
+      } else if (peranMedia === "demo") {
+        u.content_category = "demo_pemakaian";
+      } else {
+        u.content_category =
+          u.affiliate_pillar === "penjelasan_produk" || (u.macro_detail_quality ?? 0) >= 0.65
+            ? "detail_produk"
+            : u.affiliate_pillar === "hook" || u.is_action_peak
+              ? "demo_pemakaian"
+              : u.affiliate_pillar === "penutup"
+                ? "kemasan"
+                : "demo_pemakaian";
+      }
     }
     if (!u.event_label) {
       u.event_label =
-        u.affiliate_pillar === "hook"
-          ? "Momen aksi pembuka menonjol"
-          : u.affiliate_pillar === "penjelasan_produk"
-            ? "Detail tekstur & fokus produk tajam"
-            : u.affiliate_pillar === "penutup"
-              ? "Tampilan akhir produk rapi & terang"
-              : "Demonstrasi penggunaan produk";
+        peranMedia === "detail"
+          ? "Detail tekstur & fokus produk tajam"
+          : peranMedia === "demo"
+            ? u.affiliate_pillar === "hook" || u.is_action_peak
+              ? "Momen aksi pembuka menonjol"
+              : "Demonstrasi penggunaan produk"
+            : u.affiliate_pillar === "hook"
+              ? "Momen aksi pembuka menonjol"
+              : u.affiliate_pillar === "penjelasan_produk"
+                ? "Detail tekstur & fokus produk tajam"
+                : u.affiliate_pillar === "penutup"
+                  ? "Tampilan akhir produk rapi & terang"
+                  : "Demonstrasi penggunaan produk";
     }
   }
   // Gelombang 7: maksud klausa per slot (deterministik, tanpa panggilan AI).
@@ -4114,8 +4137,6 @@ async function jalankanPipelineInternal(params: {
     s.kontrak_bukti = maksudPerSlot[i].kontrakBukti.deskripsi;
   });
 
-  const videoRoles = videoSah.map((v) => infoProyek.media_roles?.[path.basename(v)]);
-  const videoFilenameTokens = videoSah.map((v) => extractFilenameTokens(v));
   const strategiHookAktif: StrategiHook = infoProyek.strategi_hook || cfg.strategi_hook || "auto";
   const sliceIndex =
     infoProyek.pengaturan?.segment_slice_index != null

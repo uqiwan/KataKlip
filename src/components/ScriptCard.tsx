@@ -27,6 +27,7 @@ import {
   CalendarClock,
   SlidersHorizontal,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   FileAudio,
   FileText,
@@ -235,6 +236,7 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
   const [showRefinePanel, setShowRefinePanel] = useState<boolean>(false);
   const [showVoPanel, setShowVoPanel] = useState<boolean>(false);
   const [showMorePanel, setShowMorePanel] = useState<boolean>(false);
+  const [showVariationDropdown, setShowVariationDropdown] = useState<boolean>(false);
 
   const [copiedNarration, setCopiedNarration] = useState<boolean>(false);
   const [selectedRefinement, setSelectedRefinement] = useState<string | null>(null);
@@ -253,6 +255,30 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
   const editAreaRef = React.useRef<HTMLDivElement | null>(null);
   const refineAreaRef = React.useRef<HTMLDivElement | null>(null);
   const voPanelRef = React.useRef<HTMLDivElement | null>(null);
+  const variationDropdownRef = React.useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showVariationDropdown) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        variationDropdownRef.current &&
+        !variationDropdownRef.current.contains(e.target as Node)
+      ) {
+        setShowVariationDropdown(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowVariationDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showVariationDropdown]);
 
   const readingBlocks = useMemo(() => buildScriptReadingBlocks(script), [script]);
 
@@ -1245,12 +1271,6 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
         : isVoReadyForCard
           ? 1
           : 0;
-  const effectiveStage4SrtCount =
-    typeof stage4SrtReadyCount === 'number'
-      ? stage4SrtReadyCount
-      : isSrtReadyForCard
-        ? 1
-        : 0;
   const cleanIndonesianHeaderTitle = toPureIndonesianTitle(
     cleanConceptTitle(script.title || ''),
     displayBadgeTitle
@@ -1262,59 +1282,123 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
 
   return (
     <div className="flex-1 flex flex-col gap-2.5 sm:gap-3.5">
-      {/* 1. Tab variasi: SEMUA variasi terlihat (aktif biru solid, tidak
-          aktif abu-abu) agar bisa dibandingkan & dipilih langsung.
-          Satu skrip saja: cukup judulnya, tanpa tab. */}
-      {totalScriptCount > 1 && onSelectScriptIndex ? (
-        <nav
-          data-testid="script-variation-tabs"
-          role="tablist"
-          aria-label="Variasi skrip"
-          className="flex flex-wrap items-center gap-1.5"
-        >
-          {variationTabs(totalScriptCount, index, scriptTitles).map((tab) => (
+      {/* 1. Pemilih variasi minimalis (dropdown + navigasi cepat) agar atas tetap tenang.
+          Satu skrip saja: cukup judulnya dengan tampilan datar & bersih. */}
+      {totalScriptCount > 1 && onSelectScriptIndex ? (() => {
+        const tabs = variationTabs(totalScriptCount, index, scriptTitles);
+        const activeTab = tabs.find((t) => t.active) || tabs[0];
+        const canPrev = index > 0;
+        const canNext = index < totalScriptCount - 1;
+        return (
+          <div
+            ref={variationDropdownRef}
+            data-testid="script-variation-tabs"
+            className="relative flex items-center gap-1.5"
+          >
             <button
-              key={tab.index}
               type="button"
-              role="tab"
-              aria-selected={tab.active}
-              data-testid={`script-variation-tab-${tab.index + 1}`}
-              title={tab.title ? `${tab.label} · ${tab.title}` : tab.label}
-              onClick={() => onSelectScriptIndex(tab.index)}
-              className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
-                tab.active
-                  ? 'bg-blue-600 text-white shadow-xs'
-                  : 'bg-slate-200 text-slate-600 hover:bg-slate-300 dark:bg-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-700'
-              }`}
+              aria-label="Pilih variasi skrip"
+              aria-haspopup="listbox"
+              aria-expanded={showVariationDropdown}
+              data-testid="script-variation-dropdown-trigger"
+              onClick={() => setShowVariationDropdown((prev) => !prev)}
+              className="flex-1 min-w-0 min-h-[40px] px-3 py-1.5 rounded-xl border border-slate-200/85 dark:border-zinc-800 bg-white/80 dark:bg-[#141A29]/80 hover:bg-white dark:hover:bg-[#141A29] text-[#0F1E45] dark:text-white inline-flex items-center justify-between gap-2 cursor-pointer transition-colors"
             >
-              <span className="font-extrabold whitespace-nowrap">{tab.label}</span>
-              {tab.title && (
-                <span className="font-medium truncate max-w-[150px] opacity-90">
-                  · {tab.title}
+              <span className="min-w-0 flex items-center gap-1.5 text-xs">
+                <span className="font-bold whitespace-nowrap shrink-0">
+                  {activeTab?.label || `Variasi ${index + 1}`}
                 </span>
-              )}
+                {activeTab?.title && (
+                  <span className="text-slate-500 dark:text-zinc-400 font-medium truncate">
+                    · {activeTab.title}
+                  </span>
+                )}
+              </span>
+              <span className="flex items-center gap-1.5 shrink-0 text-[11px] font-medium text-slate-400 dark:text-zinc-500 tabular-nums">
+                <span>
+                  {index + 1}/{totalScriptCount}
+                </span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                    showVariationDropdown ? 'rotate-180' : ''
+                  }`}
+                />
+              </span>
             </button>
-          ))}
-        </nav>
-      ) : (
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                aria-label="Variasi sebelumnya"
+                disabled={!canPrev}
+                onClick={() => onSelectScriptIndex(index - 1)}
+                className="w-[40px] h-[40px] rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-white/60 dark:bg-[#141A29]/60 hover:bg-white dark:hover:bg-[#141A29] text-slate-600 dark:text-zinc-300 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                aria-label="Variasi berikutnya"
+                disabled={!canNext}
+                onClick={() => onSelectScriptIndex(index + 1)}
+                className="w-[40px] h-[40px] rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-white/60 dark:bg-[#141A29]/60 hover:bg-white dark:hover:bg-[#141A29] text-slate-600 dark:text-zinc-300 inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+
+            {showVariationDropdown && (
+              <div
+                role="listbox"
+                aria-label="Daftar variasi skrip"
+                data-testid="script-variation-dropdown-menu"
+                className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 p-1.5 rounded-xl border border-slate-200 dark:border-zinc-700/80 bg-white dark:bg-[#141A29] shadow-[0_12px_32px_-12px_rgba(15,30,69,0.22)] max-h-[260px] overflow-y-auto space-y-0.5"
+              >
+                {tabs.map((tab) => (
+                  <button
+                    key={tab.index}
+                    type="button"
+                    role="option"
+                    aria-selected={tab.active}
+                    data-testid={`script-variation-tab-${tab.index + 1}`}
+                    onClick={() => {
+                      onSelectScriptIndex(tab.index);
+                      setShowVariationDropdown(false);
+                    }}
+                    className={`w-full min-h-[38px] px-3 py-2 rounded-lg text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${
+                      tab.active
+                        ? isCreatorMode
+                          ? 'bg-violet-500/10 text-violet-700 dark:bg-violet-400/15 dark:text-violet-200 font-bold'
+                          : 'bg-blue-500/10 text-blue-700 dark:bg-sky-400/15 dark:text-sky-200 font-bold'
+                        : 'text-slate-700 dark:text-zinc-200 hover:bg-slate-100/80 dark:hover:bg-zinc-800/70 font-medium'
+                    }`}
+                  >
+                    <span className="min-w-0 truncate">
+                      <span>{tab.label}</span>
+                      {tab.title && (
+                        <span className="text-slate-500 dark:text-zinc-400 font-normal">
+                          {' '}· {tab.title}
+                        </span>
+                      )}
+                    </span>
+                    {tab.active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })() : (
         <div
           data-testid="script-card-header-bar"
-          className="p-1 rounded-xl bg-slate-100/90 dark:bg-zinc-900/80 border border-slate-200/80 dark:border-zinc-800 flex items-center gap-1"
+          className="px-3.5 py-2.5 rounded-xl bg-white/80 dark:bg-[#141A29]/80 border border-slate-200/80 dark:border-zinc-800 flex items-center"
         >
-          <div
-            className={`flex-1 min-w-0 min-h-[38px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#141A29] text-[#0F1E45] dark:text-white shadow-xs ring-1 flex items-center ${
-              isCreatorMode
-                ? 'ring-violet-300/80 dark:ring-violet-700/80'
-                : 'ring-blue-300/80 dark:ring-sky-700/80'
-            }`}
+          <h4
+            data-testid={isCreatorMode ? 'creator-prompter-script-title' : 'affiliate-card-title'}
+            className="min-w-0 flex-1 text-xs sm:text-sm font-bold tracking-tight text-[#0F1E45] dark:text-white leading-snug line-clamp-2"
           >
-            <h4
-              data-testid={isCreatorMode ? 'creator-prompter-script-title' : 'affiliate-card-title'}
-              className="min-w-0 flex-1 text-xs sm:text-sm font-extrabold tracking-tight leading-snug line-clamp-2"
-            >
-              {headerDisplayTitle}
-            </h4>
-          </div>
+            {headerDisplayTitle}
+          </h4>
         </div>
       )}
 
@@ -1541,10 +1625,12 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                               ? `Suara siap (${audioVoiceDisplayName}) — putar atau buat ulang Voice Over`
                               : 'Buat / putar Voice Over untuk skrip ini'
                           }
-                          className={`interactive-btn relative min-h-[42px] w-full px-3 rounded-xl inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors text-xs sm:text-sm font-extrabold ${
-                            isVoReadyForCard && !showVoPanel
-                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
-                              : primaryBtnCls
+                          className={`interactive-btn relative min-h-[42px] w-full px-3 rounded-xl border inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors text-xs sm:text-sm font-semibold ${
+                            isVoReadyForCard
+                              ? 'bg-emerald-500/10 hover:bg-emerald-500/18 dark:bg-emerald-400/12 dark:hover:bg-emerald-400/20 border-emerald-500/25 dark:border-emerald-400/25 text-emerald-700 dark:text-emerald-300'
+                              : isCreatorMode
+                                ? 'bg-violet-500/10 hover:bg-violet-500/18 dark:bg-violet-400/12 dark:hover:bg-violet-400/20 border-violet-500/25 dark:border-violet-400/25 text-violet-700 dark:text-violet-300'
+                                : 'bg-blue-500/10 hover:bg-blue-500/18 dark:bg-sky-400/12 dark:hover:bg-sky-400/20 border-blue-500/25 dark:border-sky-400/25 text-blue-700 dark:text-sky-300'
                           }`}
                         >
                           {isGeneratingInlineVo ? (
@@ -1568,11 +1654,7 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                         onClick={() => setShowMorePanel((prev) => !prev)}
                         aria-expanded={showMorePanel}
                         aria-haspopup="true"
-                        title={
-                          hasStage4Standalone
-                            ? 'Aksi lain: edit, poles, salin, teleprompter, jadwalkan'
-                            : 'Aksi lain: edit, poles, salin, teleprompter, jadwalkan, unduhan'
-                        }
+                        title="Aksi lain: edit, poles, salin, teleprompter, jadwalkan, unduhan"
                         className={`interactive-btn min-h-[42px] px-3.5 rounded-xl border inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                           showMorePanel
                             ? isCreatorMode
@@ -1651,183 +1733,50 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                           )}
                         </div>
 
-                        {!hasStage4Standalone && (
-                          <div className="pt-2 border-t border-slate-200/70 dark:border-zinc-800 space-y-2">
-                            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
-                              <span>Unduh File</span>
-                              {!inlineVoAudio && <span>Buat VO untuk unduh Audio MP3</span>}
-                            </div>
-                            <div className="grid grid-cols-3 gap-2">
-                              <button
-                                type="button"
-                                data-testid="script-download-txt-btn"
-                                onClick={handleFallbackDownloadTxt}
-                                className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer`}
-                              >
-                                <FileText className="w-3.5 h-3.5 shrink-0" />
-                                <span>Teks (.TXT)</span>
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="inline-srt-download-btn"
-                                onClick={() => void handleDownloadInlineSrt()}
-                                disabled={isGeneratingInlineVo || !isSrtReadyForCard}
-                                title={isSrtReadyForCard ? 'Unduh file subtitle tersimpan (.srt)' : 'Buat VO terlebih dahulu untuk menyiapkan .srt'}
-                                className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed`}
-                              >
-                                <Download className="w-3.5 h-3.5 shrink-0" />
-                                <span>Subtitle (.SRT)</span>
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="inline-vo-download-btn"
-                                data-download-format="mp3"
-                                onClick={() => void handleDownloadInlineVoMp3()}
-                                disabled={isGeneratingInlineVo || isExportingMp3 || !inlineVoAudio}
-                                title={isExportingMp3 ? 'Menyiapkan audio MP3...' : 'Unduh Audio Voice Over (.mp3)'}
-                                className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed`}
-                              >
-                                {isExportingMp3 ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                                ) : (
-                                  <FileAudio className="w-3.5 h-3.5 shrink-0" />
-                                )}
-                                <span>{isExportingMp3 ? 'Menyiapkan...' : 'Audio (.MP3)'}</span>
-                              </button>
-                            </div>
+                        <div className="pt-2 border-t border-slate-200/70 dark:border-zinc-800 space-y-2">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 dark:text-zinc-400">
+                            <span>Unduh File Skrip Ini</span>
+                            {!isVoReadyForCard && <span>Buat VO untuk unduh MP3 &amp; SRT</span>}
                           </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Panel File Output Tahap 4 (Audio, SRT, TXT + Unduh Semua ZIP) */}
-                    {hasStage4Standalone && (
-                      <div
-                        data-testid="stage4-assets-panel"
-                        className="p-3 rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-slate-50/75 dark:bg-zinc-900/50 space-y-2.5"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-xs font-bold text-[#0F1E45] dark:text-white">
-                              File Output Tahap 4
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-zinc-400">
-                              {totalScriptCount > 1
-                                ? `${effectiveStage4ReadyCount}/${totalScriptCount} VO · ${effectiveStage4SrtCount}/${totalScriptCount} SRT siap`
-                                : isVoReadyForCard
-                                  ? isSrtReadyForCard
-                                    ? 'Audio MP3, SRT & TXT siap diunduh'
-                                    : 'Audio MP3 & TXT siap diunduh'
-                                  : 'Klik Buat VO & SRT di bawah untuk menghasilkan Audio & SRT'}
-                            </div>
-                          </div>
-
-                          {effectiveStage4ReadyCount > 0 && !isBusyAutoEdit && (
+                          <div className="grid grid-cols-3 gap-2">
                             <button
                               type="button"
-                              data-testid="stage4-regenerate-all-btn"
-                              onClick={() => onGenerateAllVoStage4?.({ forceRegenerate: true })}
-                              className={`min-h-[32px] px-2.5 rounded-lg ${GLOBAL_THEME_SURFACES.secondaryBtn} text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer`}
-                              title={
-                                totalScriptCount > 1
-                                  ? `Buat ulang seluruh ${totalScriptCount} VO & SRT dengan pengaturan suara aktif`
-                                  : 'Buat ulang VO & SRT dengan pengaturan suara aktif'
-                              }
+                              data-testid="script-download-txt-btn"
+                              onClick={handleFallbackDownloadTxt}
+                              className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer`}
                             >
-                              <RotateCcw className="w-3 h-3 shrink-0" />
-                              <span>{totalScriptCount > 1 ? 'Buat Ulang Semua' : 'Buat Ulang'}</span>
+                              <FileText className="w-3.5 h-3.5 shrink-0" />
+                              <span>Teks (.TXT)</span>
                             </button>
-                          )}
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-2">
-                          <button
-                            type="button"
-                            data-testid="inline-vo-download-btn"
-                            data-download-format="mp3"
-                            onClick={() => void handleDownloadInlineVoMp3()}
-                            disabled={isGeneratingInlineVo || isExportingMp3 || !isVoReadyForCard}
-                            title={
-                              isExportingMp3
-                                ? 'Menyiapkan audio MP3...'
-                                : isVoReadyForCard
-                                  ? 'Unduh Audio Voice Over skrip ini (.mp3)'
-                                  : 'Buat VO & SRT terlebih dahulu untuk mengunduh Audio'
-                            }
-                            className={`min-h-[38px] px-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                              isVoReadyForCard
-                                ? 'bg-white dark:bg-[#141A29] border-emerald-300 dark:border-emerald-800/80 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/35'
-                                : GLOBAL_THEME_SURFACES.secondaryBtn
-                            }`}
-                          >
-                            {isExportingMp3 ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
-                              <FileAudio className="w-3.5 h-3.5 shrink-0" />
-                            )}
-                            <span>{isExportingMp3 ? 'Menyiapkan...' : 'Audio'}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            data-testid="inline-srt-download-btn"
-                            onClick={() => void handleDownloadInlineSrt()}
-                            disabled={isGeneratingInlineVo || !isSrtReadyForCard}
-                            title={
-                              isSrtReadyForCard
-                                ? 'Unduh file subtitle skrip ini (.srt)'
-                                : 'Buat VO & SRT terlebih dahulu untuk mengunduh SRT'
-                            }
-                            className={`min-h-[38px] px-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                              isSrtReadyForCard
-                                ? 'bg-white dark:bg-[#141A29] border-emerald-300 dark:border-emerald-800/80 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/35'
-                                : GLOBAL_THEME_SURFACES.secondaryBtn
-                            }`}
-                          >
-                            <Download className="w-3.5 h-3.5 shrink-0" />
-                            <span>SRT</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            data-testid="script-download-txt-btn"
-                            onClick={handleFallbackDownloadTxt}
-                            title="Unduh teks narasi skrip ini (.txt)"
-                            className={`min-h-[38px] px-2 rounded-xl border text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors bg-white dark:bg-[#141A29] border-slate-200 dark:border-zinc-700 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800`}
-                          >
-                            <FileText className="w-3.5 h-3.5 shrink-0" />
-                            <span>TXT</span>
-                          </button>
-                        </div>
-
-                        {totalScriptCount > 1 && onDownloadAllStage4 && (
-                          <button
-                            type="button"
-                            data-testid="stage4-download-zip-btn"
-                            onClick={onDownloadAllStage4}
-                            disabled={isDownloadingAllStage4 || isBusyAutoEdit}
-                            className={`w-full min-h-[38px] px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50 ${
-                              effectiveStage4ReadyCount >= totalScriptCount
-                                ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white shadow-xs'
-                                : GLOBAL_THEME_SURFACES.secondaryBtn
-                            }`}
-                          >
-                            {isDownloadingAllStage4 ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            ) : (
+                            <button
+                              type="button"
+                              data-testid="inline-srt-download-btn"
+                              onClick={() => void handleDownloadInlineSrt()}
+                              disabled={isGeneratingInlineVo || !isSrtReadyForCard}
+                              title={isSrtReadyForCard ? 'Unduh file subtitle tersimpan (.srt)' : 'Buat VO terlebih dahulu untuk menyiapkan .srt'}
+                              className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed`}
+                            >
                               <Download className="w-3.5 h-3.5 shrink-0" />
-                            )}
-                            <span className="truncate">
-                              {isDownloadingAllStage4
-                                ? stage4DownloadProgress || 'Menyiapkan ZIP...'
-                                : effectiveStage4ReadyCount >= totalScriptCount
-                                  ? `Unduh Semua ${totalScriptCount} Skrip (MP3 + SRT + TXT .ZIP)`
-                                  : effectiveStage4ReadyCount > 0
-                                    ? `Unduh Paket Tersedia (${effectiveStage4ReadyCount}/${totalScriptCount} Audio + TXT .ZIP)`
-                                    : `Unduh Semua Naskah (${totalScriptCount} TXT .ZIP)`}
-                            </span>
-                          </button>
-                        )}
+                              <span>Subtitle (.SRT)</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="inline-vo-download-btn"
+                              data-download-format="mp3"
+                              onClick={() => void handleDownloadInlineVoMp3()}
+                              disabled={isGeneratingInlineVo || isExportingMp3 || !inlineVoAudio}
+                              title={isExportingMp3 ? 'Menyiapkan audio MP3...' : 'Unduh Audio Voice Over (.mp3)'}
+                              className={`min-h-[38px] px-2 rounded-xl ${GLOBAL_THEME_SURFACES.secondaryBtn} text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed`}
+                            >
+                              {isExportingMp3 ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                              ) : (
+                                <FileAudio className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>{isExportingMp3 ? 'Menyiapkan...' : 'Audio (.MP3)'}</span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
 
@@ -2065,10 +2014,12 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                                     ? 'Jeda audio Voice Over'
                                     : 'Putar audio Voice Over'
                                 }
-                                className={`interactive-btn w-10 h-10 rounded-full flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                                className={`interactive-btn w-10 h-10 rounded-full border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
                                   isPlayingInlineVo
-                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
-                                    : primaryBtnCls
+                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/22 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                    : isCreatorMode
+                                      ? 'bg-violet-500/12 hover:bg-violet-500/20 border-violet-500/25 text-violet-700 dark:text-violet-300'
+                                      : 'bg-blue-500/12 hover:bg-blue-500/20 border-blue-500/25 text-blue-700 dark:text-sky-300'
                                 }`}
                               >
                                 {isPlayingInlineVo ? (
@@ -2250,67 +2201,76 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
             )}
           </div>
 
-          <div
-            className={`w-full sm:w-auto shrink-0 sm:ml-auto ${
-              hasStage4Standalone && hasAutoEdit
-                ? 'grid grid-cols-2 sm:flex sm:items-center gap-2'
-                : 'flex items-center gap-2'
-            }`}
-          >
+          <div className="w-full sm:w-auto shrink-0 sm:ml-auto flex items-center gap-2">
             {hasStage4Standalone && (
-              <button
-                type="button"
-                data-testid="stage4-generate-vo-btn"
-                onClick={() => {
-                  if (effectiveStage4ReadyCount >= totalScriptCount) {
-                    if (totalScriptCount > 1 && onDownloadAllStage4) {
-                      onDownloadAllStage4();
+              <div className="flex items-center gap-1.5 flex-1 sm:flex-none min-w-0">
+                <button
+                  type="button"
+                  data-testid="stage4-generate-vo-btn"
+                  onClick={() => {
+                    if (effectiveStage4ReadyCount >= totalScriptCount) {
+                      if (onDownloadAllStage4) {
+                        onDownloadAllStage4();
+                        return;
+                      }
+                      void handleDownloadInlineVoMp3();
                       return;
                     }
-                    const panel = document.querySelector('[data-testid="stage4-assets-panel"]');
-                    if (panel && 'scrollIntoView' in panel) {
-                      panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                    return;
+                    onGenerateAllVoStage4?.();
+                  }}
+                  disabled={
+                    isBusyAutoEdit ||
+                    isDownloadingAllStage4 ||
+                    (!hasMultiScripts && !inlineNarrationText)
                   }
-                  onGenerateAllVoStage4?.();
-                }}
-                disabled={
-                  isBusyAutoEdit ||
-                  isDownloadingAllStage4 ||
-                  (!hasMultiScripts && !inlineNarrationText)
-                }
-                className={`interactive-btn min-h-[42px] px-3 sm:px-4 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 border ${
-                  effectiveStage4ReadyCount >= totalScriptCount
-                    ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white shadow-xs'
-                    : isCreatorMode
-                      ? 'bg-violet-50 hover:bg-violet-100 dark:bg-violet-950/40 dark:hover:bg-violet-900/50 border-violet-300 dark:border-violet-700 text-violet-800 dark:text-violet-200'
-                      : 'bg-blue-50 hover:bg-blue-100 dark:bg-sky-950/40 dark:hover:bg-sky-900/50 border-blue-300 dark:border-sky-700 text-blue-800 dark:text-sky-200'
-                }`}
-              >
-                {isGeneratingAllStage4 || isDownloadingAllStage4 ? (
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                ) : effectiveStage4ReadyCount >= totalScriptCount && totalScriptCount > 1 ? (
-                  <Download className="w-4 h-4 shrink-0" />
-                ) : effectiveStage4ReadyCount >= totalScriptCount ? (
-                  <Check className="w-4 h-4 shrink-0" />
-                ) : (
-                  <Volume2 className="w-4 h-4 shrink-0" />
-                )}
-                <span className="truncate">
-                  {isGeneratingAllStage4
-                    ? 'Membuat VO...'
-                    : isDownloadingAllStage4
-                      ? 'Mengemas...'
-                      : effectiveStage4ReadyCount >= totalScriptCount
-                        ? totalScriptCount > 1
+                  className={`interactive-btn flex-1 sm:flex-none min-w-0 min-h-[42px] px-3.5 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 border ${
+                    effectiveStage4ReadyCount >= totalScriptCount
+                      ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-600 text-white shadow-xs'
+                      : `${primaryBtnCls} border-transparent`
+                  }`}
+                >
+                  {isGeneratingAllStage4 || isDownloadingAllStage4 ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : effectiveStage4ReadyCount >= totalScriptCount ? (
+                    <Download className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {isGeneratingAllStage4
+                      ? 'Membuat VO...'
+                      : isDownloadingAllStage4
+                        ? stage4DownloadProgress || 'Mengemas...'
+                        : effectiveStage4ReadyCount >= totalScriptCount
                           ? 'Unduh ZIP'
-                          : 'VO & SRT Siap'
-                        : totalScriptCount > 1
-                          ? `Buat VO & SRT (${totalScriptCount})`
-                          : 'Buat VO & SRT'}
-                </span>
-              </button>
+                          : totalScriptCount > 1
+                            ? `Generate Voice Over (${totalScriptCount})`
+                            : 'Generate Voice Over'}
+                  </span>
+                </button>
+
+                {effectiveStage4ReadyCount > 0 && !isBusyAutoEdit && (
+                  <button
+                    type="button"
+                    data-testid="stage4-regenerate-all-btn"
+                    onClick={() => onGenerateAllVoStage4?.({ forceRegenerate: true })}
+                    disabled={isDownloadingAllStage4}
+                    aria-label={
+                      totalScriptCount > 1
+                        ? `Generate ulang semua ${totalScriptCount} Voice Over`
+                        : 'Generate ulang Voice Over'
+                    }
+                    title={
+                      totalScriptCount > 1
+                        ? `Generate ulang semua ${totalScriptCount} Voice Over`
+                        : 'Generate ulang Voice Over'
+                    }
+                    className={`interactive-btn w-[42px] h-[42px] rounded-xl border inline-flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-45 ${GLOBAL_THEME_SURFACES.secondaryBtn}`}
+                  >
+                    <RotateCcw className="w-4 h-4 shrink-0" />
+                  </button>
+                )}
+              </div>
             )}
 
             {hasAutoEdit && (
@@ -2319,7 +2279,11 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                 data-testid="script-auto-edit-btn"
                 onClick={handleRunAutoEditVideo}
                 disabled={isBusyAutoEdit || (!hasMultiScripts && !inlineNarrationText)}
-                className={`interactive-btn min-h-[42px] px-3 sm:px-5 rounded-xl text-xs font-extrabold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50 shadow-xs ${primaryBtnCls}`}
+                className={`interactive-btn min-h-[42px] px-3 sm:px-4 rounded-xl text-xs inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50 ${
+                  hasStage4Standalone
+                    ? `${GLOBAL_THEME_SURFACES.secondaryBtn} font-semibold`
+                    : `${primaryBtnCls} font-extrabold shadow-xs`
+                }`}
               >
                 {isSendingToClipCut && !isGeneratingAllStage4 ? (
                   <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -2330,7 +2294,12 @@ const ScriptCardComponent: React.FC<ScriptCardProps> = ({
                   {isSendingToClipCut && !isGeneratingAllStage4
                     ? 'Menyiapkan...'
                     : hasStage4Standalone
-                      ? 'Lanjut ke Tahap 5'
+                      ? (
+                        <>
+                          <span className="hidden sm:inline">Lanjut ke </span>
+                          <span>Tahap 5</span>
+                        </>
+                      )
                       : hasMultiScripts
                         ? `Buat VO & Lanjut ke Visual (${totalScriptCount})`
                         : 'Buat VO & Lanjut ke Visual'}

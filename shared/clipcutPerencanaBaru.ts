@@ -60,6 +60,7 @@
 
 import {
   adalahTeksRevealKuat,
+  apakahMerekCocokFuzzy,
   deteksiMerekTerpusat,
   ekstrakKataKunci,
   nilaiKandidatBuktiKataKunci,
@@ -376,8 +377,14 @@ function tuntutanKlausa(
       // tuntutan kemasan/reveal darinya menciptakan tuntutan nyata
       // walau redaksi VO tidak memicu kata kunci yang sama. Panduan
       // lain tetap hanya penguat (tidak mengubah tempo/bukti isi).
-      ID_TUNTUTAN_KEMASAN.has(k.id) ||
-      k.dinamis === 'merek' ||
+      // Nama merek dari panduan visual saja hanya menjadi tuntutan
+      // reveal bila klausanya memang reveal — bukan BENEFIT/CTA yang
+      // menyebut merek produk di arahan visualnya.
+      (ID_TUNTUTAN_KEMASAN.has(k.id) && k.dinamis !== 'merek') ||
+      (k.dinamis === 'merek' &&
+        (k.sumber === 'vo' ||
+          adalahReveal(klausa) ||
+          adalahTeksRevealKuat(klausa.teks, klausa.panduanVisual))) ||
       (k.id === 'kemasan_ditunjukkan' &&
         adalahTeksRevealKuat(null, klausa.panduanVisual))
   );
@@ -681,10 +688,15 @@ function gabungKlausaTempo(
       prev !== undefined &&
       (adalahRevealEksplisit(prev.klausa) ||
         adaTuntutanKemasan(prev.tuntutan));
+    const kiniLanjutanUnboxing =
+      /\b(?:unboxing|dibuka|membuka|buka|kemasan|plastik|bungkus|luar kemasan|keluar dari kemasan|tampak utuh|baru dibuka)\b/i.test(
+        klausa.teks
+      );
     const kiniReveal =
       adalahReveal(klausa) ||
       adaTuntutanKemasan(tuntutan) ||
-      adalahJembatan(klausa.teks);
+      adalahJembatan(klausa.teks) ||
+      kiniLanjutanUnboxing;
     const rangkaianReveal =
       prev !== undefined &&
       prevRevealKuat &&
@@ -692,6 +704,7 @@ function gabungKlausaTempo(
       !segmenBesarLain &&
       (adalahRevealEksplisit(klausa) ||
         adaTuntutanKemasan(tuntutan) ||
+        kiniLanjutanUnboxing ||
         adalahReveal(prev.klausa) ||
         adaTuntutanKemasan(prev.tuntutan));
     // Fragmen satu kalimat: klausa sebelumnya belum berakhir
@@ -952,12 +965,34 @@ function bentukSlot(
             1,
             Math.min(3, jumlahHook, Math.round(durasi / TEMPO_HOOK_TARGET_MAKS_DTK))
           );
+    const batasHook: number[] = [klausa.mulai];
+    const kandidatBatas = [
+      ...(opsi.potonganAsal ?? []).map((p) => p.mulai),
+      ...(klausa.kataTiming ?? []).map((k) => k.mulai),
+    ].filter((t) => Number.isFinite(t) && t > klausa.mulai + 0.5 && t < klausa.selesai - 0.5);
+    for (let i = 1; i < jumlah; i++) {
+      const target = klausa.mulai + (durasi * i) / jumlah;
+      const batasMin = batasHook[i - 1] + 0.7;
+      const batasMaks = klausa.selesai - 0.7 * (jumlah - i);
+      let pilih = Math.max(batasMin, Math.min(batasMaks, target));
+      let jarakTerbaik = 0.65;
+      for (const t of kandidatBatas) {
+        if (t < batasMin || t > batasMaks) continue;
+        const d = Math.abs(t - target);
+        if (d < jarakTerbaik) {
+          jarakTerbaik = d;
+          pilih = t;
+        }
+      }
+      batasHook.push(pilih);
+    }
+    batasHook.push(klausa.selesai);
     const slot: SlotKerja[] = [];
     for (let i = 0; i < jumlah; i++) {
       slot.push({
         klausa,
-        mulai: klausa.mulai + (durasi * i) / jumlah,
-        selesai: klausa.mulai + (durasi * (i + 1)) / jumlah,
+        mulai: batasHook[i],
+        selesai: batasHook[i + 1],
         peran: 'hook',
         tuntutan,
         fase: 4,
@@ -1258,13 +1293,75 @@ function peranSumberEfektif(
   return peranSumberSlot(slot);
 }
 
+interface InfoKelanjutanUnboxing {
+  adaPembukaan: boolean;
+  adaProdukTampak: boolean;
+  durasiMaju: number;
+}
+
+interface OpsiSkorReveal {
+  revealPertama?: boolean;
+  merekTerdeteksi?: string | null;
+  infoUnboxing?: InfoKelanjutanUnboxing | null;
+}
+
+/**
+ * Nilai kesinambungan unboxing satu kandidat reveal dari mulai kemasan
+ * sampai produk tampak jelas di luar kemasan dalam satu take bersih
+ * berkesinambungan pada footage yang sama.
+ */
+function infoKelanjutanUnboxing(
+  adegan: AdeganInventaris,
+  inventaris: AdeganInventaris[],
+  hindari: RentangHindari[] = []
+): InfoKelanjutanUnboxing {
+  const rentang = rentangBerkesinambungan(adegan, inventaris, hindari);
+  const durasiMaju = Math.max(0, rentang.selesai - adegan.mulai);
+  const sefootage = inventaris.filter(
+    (lain) =>
+      lain.footageId === adegan.footageId &&
+      (lain.terlarang ?? []).length === 0 &&
+      lain.selesai > adegan.mulai + 0.05 &&
+      lain.mulai < rentang.selesai - 0.05
+  );
+  const adaPembukaan =
+    adegan.labelBukti.includes('unboxing_dibuka') ||
+    adegan.keadaanProduk === 'sedang_dibuka' ||
+    adegan.keadaanProduk === 'baru_dibuka' ||
+    sefootage.some(
+      (lain) =>
+        lain.mulai >= adegan.mulai - 0.05 &&
+        (lain.labelBukti.includes('unboxing_dibuka') ||
+          lain.keadaanProduk === 'sedang_dibuka' ||
+          lain.keadaanProduk === 'baru_dibuka')
+    );
+  const adaProdukTampak =
+    (adegan.labelBukti.includes('unboxing_dibuka') &&
+      adegan.labelBukti.includes('kemasan_ditunjukkan') &&
+      adegan.selesai - adegan.mulai >= 3.5) ||
+    sefootage.some(
+      (lain) =>
+        lain.id !== adegan.id &&
+        lain.selesai > adegan.selesai - 0.25 &&
+        (lain.labelBukti.includes('kemasan_ditunjukkan') ||
+          lain.labelBukti.includes('produk_terlihat') ||
+          lain.labelBukti.includes('produk_utuh') ||
+          lain.labelBukti.includes('detail_tekstur') ||
+          lain.keadaanProduk === 'dikeluarkan' ||
+          lain.keadaanProduk === 'terlipat' ||
+          lain.keadaanProduk === 'detail')
+    );
+  return { adaPembukaan, adaProdukTampak, durasiMaju };
+}
+
 function skorKandidat(
   slot: SlotKerja,
   adegan: AdeganInventaris,
   kategori: string | null,
   panjangBersih?: number,
   pasangan = false,
-  peranSumber: 'demo' | 'detail' | null = null
+  peranSumber: 'demo' | 'detail' | null = null,
+  opsiReveal?: OpsiSkorReveal
 ): { tingkat: number; skor: number } {
   const keras = slot.tuntutan.filter((t) => t.kekuatan === 'keras');
   const penentu = keras.length > 0 ? keras : slot.tuntutan;
@@ -1339,7 +1436,9 @@ function skorKandidat(
     }
   }
   skor += (adegan.skorKualitas ?? 5) * 2;
-  if (slot.peran === 'reveal_merek') {
+  const adalahRevealPertamaSkor =
+    slot.peran === 'reveal_merek' || Boolean(opsiReveal?.revealPertama);
+  if (adalahRevealPertamaSkor) {
     // G19: momen merek adalah gerbang terpenting sesudah hook.
     // Kemasan utuh BERISI produk mengalahkan adegan panjang yang
     // membuktikan kata kunci generik lain di kalimat yang sama
@@ -1349,6 +1448,21 @@ function skorKandidat(
     if (adegan.labelBukti.includes(LABEL_KEMASAN_UTUH)) skor += 300;
     else if (adegan.labelBukti.includes('kemasan_ditunjukkan')) skor += 60;
     else skor -= 120;
+    if (
+      opsiReveal?.merekTerdeteksi &&
+      apakahMerekCocokFuzzy(adegan.merekTerbaca, opsiReveal.merekTerdeteksi)
+    ) {
+      skor += 120;
+    }
+    const info = opsiReveal?.infoUnboxing;
+    if (info) {
+      const durSlotReveal = slot.selesai - slot.mulai;
+      if (info.adaPembukaan) skor += 50;
+      if (info.adaProdukTampak) skor += 40;
+      if (info.durasiMaju * FAKTOR_SLOWMO_TAK_TERLIHAT >= durSlotReveal) {
+        skor += 25;
+      }
+    }
   }
   if (slot.peran === 'hook') {
     skor += (adegan.skorMenarik ?? 0) * 10;
@@ -1360,7 +1474,7 @@ function skorKandidat(
     // adegan dipakai/jongkok disimpan untuk klausa buktinya.
     if (adegan.keadaanProduk === 'dipegang_model') skor += 25;
   }
-  if (slot.peran === 'reveal_lanjutan') {
+  if (slot.peran === 'reveal_lanjutan' && !opsiReveal?.revealPertama) {
     // Urutan unboxing sesudah merek adalah urutan waktu footage:
     // membuka dulu, produk utuh kemudian. Tingkat kata kunci generik
     // tidak boleh membalik urutan itu. G19: panjang bersih yang
@@ -1444,7 +1558,7 @@ function skorKandidat(
     else if (durasiAdegan * FAKTOR_SLOWMO_TAK_TERLIHAT < durasiSlot) {
       skor -= Math.min(40, (durasiSlot - durasiAdegan) * 15);
     }
-  } else if (slot.peran !== 'reveal_lanjutan') {
+  } else if (slot.peran !== 'reveal_lanjutan' || opsiReveal?.revealPertama) {
     // Panjang berkesinambungan masuk skor/gerbang dengan bobot
     // nyata: pembukti yang take bersihnya cukup untuk kalimat
     // mengalahkan pembukti yang putus oleh kosong; pembukti
@@ -2265,7 +2379,11 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       // tampil saat merek diucapkan — menggeser mulai maju justru
       // memotong awal kemasan); hanya bila puncak lewat jauh
       // sesudah jangkar, mulai digeser lebih awal di rentang bersih.
-      if (jangkarUtama !== null && slot.peran === 'reveal_merek') {
+      if (
+        jangkarUtama !== null &&
+        slot.peran === 'reveal_merek' &&
+        adegan.selesai - adegan.mulai <= 4.0
+      ) {
         const puncakTimeline =
           slot.mulai + (adegan.puncak - mulaiDiinginkan);
         if (puncakTimeline > jangkarUtama + 0.6) {
@@ -2428,11 +2546,8 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       );
       if (kemasanBerisi.length > 0) {
         const cocokMerek = merekTerdeteksi
-          ? kemasanBerisi.filter(
-              (a) =>
-                a.merekTerbaca &&
-                a.merekTerbaca.toLowerCase() ===
-                  merekTerdeteksi.toLowerCase()
+          ? kemasanBerisi.filter((a) =>
+              apakahMerekCocokFuzzy(a.merekTerbaca, merekTerdeteksi)
             )
           : [];
         pool = cocokMerek.length > 0 ? cocokMerek : kemasanBerisi;
@@ -2478,6 +2593,36 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       const demoHook = pool.filter((a) => a.sumber === 'demo');
       if (demoHook.length > 0) pool = demoHook;
     }
+    // G22+Audit: di mode pasangan, slot isi celah/pendukung (fase 3,
+    // tanpa kata kunci terbukti) tidak boleh menguras habis footage
+    // demo hingga Hook yang belum terisi terpaksa jatuh ke detail.
+    if (pasangan && slot.peran === 'isi' && slot.fase === 3) {
+      const hookSlotsBelum = slotKerja.filter(
+        (s) => s.peran === 'hook' && !s.adegan
+      );
+      if (hookSlotsBelum.length > 0) {
+        const durHookButuh = hookSlotsBelum.reduce(
+          (acc, s) => acc + (s.selesai - s.mulai),
+          0
+        );
+        const demoSisa = pool.filter((a) => a.sumber === 'demo');
+        const detailSisa = pool.filter((a) => a.sumber === 'detail');
+        const durDemoSisa = demoSisa.reduce(
+          (acc, a) => acc + panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
+          0
+        );
+        // Cek juga kecukupan durasi bersih agar satu slot isi panjang
+        // (4-7 dtk) yang merentang melintasi beberapa unit pendek tidak
+        // menguras demo hingga Hook jatuh ke detail.
+        if (
+          detailSisa.length > 0 &&
+          (demoSisa.length <= hookSlotsBelum.length ||
+            durDemoSisa - (slot.selesai - slot.mulai) < durHookButuh)
+        ) {
+          pool = detailSisa;
+        }
+      }
+    }
     // G22 pakem 8: peran sumber reveal/isi adalah gerbang, bukan
     // skor ±90 yang bisa dikalahkan label kaya sumber salah.
     // Selama sumber berperan punya kandidat dengan tingkat bukti
@@ -2496,7 +2641,18 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
             kategori,
             panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
             pasangan,
-            peranSumber
+            peranSumber,
+            slotRevealPertama
+              ? {
+                  revealPertama: true,
+                  merekTerdeteksi,
+                  infoUnboxing: infoKelanjutanUnboxing(
+                    a,
+                    inventaris,
+                    jendelaTerpakai
+                  ),
+                }
+              : undefined
           ).tingkat
         );
         const tingkatTerbaik = Math.max(0, ...tingkatPool);
@@ -2513,24 +2669,36 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         const statusKeras = kerasSlot.map((t) =>
           nilaiTuntutan(t, a, kategori, slot.klausa.segmen ?? null)
         );
+        const panjangBersih = panjangBerkesinambungan(
+          a,
+          inventaris,
+          jendelaTerpakai
+        );
         return {
           adegan: a,
           ...skorKandidat(
             slot,
             a,
             kategori,
-            panjangBerkesinambungan(a, inventaris, jendelaTerpakai),
+            panjangBersih,
             pasangan,
-            peranSumberEfektif(slot, layak, kategori)
+            peranSumberEfektif(slot, layak, kategori),
+            slotRevealPertama
+              ? {
+                  revealPertama: true,
+                  merekTerdeteksi,
+                  infoUnboxing: infoKelanjutanUnboxing(
+                    a,
+                    inventaris,
+                    jendelaTerpakai
+                  ),
+                }
+              : undefined
           ),
           terbuktiKeras: statusKeras.filter((x) => x === 'terbukti').length,
           pendukungKeras: statusKeras.filter((x) => x === 'pendukung').length,
           statusKeras,
-          panjangBersih: panjangBerkesinambungan(
-            a,
-            inventaris,
-            jendelaTerpakai
-          ),
+          panjangBersih,
         };
       })
       .sort(
@@ -2712,7 +2880,8 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       !belumTerpakai.some(
         (a) =>
           a.labelBukti.some((l) => LABEL_UNBOXING.includes(l)) &&
-          !a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+          (!a.labelBukti.includes(LABEL_KEMASAN_UTUH) ||
+            a.labelBukti.includes('unboxing_dibuka'))
       );
     if (belumTerpakai.length && !revealButuhUnboxingTerpakai) {
       pool = belumTerpakai;
@@ -2725,7 +2894,8 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       const unboxing = pool.filter(
         (a) =>
           a.labelBukti.some((l) => LABEL_UNBOXING.includes(l)) &&
-          !a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+          (!a.labelBukti.includes(LABEL_KEMASAN_UTUH) ||
+            a.labelBukti.includes('unboxing_dibuka'))
       );
       if (unboxing.length) pool = unboxing;
     }
@@ -3306,8 +3476,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       if (
         merekTerdeteksi &&
         adeganReveal.merekTerbaca &&
-        adeganReveal.merekTerbaca.toLowerCase() !==
-          merekTerdeteksi.toLowerCase()
+        !apakahMerekCocokFuzzy(adeganReveal.merekTerbaca, merekTerdeteksi)
       ) {
         pelanggaran.push(
           `Merek terbaca pada kemasan reveal (${adeganReveal.merekTerbaca}) tidak cocok dengan merek yang diucapkan (${merekTerdeteksi}) (pakem reveal).`

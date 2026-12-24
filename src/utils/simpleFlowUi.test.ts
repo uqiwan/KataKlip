@@ -46,12 +46,12 @@ test('G17 validasi pasangan: minimal 1 demo + 1 detail, surplus 2 demo + 3 detai
   assert.equal(surplus.ready,true);
   assert.match(surplus.message,/2 Demo \+ 3 Detail/);
 });
-test('G17 sumber UI: tab variasi biru solid/abu-abu, tanpa dropdown tersembunyi',()=>{
+test('sumber UI tahap 4: pemilih variasi dropdown minimalis dan satu tombol utama',()=>{
   const src=readFileSync(new URL('../components/ScriptCard.tsx',import.meta.url),'utf8');
   assert.match(src,/data-testid="script-variation-tabs"/);
-  assert.match(src,/bg-blue-600 text-white/);
-  assert.match(src,/bg-slate-200/);
-  assert.doesNotMatch(src,/aria-label="Pilih variasi skrip"/);
+  assert.match(src,/data-testid="script-variation-dropdown-trigger"/);
+  assert.match(src,/aria-label="Pilih variasi skrip"/);
+  assert.doesNotMatch(src,/data-testid="stage4-assets-panel"/);
 });
 test('G17 sumber UI tahap 5: campuran di satu sumber, pasangan tanpa toggle, pool info disembunyikan',()=>{
   const src=readFileSync(new URL('../components/clipcut/ClipCutExpressWorkspace.tsx',import.meta.url),'utf8');
