@@ -108,7 +108,7 @@ export function penandaTerlarangUnitServer(
   }
   if (unit.has_product_visible === false) terlarang.add("kosong");
   if (unit.has_meaningful_activity === false) terlarang.add("kosong");
-  if (unit.activity_phase === "exit_winddown" && unit.has_meaningful_activity === false) {
+  if (unit.activity_phase === "exit_winddown" && unit.has_meaningful_activity !== true) {
     terlarang.add("ekor");
   }
   return [...terlarang];
@@ -137,18 +137,26 @@ export function unitServerKeMentah(params: {
   kategori?: string | null;
   labelBuktiUnit: LabelBuktiUnitFn;
   filenameTokens?: string[];
+  footageFile?: string | null;
 }): UnitMentahInventaris {
   const { unit } = params;
+  const adaTrim = unit.scene_trimmed_start != null || unit.scene_trimmed_end != null;
   const selesaiTrim = Math.min(unit.b, unit.scene_trimmed_end ?? unit.b);
   // G18: awal kosong piksel yang dipotong annotateSceneStructure
   // tidak boleh masuk inventaris sebagai awal adegan layak.
   const mulaiTrim = Math.max(unit.a, unit.scene_trimmed_start ?? unit.a);
   const pakaiTrim = selesaiTrim - mulaiTrim >= 0.3;
+  const trimHabis = adaTrim && !pakaiTrim;
   const selesai = pakaiTrim ? selesaiTrim : unit.b;
   const mulai = pakaiTrim ? mulaiTrim : unit.a;
+  const terlarang = penandaTerlarangUnitServer(unit);
+  if (trimHabis && terlarang.length === 0) {
+    terlarang.push(unit.activity_phase === "exit_winddown" ? "ekor" : "kosong");
+  }
   return {
     id: `u${unit.unit}`,
     footageId: `v${unit.video}`,
+    ...(params.footageFile ? { footageFile: params.footageFile } : {}),
     sumber: sumberUnit(unit, params.videoRoles, params.jumlahVideo, params.filenameTokens),
     mulai,
     selesai,
@@ -163,7 +171,7 @@ export function unitServerKeMentah(params: {
     hasMeaningfulActivity: unit.has_meaningful_activity ?? null,
     hasColorVariants: unit.has_color_variants ?? null,
     humanPresence: unit.human_presence || null,
-    terlarang: penandaTerlarangUnitServer(unit),
+    terlarang,
     skorMenarik: normalisasiSkorMenarik(
       unit.scroll_stop_score ?? null,
       unit.is_scroll_stopper ?? null
@@ -226,6 +234,7 @@ export function rencanakanBaruServer(params: {
   durasiVideo: number[];
   cfg: KonfigurasiData;
   videoRoles?: Array<MediaRole | undefined>;
+  videoFiles?: string[];
   videoFilenameTokens?: string[][];
   strategiHook?: StrategiHook;
   sliceIndex?: number;
@@ -281,6 +290,7 @@ export function rencanakanBaruServer(params: {
         kategori: productCategory,
         labelBuktiUnit: params.labelBuktiUnit,
         filenameTokens: params.videoFilenameTokens?.[unit.video],
+        footageFile: params.videoFiles?.[unit.video] ?? null,
       })
     )
   );

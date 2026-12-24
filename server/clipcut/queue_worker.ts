@@ -772,6 +772,7 @@ async function processQueueJob(
               mulai_timeline: tanda.mulaiTimeline,
               adegan_id: tanda.adeganId,
               footage_id: tanda.footageId,
+              video_file: tanda.videoFile,
               jendela_mulai: tanda.jendelaMulai,
               jendela_selesai: tanda.jendelaSelesai,
             });
@@ -937,48 +938,103 @@ async function processQueueJob(
         });
         nextJob.output_file = res.output_path ? path.basename(res.output_path) : null;
       }
-    } else if (nextJob.mode === "auto_draft") {
-      const res = await jalankanPipeline({
-        folderProyek: info.folder,
-        cfg: buatKonfigurasiDefault(),
-        cliOverrides: cliOv,
-        hanyaRencana: true,
-        output: outTarget,
-        onProgress: (step, pct) => {
-          nextJob.step = step;
-          nextJob.progress_pct = pct;
-          persistQueueState(false);
-        },
-      });
-      nextJob.output_file = res.rencana_path ? path.basename(res.rencana_path) : null;
-    } else {
-      // full_auto
-      const res = await jalankanPipeline({
-        folderProyek: info.folder,
-        cfg: buatKonfigurasiDefault(),
-        cliOverrides: cliOv,
-        hanyaRencana: false,
-        output: outTarget,
-        onProgress: (step, pct) => {
-          nextJob.step = step;
-          nextJob.progress_pct = pct;
-          persistQueueState(false);
-        },
-      });
-      nextJob.step = "Mengunci bahan agar tidak dipakai ulang...";
-      nextJob.progress_pct = 98;
-      persistQueueState();
-      await withProjectLock(`camp:${nextJob.campaign_id}`, () => {
-        markProyekKeyConsumed(nextJob.proyek_key, res.output_path, wsRootGlobal);
-        registerVideoOutputVersion(nextJob.proyek_key, res.output_path, {
-          summary: res.rencana?.slot?.[0]?.video_file
-            ? `Auto · Opening ${res.rencana.slot[0].video_file}`
-            : "Render otomatis",
-          wsRoot: wsRootGlobal,
-          outputDir: outDirGlobal,
+    } else if (nextJob.mode === "auto_draft" || nextJob.mode === "full_auto") {
+      // Pakem 6: anti-ulang adegan lintas video dalam satu kampanye/batch.
+      // Kumpulkan tanda jendela dari rencana.json video saudara yang sudah
+      // selesai di kampanye yang sama agar video berikutnya memakai adegan
+      // berbeda tanpa mengorbankan pakem bukti kata kunci.
+      let batchCliOv = cliOv;
+      try {
+        const campaignDir = path.dirname(info.folder);
+        const currentDirName = path.basename(info.folder);
+        if (fs.existsSync(campaignDir)) {
+          const siblingSigs: Array<Record<string, any>> = [];
+          let siblingCount = 0;
+          for (const entry of fs.readdirSync(campaignDir, { withFileTypes: true })) {
+            if (!entry.isDirectory() || entry.name === currentDirName || entry.name.startsWith("_")) {
+              continue;
+            }
+            const siblingRencana = path.join(campaignDir, entry.name, "rencana.json");
+            if (!fs.existsSync(siblingRencana)) continue;
+            try {
+              const prevR = muatRencana(siblingRencana);
+              if (!Array.isArray(prevR.slot) || prevR.slot.length === 0) continue;
+              siblingCount++;
+              prevR.slot.forEach((sl: any, idx: number) => {
+                const tanda = tandaVariasiDariSlotRencana(sl);
+                if (!tanda.videoFile && !tanda.footageId) return;
+                siblingSigs.push({
+                  slot_idx: idx,
+                  video_id: Number(sl.video_id),
+                  sumber_mulai: Number(sl.sumber_mulai || 0),
+                  peran: tanda.peran,
+                  mulai_timeline: tanda.mulaiTimeline,
+                  adegan_id: null,
+                  footage_id: tanda.footageId,
+                  video_file: tanda.videoFile,
+                  jendela_mulai: tanda.jendelaMulai,
+                  jendela_selesai: tanda.jendelaSelesai,
+                });
+              });
+            } catch {
+              // satu rencana saudara rusak tidak menghentikan batch
+            }
+          }
+          if (siblingSigs.length > 0 && siblingCount > 0) {
+            batchCliOv = {
+              ...cliOv,
+              reroll_seed: `batch_${nextJob.campaign_id}_${currentDirName}`,
+              variasi_indeks: siblingCount + 1,
+              prior_slot_signatures: siblingSigs,
+            };
+          }
+        }
+      } catch {
+        // fallback ke perencanaan standar bila pembacaan saudara gagal
+      }
+      if (nextJob.mode === "auto_draft") {
+        const res = await jalankanPipeline({
+          folderProyek: info.folder,
+          cfg: buatKonfigurasiDefault(),
+          cliOverrides: batchCliOv,
+          hanyaRencana: true,
+          output: outTarget,
+          onProgress: (step, pct) => {
+            nextJob.step = step;
+            nextJob.progress_pct = pct;
+            persistQueueState(false);
+          },
         });
-      });
-      nextJob.output_file = res.output_path ? path.basename(res.output_path) : null;
+        nextJob.output_file = res.rencana_path ? path.basename(res.rencana_path) : null;
+      } else {
+        // full_auto
+        const res = await jalankanPipeline({
+          folderProyek: info.folder,
+          cfg: buatKonfigurasiDefault(),
+          cliOverrides: batchCliOv,
+          hanyaRencana: false,
+          output: outTarget,
+          onProgress: (step, pct) => {
+            nextJob.step = step;
+            nextJob.progress_pct = pct;
+            persistQueueState(false);
+          },
+        });
+        nextJob.step = "Mengunci bahan agar tidak dipakai ulang...";
+        nextJob.progress_pct = 98;
+        persistQueueState();
+        await withProjectLock(`camp:${nextJob.campaign_id}`, () => {
+          markProyekKeyConsumed(nextJob.proyek_key, res.output_path, wsRootGlobal);
+          registerVideoOutputVersion(nextJob.proyek_key, res.output_path, {
+            summary: res.rencana?.slot?.[0]?.video_file
+              ? `Auto · Opening ${res.rencana.slot[0].video_file}`
+              : "Render otomatis",
+            wsRoot: wsRootGlobal,
+            outputDir: outDirGlobal,
+          });
+        });
+        nextJob.output_file = res.output_path ? path.basename(res.output_path) : null;
+      }
     }
 
     nextJob.status = "completed";

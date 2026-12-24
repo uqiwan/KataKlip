@@ -17,7 +17,7 @@
 import type {
   AdeganInventaris,
   KlausaBaru,
-} from './clipcutPerencanaBaru';
+} from './clipcutPerencanaBaru.ts';
 
 export const KLAUSA_PROYEK01: KlausaBaru[] = [
   {

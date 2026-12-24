@@ -215,6 +215,22 @@ function resolveBundledStaticBinary(bin: "ffmpeg" | "ffprobe"): string | null {
   return null;
 }
 
+function probeMediaBinaryMajorVersion(candidate: string): number | null {
+  try {
+    const out = execFileSync(candidate, ["-version"], {
+      timeout: 2500,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const m = out.match(/\b(?:ffmpeg|ffprobe)\s+version\s+n?(\d+)\./i);
+    if (!m) return null;
+    const major = Number.parseInt(m[1], 10);
+    return Number.isFinite(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveMediaBinary(bin: "ffmpeg" | "ffprobe"): string {
   const cached = resolvedBinaryCache.get(bin);
   if (cached && isExecutableBinaryFile(cached)) return cached;
@@ -225,6 +241,9 @@ export function resolveMediaBinary(bin: "ffmpeg" | "ffprobe"): string {
     resolvedBinaryCache.set(bin, envVal);
     return envVal;
   }
+
+  const bundled = resolveBundledStaticBinary(bin);
+  const bundledMajor = bundled ? probeMediaBinaryMajorVersion(bundled) : null;
 
   const exeNames = process.platform === "win32" ? [`${bin}.exe`, bin] : [bin];
   const pathDirs = (process.env.PATH || "")
@@ -239,27 +258,64 @@ export function resolveMediaBinary(bin: "ffmpeg" | "ffprobe"): string {
   ];
   const searchDirs = [...new Set([...pathDirs, ...fallbackDirs])];
 
+  let legacySystemCandidate: string | null = null;
   for (const dir of searchDirs) {
     for (const name of exeNames) {
       const candidate = path.join(dir, name);
-      if (isExecutableBinaryFile(candidate)) {
-        resolvedBinaryCache.set(bin, candidate);
-        return candidate;
+      if (!isExecutableBinaryFile(candidate)) continue;
+      if (bundled && (bundledMajor === null || bundledMajor >= 5)) {
+        const sysMajor = probeMediaBinaryMajorVersion(candidate);
+        if (sysMajor !== null && sysMajor < 5) {
+          if (!legacySystemCandidate) legacySystemCandidate = candidate;
+          continue;
+        }
       }
+      resolvedBinaryCache.set(bin, candidate);
+      return candidate;
     }
   }
 
-  const bundled = resolveBundledStaticBinary(bin);
   if (bundled) {
     resolvedBinaryCache.set(bin, bundled);
     return bundled;
   }
 
+  if (legacySystemCandidate) {
+    resolvedBinaryCache.set(bin, legacySystemCandidate);
+    return legacySystemCandidate;
+  }
+
   return bin;
+}
+
+const ffmpegFilterCache = new Map<string, Set<string>>();
+
+export function ffmpegHasFilter(filterName: string): boolean {
+  const bin = resolveMediaBinary("ffmpeg");
+  let set = ffmpegFilterCache.get(bin);
+  if (!set) {
+    set = new Set<string>();
+    try {
+      const out = execFileSync(bin, ["-hide_banner", "-filters"], {
+        timeout: 3500,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      for (const line of out.split(/\r?\n/)) {
+        const m = line.match(/^\s*[.A-Z]{2,4}\s+([a-zA-Z0-9_]+)\s+/);
+        if (m) set.add(m[1]);
+      }
+    } catch {
+      // leave empty set; caller treats as unavailable
+    }
+    ffmpegFilterCache.set(bin, set);
+  }
+  return set.has(filterName);
 }
 
 export function clearMediaBinaryCache(): void {
   resolvedBinaryCache.clear();
+  ffmpegFilterCache.clear();
   cachedMediaStatus = null;
 }
 

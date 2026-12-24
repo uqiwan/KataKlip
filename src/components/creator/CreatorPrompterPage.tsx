@@ -31,6 +31,8 @@ import { buildDownloadVideoStem } from '../../../shared/scriptNaming';
 import { getConceptDisplayTitle, ScriptCard } from '../ScriptCard';
 import { BatchVoReadinessBanner, type BatchVoIssuesState } from '../BatchVoReadinessBanner';
 import { GLOBAL_THEME_SURFACES } from '../../utils/globalDesignTokens';
+import { inspectStage4BatchReadiness } from '../../utils/stage4BatchAssets';
+import { DEFAULT_VOICE_OVER_SETTINGS } from '../../utils/voiceOverConfig';
 
 interface CreatorPrompterPageProps {
   project: CreatorProject;
@@ -65,6 +67,11 @@ interface CreatorPrompterPageProps {
   onSendToClipCut?: (script: ScriptItem, audioBlob?: Blob | null, project?: CreatorProject) => void;
   isSendingToClipCut?: boolean;
   onBatchSendToClipCut?: (project: CreatorProject) => void;
+  onBatchGenerateVoStage4?: (project: CreatorProject, options?: { forceRegenerate?: boolean }) => void;
+  isGeneratingStage4?: boolean;
+  onDownloadAllStage4?: (project: CreatorProject) => void;
+  isDownloadingStage4?: boolean;
+  stage4DownloadProgress?: string | null;
   batchClipCutProgress?: BatchClipCutProgress | null;
   onCancelBatchClipCut?: () => void;
   voCacheRefreshToken?: number;
@@ -101,6 +108,11 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
   onSendToClipCut,
   isSendingToClipCut = false,
   onBatchSendToClipCut,
+  onBatchGenerateVoStage4,
+  isGeneratingStage4 = false,
+  onDownloadAllStage4,
+  isDownloadingStage4 = false,
+  stage4DownloadProgress = null,
   batchClipCutProgress = null,
   onCancelBatchClipCut,
   voCacheRefreshToken = 0,
@@ -133,6 +145,41 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
     () => (activeVersion ? [creatorScriptVersionToScriptItem(activeVersion, project)] : []),
     [activeVersion, project]
   );
+
+  const allCreatorScriptItems = useMemo(
+    () => project.scriptVersions.map((ver) => creatorScriptVersionToScriptItem(ver, project)),
+    [project]
+  );
+
+  const [stage4Readiness, setStage4Readiness] = useState<{
+    voReadyCount: number;
+    srtReadyCount: number;
+  }>({ voReadyCount: 0, srtReadyCount: 0 });
+
+  useEffect(() => {
+    let cancelled = false;
+    void inspectStage4BatchReadiness({
+      scripts: allCreatorScriptItems,
+      productName,
+      voiceOverSettings: voiceOverSettings || DEFAULT_VOICE_OVER_SETTINGS,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setStage4Readiness({
+            voReadyCount: res.voReadyCount,
+            srtReadyCount: res.srtReadyCount,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStage4Readiness({ voReadyCount: 0, srtReadyCount: 0 });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [allCreatorScriptItems, productName, voiceOverSettings, voCacheRefreshToken]);
 
   const validation = useMemo(() => {
     if (!activeVersion) return null;
@@ -230,11 +277,17 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
 
   return (
     <div className="animate-in fade-in duration-150 space-y-3 sm:space-y-3.5 pb-4 lg:pb-0">
-      {scopedBatchVoIssues && onBatchSendToClipCut && (
+      {scopedBatchVoIssues && (onBatchSendToClipCut || onBatchGenerateVoStage4) && (
         <BatchVoReadinessBanner
           issues={scopedBatchVoIssues}
-          isRetrying={isSendingToClipCut || Boolean(batchClipCutProgress)}
-          onRetryFailed={() => onBatchSendToClipCut(project)}
+          isRetrying={isSendingToClipCut || isGeneratingStage4 || Boolean(batchClipCutProgress)}
+          onRetryFailed={() => {
+            if (scopedBatchVoIssues.mode === 'stage4_only' && onBatchGenerateVoStage4) {
+              onBatchGenerateVoStage4(project);
+              return;
+            }
+            onBatchSendToClipCut?.(project);
+          }}
           onDismiss={() => onDismissBatchVoIssues?.()}
         />
       )}
@@ -323,6 +376,21 @@ export const CreatorPrompterPage: React.FC<CreatorPrompterPageProps> = ({
                     }
                   : null
               }
+              onGenerateAllVoStage4={
+                onBatchGenerateVoStage4 && project.scriptVersions.length > 0
+                  ? (opts) => onBatchGenerateVoStage4(project, opts)
+                  : undefined
+              }
+              isGeneratingAllStage4={isGeneratingStage4}
+              onDownloadAllStage4={
+                onDownloadAllStage4 && project.scriptVersions.length > 0
+                  ? () => onDownloadAllStage4(project)
+                  : undefined
+              }
+              isDownloadingAllStage4={isDownloadingStage4}
+              stage4DownloadProgress={stage4DownloadProgress}
+              stage4ReadyCount={stage4Readiness.voReadyCount}
+              stage4SrtReadyCount={stage4Readiness.srtReadyCount}
             />
           </div>
         ))}

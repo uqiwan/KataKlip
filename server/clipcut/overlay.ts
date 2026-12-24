@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { snapWaktuAtas } from "./config.ts";
+import { ffmpegHasFilter } from "./ffmpeg.ts";
 import { detectOverlayTruncation } from "../../shared/clipcutBlueprintSync.ts";
 import { groupCaptionWords } from "../../shared/clipcutCaptionReframe.ts";
 import type { RenderedCtaAssets } from "./cta_renderer.ts";
@@ -1022,11 +1023,25 @@ export function bangunFileAss(
 ): string | null {
   const safe = hitungSafeZonePlatform(cfg);
   const includeSub = Boolean(overlayInfo ? overlayInfo.subtitle_aktif : cfg.subtitle_aktif);
+  const hasDrawtext = ffmpegHasFilter("drawtext");
   const includeHook = Boolean(
-    overlayInfo && overlayInfo.hook_aktif && overlayInfo.hook_text && cfg.hook_animasi_ketik
+    overlayInfo &&
+      overlayInfo.hook_aktif &&
+      overlayInfo.hook_text &&
+      (cfg.hook_animasi_ketik || !hasDrawtext)
   );
   const proofList = overlayInfo?.proof_callout_aktif ? overlayInfo.proof_callouts || [] : [];
   const includeProof = proofList.length > 0;
+  const includeCtaAssFallback = Boolean(
+    !hasDrawtext && !skipAssCtaReason && overlayInfo && overlayInfo.cta_aktif
+  );
+  const wmFallbackRaw = !hasDrawtext && overlayInfo
+    ? String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "")
+        .replace(/[\r\n\t\0<>]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 32)
+    : "";
   const includeCtaReason = Boolean(
     !skipAssCtaReason &&
       overlayInfo &&
@@ -1069,7 +1084,7 @@ export function bangunFileAss(
     });
   }
 
-  if (!kataAll.length && !includeHook && !includeProof && !includeCtaReason) return null;
+  if (!kataAll.length && !includeHook && !includeProof && !includeCtaReason && !includeCtaAssFallback && !wmFallbackRaw) return null;
 
   const rawHookScale =
     overlayInfo?.hook_scale != null && Number.isFinite(Number(overlayInfo.hook_scale))
@@ -1129,7 +1144,10 @@ export function bangunFileAss(
     `Style: HookBoxBotYellow,${fontName},${hookBoxFontSize},&H00000000,&H00000000,&H0800E6FF,&H0800E6FF,-1,0,0,0,100,100,0,0,3,${hookBoxPad},0,8,54,54,${hookBotY},1\n` +
     `Style: HookBoxBotRed,${fontName},${hookBoxFontSize},&H00FFFFFF,&H00FFFFFF,&H083C23EF,&H083C23EF,-1,0,0,0,100,100,0,0,3,${hookBoxPad},0,8,54,54,${hookBotY},1\n` +
     `Style: ProofPill,${fontName},${proofFontSize},&H0000E6FF,&H0000E6FF,&H1E14100B,&H1E14100B,-1,0,0,0,100,100,0,0,3,${proofPad},0,8,54,54,${safe.proofY},1\n` +
-    `Style: CtaReason,${fontName},${ctaReasonFontSize},&H0000E6FF,&H0000E6FF,&H1814100B,&H1814100B,-1,0,0,0,100,100,0,0,3,${ctaReasonPad},0,2,54,${safe.subMarginKanan},${safe.ctaReasonMarginBawah},1\n\n` +
+    `Style: CtaReason,${fontName},${ctaReasonFontSize},&H0000E6FF,&H0000E6FF,&H1814100B,&H1814100B,-1,0,0,0,100,100,0,0,3,${ctaReasonPad},0,2,54,${safe.subMarginKanan},${safe.ctaReasonMarginBawah},1\n` +
+    `Style: CtaAssPill,${fontName},${Math.max(18, Math.round(33 * (cfg.lebar / 1080)))},&H00000000,&H00000000,&H0CFFFFFF,&H0CFFFFFF,-1,0,0,0,100,100,0,0,3,${Math.max(8, Math.round(14 * (cfg.lebar / 1080)))},0,5,40,40,0,1\n` +
+    `Style: CtaAssPillGold,${fontName},${Math.max(18, Math.round(33 * (cfg.lebar / 1080)))},&H00000000,&H00000000,&H0A15CCFA,&H0A15CCFA,-1,0,0,0,100,100,0,0,3,${Math.max(8, Math.round(14 * (cfg.lebar / 1080)))},0,5,40,40,0,1\n` +
+    `Style: WmAss,${fontName},${Math.max(12, Math.round(25 * (cfg.lebar / 1080)))},&H8CFFFFFF,&H8CFFFFFF,&H99000000,&H99000000,-1,0,0,0,100,100,0,0,1,1,1,9,36,36,92,1\n\n` +
     `[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n`;
 
   const events: string[] = [];
@@ -1138,7 +1156,9 @@ export function bangunFileAss(
     const [b1, b2] = bungkusDuaBaris(overlayInfo.hook_text);
     const hMulai = Number(overlayInfo.hook_mulai || 0);
     const hAkhir = Math.max(hMulai + 0.5, Number(overlayInfo.hook_akhir || cfg.hook_text_durasi_maks));
-    const hookAnimMode = overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop";
+    const hookAnimMode = cfg.hook_animasi_ketik
+      ? overlayInfo.hook_animasi_mode || cfg.hook_animasi_mode || "instant_pop"
+      : "statis";
     const hookGaya = overlayInfo.hook_gaya_teks || cfg.hook_gaya_teks || "box_kontras";
     const hookPosCombined = customHookPosActive
       ? `{\\an5\\pos(${hookCenterX},${hookCenterY})}`
@@ -1363,6 +1383,46 @@ export function bangunFileAss(
     });
   }
 
+  if (includeCtaAssFallback && overlayInfo) {
+    const cStart = Math.max(0, Number(overlayInfo.cta_mulai || 0));
+    const cEnd = Math.max(cStart + 0.5, Number(overlayInfo.cta_akhir || cStart + 2));
+    const instruksi =
+      overlayInfo.cta_instruksi_text ||
+      (overlayInfo.cta_jenis === "follow" ? "FOLLOW UNTUK REKOMENDASI" : "CEK PRODUK DI TAUTAN INI");
+    const labelCta = `${instruksi} >`;
+    const posCta = overlayInfo.cta_posisi || cfg.cta_posisi || "auto";
+    const skala = cfg.lebar / 1080;
+    const yTarget =
+      overlayInfo.cta_pos_y != null && Number.isFinite(Number(overlayInfo.cta_pos_y))
+        ? Math.round(Math.max(0.1, Math.min(0.88, Number(overlayInfo.cta_pos_y))) * cfg.tinggi)
+        : posCta === "atas"
+          ? Math.round(255 * (cfg.tinggi / 1920))
+          : posCta === "tengah"
+            ? Math.round(cfg.tinggi * 0.47)
+            : overlayInfo.cta_jenis === "follow"
+              ? safe.ctaYFollow
+              : safe.ctaYKeranjang;
+    const xTarget =
+      overlayInfo.cta_pos_x != null && Number.isFinite(Number(overlayInfo.cta_pos_x))
+        ? Math.round(Math.max(0.12, Math.min(0.88, Number(overlayInfo.cta_pos_x))) * cfg.lebar)
+        : overlayInfo.cta_posisi_kiri
+          ? Math.round(240 * skala)
+          : Math.round(cfg.lebar / 2);
+    const styleName = overlayInfo.cta_warna_tema === "gold_accent" ? "CtaAssPillGold" : "CtaAssPill";
+    events.push(
+      `Dialogue: 3,${formatWaktuAss(cStart)},${formatWaktuAss(cEnd)},${styleName},,0,0,0,,{\\an5\\pos(${xTarget},${yTarget})\\fscx108\\fscy108\\t(0,110,\\fscx100\\fscy100)}${escapeAssText(labelCta)}`
+    );
+  }
+  if (wmFallbackRaw && overlayInfo) {
+    const durTot = Math.max(1, Number(overlayInfo.durasi_video_total || 60));
+    const wmPos: WatermarkPosisi = overlayInfo.watermark_posisi || cfg.watermark_posisi || "kanan_atas";
+    const align = wmPos === "kiri_atas" ? 7 : wmPos === "bawah_kanan" ? 3 : 9;
+    const mV = wmPos === "bawah_kanan" ? Math.round(320 * (cfg.lebar / 1080)) : Math.round(92 * (cfg.lebar / 1080));
+    events.push(
+      `Dialogue: 1,${formatWaktuAss(0)},${formatWaktuAss(durTot)},WmAss,,36,36,${mV},,{\\an${align}}${escapeAssText(wmFallbackRaw)}`
+    );
+  }
+
   fs.writeFileSync(outAssPath, header + events.join("\n") + "\n", "utf8");
   return outAssPath;
 }
@@ -1403,6 +1463,12 @@ export function bangunFilterOverlayVideo(params: {
   const fontPath = cariFontTebal(cfg.font_overlay, fontGaya);
   const fontArg = fontPath ? `fontfile='${escapeDrawtext(fontPath)}':` : "";
 
+  const hasDrawtext = ffmpegHasFilter("drawtext");
+  const wmRaw = String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "")
+    .replace(/[\r\n\t\0<>]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 32);
   const hasProofAss = Boolean(
     overlayInfo.proof_callout_aktif && (overlayInfo.proof_callouts || []).length > 0
   );
@@ -1413,15 +1479,23 @@ export function bangunFilterOverlayVideo(params: {
       overlayInfo.cta_alasan_text &&
       (overlayInfo.cta_gaya_visual || cfg.cta_gaya_visual) !== "pill_minimal"
   );
+  const hasCtaAssFallback = Boolean(!hasDrawtext && !ctaAssets && overlayInfo.cta_aktif);
+  const hasWmAssFallback = Boolean(!hasDrawtext && wmRaw);
+  const hookViaAss = Boolean(
+    assFilename &&
+      overlayInfo.hook_aktif &&
+      overlayInfo.hook_text &&
+      (cfg.hook_animasi_ketik || !hasDrawtext)
+  );
   const needAss = Boolean(
     assFilename &&
       (overlayInfo.subtitle_aktif ||
         hasProofAss ||
         hasCtaReasonAss ||
-        (overlayInfo.hook_aktif && overlayInfo.hook_text && cfg.hook_animasi_ketik))
+        hasCtaAssFallback ||
+        hasWmAssFallback ||
+        hookViaAss)
   );
-
-  const hookViaAss = Boolean(assFilename && overlayInfo.hook_aktif && overlayInfo.hook_text && cfg.hook_animasi_ketik);
 
   if (needAss && assFilename) {
     const amanAss = assFilename.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
@@ -1429,7 +1503,7 @@ export function bangunFilterOverlayVideo(params: {
     bagian.push(`${cur}ass='${amanAss}'${nxt}`);
     cur = nxt;
   }
-  if (!hookViaAss && overlayInfo.hook_aktif && overlayInfo.hook_text) {
+  if (hasDrawtext && !hookViaAss && overlayInfo.hook_aktif && overlayInfo.hook_text) {
     // Fallback static drawtext if ASS Hook animation disabled
     const [b1, b2] = bungkusDuaBaris(overlayInfo.hook_text);
     const hMulai = Number(overlayInfo.hook_mulai || 0).toFixed(3);
@@ -1548,8 +1622,8 @@ export function bangunFilterOverlayVideo(params: {
         );
         cur = nxtCur;
       }
-    } else {
-      // Fallback drawtext CTA when SVG rasterization is unavailable
+    } else if (hasDrawtext) {
+      // Fallback drawtext CTA when SVG rasterization is unavailable and drawtext exists
       const instruksi =
         overlayInfo.cta_instruksi_text ||
         (overlayInfo.cta_jenis === "follow" ? "FOLLOW UNTUK REKOMENDASI" : "CEK PRODUK DI TAUTAN INI");
@@ -1592,12 +1666,7 @@ export function bangunFilterOverlayVideo(params: {
     }
   }
 
-  const wmRaw = String(overlayInfo.watermark_text ?? cfg.watermark_text ?? "")
-    .replace(/[\r\n\t\0<>]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 32);
-  if (wmRaw) {
+  if (hasDrawtext && wmRaw) {
     const wmPos: WatermarkPosisi = overlayInfo.watermark_posisi || cfg.watermark_posisi || "kanan_atas";
     const wmOp = Math.max(0.15, Math.min(0.9, Number(overlayInfo.watermark_opasitas ?? cfg.watermark_opasitas ?? 0.45)));
     const wmSize = Math.max(12, Math.round(25 * skala));

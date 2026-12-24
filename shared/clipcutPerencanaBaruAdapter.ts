@@ -15,11 +15,11 @@ import type {
   PenandaTerlarang,
   SumberFootageBaru,
   TuntutanEksplisit,
-} from './clipcutPerencanaBaru';
+} from './clipcutPerencanaBaru.ts';
 import {
   adalahTeksRevealKuat,
   type LabelBuktiAdegan,
-} from './clipcutKataKunci';
+} from './clipcutKataKunci.ts';
 
 export type MesinPerencana = 'baru';
 
@@ -436,6 +436,8 @@ export function bangunKlausaBaru(
 export interface UnitMentahInventaris {
   id: string;
   footageId: string;
+  /** Nama file footage asal (basename) untuk anti-ulang lintas video batch. */
+  footageFile?: string | null;
   sumber: SumberFootageBaru;
   mulai: number;
   selesai: number;
@@ -839,6 +841,7 @@ export function bangunInventarisBaru(
     adegan.push({
       id: unit.id,
       footageId: unit.footageId,
+      ...(unit.footageFile ? { footageFile: unit.footageFile } : {}),
       sumber: unit.sumber,
       mulai,
       selesai,

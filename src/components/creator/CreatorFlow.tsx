@@ -94,6 +94,11 @@ interface CreatorFlowProps {
   onSendToClipCut?: (script: ScriptItem, audioBlob?: Blob | null, project?: CreatorProject) => void;
   isSendingToClipCut?: boolean;
   onBatchSendToClipCut?: (project: CreatorProject) => void;
+  onBatchGenerateVoStage4?: (project: CreatorProject, options?: { forceRegenerate?: boolean }) => void;
+  isGeneratingStage4?: boolean;
+  onDownloadAllStage4?: (project: CreatorProject) => void;
+  isDownloadingStage4?: boolean;
+  stage4DownloadProgress?: string | null;
   batchClipCutProgress?: BatchClipCutProgress | null;
   onCancelBatchClipCut?: () => void;
   onEnterEditVideo?: (project: CreatorProject) => void;
@@ -155,6 +160,11 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
   onSendToClipCut,
   isSendingToClipCut = false,
   onBatchSendToClipCut,
+  onBatchGenerateVoStage4,
+  isGeneratingStage4 = false,
+  onDownloadAllStage4,
+  isDownloadingStage4 = false,
+  stage4DownloadProgress = null,
   batchClipCutProgress = null,
   onCancelBatchClipCut,
   onEnterEditVideo,
@@ -1128,6 +1138,11 @@ export const CreatorFlow: React.FC<CreatorFlowProps> = ({
           onSendToClipCut={onSendToClipCut}
           isSendingToClipCut={isSendingToClipCut}
           onBatchSendToClipCut={onBatchSendToClipCut}
+          onBatchGenerateVoStage4={onBatchGenerateVoStage4}
+          isGeneratingStage4={isGeneratingStage4}
+          onDownloadAllStage4={onDownloadAllStage4}
+          isDownloadingStage4={isDownloadingStage4}
+          stage4DownloadProgress={stage4DownloadProgress}
           batchClipCutProgress={batchClipCutProgress}
           onCancelBatchClipCut={onCancelBatchClipCut}
           voCacheRefreshToken={voCacheRefreshToken}

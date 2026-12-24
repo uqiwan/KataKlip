@@ -4148,6 +4148,7 @@ async function jalankanPipelineInternal(params: {
         durasiVideo,
         cfg,
         videoRoles,
+        videoFiles: videoSah.map((v) => path.basename(v)),
         videoFilenameTokens,
         strategiHook: strategiHookAktif,
         sliceIndex,
@@ -4156,15 +4157,14 @@ async function jalankanPipelineInternal(params: {
         productCategory: infoProyek.kategori_produk || infoProyek.preset,
         merek: ekstrakMerekDariNamaProduk(infoProyek.nama_produk),
         // G22: mode pasangan dari pilihan pengguna, bukan dari
-        // adegan yang kebetulan layak; satu sisi gugur label =
-        // pelanggaran terlihat, bukan diam-diam tunggal.
-        modePasangan: isStrictDualMode || hasExplicitDualRoles,
+        // adegan yang kebetulan layak; bila peran eksplisit belum
+        // terisi, kirim null agar inferSumberDariNama tetap bekerja.
+        modePasangan: isStrictDualMode || hasExplicitDualRoles ? true : null,
         durAudio,
         skorUnitDasar,
         labelBuktiUnit: labelBuktiUnitServer,
-        // G17: benih/indeks/tanda reroll masuk perencana baru
-        // (sebelumnya hanya membalik arah zoom pasca-pemilihan,
-        // jadi varian 1 dan 2 hampir sama).
+        // G17: benih/indeks/tanda reroll & batch lintas-video masuk
+        // perencana baru agar setiap variasi benar-benar berbeda.
         variasi: cfg.reroll_seed
           ? {
               benih: cfg.reroll_seed,
@@ -4174,6 +4174,7 @@ async function jalankanPipelineInternal(params: {
                 mulaiTimeline: sig.mulai_timeline ?? null,
                 adeganId: sig.adegan_id ?? null,
                 footageId: sig.footage_id ?? `v${sig.video_id}`,
+                videoFile: sig.video_file ?? null,
                 jendelaMulai: sig.jendela_mulai ?? sig.sumber_mulai,
                 jendelaSelesai: sig.jendela_selesai ?? null,
               })),

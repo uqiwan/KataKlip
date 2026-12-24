@@ -359,6 +359,7 @@ export interface KonfigurasiData {
     mulai_timeline?: number | null;
     adegan_id?: string | null;
     footage_id?: string | null;
+    video_file?: string | null;
     jendela_mulai?: number | null;
     jendela_selesai?: number | null;
   }>;

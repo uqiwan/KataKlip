@@ -253,8 +253,13 @@ import {
   generateSrtForSingleScript,
   hasFreshCachedVoiceOverForScript,
   runBatchVoiceOverAndSrtForClipCut,
+  runBatchVoiceOverAndSrtOnly,
   syncGagaswaraScriptsToClipCut,
 } from './utils/gagaswaraClipCutBatch';
+import {
+  downloadStage4BundleZip,
+  inspectStage4BatchReadiness,
+} from './utils/stage4BatchAssets';
 import {
   BatchVoReadinessBanner,
   type BatchVoIssuesState,
@@ -715,6 +720,13 @@ export default function App() {
     returnHubMode?: AppMode;
   } | null>(null);
   const [isSendingToClipCut, setIsSendingToClipCut] = useState<boolean>(false);
+  const [isGeneratingStage4Vo, setIsGeneratingStage4Vo] = useState<boolean>(false);
+  const [isDownloadingStage4Zip, setIsDownloadingStage4Zip] = useState<boolean>(false);
+  const [stage4DownloadProgress, setStage4DownloadProgress] = useState<string | null>(null);
+  const [affiliateStage4Readiness, setAffiliateStage4Readiness] = useState<{
+    voReadyCount: number;
+    srtReadyCount: number;
+  }>({ voReadyCount: 0, srtReadyCount: 0 });
   const [batchClipCutProgress, setBatchClipCutProgress] = useState<BatchClipCutProgress | null>(null);
   const [batchVoIssues, setBatchVoIssues] = useState<BatchVoIssuesState | null>(null);
   const batchClipCutAbortRef = React.useRef<AbortController | null>(null);
@@ -2686,6 +2698,336 @@ export default function App() {
       serverHasKey,
       voiceOverSettings,
     ]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (scripts.length === 0) {
+      setAffiliateStage4Readiness({ voReadyCount: 0, srtReadyCount: 0 });
+      return;
+    }
+    const prodTitle = productBrief.name?.trim() || 'Produk KataKlip';
+    void inspectStage4BatchReadiness({
+      scripts,
+      productName: prodTitle,
+      voiceOverSettings,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setAffiliateStage4Readiness({
+            voReadyCount: res.voReadyCount,
+            srtReadyCount: res.srtReadyCount,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAffiliateStage4Readiness({ voReadyCount: 0, srtReadyCount: 0 });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scripts, productBrief.name, voiceOverSettings, voCacheRefreshToken]);
+
+  const handleBatchGenerateAffiliateVoStage4 = React.useCallback(
+    async (options?: { forceRegenerate?: boolean }) => {
+      if (isSendingToClipCut || isGeneratingStage4Vo || batchClipCutProgress || scripts.length === 0) {
+        return;
+      }
+      const forceRegenerate = Boolean(options?.forceRegenerate);
+      const prodTitle = productBrief.name?.trim() || 'Produk KataKlip';
+      const hasAnyApiKey = Boolean(apiKey?.trim() || serverHasKey);
+      if (!hasAnyApiKey) {
+        let needsGeneration = forceRegenerate;
+        if (!needsGeneration) {
+          for (let i = 0; i < scripts.length; i++) {
+            try {
+              const check = await hasFreshCachedVoiceOverForScript({
+                script: scripts[i],
+                scriptIndex: i,
+                productName: prodTitle,
+                voiceOverSettings,
+              });
+              if (check.spokenText && !check.cachedBlob) {
+                needsGeneration = true;
+                break;
+              }
+            } catch {
+              needsGeneration = true;
+              break;
+            }
+          }
+        }
+        if (needsGeneration) {
+          setApiKeyModalOpen(true);
+          showToast(
+            'Masukkan API Key Gemini terlebih dahulu untuk membuat Voice Over & SRT.',
+            'info'
+          );
+          return;
+        }
+      }
+
+      const controller = new AbortController();
+      batchClipCutAbortRef.current = controller;
+      setIsGeneratingStage4Vo(true);
+      setBatchVoIssues(null);
+      setBatchClipCutProgress({
+        phase: 'generating_vo',
+        completed: 0,
+        total: scripts.length,
+        currentTitle: scripts[0]?.title || 'Skrip 1',
+        usedCacheCount: 0,
+        readyCount: 0,
+        failedCount: 0,
+      });
+
+      try {
+        const res = await runBatchVoiceOverAndSrtOnly({
+          sourceOrigin: 'gagaswara_affiliate',
+          productName: prodTitle,
+          ...(activeWaveMetaRef.current.waveId ? { waveId: activeWaveMetaRef.current.waveId } : {}),
+          scripts,
+          voiceOverSettings,
+          personalVoiceProfiles,
+          apiKey,
+          forceRegenerate,
+          signal: controller.signal,
+          onProgress: (p) => setBatchClipCutProgress(p),
+        });
+
+        setVoCacheRefreshToken((t) => t + 1);
+        setBatchVoIssues(null);
+        showToast(
+          res.total > 1
+            ? `${res.total} voice over & SRT siap diunduh di Tahap 4!`
+            : 'Voice over & SRT siap diunduh di Tahap 4!',
+          'success'
+        );
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || isAbortError(err)) {
+          showToast('Pembuatan VO & SRT dibatalkan.', 'info');
+        } else if (err instanceof BatchVoiceOverPartialError) {
+          if (err.isMissingKey) setApiKeyModalOpen(true);
+          setVoCacheRefreshToken((t) => t + 1);
+          setBatchVoIssues({
+            scope: 'affiliate',
+            projectKey: resolveAffiliateGagaswaraProjectId(),
+            readyCount: err.readyCount,
+            total: err.total,
+            failedItems: err.failedItems,
+            itemsStatus: err.itemsStatus,
+            mode: 'stage4_only',
+          });
+          showToast(err.message, 'error');
+        } else {
+          if (err?.isMissingKey) setApiKeyModalOpen(true);
+          showToast(err?.message || 'Gagal membuat Voice Over & SRT.', 'error');
+        }
+      } finally {
+        batchClipCutAbortRef.current = null;
+        setBatchClipCutProgress(null);
+        setIsGeneratingStage4Vo(false);
+      }
+    },
+    [
+      apiKey,
+      batchClipCutProgress,
+      isGeneratingStage4Vo,
+      isSendingToClipCut,
+      personalVoiceProfiles,
+      productBrief.name,
+      resolveAffiliateGagaswaraProjectId,
+      scripts,
+      serverHasKey,
+      voiceOverSettings,
+    ]
+  );
+
+  const handleBatchGenerateCreatorVoStage4 = React.useCallback(
+    async (creatorProj: CreatorProject, options?: { forceRegenerate?: boolean }) => {
+      if (isSendingToClipCut || isGeneratingStage4Vo || batchClipCutProgress) return;
+      if (!creatorProj.scriptVersions.length) return;
+
+      const forceRegenerate = Boolean(options?.forceRegenerate);
+      const items = creatorProj.scriptVersions.map((ver) =>
+        creatorScriptVersionToScriptItem(ver, creatorProj)
+      );
+      const title =
+        creatorProj.brief?.topicAndCore?.workingTitle ||
+        creatorProj.brief?.topicAndCore?.mainTopic ||
+        creatorProj.projectName ||
+        'Proyek Kreator';
+      const hasAnyApiKey = Boolean(apiKey?.trim() || serverHasKey);
+      if (!hasAnyApiKey) {
+        let needsGeneration = forceRegenerate;
+        if (!needsGeneration) {
+          for (let i = 0; i < items.length; i++) {
+            try {
+              const check = await hasFreshCachedVoiceOverForScript({
+                script: items[i],
+                scriptIndex: i,
+                productName: title,
+                voiceOverSettings,
+              });
+              if (check.spokenText && !check.cachedBlob) {
+                needsGeneration = true;
+                break;
+              }
+            } catch {
+              needsGeneration = true;
+              break;
+            }
+          }
+        }
+        if (needsGeneration) {
+          setApiKeyModalOpen(true);
+          showToast(
+            'Masukkan API Key Gemini terlebih dahulu untuk membuat Voice Over & SRT.',
+            'info'
+          );
+          return;
+        }
+      }
+
+      const controller = new AbortController();
+      batchClipCutAbortRef.current = controller;
+      setIsGeneratingStage4Vo(true);
+      setBatchVoIssues(null);
+      setBatchClipCutProgress({
+        phase: 'generating_vo',
+        completed: 0,
+        total: items.length,
+        currentTitle: items[0]?.title || 'Skrip Kreator',
+        usedCacheCount: 0,
+        readyCount: 0,
+        failedCount: 0,
+      });
+
+      try {
+        const res = await runBatchVoiceOverAndSrtOnly({
+          sourceOrigin: 'gagaswara_creator',
+          productName: title,
+          scripts: items,
+          voiceOverSettings,
+          personalVoiceProfiles,
+          apiKey,
+          forceRegenerate,
+          signal: controller.signal,
+          onProgress: (p) => setBatchClipCutProgress(p),
+        });
+
+        setVoCacheRefreshToken((t) => t + 1);
+        setBatchVoIssues(null);
+        showToast(
+          res.total > 1
+            ? `${res.total} voice over & SRT siap diunduh di Tahap 4!`
+            : 'Voice over & SRT siap diunduh di Tahap 4!',
+          'success'
+        );
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || isAbortError(err)) {
+          showToast('Pembuatan VO & SRT dibatalkan.', 'info');
+        } else if (err instanceof BatchVoiceOverPartialError) {
+          if (err.isMissingKey) setApiKeyModalOpen(true);
+          setVoCacheRefreshToken((t) => t + 1);
+          setBatchVoIssues({
+            scope: 'creator',
+            projectKey: creatorProj.projectId,
+            readyCount: err.readyCount,
+            total: err.total,
+            failedItems: err.failedItems,
+            itemsStatus: err.itemsStatus,
+            mode: 'stage4_only',
+          });
+          showToast(err.message, 'error');
+        } else {
+          if (err?.isMissingKey) setApiKeyModalOpen(true);
+          showToast(err?.message || 'Gagal membuat Voice Over & SRT.', 'error');
+        }
+      } finally {
+        batchClipCutAbortRef.current = null;
+        setBatchClipCutProgress(null);
+        setIsGeneratingStage4Vo(false);
+      }
+    },
+    [
+      apiKey,
+      batchClipCutProgress,
+      isGeneratingStage4Vo,
+      isSendingToClipCut,
+      personalVoiceProfiles,
+      serverHasKey,
+      voiceOverSettings,
+    ]
+  );
+
+  const handleDownloadAllAffiliateStage4 = React.useCallback(async () => {
+    if (isDownloadingStage4Zip || scripts.length === 0) return;
+    setIsDownloadingStage4Zip(true);
+    setStage4DownloadProgress('Menyiapkan paket ZIP...');
+    try {
+      const result = await downloadStage4BundleZip({
+        scripts,
+        productName: productBrief.name?.trim() || 'Produk KataKlip',
+        isCreatorMode: false,
+        voiceOverSettings,
+        onProgress: (_done, _total, label) => setStage4DownloadProgress(label),
+      });
+      if (result.saved) {
+        showToast(
+          `Paket "${result.filename}" diunduh (${result.audioCount} audio, ${result.srtCount} SRT, ${result.txtCount} TXT).`,
+          'success'
+        );
+      } else {
+        showToast('Gagal menyimpan file ZIP ke perangkat.', 'error');
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Gagal membuat file ZIP Tahap 4.', 'error');
+    } finally {
+      setIsDownloadingStage4Zip(false);
+      setStage4DownloadProgress(null);
+    }
+  }, [isDownloadingStage4Zip, productBrief.name, scripts, voiceOverSettings]);
+
+  const handleDownloadAllCreatorStage4 = React.useCallback(
+    async (creatorProj: CreatorProject) => {
+      if (isDownloadingStage4Zip || !creatorProj.scriptVersions.length) return;
+      const items = creatorProj.scriptVersions.map((ver) =>
+        creatorScriptVersionToScriptItem(ver, creatorProj)
+      );
+      const title =
+        creatorProj.brief?.topicAndCore?.workingTitle ||
+        creatorProj.brief?.topicAndCore?.mainTopic ||
+        creatorProj.projectName ||
+        'Proyek Kreator';
+      setIsDownloadingStage4Zip(true);
+      setStage4DownloadProgress('Menyiapkan paket ZIP...');
+      try {
+        const result = await downloadStage4BundleZip({
+          scripts: items,
+          productName: title,
+          isCreatorMode: true,
+          voiceOverSettings,
+          onProgress: (_done, _total, label) => setStage4DownloadProgress(label),
+        });
+        if (result.saved) {
+          showToast(
+            `Paket "${result.filename}" diunduh (${result.audioCount} audio, ${result.srtCount} SRT, ${result.txtCount} TXT).`,
+            'success'
+          );
+        } else {
+          showToast('Gagal menyimpan file ZIP ke perangkat.', 'error');
+        }
+      } catch (err: any) {
+        showToast(err?.message || 'Gagal membuat file ZIP Tahap 4.', 'error');
+      } finally {
+        setIsDownloadingStage4Zip(false);
+        setStage4DownloadProgress(null);
+      }
+    },
+    [isDownloadingStage4Zip, voiceOverSettings]
   );
 
   const handleUpdateVoiceOverSettings = (next: VoiceOverSettings) => {
@@ -5093,7 +5435,7 @@ export default function App() {
 
   useRegisterProcessOverlay(
     'clipcut-dispatch',
-    isSendingToClipCut || Boolean(batchClipCutProgress)
+    isSendingToClipCut || isGeneratingStage4Vo || Boolean(batchClipCutProgress)
       ? (() => {
           const total = batchClipCutProgress?.total ?? 1;
           const completed = batchClipCutProgress?.completed ?? 0;
@@ -5646,6 +5988,11 @@ export default function App() {
                       onSendToClipCut={handleSendCreatorScriptToClipCut}
                       isSendingToClipCut={isSendingToClipCut}
                       onBatchSendToClipCut={handleBatchExportCreatorToClipCut}
+                      onBatchGenerateVoStage4={handleBatchGenerateCreatorVoStage4}
+                      isGeneratingStage4={isGeneratingStage4Vo}
+                      onDownloadAllStage4={handleDownloadAllCreatorStage4}
+                      isDownloadingStage4={isDownloadingStage4Zip}
+                      stage4DownloadProgress={stage4DownloadProgress}
                       batchClipCutProgress={batchClipCutProgress}
                       onCancelBatchClipCut={handleCancelBatchClipCut}
                       voCacheRefreshToken={voCacheRefreshToken}
@@ -6004,8 +6351,18 @@ export default function App() {
                     {scopedAffiliateVoIssues && (
                       <BatchVoReadinessBanner
                         issues={scopedAffiliateVoIssues}
-                        isRetrying={isSendingToClipCut || Boolean(batchClipCutProgress)}
-                        onRetryFailed={() => void handleBatchExportAffiliateToClipCut()}
+                        isRetrying={
+                          isSendingToClipCut ||
+                          isGeneratingStage4Vo ||
+                          Boolean(batchClipCutProgress)
+                        }
+                        onRetryFailed={() => {
+                          if (scopedAffiliateVoIssues.mode === 'stage4_only') {
+                            void handleBatchGenerateAffiliateVoStage4();
+                            return;
+                          }
+                          void handleBatchExportAffiliateToClipCut();
+                        }}
                         onDismiss={() => setBatchVoIssues(null)}
                       />
                     )}
@@ -6077,6 +6434,15 @@ export default function App() {
                                 }
                               : null
                           }
+                          onGenerateAllVoStage4={(opts) =>
+                            void handleBatchGenerateAffiliateVoStage4(opts)
+                          }
+                          isGeneratingAllStage4={isGeneratingStage4Vo}
+                          onDownloadAllStage4={() => void handleDownloadAllAffiliateStage4()}
+                          isDownloadingAllStage4={isDownloadingStage4Zip}
+                          stage4DownloadProgress={stage4DownloadProgress}
+                          stage4ReadyCount={affiliateStage4Readiness.voReadyCount}
+                          stage4SrtReadyCount={affiliateStage4Readiness.srtReadyCount}
                         />
                       </React.Suspense>
                     )}

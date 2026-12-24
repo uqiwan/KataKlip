@@ -14,6 +14,7 @@ export interface BatchVoIssuesState {
   total: number;
   failedItems: BatchVoItemStatus[];
   itemsStatus: BatchVoItemStatus[];
+  mode?: 'stage4_only' | 'continue_stage5';
 }
 
 interface BatchVoReadinessBannerProps {
@@ -55,8 +56,8 @@ export const BatchVoReadinessBanner: React.FC<BatchVoReadinessBannerProps> = ({
             </p>
             <p className="text-[11px] sm:text-xs text-slate-600 dark:text-zinc-300 leading-relaxed">
               {isAllReady
-                ? 'Semua voice over sudah siap untuk dikirim ke Tahap 5.'
-                : `${failedCount} skrip belum selesai dibuat. Voice over yang sudah siap tetap tersimpan — ulangi yang gagal agar jumlah video sama dengan jumlah skrip.`}
+                ? 'Semua voice over & SRT sudah siap. Kamu bisa unduh di Tahap 4 atau lanjut ke Tahap 5.'
+                : `${failedCount} skrip belum selesai dibuat. Voice over yang sudah siap tetap tersimpan — ulangi yang gagal agar seluruh skrip lengkap.`}
             </p>
           </div>
         </div>

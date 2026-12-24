@@ -66,7 +66,7 @@ import {
   type KataKunciTerdeteksi,
   type KataTimingKataKunci,
   type StatusBuktiKataKunci,
-} from './clipcutKataKunci';
+} from './clipcutKataKunci.ts';
 
 /**
  * Acuan ukur tempo (Gelombang 15) — BUKAN gerbang durasi kaku.
@@ -88,6 +88,8 @@ export type PenandaTerlarang = 'kosong' | 'ekor' | 'buram';
 export interface AdeganInventaris {
   id: string;
   footageId: string;
+  /** Nama file footage asal (opsional) untuk pencocokan anti-ulang lintas video batch. */
+  footageFile?: string | null;
   sumber: SumberFootageBaru;
   /** Rentang adegan di footage asal (detik). */
   mulai: number;
@@ -168,6 +170,8 @@ export interface TandaVariasiSebelumnya {
   mulaiTimeline?: number | null;
   adeganId?: string | null;
   footageId?: string | null;
+  /** Nama file footage asal (basename) untuk anti-ulang lintas video batch. */
+  videoFile?: string | null;
   /** Jendela footage asal yang dipakai variasi sebelumnya. */
   jendelaMulai?: number | null;
   jendelaSelesai?: number | null;
@@ -1293,6 +1297,21 @@ function skorKandidat(
         skor += 15;
       }
     }
+    // Pakem 4: slot multi-klaim keras (mis. bahan tebal + jahitan rapi)
+    // memprioritaskan adegan yang membuktikan SELURUH klaim keras sekaligus
+    // dibanding adegan yang hanya membuktikan sebagian.
+    if (keras.length > 1) {
+      const statusKerasSemua = keras.map((t) =>
+        nilaiTuntutan(t, adegan, kategori, slot.klausa.segmen ?? null)
+      );
+      const jmlTerbukti = statusKerasSemua.filter((s) => s === 'terbukti').length;
+      const jmlBelum = statusKerasSemua.filter((s) => s === 'belum_ada').length;
+      if (jmlTerbukti === keras.length) {
+        skor += 60;
+      } else if (jmlBelum > 0) {
+        skor -= jmlBelum * 20;
+      }
+    }
     // Gelombang 16A: bukti persis momen kunci mengalahkan detail
     // biasa setara terbukti — uji kucek di atas elusan/tekstur untuk
     // slot bahan, pilihan warna di atas detail biasa untuk CTA
@@ -1886,6 +1905,10 @@ export function tandaVariasiDariSlotRencana(
   const pb = (slot?.perencana_baru ?? {}) as Record<string, any>;
   const mulai = Number(slot?.sumber_mulai);
   const durasi = Number(slot?.sumber_durasi);
+  const videoFile =
+    typeof slot?.video_file === 'string' && slot.video_file.trim()
+      ? slot.video_file.trim()
+      : null;
   return {
     peran: pb.peran ?? null,
     mulaiTimeline:
@@ -1896,6 +1919,7 @@ export function tandaVariasiDariSlotRencana(
     footageId:
       pb.footage_id ??
       (slot?.video_id != null ? `v${slot.video_id}` : null),
+    ...(videoFile ? { videoFile } : {}),
     jendelaMulai: Number.isFinite(mulai) ? mulai : null,
     jendelaSelesai:
       Number.isFinite(mulai) && Number.isFinite(durasi)
@@ -1921,14 +1945,22 @@ function tandaCocokSlot(
 
 /** Adegan ini adalah pilihan tanda sebelumnya (id sama, atau
  *  jendela sebelumnya utuh di dalam adegan ini di footage sama —
- *  unit carve berubah sesudah analisis ulang tetap dikenali). */
+ *  baik cocok lewat footageId maupun nama file lintas video batch). */
 function adeganAdalahTanda(
   adegan: AdeganInventaris,
   tanda: TandaVariasiSebelumnya
 ): boolean {
-  if (tanda.adeganId && tanda.adeganId === adegan.id) return true;
+  if (tanda.adeganId && tanda.adeganId === adegan.id && (!tanda.videoFile || !adegan.footageFile || tanda.videoFile.toLowerCase() === adegan.footageFile.toLowerCase())) {
+    return true;
+  }
+  const sameFootage =
+    (tanda.videoFile &&
+      adegan.footageFile &&
+      tanda.videoFile.toLowerCase() === adegan.footageFile.toLowerCase()) ||
+    (!tanda.videoFile && tanda.footageId === adegan.footageId) ||
+    (tanda.footageId === adegan.footageId && !adegan.footageFile);
   if (
-    tanda.footageId === adegan.footageId &&
+    sameFootage &&
     tanda.jendelaMulai != null &&
     tanda.jendelaSelesai != null &&
     tanda.jendelaSelesai > tanda.jendelaMulai
@@ -2427,11 +2459,14 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       // Gerbang urutan unboxing sesudah reveal pertama: selama
       // adegan membuka/produk utuh tersedia, bukti generik (demo
       // bentang jumbo) tidak boleh menyela rangkaian reveal.
-      // Kemasan utuh tidak diulang di lanjutan.
+      // Kemasan utuh murni tidak diulang, TETAPI adegan unboxing_dibuka
+      // yang kebetulan juga berlabel kemasan_utuh_bermerek tetap sah
+      // untuk meneruskan momen membuka sampai produk tampak jelas.
       const unboxing = pool.filter(
         (a) =>
           a.labelBukti.some((l) => LABEL_UNBOXING.includes(l)) &&
-          !a.labelBukti.includes(LABEL_KEMASAN_UTUH)
+          (!a.labelBukti.includes(LABEL_KEMASAN_UTUH) ||
+            a.labelBukti.includes('unboxing_dibuka'))
       );
       if (unboxing.length > 0) pool = unboxing;
     }
@@ -2535,7 +2570,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         ) *
           10 -
         (adalahPilihanSlotSebelumnya(k.adegan) ? 1000 : 0) -
-        (adalahPilihanSebelumnya(k.adegan) ? 30 : 0);
+        (adalahPilihanSebelumnya(k.adegan) ? 250 : 0);
       const terurut = [...kelas].sort(
         (x, y) =>
           skorVariasi(y) - skorVariasi(x) ||
@@ -2574,11 +2609,25 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     const frasa = batasFrasaKalimat(slot.klausa, slot.potonganAsal).filter(
       (b) => b > slot.mulai + 0.05 && b < slot.selesai - 0.05
     );
-    // G22 R8: potongan kemasan reveal tidak boleh berakhir
-    // sebelum nama merek diucapkan.
+    // G22 R8 + Pakem 2: potongan kemasan reveal tidak boleh berakhir
+    // sebelum nama merek diucapkan ATAU sebelum momen puncak reveal
+    // (produk terlihat jelas di dalam jendela bersih).
     const jangkarMerek =
       slot.peran === 'reveal_merek'
         ? slot.tuntutan.find((t) => t.dinamisMerek)?.detikJangkar ?? null
+        : null;
+    const puncakRevealMin =
+      slot.peran === 'reveal_merek' && slot.adegan && slot.jendela
+        ? slot.mulai + Math.max(0, slot.adegan.puncak - slot.jendela.mulai)
+        : null;
+    const batasMinimalReveal =
+      jangkarMerek !== null || puncakRevealMin !== null
+        ? Math.max(
+            jangkarMerek !== null ? jangkarMerek + 0.05 : slot.mulai,
+            puncakRevealMin !== null && puncakRevealMin + 0.2 <= cover + 0.05
+              ? puncakRevealMin + 0.2
+              : slot.mulai
+          )
         : null;
     const seimbang = (kandidat: number[]): number | null => {
       const layak = kandidat.filter(
@@ -2586,7 +2635,7 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
           b > slot.mulai + 0.3 &&
           b < slot.selesai - 0.3 &&
           b <= cover + 0.05 &&
-          (jangkarMerek === null || b > jangkarMerek + 0.05)
+          (batasMinimalReveal === null || b >= batasMinimalReveal)
       );
       if (!layak.length) return null;
       // Potongan pertama selama mungkin terisi footage, tetapi
@@ -2694,10 +2743,22 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         );
         let skor = dasar.skor;
         // Lanjutan reveal mengikuti urutan unboxing sesudah
-        // jendela sebelumnya di footage yang sama.
+        // jendela sebelumnya di footage yang sama (satu take mulus
+        // kemasan -> buka -> produk utuh).
         if (slot.peran === 'reveal_merek' || slot.peran === 'reveal_lanjutan') {
           skor += a.sumber === 'detail' ? 40 : 0;
           skor -= Math.max(0, a.mulai - 12) * 0.5;
+          if (slot.jendelaSetelah && a.footageId === slot.jendelaSetelah.footageId) {
+            const detikTunggu = slot.jendelaSetelah.detik;
+            if (
+              a.selesai > detikTunggu + 0.35 &&
+              Math.abs(a.mulai - detikTunggu) <= 1.8
+            ) {
+              skor += 80;
+            } else if (a.mulai >= detikTunggu - 0.15) {
+              skor += 40;
+            }
+          }
         }
         void kerasSlot;
         return { adegan: a, skor };
@@ -3133,6 +3194,10 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     ringkasanSumber[s.sumber].durasi += s.selesai - s.mulai;
   }
   if (pasangan) {
+    const totalDurasiPlan = slot.reduce(
+      (sum, s) => sum + Math.max(0, s.selesai - s.mulai),
+      0
+    );
     for (const sumber of ['demo', 'detail'] as const) {
       if (ringkasanSumber[sumber].slot === 0) {
         ringkasanSumber.seimbang = false;
@@ -3145,6 +3210,26 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
               ? `Mode pasangan demo+detail tetapi seluruh adegan ${sumber} gugur label/terlarang sehingga sumber ${sumber} tidak bisa tampil; periksa analisis footage ${sumber} (pakem keseimbangan sumber).`
               : `Mode pasangan demo+detail tetapi sumber ${sumber} tidak tampil sama sekali padahal adegan layaknya tersedia (pakem keseimbangan sumber).`
         );
+      } else if (
+        slot.length >= 6 &&
+        totalDurasiPlan > 0 &&
+        ringkasanSumber[sumber].slot === 1 &&
+        ringkasanSumber[sumber].durasi / totalDurasiPlan < 0.12
+      ) {
+        const adaLainLayak = layak.some(
+          (a) =>
+            a.sumber === sumber &&
+            !slot.some((s) => s.adeganId === a.id)
+        );
+        if (adaLainLayak) {
+          ringkasanSumber.seimbang = false;
+          const pct = Math.round(
+            (ringkasanSumber[sumber].durasi / totalDurasiPlan) * 100
+          );
+          pelanggaran.push(
+            `Mode pasangan demo+detail timpang berat: sumber ${sumber} hanya ${ringkasanSumber[sumber].slot} slot (${pct}% durasi) padahal adegan layak ${sumber} lain masih tersedia (pakem keseimbangan sumber).`
+          );
+        }
       }
     }
   }
@@ -3259,6 +3344,18 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
     ) {
       pelanggaran.push(
         `Pemecahan tengah frasa pada ${kini.mulai.toFixed(2)} dtk tanpa flag kekurangan footage (pakem tempo).`
+      );
+    }
+  }
+  // Pakem 5: jaga urutan Hook -> reveal -> isi/detail -> CTA (tidak ada hook muncul setelah isi/reveal).
+  let sudahKeluarHook = false;
+  for (let i = 0; i < slot.length; i++) {
+    const peran = slot[i].peran;
+    if (peran !== 'hook') {
+      sudahKeluarHook = true;
+    } else if (sudahKeluarHook) {
+      pelanggaran.push(
+        `Urutan adegan tidak sesuai: slot hook muncul pada ${slot[i].mulai.toFixed(2)} dtk sesudah segmen non-hook (pakem urutan adegan).`
       );
     }
   }
