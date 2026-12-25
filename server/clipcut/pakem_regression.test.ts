@@ -13,6 +13,7 @@ import {
 import { ffmpegHasFilter, resolveMediaBinary } from "./ffmpeg.ts";
 import { bangunFileAss, bangunFilterOverlayVideo } from "./overlay.ts";
 import { buatKonfigurasiDefault } from "./config.ts";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,15 +51,36 @@ function makeUnit(over: Partial<VisualUnitAnalysis> = {}): VisualUnitAnalysis {
   } as VisualUnitAnalysis;
 }
 
+function readMediaMajorVersion(binPath: string): number | null {
+  try {
+    const out = execFileSync(binPath, ["-version"], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const m = out.match(/version\s+n?(\d+)\./i);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
 test("Pakem 7: resolveMediaBinary selects modern FFmpeg (>= 5) over legacy system 4.x", () => {
   const ffmpegPath = resolveMediaBinary("ffmpeg");
   const ffprobePath = resolveMediaBinary("ffprobe");
   assert.ok(ffmpegPath.length > 0);
   assert.ok(ffprobePath.length > 0);
-  // In Linux environments where /usr/bin/ffmpeg is 4.4.2, bundled ffmpeg-static 7.x must be selected.
-  if (ffmpegPath === "/usr/bin/ffmpeg") {
-    assert.fail("Legacy /usr/bin/ffmpeg should not override bundled FFmpeg 7.x");
-  }
+  const ffmpegMajor = readMediaMajorVersion(ffmpegPath);
+  const ffprobeMajor = readMediaMajorVersion(ffprobePath);
+  // On Ubuntu 22.04 where /usr/bin/ffmpeg is 4.4.2, bundled ffmpeg-static 7.x must be selected.
+  // On Ubuntu 24.04 CI where /usr/bin/ffmpeg is 6.x+, the modern system binary is valid.
+  assert.ok(
+    ffmpegMajor !== null && ffmpegMajor >= 5,
+    `Expected modern FFmpeg (>= 5), got ${ffmpegPath} (major=${ffmpegMajor})`
+  );
+  assert.ok(
+    ffprobeMajor !== null,
+    `Expected runnable FFprobe, got ${ffprobePath} (major=${ffprobeMajor})`
+  );
 });
 
 test("Pakem 5: exit_winddown tail without confirmed meaningful activity is marked ekor", () => {
