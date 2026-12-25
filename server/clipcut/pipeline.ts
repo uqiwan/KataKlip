@@ -3368,6 +3368,9 @@ async function jalankanPipelineInternal(params: {
   if (params.cliOverrides?.variasi_indeks != null) {
     cfg.variasi_indeks = Number(params.cliOverrides.variasi_indeks) || undefined;
   }
+  if (params.cliOverrides?.lintas_video_batch != null) {
+    cfg.lintas_video_batch = Boolean(params.cliOverrides.lintas_video_batch);
+  }
   if (!cfg.anti_duplikat_seed) {
     cfg.anti_duplikat_seed =
       infoProyek.pengaturan?.anti_duplikat_seed || path.basename(folderAbs);
@@ -4186,21 +4189,25 @@ async function jalankanPipelineInternal(params: {
         labelBuktiUnit: labelBuktiUnitServer,
         // G17: benih/indeks/tanda reroll & batch lintas-video masuk
         // perencana baru agar setiap variasi benar-benar berbeda.
-        variasi: cfg.reroll_seed
-          ? {
-              benih: cfg.reroll_seed,
-              indeks: cfg.variasi_indeks ?? 2,
-              sebelumnya: (cfg.prior_slot_signatures || []).map((sig) => ({
-                peran: sig.peran ?? null,
-                mulaiTimeline: sig.mulai_timeline ?? null,
-                adeganId: sig.adegan_id ?? null,
-                footageId: sig.footage_id ?? `v${sig.video_id}`,
-                videoFile: sig.video_file ?? null,
-                jendelaMulai: sig.jendela_mulai ?? sig.sumber_mulai,
-                jendelaSelesai: sig.jendela_selesai ?? null,
-              })),
-            }
-          : null,
+        variasi:
+          cfg.reroll_seed || (Array.isArray(cfg.prior_slot_signatures) && cfg.prior_slot_signatures.length > 0)
+            ? {
+                benih: cfg.reroll_seed || `batch_${currentVideoId}`,
+                indeks: cfg.variasi_indeks ?? 2,
+                lintasVideo: Boolean(
+                  cfg.lintas_video_batch || String(cfg.reroll_seed || "").startsWith("batch_")
+                ),
+                sebelumnya: (cfg.prior_slot_signatures || []).map((sig) => ({
+                  peran: sig.peran ?? null,
+                  mulaiTimeline: sig.mulai_timeline ?? null,
+                  adeganId: sig.adegan_id ?? null,
+                  footageId: sig.footage_id ?? `v${sig.video_id}`,
+                  videoFile: sig.video_file ?? null,
+                  jendelaMulai: sig.jendela_mulai ?? sig.sumber_mulai,
+                  jendelaSelesai: sig.jendela_selesai ?? null,
+                })),
+              }
+            : null,
       });
       slots.splice(0, slots.length, ...adaptasi.slotsBaru);
       ringkasanMesinBaru = adaptasi.ringkasanMesinBaru;

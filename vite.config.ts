@@ -50,6 +50,13 @@ export default defineConfig(() => {
       rollupOptions: {
         output: {
           manualChunks(id: string) {
+            if (
+              id.includes('node_modules/react/') ||
+              id.includes('node_modules/react-dom/') ||
+              id.includes('node_modules/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
             if (id.includes('node_modules/@breezystack/lamejs')) {
               return 'vendor-audio';
             }
@@ -72,9 +79,6 @@ export default defineConfig(() => {
               id.includes('node_modules/pdfjs-dist')
             ) {
               return 'vendor-docs';
-            }
-            if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
-              return 'vendor-react';
             }
           },
         },

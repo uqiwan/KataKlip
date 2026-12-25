@@ -248,8 +248,8 @@ export function formatCreatorHistoryAsText(session: CreatorHistorySession): stri
 }
 
 export function loadCreatorHistory(): CreatorHistorySession[] {
-  if (typeof localStorage === 'undefined') return [];
   try {
+    if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(CREATOR_HISTORY_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
@@ -271,14 +271,18 @@ export function loadCreatorHistory(): CreatorHistorySession[] {
 }
 
 export function saveCreatorHistory(history: CreatorHistorySession[]): void {
-  if (typeof localStorage === 'undefined') return;
-  persistJsonWithQuotaPruning(
-    localStorage,
-    CREATOR_HISTORY_STORAGE_KEY,
-    history.slice(0, MAX_CREATOR_HISTORY_SESSIONS),
-    (item) => ({
-      ...item,
-      project: sanitizeProjectForStorage(item.project),
-    })
-  );
+  try {
+    if (typeof localStorage === 'undefined') return;
+    persistJsonWithQuotaPruning(
+      localStorage,
+      CREATOR_HISTORY_STORAGE_KEY,
+      history.slice(0, MAX_CREATOR_HISTORY_SESSIONS),
+      (item) => ({
+        ...item,
+        project: sanitizeProjectForStorage(item.project),
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
 }

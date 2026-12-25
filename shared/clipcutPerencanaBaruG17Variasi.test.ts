@@ -68,7 +68,7 @@ test('G17 reproduksi akar: tanpa variasi rencana deterministik identik', () => {
   assert.equal(a.variasi.aktif, false);
 });
 
-test('G17+G21+G22 varian 2 dataset 01: 55,6% adegan / 88,9% jendela berbeda tetap peran sumber', () => {
+test('G17+G21+G22 varian 2 dataset 01: 44,4% adegan / 77,8% jendela berbeda tanpa bocor celah tak terindeks', () => {
   const v1 = varian1();
   const v2 = varian2(v1);
   assert.equal(v2.variasi.aktif, true);
@@ -79,16 +79,18 @@ test('G17+G21+G22 varian 2 dataset 01: 55,6% adegan / 88,9% jendela berbeda teta
   assert.equal(v2.variasi.slotDibandingkan, 9);
   // G21: alternatif variasi tidak boleh melanggar peran sumber
   // pakem 8 (slot model tidak pindah ke detail demi beda).
-  // G22: kelas setara-pakem kini memakai rentang bersih (bukan
-  // panjang segmen), jadi alternatif demo setara yang dulu
-  // tertolak kini sah: adegan berbeda naik 3/9 -> 5/9, jendela
-  // tetap 8/9, peran sumber dan bukti keras tidak turun.
-  assert.equal(v2.variasi.persenAdeganBerbeda, 55.6);
-  assert.equal(v2.variasi.persenJendelaBerbeda, 88.9);
-  // Satu-satunya slot tanpa alternatif adalah reveal kemasan
-  // berisi: adegan/jendelanya sama persis dan diflag jujur, bukan
-  // dipaksa adegan lain demi persen variasi.
-  assert.deepEqual(v2.variasi.slotTanpaAlternatif, [2]);
+  // Proteksi celah tak terindeks: rentangBerkesinambungan tidak
+  // lagi meluber 0,59 dtk ke celah [67..70] sebelum
+  // demo-baru-dipakai-utuh [70..74] (durasi bersih 4,0 dtk <
+  // slot kaki-jenjang 4,59 dtk walau slowmo 1,12x), sehingga
+  // slot 7 jujur mempertahankan demo-baru-samping-belakang
+  // alih-alih mencuri frame tak terindeks.
+  assert.equal(v2.variasi.persenAdeganBerbeda, 44.4);
+  assert.equal(v2.variasi.persenJendelaBerbeda, 77.8);
+  // Slot tanpa alternatif bersih adalah reveal kemasan berisi
+  // (2) dan kaki-jenjang (7): diflag jujur, tidak meluber ke
+  // celah tak terindeks atau mengganti bukti keras.
+  assert.deepEqual(v2.variasi.slotTanpaAlternatif, [2, 7]);
   // Hook benar-benar berganti adegan presentasi demo.
   assert.deepEqual(
     v2.slot.slice(0, 2).map((s) => s.adeganId),
@@ -96,14 +98,14 @@ test('G17+G21+G22 varian 2 dataset 01: 55,6% adegan / 88,9% jendela berbeda teta
   );
   // Bahan berganti kucek cadangan; jahitan+pengait tetap visual
   // furing/pengait yang sama dengan jendela digeser (satu-satunya
-  // pembukti keduanya sekaligus); kaki jenjang berganti shot
-  // demo dipakai utuh setara-pakem (G22 rentang bersih).
+  // pembukti keduanya sekaligus); kaki jenjang tetap demo
+  // samping-belakang bersih tanpa bocor ke celah [67..70].
   assert.equal(v2.slot[3].adeganId, 'detail-baru-kucek-besar');
   assert.equal(v2.slot[5].adeganId, 'detail-baru-furing-pengait');
   assert.ok(
     Math.abs((v2.slot[5].jendelaMulai ?? 0) - (v1.slot[5].jendelaMulai ?? 0)) >= 0.4
   );
-  assert.equal(v2.slot[7].adeganId, 'demo-baru-dipakai-utuh');
+  assert.equal(v2.slot[7].adeganId, 'demo-baru-samping-belakang');
   assert.equal(v2.slot[7].sumber, 'demo');
 });
 
@@ -189,11 +191,12 @@ test('G17 varian 3 menghindari varian 1+2 sejauh pembukti tersedia', () => {
       sebelumnya: [...tanda(v1), ...tanda(v2)],
     },
   });
-  // G20: 9 potongan tempo kalimat; G22 rentang bersih variasi
-  // menaikkan perbedaan terhadap varian 1+2 sekaligus menjadi
-  // 33,3% adegan / 77,8% jendela, bukti keras tidak turun.
+  // G20: 9 potongan tempo kalimat; dengan proteksi celah tak
+  // terindeks [67..70], perbedaan terhadap varian 1+2 sekaligus
+  // adalah 33,3% adegan (3/9) / 66,7% jendela (6/9), bukti keras
+  // tidak turun.
   assert.equal(v3.variasi.persenAdeganBerbeda, 33.3);
-  assert.equal(v3.variasi.persenJendelaBerbeda, 77.8);
+  assert.equal(v3.variasi.persenJendelaBerbeda, 66.7);
   assert.equal(v3.ringkasan.kerasTerbukti, v1.ringkasan.kerasTerbukti);
   assert.deepEqual(v3.pelanggaran, []);
   // Hook varian 3 adalah urutan terbalik varian 1 (susunan beda),

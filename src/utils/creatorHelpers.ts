@@ -751,13 +751,17 @@ export function loadCreatorProjects(): CreatorProject[] {
 }
 
 export function saveCreatorProjects(projects: CreatorProject[]): void {
-  if (typeof localStorage === 'undefined') return;
-  persistJsonWithQuotaPruning(
-    localStorage,
-    CREATOR_PROJECTS_STORAGE_KEY,
-    projects.slice(0, 25),
-    sanitizeProjectForStorage
-  );
+  try {
+    if (typeof localStorage === 'undefined') return;
+    persistJsonWithQuotaPruning(
+      localStorage,
+      CREATOR_PROJECTS_STORAGE_KEY,
+      projects.slice(0, 25),
+      sanitizeProjectForStorage
+    );
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export function upsertCreatorProject(

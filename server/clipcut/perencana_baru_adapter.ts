@@ -363,9 +363,17 @@ export function rencanakanBaruServer(params: {
     }
     const keras = slot.kataKunci.filter((k) => k.kekuatan === "keras");
     const utamaProto = keras[0] || slot.kataKunci[0] || null;
-    const kataKunciInduk: any[] = Array.isArray(induk.kata_kunci)
-      ? induk.kata_kunci
-      : [];
+    const kataKunciIndukRaw: any[] = (tercakup.length > 0 ? tercakup : [induk]).flatMap((s) =>
+      Array.isArray(s?.kata_kunci) ? s.kata_kunci : []
+    );
+    const seenKkId = new Set<string>();
+    const kataKunciInduk: any[] = [];
+    for (const k of kataKunciIndukRaw) {
+      const id = String(k?.id || "");
+      if (!id || seenKkId.has(id)) continue;
+      seenKkId.add(id);
+      kataKunciInduk.push(k);
+    }
     const kataKunciSlot = kataKunciInduk.filter((k: any) =>
       slot.kataKunci.some((sk) => sk.id === k.id)
     );

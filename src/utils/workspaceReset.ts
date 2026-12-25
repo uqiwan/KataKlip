@@ -51,40 +51,48 @@ export function setAlwaysFreshPreference(enabled: boolean): void {
 }
 
 export function clearBrowserFormAndTempStorage(): void {
-  if (typeof localStorage !== 'undefined') {
-    for (const key of WORKING_SESSION_KEYS) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (const key of WORKING_SESSION_KEYS) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
+      }
       try {
-        localStorage.removeItem(key);
+        const toRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('kataklip_upload_ckpt_')) {
+            toRemove.push(k);
+          }
+        }
+        for (const k of toRemove) {
+          localStorage.removeItem(k);
+        }
       } catch {
         // ignore
       }
     }
-    try {
-      const toRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith('kataklip_upload_ckpt_')) {
-          toRemove.push(k);
-        }
-      }
-      for (const k of toRemove) {
-        localStorage.removeItem(k);
-      }
-    } catch {
-      // ignore
-    }
+  } catch {
+    // ignore blocked storage
   }
 }
 
 export async function clearBrowserProjectsAndMediaStorage(): Promise<void> {
-  if (typeof localStorage !== 'undefined') {
-    for (const key of SAVED_PROJECT_AND_HISTORY_KEYS) {
-      try {
-        localStorage.removeItem(key);
-      } catch {
-        // ignore
+  try {
+    if (typeof localStorage !== 'undefined') {
+      for (const key of SAVED_PROJECT_AND_HISTORY_KEYS) {
+        try {
+          localStorage.removeItem(key);
+        } catch {
+          // ignore
+        }
       }
     }
+  } catch {
+    // ignore blocked storage
   }
   await Promise.allSettled([
     clearAllLocalClipcutData(),

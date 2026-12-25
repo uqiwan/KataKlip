@@ -3125,10 +3125,18 @@ export default function App() {
     const cleaned = keys.map(cleanSingleKey).filter(Boolean).join('\n');
     setApiKey(cleaned);
     setIsQuotaExhausted(false);
-    localStorage.setItem('affiliate_script_lab_api_key', cleaned);
+    try {
+      localStorage.setItem('affiliate_script_lab_api_key', cleaned);
+    } catch {
+      // ignore storage errors
+    }
     if (model) {
       setSelectedModel(model);
-      localStorage.setItem('affiliate_script_lab_model', model);
+      try {
+        localStorage.setItem('affiliate_script_lab_model', model);
+      } catch {
+        // ignore storage errors
+      }
     }
     syncWorkspaceToCloudIfEligible({
       apiKey: cleaned,
@@ -3140,7 +3148,11 @@ export default function App() {
 
   const handleDeleteApiKey = async (): Promise<void> => {
     setApiKey('');
-    localStorage.removeItem('affiliate_script_lab_api_key');
+    try {
+      localStorage.removeItem('affiliate_script_lab_api_key');
+    } catch {
+      // ignore storage errors
+    }
     syncWorkspaceToCloudIfEligible({ apiKey: '' });
     showToast('API Key dihapus.', 'info');
   };
@@ -6788,7 +6800,11 @@ export default function App() {
             selectedModel={selectedModel}
             onSelectModel={(m) => {
               setSelectedModel(m);
-              localStorage.setItem('affiliate_script_lab_model', m);
+              try {
+                localStorage.setItem('affiliate_script_lab_model', m);
+              } catch {
+                // ignore storage errors
+              }
               syncWorkspaceToCloudIfEligible({ preferredModel: m });
             }}
             isQuotaExhaustedAlert={isQuotaExhausted}

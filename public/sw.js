@@ -9,7 +9,7 @@
  * - Strict network-only bypass for /api/*, Gemini API, and Firebase/Auth endpoints
  */
 
-const CACHE_NAME = 'kataklip-shell-v4';
+const CACHE_NAME = 'kataklip-shell-v5';
 const MAX_ASSET_CACHE_ENTRIES = 60;
 const SHELL_PRECACHE_URLS = [
   '/',
@@ -135,7 +135,13 @@ self.addEventListener('fetch', (event) => {
       caches.match(request).then((cached) => {
         if (cached) return cached;
         return fetch(request).then((networkRes) => {
-          if (networkRes && networkRes.ok && networkRes.status === 200) {
+          const contentType = (networkRes.headers.get('content-type') || '').toLowerCase();
+          const isValidAssetResponse =
+            networkRes &&
+            networkRes.ok &&
+            networkRes.status === 200 &&
+            !contentType.includes('text/html');
+          if (isValidAssetResponse) {
             const copy = networkRes.clone();
             caches
               .open(CACHE_NAME)

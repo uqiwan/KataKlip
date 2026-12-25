@@ -36,25 +36,38 @@ const isLocalLoopbackHost =
     window.location.hostname === '[::1]');
 
 if (typeof window !== 'undefined' && isLocalLoopbackHost) {
-  if ('serviceWorker' in navigator) {
-    navigator.serviceWorker
-      .getRegistrations()
-      .then((regs) => Promise.all(regs.map((r) => r.unregister())))
-      .catch(() => {});
+  try {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+    }
+  } catch {
+    // ignore restricted storage/SW access
   }
-  if ('caches' in window) {
-    caches
-      .keys()
-      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-      .catch(() => {});
+  try {
+    if ('caches' in window) {
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        .catch(() => {});
+    }
+  } catch {
+    // ignore restricted cache access
   }
-} else if (
-  import.meta.env.PROD &&
-  typeof window !== 'undefined' &&
-  !isMobileApp() &&
-  'serviceWorker' in navigator
-) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
-  });
+} else if (import.meta.env.PROD && typeof window !== 'undefined' && !isMobileApp()) {
+  try {
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        try {
+          navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+        } catch {
+          // ignore restricted SW access
+        }
+      });
+    }
+  } catch {
+    // ignore restricted SW access
+  }
 }

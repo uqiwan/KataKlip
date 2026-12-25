@@ -73,8 +73,8 @@ function openProductLibraryDb(): Promise<IDBDatabase | null> {
 }
 
 function loadFallbackProducts(): SavedProductProfile[] {
-  if (typeof localStorage === 'undefined') return [];
   try {
+    if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(FALLBACK_LS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
@@ -85,8 +85,8 @@ function loadFallbackProducts(): SavedProductProfile[] {
 }
 
 function saveFallbackProducts(items: SavedProductProfile[]): void {
-  if (typeof localStorage === 'undefined') return;
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(FALLBACK_LS_KEY, JSON.stringify(items.slice(0, 30)));
   } catch {
     // Try metadata-only fallback without photos if localStorage quota is tight
@@ -247,12 +247,12 @@ export async function deleteSavedProduct(productId: string): Promise<void> {
 }
 
 export async function clearAllSavedProducts(): Promise<void> {
-  if (typeof localStorage !== 'undefined') {
-    try {
+  try {
+    if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(FALLBACK_LS_KEY);
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
   const db = await openProductLibraryDb();
   if (!db) return;

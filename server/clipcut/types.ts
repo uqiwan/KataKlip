@@ -349,6 +349,7 @@ export interface KonfigurasiData {
   reroll_seed?: string;
   /** Indeks variasi berikutnya (2 = varian kedua); state UI/versi. */
   variasi_indeks?: number;
+  lintas_video_batch?: boolean;
   prior_slot_signatures?: Array<{
     slot_idx: number;
     video_id: number;

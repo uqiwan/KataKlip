@@ -162,8 +162,8 @@ export function formatHistoryRelativeTime(timestamp: number, now = Date.now()): 
 export const AFFILIATE_PINNED_STORAGE_KEY = 'gagaswara_pinned_affiliate_history';
 
 export function loadPinnedHistoryIds(storageKey: string): string[] {
-  if (typeof localStorage === 'undefined') return [];
   try {
+    if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
@@ -174,8 +174,8 @@ export function loadPinnedHistoryIds(storageKey: string): string[] {
 }
 
 export function savePinnedHistoryIds(storageKey: string, ids: string[]): void {
-  if (typeof localStorage === 'undefined') return;
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(storageKey, JSON.stringify(Array.from(new Set(ids))));
   } catch {
     // ignore storage errors
@@ -304,6 +304,10 @@ export function saveAffiliateHistory(
   storageKey = 'affiliate_script_lab_history',
   maxSessions = 30
 ): { saved: boolean; persistedCount: number } {
-  if (typeof localStorage === 'undefined') return { saved: false, persistedCount: 0 };
-  return persistJsonWithQuotaPruning(localStorage, storageKey, history.slice(0, maxSessions));
+  try {
+    if (typeof localStorage === 'undefined') return { saved: false, persistedCount: 0 };
+    return persistJsonWithQuotaPruning(localStorage, storageKey, history.slice(0, maxSessions));
+  } catch {
+    return { saved: false, persistedCount: 0 };
+  }
 }

@@ -50,6 +50,40 @@ const listeners = new Set<QueueListener>();
 let lastDiskFlushMs = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 const DISK_FLUSH_INTERVAL_MS = 1500;
+const campaignBatchReservations = new Map<string, Map<string, Array<Record<string, any>>>>();
+
+function extractSlotSignatures(rencana: any): Array<Record<string, any>> {
+  if (!Array.isArray(rencana?.slot) || rencana.slot.length === 0) return [];
+  const sigs: Array<Record<string, any>> = [];
+  rencana.slot.forEach((sl: any, idx: number) => {
+    const tanda = tandaVariasiDariSlotRencana(sl);
+    if (!tanda.videoFile && !tanda.footageId) return;
+    sigs.push({
+      slot_idx: idx,
+      video_id: Number(sl.video_id),
+      sumber_mulai: Number(sl.sumber_mulai || 0),
+      peran: tanda.peran,
+      mulai_timeline: tanda.mulaiTimeline,
+      adegan_id: null,
+      footage_id: tanda.footageId,
+      video_file: tanda.videoFile,
+      jendela_mulai: tanda.jendelaMulai,
+      jendela_selesai: tanda.jendelaSelesai,
+    });
+  });
+  return sigs;
+}
+
+function recordBatchReservation(campaignId: string, dirName: string, rencana: any): void {
+  const sigs = extractSlotSignatures(rencana);
+  if (sigs.length === 0) return;
+  let campMap = campaignBatchReservations.get(campaignId);
+  if (!campMap) {
+    campMap = new Map();
+    campaignBatchReservations.set(campaignId, campMap);
+  }
+  campMap.set(dirName, sigs);
+}
 
 function queueFilePath(): string {
   return path.join(wsRootGlobal, "_queue.json");
@@ -944,50 +978,53 @@ async function processQueueJob(
       // selesai di kampanye yang sama agar video berikutnya memakai adegan
       // berbeda tanpa mengorbankan pakem bukti kata kunci.
       let batchCliOv = cliOv;
+      const currentDirName = path.basename(info.folder);
       try {
         const campaignDir = path.dirname(info.folder);
-        const currentDirName = path.basename(info.folder);
+        const siblingSigs: Array<Record<string, any>> = [];
+        const seenDirs = new Set<string>();
+        let siblingCount = 0;
+        const campMap = campaignBatchReservations.get(nextJob.campaign_id);
+        if (campMap) {
+          for (const [dirName, sigs] of campMap.entries()) {
+            if (dirName === currentDirName || sigs.length === 0) continue;
+            seenDirs.add(dirName);
+            siblingCount++;
+            siblingSigs.push(...sigs);
+          }
+        }
         if (fs.existsSync(campaignDir)) {
-          const siblingSigs: Array<Record<string, any>> = [];
-          let siblingCount = 0;
           for (const entry of fs.readdirSync(campaignDir, { withFileTypes: true })) {
-            if (!entry.isDirectory() || entry.name === currentDirName || entry.name.startsWith("_")) {
+            if (
+              !entry.isDirectory() ||
+              entry.name === currentDirName ||
+              entry.name.startsWith("_") ||
+              seenDirs.has(entry.name)
+            ) {
               continue;
             }
             const siblingRencana = path.join(campaignDir, entry.name, "rencana.json");
             if (!fs.existsSync(siblingRencana)) continue;
             try {
               const prevR = muatRencana(siblingRencana);
-              if (!Array.isArray(prevR.slot) || prevR.slot.length === 0) continue;
+              const sigs = extractSlotSignatures(prevR);
+              if (sigs.length === 0) continue;
               siblingCount++;
-              prevR.slot.forEach((sl: any, idx: number) => {
-                const tanda = tandaVariasiDariSlotRencana(sl);
-                if (!tanda.videoFile && !tanda.footageId) return;
-                siblingSigs.push({
-                  slot_idx: idx,
-                  video_id: Number(sl.video_id),
-                  sumber_mulai: Number(sl.sumber_mulai || 0),
-                  peran: tanda.peran,
-                  mulai_timeline: tanda.mulaiTimeline,
-                  adegan_id: null,
-                  footage_id: tanda.footageId,
-                  video_file: tanda.videoFile,
-                  jendela_mulai: tanda.jendelaMulai,
-                  jendela_selesai: tanda.jendelaSelesai,
-                });
-              });
+              siblingSigs.push(...sigs);
+              recordBatchReservation(nextJob.campaign_id, entry.name, prevR);
             } catch {
               // satu rencana saudara rusak tidak menghentikan batch
             }
           }
-          if (siblingSigs.length > 0 && siblingCount > 0) {
-            batchCliOv = {
-              ...cliOv,
-              reroll_seed: `batch_${nextJob.campaign_id}_${currentDirName}`,
-              variasi_indeks: siblingCount + 1,
-              prior_slot_signatures: siblingSigs,
-            };
-          }
+        }
+        if (siblingSigs.length > 0 && siblingCount > 0) {
+          batchCliOv = {
+            ...cliOv,
+            reroll_seed: `batch_${nextJob.campaign_id}_${currentDirName}`,
+            variasi_indeks: siblingCount + 1,
+            lintas_video_batch: true,
+            prior_slot_signatures: siblingSigs,
+          };
         }
       } catch {
         // fallback ke perencanaan standar bila pembacaan saudara gagal
@@ -1005,6 +1042,7 @@ async function processQueueJob(
             persistQueueState(false);
           },
         });
+        recordBatchReservation(nextJob.campaign_id, currentDirName, res.rencana);
         nextJob.output_file = res.rencana_path ? path.basename(res.rencana_path) : null;
       } else {
         // full_auto
@@ -1020,6 +1058,7 @@ async function processQueueJob(
             persistQueueState(false);
           },
         });
+        recordBatchReservation(nextJob.campaign_id, currentDirName, res.rencana);
         nextJob.step = "Mengunci bahan agar tidak dipakai ulang...";
         nextJob.progress_pct = 98;
         persistQueueState();

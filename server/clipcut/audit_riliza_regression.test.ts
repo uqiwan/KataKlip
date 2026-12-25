@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rencanakanBaru } from "../../shared/clipcutPerencanaBaru.ts";
+import { rencanakanBaru, rentangBerkesinambungan } from "../../shared/clipcutPerencanaBaru.ts";
+import {
+  INVENTARIS_DEMO_BARU,
+  INVENTARIS_DETAIL_BARU,
+  KLAUSA_PROYEK01,
+} from "../../shared/clipcutPerencanaBaru.dataset01.ts";
 import { ekstrakMerekDariNamaProduk } from "./project.ts";
 import { validasiSinkronDanAlur } from "./edl.ts";
 import { rencanakanBaruServer } from "./perencana_baru_adapter.ts";
@@ -34,15 +39,15 @@ test("audit: hook split mematahkan di batas kata terdekat, bukan tengah kata", (
         selesai: 6.0,
         segmen: "HOOK + IDENTITY",
         kataTiming: [
-          { kata: "Pernah", mulai: 0.0, akhir: 0.5 },
-          { kata: "nggak", mulai: 0.5, akhir: 1.0 },
-          { kata: "sih", mulai: 1.0, akhir: 1.5 },
-          { kata: "celana", mulai: 1.5, akhir: 2.2 },
-          { kata: "malah", mulai: 2.2, akhir: 3.1 },
-          { kata: "cepat", mulai: 3.1, akhir: 3.9 },
-          { kata: "kusut", mulai: 3.9, akhir: 4.7 },
-          { kata: "pas", mulai: 4.7, akhir: 5.2 },
-          { kata: "kerja?", mulai: 5.2, akhir: 6.0 },
+          { kata: "Pernah", mulai: 0.0, selesai: 0.5 },
+          { kata: "nggak", mulai: 0.5, selesai: 1.0 },
+          { kata: "sih", mulai: 1.0, selesai: 1.5 },
+          { kata: "celana", mulai: 1.5, selesai: 2.2 },
+          { kata: "malah", mulai: 2.2, selesai: 3.1 },
+          { kata: "cepat", mulai: 3.1, selesai: 3.9 },
+          { kata: "kusut", mulai: 3.9, selesai: 4.7 },
+          { kata: "pas", mulai: 4.7, selesai: 5.2 },
+          { kata: "kerja?", mulai: 5.2, selesai: 6.0 },
         ],
       },
       {
@@ -181,7 +186,10 @@ test("audit: rencanakanBaruServer menghitung ulang sentence_complete dan menjaga
       faktor: 1,
       skor_detail: { total: 0.7 },
     }),
-    labelBuktiUnit: (unit) => (unit.video === 1 ? ["kemasan_utuh_bermerek"] : []),
+    labelBuktiUnit: (unit) =>
+      unit.video === 1
+        ? [{ label: "kemasan_utuh_bermerek", keyakinan: 0.95, alasan: "test" }]
+        : [],
   });
   assert.equal(adapt.slotsBaru.length, 1);
   assert.equal(adapt.slotsBaru[0].sentence_complete, true);
@@ -234,3 +242,132 @@ test("audit: evaluasiValidasi menolak siap_tayang saat 0 kata kunci keras terbuk
   assert.ok(val.qc_audit?.isu_terdeteksi.some((i) => i.kode === "KATA_KUNCI_BELUM_TERBUKTI"));
   assert.ok(val.qc_audit?.isu_terdeteksi.some((i) => i.kode === "DUAL_FOOTAGE_ROLE_MISMATCH"));
 });
+
+test("audit: rentangBerkesinambungan tidak meluber ke celah tak terindeks (>0.5 dtk)", () => {
+  const memakai = INVENTARIS_DEMO_BARU.find((a) => a.id === "demo-baru-memakai")!;
+  const dipakaiUtuh = INVENTARIS_DEMO_BARU.find((a) => a.id === "demo-baru-dipakai-utuh")!;
+  const bentangElus2 = INVENTARIS_DETAIL_BARU.find((a) => a.id === "detail-baru-bentang-elus-2")!;
+
+  const rMemakai = rentangBerkesinambungan(memakai, INVENTARIS_DEMO_BARU);
+  assert.ok(rMemakai.mulai >= 57, `memakai tidak boleh meluber ke celah [50..57], dapat ${rMemakai.mulai}`);
+
+  const rDipakai = rentangBerkesinambungan(dipakaiUtuh, INVENTARIS_DEMO_BARU);
+  assert.ok(rDipakai.mulai >= 70, `dipakai-utuh tidak boleh meluber ke celah [67..70], dapat ${rDipakai.mulai}`);
+  assert.ok(rDipakai.selesai <= 74, `dipakai-utuh selesai melewati 74, dapat ${rDipakai.selesai}`);
+
+  const rElus = rentangBerkesinambungan(bentangElus2, INVENTARIS_DETAIL_BARU);
+  assert.ok(rElus.selesai <= 154, `bentang-elus-2 tidak boleh meluber ke celah [154..156.6], dapat ${rElus.selesai}`);
+});
+
+test("audit: lintasVideo menghindari jendela sibling meski waktu skrip bergeser dan metrik akurat", () => {
+  const dasar = {
+    klausa: KLAUSA_PROYEK01,
+    inventaris: [...INVENTARIS_DEMO_BARU, ...INVENTARIS_DETAIL_BARU],
+    kategori: "celana",
+    merek: "Riliza",
+  };
+  const vA = rencanakanBaru(dasar);
+  const klausaGeser = KLAUSA_PROYEK01.map((k) => ({
+    ...k,
+    mulai: k.mulai + 1.2,
+    selesai: k.selesai + 1.2,
+  }));
+  const vB = rencanakanBaru({
+    ...dasar,
+    klausa: klausaGeser,
+    variasi: {
+      benih: "batch_vid_2",
+      indeks: 2,
+      lintasVideo: true,
+      sebelumnya: vA.slot.map((s) => ({
+        peran: s.peran,
+        mulaiTimeline: s.mulai,
+        adeganId: s.adeganId,
+        footageId: s.footageId,
+        jendelaMulai: s.jendelaMulai,
+        jendelaSelesai: s.jendelaSelesai,
+      })),
+    },
+  });
+  assert.equal(vB.variasi.slotDibandingkan, 9);
+  assert.equal(vB.variasi.adeganBerbeda, 4);
+  assert.equal(vB.variasi.jendelaBerbeda, 7);
+  assert.equal(vB.variasi.persenAdeganBerbeda, 44.4);
+  assert.equal(vB.variasi.persenJendelaBerbeda, 77.8);
+  assert.deepEqual(vB.pelanggaran, []);
+  assert.equal(
+    vB.slot.find((s) => s.peran === "reveal_merek")?.adeganId,
+    "detail-baru-kemasan-utuh"
+  );
+});
+
+test("audit: rencanakanBaruServer menggabungkan kata_kunci dari semua slot induk tercakup", () => {
+  const cfg = buatKonfigurasiDefault({ mesin_perencana: "baru" });
+  const units: VisualUnitAnalysis[] = [
+    { unit: 0, video: 0, a: 0, b: 4, durasi: 4, gerak: 0.5, gerak_awal: 0.5, kontras_ketajaman: 0.7 } as any,
+    { unit: 1, video: 1, a: 0, b: 8, durasi: 8, gerak: 0.4, gerak_awal: 0.4, kontras_ketajaman: 0.8, merek_terbaca: "RILIZA", is_packaging_hero: true } as any,
+  ];
+  const adapt = rencanakanBaruServer({
+    slots: [
+      {
+        mulai: 0,
+        akhir: 2.0,
+        teks_asli: "Ini dia solusi dari Riliza,",
+        segmen_nama: "PRODUCT REVEAL + CURIOSITY",
+        sentence_complete: false,
+        kata_kunci: [{ id: "solusi_kemasan_bermerek", label: "Solusi kemasan bermerek" }],
+        kata: [
+          { kata: "Ini", mulai: 0, akhir: 0.5 },
+          { kata: "solusi", mulai: 0.5, akhir: 1.0 },
+          { kata: "dari", mulai: 1.0, akhir: 1.2 },
+          { kata: "Riliza,", mulai: 1.2, akhir: 2.0 },
+        ],
+      },
+      {
+        mulai: 2.0,
+        akhir: 5.0,
+        teks_asli: "celana jumbo anti kusut.",
+        segmen_nama: "PRODUCT REVEAL + CURIOSITY",
+        sentence_complete: true,
+        kata_kunci: [
+          { id: "solusi_kemasan_bermerek", label: "Solusi kemasan bermerek" },
+          { id: "ukuran_jumbo", label: "Ukuran jumbo" },
+        ],
+        kata: [
+          { kata: "celana", mulai: 2.0, akhir: 3.0 },
+          { kata: "jumbo", mulai: 3.0, akhir: 4.0 },
+          { kata: "anti", mulai: 4.0, akhir: 4.5 },
+          { kata: "kusut.", mulai: 4.5, akhir: 5.0 },
+        ],
+      },
+    ],
+    analyzedUnits: units,
+    durasiVideo: [4, 8],
+    cfg,
+    videoRoles: ["demo", "detail"],
+    videoFiles: ["demo.mp4", "detail.mp4"],
+    merek: "Riliza",
+    productName: "Celana Formal Jumbo Riliza",
+    productCategory: "Fashion Pria / Celana Formal",
+    modePasangan: true,
+    durAudio: 5.0,
+    skorUnitDasar: ({ unit }) => ({
+      unit: unit.unit,
+      video: unit.video,
+      mulai: unit.a,
+      panjang: unit.durasi,
+      faktor: 1,
+      skor_detail: { total: 0.7 },
+    }),
+    labelBuktiUnit: (unit) =>
+      unit.video === 1
+        ? [{ label: "kemasan_utuh_bermerek", keyakinan: 0.95, alasan: "test" }]
+        : [],
+  });
+  assert.equal(adapt.slotsBaru.length, 1);
+  const ids = (adapt.slotsBaru[0].kata_kunci ?? []).map((k: any) => k.id);
+  assert.ok(ids.includes("solusi_kemasan_bermerek"), `harus memuat solusi_kemasan_bermerek, dapat: ${ids.join(",")}`);
+  assert.ok(ids.includes("ukuran_jumbo"), `harus memuat ukuran_jumbo dari slot ke-2, dapat: ${ids.join(",")}`);
+  assert.equal(ids.filter((id: string) => id === "solusi_kemasan_bermerek").length, 1, "tidak boleh duplikat");
+});
+

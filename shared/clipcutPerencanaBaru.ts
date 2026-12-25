@@ -185,6 +185,8 @@ export interface OpsiVariasiPerencana {
   indeks?: number | null;
   /** Pilihan semua variasi sebelumnya yang harus dihindari per slot. */
   sebelumnya?: TandaVariasiSebelumnya[];
+  /** Mode batch lintas video: hindari jendela yang sudah dipakai video lain walau timing skrip berbeda. */
+  lintasVideo?: boolean;
 }
 
 export interface InfoVariasiSlot {
@@ -382,8 +384,7 @@ function tuntutanKlausa(
       // menyebut merek produk di arahan visualnya.
       (ID_TUNTUTAN_KEMASAN.has(k.id) && k.dinamis !== 'merek') ||
       (k.dinamis === 'merek' &&
-        (k.sumber === 'vo' ||
-          adalahReveal(klausa) ||
+        (adalahReveal(klausa) ||
           adalahTeksRevealKuat(klausa.teks, klausa.panduanVisual))) ||
       (k.id === 'kemasan_ditunjukkan' &&
         adalahTeksRevealKuat(null, klausa.panduanVisual))
@@ -1692,8 +1693,24 @@ export function rentangBerkesinambungan(
   ) {
     return { mulai: adegan.puncak, selesai: adegan.puncak };
   }
-  let awal = Math.min(adegan.mulai, ...sefootage.map((a) => a.mulai));
-  let akhir = Math.max(adegan.selesai, ...sefootage.map((a) => a.selesai));
+  // Gabungkan interval adegan non-terlarang yang bersambungan
+  // (celah kecil <= 0,5 dtk dianggap batas frame/rounding) agar
+  // jendela berkesinambungan tidak pernah meluber masuk ke celah
+  // tidak terindeks (mis. frame transisi/ganti baju/kosong yang
+  // tidak masuk inventaris).
+  const intervalLayak = sefootage
+    .filter((a) => (a.terlarang ?? []).length === 0 && a.selesai > a.mulai)
+    .map((a) => ({ mulai: a.mulai, selesai: a.selesai }))
+    .sort((a, b) => a.mulai - b.mulai || a.selesai - b.selesai);
+  const cakupanBersambung: Array<{ mulai: number; selesai: number }> = [];
+  for (const iv of intervalLayak) {
+    const akhirList = cakupanBersambung[cakupanBersambung.length - 1];
+    if (akhirList && iv.mulai <= akhirList.selesai + 0.5) {
+      akhirList.selesai = Math.max(akhirList.selesai, iv.selesai);
+    } else {
+      cakupanBersambung.push({ mulai: iv.mulai, selesai: iv.selesai });
+    }
+  }
   const pengurang: Array<{ mulai: number; selesai: number }> = [
     ...sefootage
       .filter((a) => a.id !== adegan.id && (a.terlarang ?? []).length > 0)
@@ -1702,8 +1719,11 @@ export function rentangBerkesinambungan(
       .filter((h) => h.footageId === adegan.footageId)
       .map((h) => ({ mulai: h.mulai, selesai: h.selesai })),
   ];
-  // Interval bersih yang memuat puncak bukti adegan ini.
-  let rentang = [{ mulai: awal, selesai: akhir }];
+  // Interval bersih tercakup yang memuat puncak bukti adegan ini.
+  let rentang =
+    cakupanBersambung.length > 0
+      ? cakupanBersambung
+      : [{ mulai: adegan.mulai, selesai: adegan.selesai }];
   for (const lain of pengurang) {
     const berikut: Array<{ mulai: number; selesai: number }> = [];
     for (const r of rentang) {
@@ -1719,12 +1739,15 @@ export function rentangBerkesinambungan(
   const memuatPuncak = rentang.filter(
     (r) => adegan.puncak >= r.mulai - 0.001 && adegan.puncak <= r.selesai + 0.001
   );
+  const memuatAdegan = rentang.filter(
+    (r) => r.selesai > adegan.mulai + 0.001 && r.mulai < adegan.selesai - 0.001
+  );
   const terpilih =
-    (memuatPuncak.length ? memuatPuncak : rentang).sort(
+    (memuatPuncak.length ? memuatPuncak : memuatAdegan.length ? memuatAdegan : rentang).sort(
       (a, b) => b.selesai - b.mulai - (a.selesai - a.mulai)
     )[0] ?? { mulai: adegan.mulai, selesai: adegan.selesai };
-  awal = terpilih.mulai;
-  akhir = terpilih.selesai;
+  let awal = terpilih.mulai;
+  let akhir = terpilih.selesai;
   // Batas segmen bukti keras persis lain: kesinambungan berhenti
   // sebelum aksi bukti kalimat lain dimulai (reveal unboxing tidak
   // menerus masuk kucek; slot bahan tidak menerus masuk pengait),
@@ -1977,6 +2000,7 @@ interface KonteksVariasi {
   benih: string;
   indeks: number;
   sebelumnya: TandaVariasiSebelumnya[];
+  lintasVideo: boolean;
 }
 
 function normalisasiVariasi(
@@ -1985,8 +2009,9 @@ function normalisasiVariasi(
   const benih = opsi?.benih != null ? String(opsi.benih) : '';
   const indeks = Math.max(0, Math.floor(Number(opsi?.indeks || 0)));
   const sebelumnya = (opsi?.sebelumnya ?? []).filter(
-    (t) => t && (t.adeganId || t.footageId)
+    (t) => t && (t.adeganId || t.footageId || t.videoFile)
   );
+  const lintasVideo = Boolean(opsi?.lintasVideo);
   return {
     // Tanpa benih/indeks/tanda sebelumnya hasil kanonis persis
     // seperti sebelum G17 (regresi varian pertama tidak berubah).
@@ -1994,6 +2019,7 @@ function normalisasiVariasi(
     benih: benih || (indeks > 0 ? `variasi-${indeks}` : ''),
     indeks,
     sebelumnya,
+    lintasVideo,
   };
 }
 
@@ -2717,19 +2743,23 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       // (susunan keseluruhan ikut berubah), dan benih memberi
       // jitter deterministik kecil di antara kandidat setara.
       const kelas = kelasSetaraPakem(slot, kandidat, kategori);
-      const tandaSlot = variasi.sebelumnya.filter((t) =>
-        tandaCocokSlot(t, {
-          klausaId: slot.klausa.id,
-          peran: slot.peran,
-          mulai: slot.mulai,
-        })
-      );
+      const tandaSlot = variasi.aktif
+        ? variasi.sebelumnya.filter((t) =>
+            tandaCocokSlot(t, {
+              klausaId: slot.klausa.id,
+              peran: slot.peran,
+              mulai: slot.mulai,
+            })
+          )
+        : [];
       const adalahPilihanSlotSebelumnya = (a: AdeganInventaris): boolean =>
         tandaSlot.some((t) => adeganAdalahTanda(a, t));
       const adalahPilihanSebelumnya = (a: AdeganInventaris): boolean =>
         variasi.sebelumnya.some((t) => adeganAdalahTanda(a, t));
-      slot.variasiAlternatifTersedia = kelas.some(
-        (k) => !adalahPilihanSlotSebelumnya(k.adegan)
+      slot.variasiAlternatifTersedia = kelas.some((k) =>
+        variasi.lintasVideo
+          ? !adalahPilihanSebelumnya(k.adegan)
+          : !adalahPilihanSlotSebelumnya(k.adegan)
       );
       const skorVariasi = (k: KandidatVariasi): number =>
         k.skor +
@@ -2738,7 +2768,11 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
         ) *
           10 -
         (adalahPilihanSlotSebelumnya(k.adegan) ? 1000 : 0) -
-        (adalahPilihanSebelumnya(k.adegan) ? 250 : 0);
+        (adalahPilihanSebelumnya(k.adegan)
+          ? variasi.lintasVideo
+            ? 1000
+            : 250
+          : 0);
       const terurut = [...kelas].sort(
         (x, y) =>
           skorVariasi(y) - skorVariasi(x) ||
@@ -3119,13 +3153,18 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
   slot.forEach((s, i) => {
     const kerja = slotKerjaUrut[i];
     const tandaSlot = variasi.aktif
-      ? variasi.sebelumnya.filter((t) =>
-          tandaCocokSlot(t, {
-            klausaId: s.klausaId,
-            peran: s.peran,
-            mulai: s.mulai,
-          })
-        )
+      ? variasi.lintasVideo
+        ? variasi.sebelumnya.filter(
+            (t) =>
+              kerja?.adegan && adeganAdalahTanda(kerja.adegan, t)
+          )
+        : variasi.sebelumnya.filter((t) =>
+            tandaCocokSlot(t, {
+              klausaId: s.klausaId,
+              peran: s.peran,
+              mulai: s.mulai,
+            })
+          )
       : [];
     const adegan = kerja?.adegan ?? null;
     const samaAdegan = Boolean(
@@ -3223,6 +3262,18 @@ export function rencanakanBaru(input: InputPerencanaBaru): HasilPerencanaBaru {
       }
     }
     if (tandaSlot.length === 0) {
+      if (variasi.aktif && variasi.lintasVideo && variasi.sebelumnya.length > 0 && kerja?.adegan) {
+        slotDibandingkan++;
+        adeganBerbeda++;
+        jendelaBerbeda++;
+        s.variasi = {
+          berbedaAdegan: true,
+          berbedaJendela: true,
+          alternatifTersedia: Boolean(kerja?.variasiAlternatifTersedia),
+          catatan: 'Adegan unik lintas video (tidak mengulang jendela sibling).',
+        };
+        return;
+      }
       s.variasi = {
         berbedaAdegan: null,
         berbedaJendela: null,
